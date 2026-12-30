@@ -9671,6 +9671,147 @@ test "L2 invalid UTF-8 Host tool result is released and does not poison Session"
     runtime = null;
 }
 
+fn resultPluginHost(fixture: *AuthFixture, server: *harness.MockServer, plugins: *const wire.RuntimePluginConfigV1, name: []const u8) !SessionHost {
+    var host = SessionHost{ .fixture = fixture };
+    errdefer host.deinit();
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&config, plugins, &host.runtime, &diagnostic));
+    const url = try server.urlOwned(fixture.arena());
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(fixture, host.runtime.?, wire.PROVIDER_ANTHROPIC, url, fixture.settings.root, &.{sdk.bytesView(name)}, wire.RUN_JOURNAL_EPHEMERAL, 0, &host.session));
+    return host;
+}
+
+fn expectReusableToolSession(host: *SessionHost) !void {
+    const first = try host.run("call the tool");
+    try std.testing.expectEqual(wire.STOP_END_TURN, first.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), first.tool_calls);
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("continue")).stop_reason_code);
+    try std.testing.expect(try issue1453ExportBytes(host.fixture.api, host.session, publicCheckpointLimits().hard_bytes) > 0);
+}
+
+const ByteStreamTool = struct {
+    bytes: []const u8,
+
+    fn open(self: *@This(), fixture: *AuthFixture, server: *harness.MockServer) !SessionHost {
+        var tool = std.mem.zeroes(wire.HostStreamToolV1);
+        tool.struct_size = @sizeOf(wire.HostStreamToolV1);
+        tool.ctx = self;
+        tool.name = sdk.bytesView("HostStream");
+        tool.description = sdk.bytesView("Stream bytes");
+        tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{}}");
+        tool.execute_stream = execute;
+        tool.release_detail = release;
+        var plugins = std.mem.zeroes(wire.RuntimePluginConfigV1);
+        plugins.struct_size = @sizeOf(wire.RuntimePluginConfigV1);
+        plugins.host_stream_tools = @ptrCast(&tool);
+        plugins.host_stream_tool_count = 1;
+        return resultPluginHost(fixture, server, &plugins, "HostStream");
+    }
+
+    fn execute(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1, sink_ptr: ?*const wire.HostResultSinkV1, media: ?*u32, detail: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        const sink = sink_ptr.?;
+        detail.?.* = .{ .ptr = null, .len = 0 };
+        media.?.* = wire.HOST_STREAM_MEDIA_TEXT_UTF8;
+        if (sink.write.?(sink.ctx, sdk.bytesView(self.bytes)) != wire.HOST_SINK_OK) return wire.HOST_FAILED;
+        return wire.HOST_OK;
+    }
+
+    fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+};
+
+test "L2 UTF-8 tool results: Grep preserves matching lines in a file and a mixed directory" {
+    for ([_][]const u8{ "mixed/legacy.txt", "mixed" }) |path| {
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const a = fixture.arena();
+        const dir = fixture.settings.tmp.dir;
+        try dir.createDirPath(std.testing.io, "mixed");
+        try dir.writeFile(std.testing.io, .{ .sub_path = "mixed/legacy.txt", .data = "hit 中文\nhit \xd6\xd0\nhit caf\xe9!\n" });
+        try dir.writeFile(std.testing.io, .{ .sub_path = "mixed/valid.txt", .data = "hit café\n" });
+        const args = try std.json.Stringify.valueAlloc(a, .{ .pattern = "hit", .path = path, .output_mode = "content" }, .{});
+        const grep = try issue494ToolTurnSse(a, &.{.{ .id = "search", .name = "Grep", .args = args }});
+        var server = try harness.MockServer.startCassette(&.{ grep, FINAL_SSE, FINAL_SSE }, 0);
+        defer server.stop();
+        var host: SessionHost = undefined;
+        try host.init(&fixture, try server.urlOwned(a), fixture.settings.root, &.{sdk.bytesView("Grep")}, null, &eventCallbacks(null, acceptEvent), null);
+        defer host.deinit();
+        try expectReusableToolSession(&host);
+        const text = try issue494ToolResult(a, try requestBody(server, 1), "search");
+        if (std.mem.eql(u8, path, "mixed")) {
+            for ([_][]const u8{ "legacy.txt:1:hit 中文\n", "legacy.txt:2:hit \u{fffd}\u{fffd}\n", "legacy.txt:3:hit caf\u{fffd}!\n", "valid.txt:1:hit café\n" }) |line|
+                try std.testing.expect(std.mem.indexOf(u8, text, line) != null);
+        } else {
+            try std.testing.expectEqualStrings("1:hit 中文\n2:hit \u{fffd}\u{fffd}\n3:hit caf\u{fffd}!\n", text);
+        }
+    }
+}
+
+test "L2 UTF-8 tool results: ReadArtifact recovers invalid streams including a partial final character" {
+    for ([_][]const u8{ "\xff\x80\x00", "text\xe4\xb8" }) |payload| {
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const a = fixture.arena();
+        var bodies = [_][]const u8{ HOST_STREAM_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE };
+        var server = try harness.MockServer.startCassette(&bodies, 0);
+        defer server.stop();
+        var stream = ByteStreamTool{ .bytes = payload };
+        var host = try stream.open(&fixture, server);
+        defer host.deinit();
+        try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("stream")).stop_reason_code);
+        const envelope = try fixture.object(try issue494ToolResult(a, try requestBody(server, 1), "tu_stream"));
+        const id = envelope.get("artifact_id").?.string;
+        const args = try std.json.Stringify.valueAlloc(a, .{ .artifact_id = id }, .{});
+        bodies[2] = try issue494ToolTurnSse(a, &.{.{ .id = "recover", .name = "ReadArtifact", .args = args }});
+        try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("recover")).stop_reason_code);
+        const recovered = try fixture.object(try issue494ToolResult(a, try requestBody(server, 3), "recover"));
+        try std.testing.expectEqualStrings(id, recovered.get("artifact_id").?.string);
+        try std.testing.expectEqualStrings("base64", recovered.get("encoding").?.string);
+        const encoded = recovered.get("data").?.string;
+        const decoder = std.base64.standard.Decoder;
+        const decoded = try a.alloc(u8, try decoder.calcSizeForSlice(encoded));
+        try decoder.decode(decoded, encoded);
+        try std.testing.expectEqualSlices(u8, payload, decoded);
+        try std.testing.expect(try issue1453ExportBytes(fixture.api, host.session, publicCheckpointLimits().hard_bytes) > 0);
+    }
+}
+
+test "L2 UTF-8 tool results: valid stream with control characters is inlined verbatim" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ HOST_STREAM_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var stream = ByteStreamTool{ .bytes = "ok\x00中文\x01\n" };
+    var host = try stream.open(&fixture, server);
+    defer host.deinit();
+    try expectReusableToolSession(&host);
+    try std.testing.expectEqualStrings(stream.bytes, try issue494ToolResult(fixture.arena(), try requestBody(server, 1), "tu_stream"));
+}
+
+test "L2 UTF-8 tool results: failed artifact publication retains repaired inline bytes" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var server = try harness.MockServer.startCassette(&.{ HOST_STREAM_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var stream = ByteStreamTool{ .bytes = "fallback\xff" };
+    var host = try stream.open(&fixture, server);
+    defer host.deinit();
+    const sid = try describedSessionId(&fixture, host.session);
+    const dir = try std.fs.path.join(a, &.{ fixture.settings.root, "agentcore", "sessions", sid, "tool-results" });
+    try core.util_fs.mkdirParents(dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "sha256" }), .data = "blocked" });
+    try expectReusableToolSession(&host);
+    try std.testing.expectEqualStrings("fallback\u{fffd}", try issue494ToolResult(a, try requestBody(server, 1), "tu_stream"));
+}
+
 test "L2 Revision 12 public Host stream callback spools byte zero and returns a bounded recoverable envelope" {
     const StreamProbe = struct {
         calls: usize = 0,
@@ -10738,7 +10879,7 @@ const ProcessPermissionProbe = struct {
     }
 };
 
-fn createAgentCoreProcessPackage(root: []const u8) !void {
+fn createAgentCoreProcessPackage(root: []const u8, response: []const u8) !void {
     const allocator = std.testing.allocator;
     const metadata_root = try std.fmt.allocPrint(allocator, "{s}/.metacodes-plugin", .{root});
     defer allocator.free(metadata_root);
@@ -10754,7 +10895,7 @@ fn createAgentCoreProcessPackage(root: []const u8) !void {
         \\fi
         \\printf 'Content-Length: %s\r\n\r\n%s' "${{#body}}" "$body"
         \\
-    , .{ AGENTCORE_PROCESS_HANDSHAKE, AGENTCORE_PROCESS_RESULT });
+    , .{ AGENTCORE_PROCESS_HANDSHAKE, response });
     defer allocator.free(script);
     const entrypoint = try std.fmt.allocPrint(allocator, "{s}/plugin.sh", .{root});
     defer allocator.free(entrypoint);
@@ -10783,6 +10924,30 @@ fn createAgentCoreProcessPackage(root: []const u8) !void {
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = process_path, .data = process_json });
 }
 
+test "L2 UTF-8 tool results: process plugin numeric content array" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    const response = try std.mem.replaceOwned(u8, a, AGENTCORE_PROCESS_RESULT, "\"agentcore-process-plugin-ok\"", "[255]");
+    try createAgentCoreProcessPackage(fixture.settings.root, response);
+    var server = try harness.MockServer.startCassette(&.{ AGENTCORE_PROCESS_TOOL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var source = std.mem.zeroes(wire.ProcessPluginSourceV1);
+    source.struct_size = @sizeOf(wire.ProcessPluginSourceV1);
+    source.layer_code = wire.PLUGIN_LAYER_SESSION;
+    source.root = sdk.bytesView(fixture.settings.root);
+    var plugins = std.mem.zeroes(wire.RuntimePluginConfigV1);
+    plugins.struct_size = @sizeOf(wire.RuntimePluginConfigV1);
+    plugins.process_plugins = @ptrCast(&source);
+    plugins.process_plugin_count = 1;
+    var host = try resultPluginHost(&fixture, server, &plugins, AGENTCORE_PROCESS_TOOL_NAME);
+    defer host.deinit();
+    try expectReusableToolSession(&host);
+    try std.testing.expectEqualStrings("\u{fffd}", try issue494ToolResult(a, try requestBody(server, 1), "tu_process"));
+}
+
 test "L2 Revision 10 independent Host loads a pinned process tool through AgentCore" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -10790,7 +10955,7 @@ test "L2 Revision 10 independent Host loads a pinned process tool through AgentC
     defer tmp.cleanup();
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = try rootPath(&tmp, &root_buffer);
-    try createAgentCoreProcessPackage(root);
+    try createAgentCoreProcessPackage(root, AGENTCORE_PROCESS_RESULT);
 
     const bodies = [_][]const u8{ AGENTCORE_PROCESS_TOOL_SSE, FINAL_SSE };
     var provider = try harness.MockServer.startCassette(&bodies, 0);
