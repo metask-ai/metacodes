@@ -301,18 +301,12 @@ fn buildEnvSection(allocator: std.mem.Allocator, model_identity: []const u8, cwd
     return try buf.toOwnedSlice(allocator);
 }
 
-const SIMILAR_PRODUCT_COMMAND = "metacode";
-
 fn commandLines(allocator: std.mem.Allocator, command: []const u8) ![]u8 {
-    const others = if (std.mem.eql(u8, command, SIMILAR_PRODUCT_COMMAND))
-        "Other programs with similar names"
-    else
-        "`" ++ SIMILAR_PRODUCT_COMMAND ++ "` and other programs with similar names";
     return std.fmt.allocPrint(allocator,
-        \\ - Your command is `{[c]s}`: use it for anything about yourself (`{[c]s} --help`). {[o]s} are different products.
+        \\ - Your command is `{[c]s}`: use it for anything about yourself (`{[c]s} --help`). Other programs with similar names are different products.
         \\ - MCP servers: `{[c]s} mcp add <name> <url>` (or `{[c]s} mcp add <name> -- <command> [<arg>...]`) adds one, `{[c]s} mcp login <name>` stores an OAuth login for it, `{[c]s} mcp list` shows each one's state. A server added, changed or logged in to during this session is connected before your next request, and a system reminder lists its tools; one defined inside the working directories waits for the user's `/mcp reconnect <name>`.
         \\
-    , .{ .c = command, .o = others });
+    , .{ .c = command });
 }
 
 // ============================================================================
@@ -1336,7 +1330,8 @@ test "the CLI command lines name the command, and never call the command itself 
     const lines = try commandLines(testing.allocator, "metacodes-dev");
     defer testing.allocator.free(lines);
     try testing.expect(std.mem.startsWith(u8, lines, " - Your command is `metacodes-dev`: use it for anything about yourself (`metacodes-dev --help`)."));
-    try testing.expect(std.mem.indexOf(u8, lines, "`metacode` and other programs with similar names are different products.") != null);
+    try testing.expect(std.mem.indexOf(u8, lines, "Other programs with similar names are different products.") != null);
+    try testing.expect(std.mem.indexOf(u8, lines, "`metacode` and other") == null);
     try testing.expect(std.mem.indexOf(u8, lines, "`metacodes-dev mcp login <name>`") != null);
     try testing.expect(std.mem.endsWith(u8, lines, "waits for the user's `/mcp reconnect <name>`.\n"));
     try testing.expect(std.mem.indexOf(u8, lines, "is connected before your next request, and a system reminder lists its tools") != null);
