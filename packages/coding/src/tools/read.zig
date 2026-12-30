@@ -655,7 +655,7 @@ fn renderSanitizedNotebook(
     const raw_total = wholeLines(full, true);
     const raw_limit_end = offset_1based +| limit;
     var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
+    defer out.deinit(allocator);
 
     var pos: usize = 0;
     var s_line: usize = 1;
@@ -717,7 +717,6 @@ fn renderSanitizedNotebook(
     }
 
     if (shown_lines == 0 and !single_long_line) {
-        out.deinit(allocator);
         return try outOfRangeOrOutlineNote(allocator, outline_gap, offset_1based, raw_total);
     }
 
@@ -728,6 +727,7 @@ fn renderSanitizedNotebook(
     }
 
     var rendered = try out.toOwnedSlice(allocator);
+    defer allocator.free(rendered);
     if (!truncated and !has_limit and end_raw - 1 < raw_total) {
         const noted = try std.fmt.allocPrint(allocator, "{s}… [Showing lines {d}-{d} of {d}. To read the rest, call Read with offset={d}.]", .{ rendered, first_raw, end_raw - 1, raw_total, end_raw });
         allocator.free(rendered);
@@ -741,9 +741,7 @@ fn renderSanitizedNotebook(
         allocator.free(rendered);
         rendered = noted;
     }
-    const noted = try std.fmt.allocPrint(allocator, "{s}\n\n<system-reminder>{d} inline image payload(s) were omitted from this .ipynb output to keep it readable. The file on disk is unchanged; use NotebookEdit to modify cells while preserving outputs.</system-reminder>", .{ rendered, nb.elided_count });
-    allocator.free(rendered);
-    return noted;
+    return try std.fmt.allocPrint(allocator, "{s}\n\n<system-reminder>{d} inline image payload(s) were omitted from this .ipynb output to keep it readable. The file on disk is unchanged; use NotebookEdit to modify cells while preserving outputs.</system-reminder>", .{ rendered, nb.elided_count });
 }
 
 fn isNotebookPath(path: []const u8) bool {
@@ -1289,9 +1287,12 @@ fn sanitizeNotebookJson(allocator: std.mem.Allocator, full: []const u8) !?Notebo
         return .{ .bytes = &.{}, .line_jumps = &.{}, .elided_count = 0 };
     }
     try out.writer.writeAll(body[emitted..]);
+    const bytes = try out.toOwnedSlice();
+    errdefer allocator.free(bytes);
+    const line_jumps = try jumps.toOwnedSlice(allocator);
     return .{
-        .bytes = try out.toOwnedSlice(),
-        .line_jumps = try jumps.toOwnedSlice(allocator),
+        .bytes = bytes,
+        .line_jumps = line_jumps,
         .elided_count = elided_count,
     };
 }
@@ -2841,4 +2842,52 @@ test "Read large .ipynb multiline image array preserves raw line numbers for off
     defer a.free(after_disk);
     try std.testing.expect(std.mem.indexOf(u8, after_disk, "plot(2)\\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, after_disk, chunk) != null);
+}
+
+test "Read large .ipynb sanitize and render handle allocation failures without leaks or double-free" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const payload = "A" ** 1400;
+            const nb =
+                "{\n" ++
+                "  \"cells\": [\n" ++
+                "    {\n" ++
+                "      \"cell_type\": \"code\",\n" ++
+                "      \"id\": \"c1\",\n" ++
+                "      \"metadata\": {},\n" ++
+                "      \"source\": [\"x = 1\\n\"],\n" ++
+                "      \"outputs\": [\n" ++
+                "        {\n" ++
+                "          \"output_type\": \"display_data\",\n" ++
+                "          \"data\": {\n" ++
+                "            \"image/png\": [\n" ++
+                "              \"" ++ payload ++ "\",\n" ++
+                "              \"" ++ payload ++ "\"\n" ++
+                "            ]\n" ++
+                "          }\n" ++
+                "        }\n" ++
+                "      ]\n" ++
+                "    }\n" ++
+                "  ],\n" ++
+                "  \"metadata\": {},\n" ++
+                "  \"nbformat\": 4,\n" ++
+                "  \"nbformat_minor\": 5\n" ++
+                "}\n";
+            var san = (sanitizeNotebookJson(allocator, nb) catch |err| switch (err) {
+                error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            }) orelse return error.TestUnexpectedResult;
+            defer san.deinit(allocator);
+            const ctx = ToolContext{
+                .allocator = allocator,
+                .cwd_abs = "/",
+                .home_dir = "/",
+                .read_state = null,
+            };
+            const rendered = try renderSanitizedNotebook(allocator, &ctx, "/nb.ipynb", null, nb, san, 1, 5, true, null);
+            defer allocator.free(rendered);
+            const oob = try renderSanitizedNotebook(allocator, &ctx, "/nb.ipynb", null, nb, san, 9999, 1, true, null);
+            defer allocator.free(oob);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
