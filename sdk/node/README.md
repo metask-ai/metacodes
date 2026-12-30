@@ -38,6 +38,30 @@ Run ids and these two sizes are `bigint`, as they are `uint64_t` in the C ABI.
 JSON.stringify(result, (key, value) => (typeof value === 'bigint' ? String(value) : value));
 ```
 
+`run()`, `stream()` and `continueHistory()` accept a host-chosen `runId`. Use
+increasing, nonzero ids. Omit it for automatic numbering, which continues
+after a host-chosen id and across checkpoint restore. During a Run,
+`session.submit('one more detail', 42n)` supplies an optional `inputId`,
+nonzero and unique within that Run. The return value is still the acceptance
+sequence, starting at 1.
+
+```js
+await session.run('What is due today?', {
+  runId: 101n, timeContext: 'utc_offset', utcOffsetMinutes: 330,
+});
+```
+
+`timeContext` defaults to `'system'`. Use `'utc_offset'` with minutes east of
+UTC from −840 to 840, or `'off'` to omit the runtime's `currentDate` block.
+The offset must be zero or omitted in the other modes. A host `currentDate`
+block overrides `'system'` and conflicts with `'utc_offset'`.
+
+For ids, time options, `runJournalMode`, `limits` and `durableBudget`, the SDK
+reports a wrong type as `TypeError` and an integer that cannot fit its ABI
+field as `RangeError`. An unknown mode string raises `Error`. Values that fit
+the field still go to the library. For example, `runId: 0n` rejects the Run
+with `AgentCoreError` and code `INVALID_ARGUMENT`.
+
 Events and `result.modelError` are JSON from the library, so the Run id in them
 is a number: `BigInt(result.modelError.run_id) === result.runId`.
 
@@ -141,6 +165,17 @@ The safety policy and the system rules cannot be changed; a profile the library
 refuses throws with `code` `INVALID_ARGUMENT` or `RESOURCE_LIMIT` and changes
 nothing. The sections, the variables of `interpolate` and the limits are in
 [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md#system-prompt-profiles-and-context-blocks).
+
+## Built-in tools
+
+Choose the runtime's catalog with `new metacodes.Runtime({ tools: ['CodeMap', 'FindSymbol'] })`.
+`metacodes.BUILTIN_TOOLS` lists the accepted names, including `ReadArtifact`,
+`ApplyPatch`, `NotebookEdit`, `Monitor`, `PushNotification`, `TaskOutput`,
+`KgRemember`, `KgRecall`, `KgContext`, `FormalAuditTask`, `CronCreate`,
+`CronDelete`, `CronList` and `ScheduleWakeup`. A session can select a subset
+with its own `tools`. When the shell is disabled, the default selection omits
+`Monitor` along with `Bash`, `BashOutput` and `KillShell`. The cron tools
+schedule prompts. Node has no binding for `jobs->take_due` yet.
 
 ## Tools written in JavaScript
 
@@ -268,6 +303,42 @@ const session = runtime.session('…', {
 });
 ```
 
+`session.updatePermissionRules({ deny: ['Write'] })` replaces all three lists
+between Runs and clears session grants. Omitted lists are empty. Pass `{}`
+to clear all rules. A malformed rule leaves the policy intact. An active
+Run or background sub-agent makes the call throw `AgentCoreError` with
+`code === 'BUSY'`. See [Permission rules](../../doc/AGENTCORE_BINARY_ABI.md#permission-rules).
+
+## Manual compaction
+
+```js
+const summary = await session.compact(7n);
+console.log(summary.outcome, summary.beforeContextTokens, summary.afterContextTokens);
+if (summary.diagnostic) console.warn(summary.diagnostic);
+await session.run('Continue where we left off.');
+```
+
+Use `session.compact()` for automatic numbering or give it an increasing
+nonzero `bigint` operation id, separate from Run ids. You can call
+`session.abortCompact()` or `session.abortCompact(7n)` as soon as `compact()`
+returns its Promise. Cancellation returns synchronously. If the library
+has yet to accept the operation id, the SDK retries once per event loop
+turn until the library accepts cancellation or the operation ends.
+Keep the event loop free to run these retries. If the summary is already
+committed when cancellation reaches the library, it is too late.
+Await the pending Promise before closing or starting a Run.
+The operation runs on its own thread. The result includes `windowTokens`,
+`manualCompactThreshold`, `inputTokens`, `outputTokens`, `cacheReadInputTokens`
+and `cacheCreationInputTokens` as `bigint`, plus `transcriptOutcome` and
+`transcriptError`.
+
+Above half the model's input window, a successful compact returns
+`'compacted'` and the next request carries the summary. Below the threshold,
+`'no_change'` costs no request. Cancellation and summary failures both give
+`'aborted'` and leave the conversation intact. Cancellation has an empty
+`diagnostic`, while a failed summary carries the reason. ABI errors such as
+`STALE_COMPACT` reject the Promise with `AgentCoreError`.
+
 ## Checkpoints
 
 A checkpoint is a session as bytes: the conversation, the model, the goal and
@@ -275,10 +346,11 @@ the answers given for the session. Keep it wherever your program keeps its data
 and restore it later, also in another process:
 
 ```js
-const { data, checkpointGeneration, digest } = session.exportState();
+const limits = { hardBytes: 64n * 1024n * 1024n, chunkBytes: 65536 };
+const { data, checkpointGeneration, digest } = session.exportState({ limits });
 session.close();
 
-const restored = runtime.restoreSession({ checkpoint: data, workspace: '.', onUiRequest });
+const restored = runtime.restoreSession({ checkpoint: data, limits, workspace: '.', onUiRequest });
 await restored.run('Where were we?');
 ```
 
@@ -298,6 +370,33 @@ permissions are those of the new call.
 `restored.restoreReport` tells what became of the old session's grants: `health`
 is `'degraded'` when some no longer apply. Data that is not a whole checkpoint
 throws with a `CHECKPOINT_*` code.
+
+`exportCheckpoint({ limits })`, `exportState({ limits })` and `restoreSession()`
+accept the same optional limits. Override any of `hardBytes`, `maxSectionBytes`,
+`maxStringBytes`, `maxMessages` and `maxBlocksPerMessage` with a `bigint`.
+`chunkBytes` is a 32-bit number. Omitted fields retain the SDK defaults.
+
+To bound the session's durable state and enable a Run journal, pass these
+host options to `runtime.session()` or `runtime.restoreSession()`.
+
+```js
+const MiB = 1024n * 1024n;
+const host = {
+  durableBudget: {
+    hardBytes: 64n * MiB, softBytes: 48n * MiB, inputCapBytes: 8n * MiB,
+    providerRequestCapBytes: 16n * MiB, providerResultCapBytes: 4n * MiB,
+    toolResultCapBytes: 2n * MiB, mcpResultCapBytes: 2n * MiB,
+    auditReserveBytes: 4096n, terminalReserveBytes: 1024n,
+  },
+  runJournalMode: 'durable_workspace',
+};
+const session = runtime.session('claude-sonnet-4-5', host);
+```
+
+Omit `durableBudget` for the runtime defaults or supply the whole profile.
+`runJournalMode` defaults to `'ephemeral'`. With `'durable_workspace'` the
+runtime writes its journal in the session's state directory, beside the
+transcript for a saved session.
 
 A checkpoint does not contain the large tool results the session moved to files.
 They stay in `agentcore/sessions/<session id>` under `settings.stateDir` (else
@@ -354,6 +453,48 @@ and one that is open anywhere, in this process or another, with
 The requests and results are those of the `transcript` table in
 [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md#saved-sessions).
 
+### Export and import
+
+```js
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const cwd = path.resolve('.');
+const { session_id } = runtime.listSessions({ cwd }).sessions[0];
+const dest_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conversation-'));
+const { total_bytes, files } = await runtime.exportSession({ cwd, session_id, dest_dir });
+const copy_id = 'copy-1';
+const copying = runtime.importSession({
+  cwd, source: 'metacodes', path: path.join(dest_dir, 'transcript.jsonl'), copy_id,
+});
+const progress = runtime.importProgress({ copy_id });
+const imported = await copying;
+const copy = runtime.session('claude-sonnet-4-5', { workspace: cwd, savedSessionId: imported.session_id });
+```
+
+Like `listSessions()` and `readMessages()`, these three methods pass the
+request through as JSON and return the parsed JSON with its original field
+names. JSON numbers are JavaScript `number` values. Large integers such as
+`last_modified_ns` can lose precision beyond `Number.MAX_SAFE_INTEGER`.
+
+Export writes the last saved transcript and available metadata and spans,
+masking known secret patterns. Use an existing absolute directory. Export
+refuses to replace files. Each file reports `name`, `bytes` and `masked_lines`.
+Import takes an absolute file path and creates a new saved session. For
+`'metacodes'`, an optional `report_id` prefixes the title and `tool_results`
+reports the copy counts. The other sources are `'claude-code'`, `'codex'`,
+`'workbuddy'` and `'dsh'`. To import under another state root, start the
+destination Runtime in another process with its own settings.
+
+Both operations return Promises. Pass an optional `copy_id` of 1–64 visible
+ASCII characters to check progress synchronously on the importing Runtime.
+While copying, `state` is `'running'` with `files_done`, `files_total`,
+`bytes_done` and `bytes_total`. Unknown totals are `null`.
+Before registration and after completion the state is
+`'none'`. A library without the optional progress slot reports `UNSUPPORTED`.
+Wait for the Promises before closing the Runtime. A refused request carries
+the library's JSON in `error.refusal`.
+
 ## Where the native pieces come from
 
 With `npm install @metask-labs/agentcore`, the platform package holds the
@@ -392,8 +533,7 @@ Experimental, like the AgentCore ABI it wraps. The addon builds on macOS,
 Linux and Windows, where an x64 host also builds it for an ARM64 bundle.
 On Windows, Node does not ship its headers, so point
 `NODE_INCLUDE_DIR` at the `include` directory of the `node-api-headers`
-package. Skills,
-MCP, goals and teams exist in the ABI but are not wrapped yet;
-contributions welcome.
+package. Contributions are welcome for the remaining Skill, MCP, Goal and
+Team operations and incremental checkpoint export.
 
 `session.abortTeamworkInterview(runId)` targets an active interview on the same Session. `session.listJobs().teamwork` reports the pending proposal ID and the liveness of workers started by this Session.

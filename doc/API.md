@@ -116,6 +116,29 @@ Node's `runtime.session()` takes `savedSessionId`
 with it, and `runtime.readMessages()` reads one
 (`transcript->read_messages`).
 
+Node can move a saved session with
+`await runtime.exportSession({ cwd, session_id, dest_dir })` and
+`await runtime.importSession({ cwd, source: 'metacodes', path, copy_id })`.
+Give import the absolute path to the exported `transcript.jsonl`. It returns
+a new `session_id`. During import, `runtime.importProgress({ copy_id })`
+synchronously reports the copy's state and file and byte counts. Like
+`listSessions()`, these methods preserve the ABI's JSON field names and
+parse numbers as JavaScript `number` values.
+
+Between Runs, `await session.compact()` summarizes older messages above the
+manual threshold. `session.abortCompact()` cancels an in-flight summary.
+`session.updatePermissionRules({ deny: ['Write'] })` replaces all permission
+rules and clears grants while idle. An active Run returns `BUSY`.
+Hosts may supply `bigint` ids with `session.run(text, { runId })`,
+`session.submit(text, inputId)` and `session.compact(operationId)`.
+Run options include `timeContext` (`system`, `utc_offset` or `off`) and
+`utcOffsetMinutes`. Session creation and restore accept `durableBudget` and
+`runJournalMode` (`ephemeral` or `durable_workspace`). The synchronous
+`exportCheckpoint({ limits })`, `exportState({ limits })` and
+`runtime.restoreSession({ checkpoint, limits })` accept checkpoint size and
+count limits. See the [Node examples](../sdk/node/README.md#manual-compaction)
+and [built-in tool selection](../sdk/node/README.md#built-in-tools).
+
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
 underscore and hyphenated spellings, historical aliases and `full_access`.

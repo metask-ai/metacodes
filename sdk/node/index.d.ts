@@ -135,7 +135,7 @@ export interface RunResult {
   transcriptOutcome: 'none' | 'written' | 'failed';
   transcriptError:
     | 'permission_denied' | 'no_space' | 'path_not_found'
-    | 'path_too_long' | 'lock_busy' | 'out_of_memory' | 'io_error' | null;
+    | 'path_too_long' | 'lock_busy' | 'out_of_memory' | 'io_error' | 'unsupported_format' | null;
   checkpointOutcome: 'none' | 'budget_exhausted' | 'resource_limit';
   compactionRecommended: boolean;
   durableUsageBytes: bigint;
@@ -146,6 +146,43 @@ export class AgentCoreError extends Error {
   readonly code: string;
   readonly status: number;
   readonly diagnostic: string;
+  readonly refusal?: Record<string, unknown>;
+}
+
+export interface CompactResult {
+  outcome: 'compacted' | 'no_change' | 'degraded' | 'aborted';
+  beforeContextTokens: bigint;
+  afterContextTokens: bigint;
+  inputTokens: bigint;
+  outputTokens: bigint;
+  cacheReadInputTokens: bigint;
+  cacheCreationInputTokens: bigint;
+  windowTokens: bigint;
+  manualCompactThreshold: bigint;
+  transcriptOutcome: RunResult['transcriptOutcome'];
+  transcriptError: RunResult['transcriptError'];
+  diagnostic: string;
+}
+
+export interface DurableBudgetProfile {
+  hardBytes: bigint;
+  softBytes: bigint;
+  inputCapBytes: bigint;
+  providerRequestCapBytes: bigint;
+  providerResultCapBytes: bigint;
+  toolResultCapBytes: bigint;
+  mcpResultCapBytes: bigint;
+  auditReserveBytes: bigint;
+  terminalReserveBytes: bigint;
+}
+
+export interface CheckpointLimits {
+  hardBytes?: bigint;
+  maxSectionBytes?: bigint;
+  maxStringBytes?: bigint;
+  maxMessages?: bigint;
+  maxBlocksPerMessage?: bigint;
+  chunkBytes?: number;
 }
 
 export interface ModelCapability {
@@ -186,6 +223,8 @@ export interface SessionOptions {
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
   backgroundHostTools?: boolean;
+  durableBudget?: DurableBudgetProfile;
+  runJournalMode?: 'ephemeral' | 'durable_workspace';
   hasPendingInput?: (run: { sessionId: string; runId: bigint }) => boolean;
   tools?: string[];
   permissionMode?: 'default' | 'acceptEdits' | 'accept_edits' | 'accept-edits' | 'auto' | 'dontAsk' | 'dont_ask' | 'dont-ask' | 'bypassPermissions' | 'bypass_permissions' | 'bypass-permissions' | 'prompt' | 'bypass' | 'full_access' | 'full-access';
@@ -214,7 +253,8 @@ export type RestoreOptions = Pick<SessionOptions,
   | 'provider' | 'apiKey' | 'baseUrl' | 'workspace' | 'workspaceHome'
   | 'diagnosticEvents' | 'extendedEvents' | 'backgroundHostTools' | 'hasPendingInput' | 'tools' | 'permissionMode'
   | 'shell' | 'openaiProtocol' | 'allow' | 'ask' | 'deny' | 'modelCapabilities' | 'webSearch' | 'onEvent' | 'onUiRequest'
-> & { checkpoint: Uint8Array };
+  | 'durableBudget' | 'runJournalMode'
+> & { checkpoint: Uint8Array; limits?: CheckpointLimits };
 
 export type RestoreReport = Record<string, unknown> & {
   health: 'complete' | 'degraded';
@@ -238,6 +278,9 @@ export interface RequestBound {
 }
 
 export interface RunOptions {
+  runId?: bigint;
+  timeContext?: 'system' | 'utc_offset' | 'off';
+  utcOffsetMinutes?: number;
   constraints?: RunConstraints | null;
   requestGate?: ((bound: RequestBound) => boolean) | null;
   contextBlocks?: readonly ContextBlock[];
@@ -264,7 +307,10 @@ export class Session {
   stream(prompt: string | readonly InputPart[], options?: RunOptions): EventStream;
   abort(reason?: AbortReason | object): AbortStatus;
   abortShell(operationId: number): void;
-  submit(text: string): number;
+  submit(text: string, inputId?: bigint): number;
+  compact(operationId?: bigint): Promise<CompactResult>;
+  abortCompact(operationId?: bigint): void;
+  updatePermissionRules(rules: Pick<SessionOptions, 'allow' | 'ask' | 'deny'>): void;
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
   describe(): Record<string, unknown>;
@@ -280,8 +326,8 @@ export class Session {
   pollEvents(): void;
   appendInput(input: string | readonly InputPart[]): void;
   continueHistory(options?: Omit<RunOptions, 'contextBlocks'>): Promise<RunResult>;
-  exportCheckpoint(): Checkpoint;
-  exportState(): Checkpoint;
+  exportCheckpoint(options?: { limits?: CheckpointLimits }): Checkpoint;
+  exportState(options?: { limits?: CheckpointLimits }): Checkpoint;
   setModel(model: string): void;
   /** Replaces the prompt profile while no Run is active; null clears it. */
   setPromptProfile(profile: readonly PromptProfileEntry[] | null): void;
@@ -300,6 +346,51 @@ export interface RuntimeSettings {
   logStderr?: 'allowed' | 'suppressed';
 }
 
+export interface ExportSessionResult extends Record<string, unknown> {
+  session_id: string;
+  dest_dir: string;
+  total_bytes: number;
+  files: { name: string; bytes: number; masked_lines: number }[];
+}
+
+export interface CopyCounts {
+  referenced: number;
+  copied: number;
+  missing: number;
+  failed: number;
+}
+
+export type ImportSessionRequest = Record<string, unknown> & { cwd: string; path: string; copy_id?: string } & (
+  | { source: 'metacodes'; report_id?: string }
+  | { source: 'claude-code' | 'codex' | 'workbuddy' | 'dsh'; report_id?: never }
+);
+
+export interface ImportSessionResult extends Record<string, unknown> {
+  session_id: string;
+  display_label: string;
+  title: string;
+  title_guess: string;
+  auto_title: string;
+  custom_title: string;
+  title_source: 'user' | 'auto' | 'guess';
+  model: string;
+  created_at_ms: number;
+  last_modified_ns: number;
+  message_count: number;
+  byte_size: number;
+  archived: boolean;
+  format_version: number;
+  writer_product: string;
+  creator_product: string;
+  kernel_version: string;
+  tool_results: (CopyCounts & { bytes: number; images?: CopyCounts }) | null;
+}
+
+export type ImportProgress = Record<string, unknown> & (
+  | { state: 'none' }
+  | { state: 'running'; files_done: number; files_total: number | null; bytes_done: number; bytes_total: number | null }
+);
+
 export class Runtime {
   constructor(options?: {
     tools?: string[];
@@ -317,6 +408,9 @@ export class Runtime {
   describeMcp(): Record<string, unknown>;
   listSessions(request: Record<string, unknown>): Record<string, unknown>;
   readMessages(request: Record<string, unknown>): Record<string, unknown>;
+  exportSession(request: Record<string, unknown> & { cwd: string; session_id: string; dest_dir: string }): Promise<ExportSessionResult>;
+  importSession(request: ImportSessionRequest): Promise<ImportSessionResult>;
+  importProgress(request: Record<string, unknown> & { copy_id: string }): ImportProgress;
   resolveSessionId(request: Record<string, unknown>): Record<string, unknown>;
   renameSession(request: Record<string, unknown>): Record<string, unknown>;
   setArchived(request: Record<string, unknown>): Record<string, unknown>;
