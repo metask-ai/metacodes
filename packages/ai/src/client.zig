@@ -2720,7 +2720,7 @@ test "getModelsList shares one monotonic deadline across continuation pages" {
                 _ = r.interface.peekByte() catch {};
                 _ = r.interface.discardDelimiterExclusive('\n') catch {};
                 const n = self.requests.fetchAdd(1, .acq_rel) + 1;
-                io.sleep(.fromMilliseconds(140), .awake) catch {};
+                io.sleep(.fromMilliseconds(300), .awake) catch {};
                 var body_buf: [256]u8 = undefined;
                 const body = std.fmt.bufPrint(
                     &body_buf,
@@ -2766,12 +2766,12 @@ test "getModelsList shares one monotonic deadline across continuation pages" {
         messages_url,
         .{ .header = .{ .name = "x-api-key", .value = "test-key" } },
         &status,
-        250,
+        550,
     );
     defer std.testing.allocator.free(body);
     const elapsed_ms = time.nowMs() - started_ms;
     try std.testing.expectEqual(@as(u16, 200), status);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"m-1\"") != null);
     try std.testing.expect(srv.requests.load(.acquire) <= 2);
-    try std.testing.expect(elapsed_ms < 800);
+    try std.testing.expect(elapsed_ms < 1_500);
 }
