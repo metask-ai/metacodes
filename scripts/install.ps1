@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Install metacodes on Windows from a release archive (or an unpacked release
 unit): the TUI, TinyKG (CLI + daemon) and both Lean kernels. The standard
@@ -11,7 +11,12 @@ This script only unpacks (and refuses a downgrade for a release up to 0.5.0,
 whose own install does not); the install itself is `bin\metacodes.exe install`
 inside the unit (apps/cli/src/app/install.zig), the same code on every platform
 (doc/INSTALL_DESIGN.md §4). By default the install's bin directory is added
-to the user PATH so `metacodes` runs in any new terminal; -NoPath skips that.
+to the user PATH so `metacodes` runs in any new terminal; -NoPath skips that
+and never modifies the user PATH (including reordering `<Prefix>\bin` ahead of
+a previous MetaCode CLI install). Standard installs also write `metacode.cmd`
+for interactive use; scripts and other programs should call `metacodes`
+directly because `cmd.exe` may run commands from arguments with nested quotes
+plus `&` or `|`.
 An archive with an `<archive>.sha256` sidecar beside it is checked first.
 It prints the installed version, how to run it and, when the user PATH
 changed, that a new terminal is needed. -Verbose also prints the install's
@@ -235,19 +240,54 @@ try {
         if ($unitSources) { $installArgs += @('--release-base', $ReleaseBase.TrimEnd('/')) }
         else { Write-Verbose "install.ps1: this unit cannot record a mirror; -ReleaseBase is ignored" }
     }
+    if ($NoPath) {
+        if ($help -match '--no-path') { $installArgs += '--no-path' }
+    } else {
+        if ($help -match '--ensure-path') { $installArgs += '--ensure-path' }
+    }
 
     & $exe @installArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     if (-not $NoPath) {
         $bin = Join-Path ([IO.Path]::GetFullPath($Prefix)) 'bin'
-        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        $entries = @()
-        if ($userPath) { $entries = $userPath -split ';' | Where-Object { $_ } }
-        if ($entries -notcontains $bin) {
-            [Environment]::SetEnvironmentVariable('Path', (($entries + $bin) -join ';'), 'User')
-            Write-Verbose "install.ps1: added $bin to the user PATH"
-            Write-Host "  Open a new terminal, then run: metacodes"
+        $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        if ($null -eq $envKey) {
+            $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        }
+        try {
+            $existingRaw = $envKey.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $kind = if ($null -ne $existingRaw) {
+                $envKey.GetValueKind('Path')
+            } else {
+                [Microsoft.Win32.RegistryValueKind]::ExpandString
+            }
+            $entries = @()
+            if ($existingRaw) { $entries = @($existingRaw -split ';' | Where-Object { $_ }) }
+            $binNorm = $bin.TrimEnd('\', '/')
+            $already = $false
+            foreach ($entry in $entries) {
+                $expanded = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"')).TrimEnd('\', '/')
+                if ($expanded.Equals($binNorm, [StringComparison]::OrdinalIgnoreCase)) {
+                    $already = $true
+                    break
+                }
+            }
+            if (-not $already) {
+                $envKey.SetValue('Path', (($entries + $bin) -join ';'), $kind)
+                $envKey.Flush()
+                try {
+                    if (-not ('MetaCodesNative.User32' -as [type])) {
+                        Add-Type -Namespace MetaCodesNative -Name User32 -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue | Out-Null
+                    }
+                    $res = [UIntPtr]::Zero
+                    [void][MetaCodesNative.User32]::SendMessageTimeoutW([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$res)
+                } catch { }
+                Write-Verbose "install.ps1: added $bin to the user PATH"
+                Write-Host "  Open a new terminal, then run: metacodes"
+            }
+        } finally {
+            $envKey.Dispose()
         }
     }
 }

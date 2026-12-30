@@ -2153,6 +2153,128 @@ class InstallPs1Test(unittest.TestCase):
         self.assertIn("exit code 3", lines["failure"])
         self.assertEqual(lines["older"], "older: ok True")
 
+    @unittest.skipUnless(os.name == "nt", "install.ps1 end-to-end requires Windows")
+    def test_install_ps1_nopath_passes_no_path_only_when_supported_and_leaves_user_path_unchanged(self):
+        import winreg
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cs = root / "stub.cs"
+            cs.write_text(
+                "using System;\n"
+                "using System.IO;\n"
+                "class P {\n"
+                "  static int Main(string[] args) {\n"
+                "    if (args.Length >= 2 && args[0] == \"install\" && args[1] == \"--help\") {\n"
+                "      Console.WriteLine(Environment.GetEnvironmentVariable(\"MC_STUB_HELP\") ?? \"\");\n"
+                "      return 0;\n"
+                "    }\n"
+                "    var outPath = Environment.GetEnvironmentVariable(\"MC_STUB_ARGV\");\n"
+                "    File.WriteAllLines(outPath, args);\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            unit = root / "unit"
+            (unit / "bin").mkdir(parents=True)
+            (unit / "manifest.json").write_text(
+                '{"schema_version":2,"vendor":"metask","name":"metacodes-cli","release":{"version":"0.19.3","channel":"pre"}}\n',
+                encoding="utf-8",
+            )
+            exe = unit / "bin" / "metacodes.exe"
+            build = subprocess.run(
+                [
+                    powershell(),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    f"Add-Type -Path '{cs}' -OutputAssembly '{exe}' -OutputType ConsoleApplication",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if build.returncode != 0:
+                self.skipTest(f"could not compile stub exe: {build.stderr}")
+
+            def read_user_path():
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as key:
+                        return winreg.QueryValueEx(key, "Path")
+                except FileNotFoundError:
+                    return None
+
+            before = read_user_path()
+            argv_new = root / "argv-new.txt"
+            res_new = subprocess.run(
+                [
+                    powershell(),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(INSTALL_PS1),
+                    "-NoPath",
+                    "-Prefix",
+                    str(root / "prefix"),
+                    str(unit),
+                ],
+                env={
+                    **os.environ,
+                    "MC_STUB_HELP": "usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade] [--no-path] [--ensure-path]",
+                    "MC_STUB_ARGV": str(argv_new),
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(res_new.returncode, 0, res_new.stderr)
+            args_new = argv_new.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--no-path", args_new)
+            self.assertNotIn("--ensure-path", args_new)
+            self.assertEqual(read_user_path(), before)
+
+            argv_old = root / "argv-old.txt"
+            res_old = subprocess.run(
+                [
+                    powershell(),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(INSTALL_PS1),
+                    "-NoPath",
+                    "-Prefix",
+                    str(root / "prefix"),
+                    str(unit),
+                ],
+                env={
+                    **os.environ,
+                    "MC_STUB_HELP": "usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade]",
+                    "MC_STUB_ARGV": str(argv_old),
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(res_old.returncode, 0, res_old.stderr)
+            args_old = argv_old.read_text(encoding="utf-8").splitlines()
+            self.assertNotIn("--no-path", args_old)
+            self.assertNotIn("--ensure-path", args_old)
+            self.assertEqual(read_user_path(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

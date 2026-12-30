@@ -648,11 +648,13 @@ and its own install record while leaving `metacode-legacy` behind).
   installed.
 - **Downgrade via an older install script:** `metacode` stays and continues
   launching the downgraded MetaCodes. Because a later uninstall by that older
-  version does not recognize `metacode` and leaves the script behind, the POSIX
-  `metacode` launcher checks whether `<prefix>/bin/metacodes` is missing and
-  falls back to running `metacode-legacy` if present, or otherwise prints that
-  MetaCodes has been uninstalled. On Windows, the older uninstaller reports the
-  leftover `.cmd` files as not placed by the installer and keeps the directory.
+  version does not recognize `metacode` and leaves the script behind, both the
+  POSIX `metacode` launcher and Windows `metacode.cmd` check whether the
+  MetaCodes executable is missing and fall back to running `metacode-legacy`
+  (or `metacode-legacy.cmd` on Windows) if present, or otherwise print that
+  MetaCodes has been removed and exit 127 (on Windows, an older uninstaller
+  also reports the unrecognized `.cmd` files as not placed by the installer and
+  keeps the directory).
 
 ## 5. Kernels in release builds
 
