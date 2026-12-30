@@ -1,6 +1,6 @@
 import {
   AgentCoreError, CheckpointLimits, CompactResult, DurableBudgetProfile, Goal, ImportProgress, RunResult, Runtime, Session,
-  McpApplyReport, McpConnector, McpSelection, McpServer, SkillInput, SkillPolicy,
+  HostStreamTool, McpApplyReport, McpConnector, McpSelection, McpServer, SkillInput, SkillPolicy, TeamConfig,
 } from '../index';
 
 export function submit(session: Session, input: string): number {
@@ -9,6 +9,40 @@ export function submit(session: Session, input: string): number {
 
 export function cancel(session: Session): void {
   session.abortCompact(7n);
+}
+
+export function hostToolsAndTeams(root: string, bytes: Uint8Array, memberLease: string, leadSessionId: string) {
+  const stream: HostStreamTool<{ offset: number }> = {
+    name: 'Stream',
+    async handler({ offset }, { signal, sink, runId, jobId }) {
+      const limit: bigint = sink.maxBytes;
+      if (signal.aborted || BigInt(bytes.length) > limit) return { status: 'rejected' };
+      const status = sink.write(bytes.subarray(offset));
+      if (status !== 'ok') return { status: 'failed', detail: `${runId} ${jobId} ${status}` };
+      return { status: 'ok', media: 'binary' };
+    },
+  };
+  const runtime = new Runtime({
+    hostStreamTools: [stream], processPlugins: [{ layer: 'project', root }],
+    enableTeams: 1n, progressUpdates: 1n,
+    settings: {
+      modelPrices: [{ model: 'mock-model', inputPerMtok: 1.5, outputPerMtok: 3, cacheReadPerMtok: 0.25, cacheWritePerMtok: 2 }],
+      installLayout: 'release', signalPolicy: 'sigpipe_ignored', telemetry: 'on', kgServiceExecutable: '', writerProduct: 'node-app',
+    },
+  });
+  const lead = runtime.session('mock-model', { team: { role: 'lead' }, workspaceHome: root, tools: ['TeamCreate', 'SpawnTeammate'] });
+  const { team } = lead.describeTeam();
+  const { spawn } = lead.takeSpawn();
+  if (!team || !spawn) return;
+  const membership: TeamConfig = { role: 'member', teamName: team.name, memberName: spawn.name, leadSessionId, memberLease };
+  const member = runtime.session(spawn.model ?? lead.model, { team: membership, workspaceHome: root, tools: ['SendMessage', 'Stream'] });
+  const delivered: number = lead.deliverMessage({ to: spawn.name, text: spawn.prompt }).delivered;
+  const lease: string | null = member.readInbox({}).messages[0].lease_id;
+  const input: string | null = member.pollTeam().input;
+  const checkpoint = member.exportState().data;
+  member.close();
+  const restored = runtime.restoreSession({ checkpoint, team: membership, workspaceHome: root });
+  return { delivered, lease, input, restored };
 }
 
 export async function hostMcp(workspace: string, bytes: Uint8Array) {
