@@ -618,11 +618,7 @@ pub fn perform_switch_folder<K: Kernel + ?Sized>(
         .switch_folder(std::path::Path::new(folder), &target)
         .map(|outcome| {
             let info = kernel.session_info();
-            let home = state
-                .permission_places
-                .home
-                .clone()
-                .or_else(crate::kernel::home_dir);
+            let home = state.permission_places.home.clone();
             let permission_places = super::settings::PermissionPlaces::discover(
                 std::path::Path::new(&info.cwd),
                 home.clone(),

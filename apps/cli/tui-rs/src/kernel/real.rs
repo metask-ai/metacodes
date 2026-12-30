@@ -370,6 +370,7 @@ pub struct RealConfig {
     pub allowed_tools: Vec<String>,
     pub persist_transcript: bool,
     pub resume_session_id: Option<String>,
+    pub resume_include_archived: bool,
     pub resume_latest: bool,
     pub announce_resume: bool,
     pub open_resume_picker: bool,
@@ -429,6 +430,7 @@ impl RealConfig {
             allowed_tools: tools,
             persist_transcript: true,
             resume_session_id: None,
+            resume_include_archived: false,
             resume_latest: false,
             announce_resume: false,
             open_resume_picker: false,
@@ -1039,7 +1041,8 @@ pub struct RealKernel {
     refresher: Option<(super::OffersAsk, JoinHandle<()>)>,
     offers_asked: u64,
     listing: Option<JoinHandle<()>>,
-    all_sessions_workers: Vec<JoinHandle<()>>,
+    all_sessions_worker: Option<JoinHandle<()>>,
+    all_sessions_pending: Arc<Mutex<Option<(u64, super::SessionListQuery)>>>,
     binding: Option<Binding>,
     hooks: Option<Result<String, String>>,
     mcp_connected: bool,
@@ -1118,7 +1121,8 @@ impl RealKernel {
             refresher: None,
             offers_asked: 0,
             listing: None,
-            all_sessions_workers: Vec::new(),
+            all_sessions_worker: None,
+            all_sessions_pending: Arc::new(Mutex::new(None)),
             binding: None,
             hooks: None,
             mcp_connected: false,
@@ -1137,7 +1141,7 @@ impl RealKernel {
             )
         } else if let Some(query) = kernel.config.resume_session_id.take() {
             match kernel
-                .resolve_session(&query, false, false)
+                .resolve_session(&query, false, kernel.config.resume_include_archived)
                 .map_err(explain_query)
             {
                 Ok(entry) => Some(entry),
@@ -1299,7 +1303,7 @@ impl RealKernel {
         let Some(project_dir) = self.library().project_directory() else {
             return;
         };
-        if !project_dir.is_dir() || project_dir.join("folder.json").exists() {
+        if !project_dir.is_dir() {
             return;
         }
         let raw = self.config.workspace_root.display().to_string();
@@ -1314,6 +1318,17 @@ impl RealKernel {
         if !matches_dir {
             return;
         }
+        let path = project_dir.join("folder.json");
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_file()
+            && meta.len() <= 16 * 1024
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+            && val["schema_version"].as_str() == Some("metacodes.project_folder.v1")
+            && val["path"].as_str() == Some(canonical.as_str())
+        {
+            return;
+        }
         let payload = serde_json::json!({
             "schema_version": "metacodes.project_folder.v1",
             "path": canonical,
@@ -1321,7 +1336,7 @@ impl RealKernel {
         .to_string();
         let mut bytes = payload.into_bytes();
         bytes.push(b'\n');
-        let _ = write_private_file(&project_dir.join("folder.json"), &bytes);
+        let _ = write_private_file(&path, &bytes);
     }
 
     fn hint_other_folder_matches(&self, query: &str) -> Option<String> {
@@ -2894,56 +2909,65 @@ impl Kernel for RealKernel {
     }
 
     fn start_all_sessions_list(&mut self, seq: u64, query: &super::SessionListQuery) {
-        let mut active = Vec::new();
-        for handle in self.all_sessions_workers.drain(..) {
-            if handle.is_finished() {
-                let _ = handle.join();
-            } else {
-                active.push(handle);
-            }
+        if let Ok(mut pending) = self.all_sessions_pending.lock() {
+            *pending = Some((seq, query.clone()));
         }
-        self.all_sessions_workers = active;
+        if let Some(handle) = &self.all_sessions_worker
+            && !handle.is_finished()
+        {
+            return;
+        }
+        if let Some(handle) = self.all_sessions_worker.take() {
+            let _ = handle.join();
+        }
         let Some(call) = self.api.transcript().list_sessions() else {
             return;
         };
         let cwd = self.config.workspace_root.display().to_string();
-        let request = serde_json::json!({
-            "cwd": cwd,
-            "scope": "all",
-            "query": query.query,
-            "match_mode": "picker",
-            "source": query.source,
-            "sort": query.sort,
-            "include_archived": query.include_archived,
-            "limit": 1000,
-        })
-        .to_string();
         let api = Shared(self.api);
         let runtime = Shared(self.runtime.raw);
         let sink = self.bridge.sink.clone();
+        let pending = self.all_sessions_pending.clone();
         if let Ok(handle) = std::thread::Builder::new()
-            .name(format!("agentcore-list-all-{seq}"))
+            .name("agentcore-list-all".into())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let api = api;
                 let runtime = runtime;
-                let mut out = api.0.owned_buffer();
-                let mut error = api.0.owned_buffer();
-                let status = unsafe {
-                    call(
-                        runtime.0,
-                        view(&request),
-                        out.as_mut_ptr(),
-                        error.as_mut_ptr(),
-                    )
-                };
-                let listed = check(status, &error)
-                    .map(|()| buffer_text(&out))
-                    .map_err(|err| err.to_string());
-                sink(KernelMsg::AllSessionsListed { seq, listed });
+                loop {
+                    let next = pending.lock().ok().and_then(|mut slot| slot.take());
+                    let Some((seq, query)) = next else {
+                        break;
+                    };
+                    let request = serde_json::json!({
+                        "cwd": cwd,
+                        "scope": "all",
+                        "query": query.query,
+                        "match_mode": "picker",
+                        "source": query.source,
+                        "sort": query.sort,
+                        "include_archived": query.include_archived,
+                        "limit": 1000,
+                    })
+                    .to_string();
+                    let mut out = api.0.owned_buffer();
+                    let mut error = api.0.owned_buffer();
+                    let status = unsafe {
+                        call(
+                            runtime.0,
+                            view(&request),
+                            out.as_mut_ptr(),
+                            error.as_mut_ptr(),
+                        )
+                    };
+                    let listed = check(status, &error)
+                        .map(|()| buffer_text(&out))
+                        .map_err(|err| err.to_string());
+                    sink(KernelMsg::AllSessionsListed { seq, listed });
+                }
             })
         {
-            self.all_sessions_workers.push(handle);
+            self.all_sessions_worker = Some(handle);
         }
     }
 
@@ -2977,6 +3001,7 @@ impl Kernel for RealKernel {
         next_config.permission_rules = permission_rules;
         next_config.additional_dirs = self.config.launch.cli_add_dirs.clone();
         next_config.resume_session_id = Some(target.id.clone());
+        next_config.resume_include_archived = true;
         next_config.resume_latest = false;
         next_config.announce_resume = false;
         next_config.open_resume_picker = false;
@@ -2996,13 +3021,45 @@ impl Kernel for RealKernel {
             next_config.startup = None;
         }
 
-        self.join_session_job();
-        self.join_interview();
-        self.stop_compaction();
-        self.stop_shell();
-        self.save_goal_before_leaving();
+        struct CwdRestore(Option<PathBuf>);
+        impl Drop for CwdRestore {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    let _ = std::env::set_current_dir(prev);
+                }
+            }
+        }
+        let mut cwd_restore = CwdRestore(std::env::current_dir().ok());
+        std::env::set_current_dir(&new_workspace)
+            .map_err(|e| format!("cannot enter {}: {e}", new_workspace.display()))?;
 
-        let mut next = RealKernel::start(next_config, self.bridge.sink.clone()).map_err(|e| {
+        struct SwitchSinkState {
+            live: Option<super::KernelSink>,
+            buffered: Vec<KernelMsg>,
+        }
+        let switch_sink_state = Arc::new(Mutex::new(SwitchSinkState {
+            live: None,
+            buffered: Vec::new(),
+        }));
+        let buffered_state = switch_sink_state.clone();
+        let buffered_sink: super::KernelSink = Arc::new(move |msg| {
+            let live = {
+                let mut guard = buffered_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(live) = &guard.live {
+                    Some(live.clone())
+                } else {
+                    guard.buffered.push(msg);
+                    return;
+                }
+            };
+            if let Some(live) = live {
+                live(msg);
+            }
+        });
+
+        let mut next = RealKernel::start(next_config, buffered_sink).map_err(|e| {
             if e.detail.is_empty() {
                 e.to_string()
             } else {
@@ -3031,12 +3088,30 @@ impl Kernel for RealKernel {
             (msgs, None)
         };
 
-        std::env::set_current_dir(&new_workspace)
-            .map_err(|e| format!("cannot enter {}: {e}", new_workspace.display()))?;
-        for worker in self.all_sessions_workers.drain(..) {
+        cwd_restore.0 = None;
+        if let Ok(mut pending) = self.all_sessions_pending.lock() {
+            pending.take();
+        }
+        if let Some(worker) = self.all_sessions_worker.take() {
             let _ = worker.join();
         }
+        self.join_session_job();
+        self.join_interview();
+        self.finish_compaction();
+        self.finish_shell();
+        self.save_goal_before_leaving();
+        let live_sink = self.bridge.sink.clone();
         *self = next;
+        let drained = {
+            let mut guard = switch_sink_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.live = Some(live_sink.clone());
+            std::mem::take(&mut guard.buffered)
+        };
+        for msg in drained {
+            live_sink(msg);
+        }
         Ok(super::SwitchOutcome {
             messages,
             deferred_target,
@@ -3689,7 +3764,10 @@ impl Drop for RealKernel {
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
-        for handle in self.all_sessions_workers.drain(..) {
+        if let Ok(mut pending) = self.all_sessions_pending.lock() {
+            pending.take();
+        }
+        if let Some(handle) = self.all_sessions_worker.take() {
             if handle.is_finished() {
                 let _ = handle.join();
             } else {

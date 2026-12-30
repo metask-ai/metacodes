@@ -1765,10 +1765,25 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 state.permission_places = switched.permission_places;
                 state.session_rules = crate::kernel::PermissionRules::default();
                 state.rules_dirty = false;
+                state.pending_mode = None;
+                state.pending_cron.clear();
+                state.deferred_goal_after_run = None;
+                state.queued_commit = None;
+                state.pending_effort = None;
+                state.stale_kernel_offer = None;
+                state.mcp = mcp::Watch::default();
+                state.teamwork = None;
+                state.teamwork_board = None;
+                state.viewer = None;
+                state.skills_dialog = None;
+                state.picker = None;
+                state.skill_catalog = None;
+                state.skills_unbound = None;
+                state.skill_rows.clear();
+                state.skill_count = None;
                 state.additional_dirs = state.cli_additional_dirs.clone();
                 state.offer_in_use = switched.offer_in_use;
                 state.failure_route = switched.failure_route;
-                state.share.list = Default::default();
                 if let Some(route) = switched.route {
                     state.route_provider = Some(route.provider_name);
                     state.route_endpoint = Some(route.endpoint);
@@ -1797,6 +1812,12 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     fx.extend(skills::bound(state, bound));
                 }
                 if let Some(deferred) = switched.deferred_target {
+                    let dropped = sessions::reset(state, deferred.untitled);
+                    attach::reset_for_folder_switch(state, None);
+                    for notice in notices {
+                        state.transcript.push(CellKind::ResultWarn, &notice);
+                    }
+                    sessions::note_dropped(state, dropped);
                     fx.extend(attach::start_up(state, deferred));
                     return fx;
                 }
@@ -1806,6 +1827,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     &switched.messages,
                     target.untitled,
                 ));
+                attach::reset_for_folder_switch(state, Some(target.id.clone()));
                 for notice in notices {
                     state.transcript.push(CellKind::ResultWarn, &notice);
                 }
@@ -1823,6 +1845,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 fx
             }
             Err(err) => {
+                if state.start.choosing() {
+                    state.start = load_failure::Start::Settled;
+                }
                 state.transcript.push(
                     CellKind::ResultDanger,
                     &crate::l10n::resume_switch_failed(&folder_label, &err),

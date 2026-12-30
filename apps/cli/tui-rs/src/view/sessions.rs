@@ -202,6 +202,19 @@ fn render(
         folder: String,
     }
 
+    let has_other_folder = d
+        .sessions
+        .iter()
+        .skip(d.top)
+        .take(visible)
+        .any(|e| !e.in_current_folder);
+    let folder_max = if cols <= 84 { 18 } else { FOLDER_MAX };
+    let model_max = if has_other_folder && cols <= 96 {
+        14
+    } else {
+        MODEL_MAX
+    };
+
     let window: Vec<RowMeta> = d
         .sessions
         .iter()
@@ -218,14 +231,14 @@ fn render(
             let folder = if e.in_current_folder {
                 String::new()
             } else {
-                search_bar::tail_clip(&folder_display_label(e), FOLDER_MAX, unicode)
+                search_bar::tail_clip(&folder_display_label(e), folder_max, unicode)
             };
             RowMeta {
                 index: i,
                 age: d.age(e),
                 source: e.shown_source(),
                 count,
-                model: clipped(&shown(&e.model), MODEL_MAX).0,
+                model: clipped(&shown(&e.model), model_max).0,
                 folder,
             }
         })

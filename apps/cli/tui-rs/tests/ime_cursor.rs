@@ -73,6 +73,9 @@ fn session_entry(id: &str, title: &str) -> sessions::SessionEntry {
         format_version: 1,
         writer_product: String::new(),
         creator_product: String::new(),
+        folder: None,
+        folder_source: String::new(),
+        in_current_folder: true,
     }
 }
 

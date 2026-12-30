@@ -16,6 +16,9 @@ use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::OpenTarget;
 use metacodes_tui::kernel::RunOutcome;
 use metacodes_tui::kernel::SessionListQuery;
+use metacodes_tui::kernel::UiRequest;
+use metacodes_tui::kernel::UiResponse;
+use metacodes_tui::kernel::event::PermissionChoice;
 use metacodes_tui::kernel::real::RealConfig;
 use metacodes_tui::kernel::real::RealKernel;
 
@@ -155,15 +158,21 @@ fn all_folders_listing_orders_current_first_and_hints_other_folder_on_title_resu
         kernel.start_all_sessions_list(7, &SessionListQuery::default());
         let listed = wait_all_listed(&mut inbox, 7);
         assert_eq!(listed.len(), 2, "{listed:#?}");
-        assert_eq!(listed[0].session_id, id_a);
-        assert!(listed[0].in_current_folder);
-        assert_eq!(listed[1].session_id, id_b);
-        assert!(!listed[1].in_current_folder);
-        assert_eq!(listed[1].folder_source, "recorded");
+        assert!(listed[0].last_modified_ns >= listed[1].last_modified_ns);
+        let entry_a = listed.iter().find(|e| e.session_id == id_a).expect("id_a");
+        let entry_b = listed.iter().find(|e| e.session_id == id_b).expect("id_b");
+        assert!(entry_a.in_current_folder);
+        assert!(!entry_b.in_current_folder);
+        assert_eq!(entry_b.folder_source, "recorded");
         assert_eq!(
-            listed[1].folder.as_deref(),
+            entry_b.folder.as_deref(),
             Some(folder_b.to_string_lossy().as_ref())
         );
+
+        let mut picker = sessions::Picker::new(Vec::new(), sessions::now_ns());
+        picker.apply_all_sessions(listed, sessions::now_ns());
+        assert_eq!(picker.sessions[0].session_id, id_a);
+        assert_eq!(picker.sessions[1].session_id, id_b);
 
         let (sink_hint, _inbox_hint) = kernel_support::channel_sink();
         let mut cfg_hint = make_config(&state_dir, &sessions_dir, &home_dir, &folder_a, &provider);
@@ -195,6 +204,10 @@ fn folder_switch_isolates_permissions_and_keeps_origin_when_target_settings_are_
         let folder_a = real_dir(&root.path().join("folder-a"));
         let folder_b = real_dir(&root.path().join("folder-b"));
         let folder_c = real_dir(&root.path().join("folder-c"));
+        let folder_e = real_dir(&root.path().join("folder-e"));
+        for dir in [&folder_a, &folder_b, &folder_c, &folder_e] {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
 
         std::fs::create_dir_all(folder_a.join(".claude")).unwrap();
         std::fs::write(
@@ -218,8 +231,10 @@ fn folder_switch_isolates_permissions_and_keeps_origin_when_target_settings_are_
         .unwrap();
 
         let denied_file = folder_b.join("denied.txt");
+        let prompted_file = folder_e.join("prompted.txt");
         let provider = MockProvider::start(vec![
             Step::Text("saved in b".into()),
+            Step::Text("saved in e".into()),
             Step::Tool(
                 "Write".into(),
                 serde_json::json!({
@@ -229,15 +244,36 @@ fn folder_switch_isolates_permissions_and_keeps_origin_when_target_settings_are_
             ),
             Step::Text("after denied tool".into()),
             Step::Text("still alive in b".into()),
+            Step::Tool(
+                "Write".into(),
+                serde_json::json!({
+                    "file_path": prompted_file.display().to_string(),
+                    "content": "requires prompt"
+                }),
+            ),
+            Step::Text("after denied prompt in e".into()),
         ]);
 
         let id_b = "bbbb33330000000000000003";
+        let id_e = "eeee33330000000000000009";
         {
             let (sink, mut inbox) = kernel_support::channel_sink();
             let mut cfg = make_config(&state_dir, &sessions_dir, &home_dir, &folder_b, &provider);
             cfg.new_session_id = Some(id_b.into());
             let mut kb = RealKernel::start(cfg, sink).expect("start in b");
             kb.run_input("seed b").expect("seed b");
+            let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
+            else {
+                unreachable!()
+            };
+            assert_eq!(end.outcome, RunOutcome::Completed);
+        }
+        {
+            let (sink, mut inbox) = kernel_support::channel_sink();
+            let mut cfg = make_config(&state_dir, &sessions_dir, &home_dir, &folder_e, &provider);
+            cfg.new_session_id = Some(id_e.into());
+            let mut ke = RealKernel::start(cfg, sink).expect("start in e");
+            ke.run_input("seed e").expect("seed e");
             let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
             else {
                 unreachable!()
@@ -316,6 +352,41 @@ fn folder_switch_isolates_permissions_and_keeps_origin_when_target_settings_are_
             unreachable!()
         };
         assert_eq!(end.outcome, RunOutcome::Completed);
+
+        let (sink_rev, mut inbox_rev) = kernel_support::channel_sink();
+        let mut cfg_a2 = make_config(&state_dir, &sessions_dir, &home_dir, &folder_a, &provider);
+        cfg_a2.permission_mode = places_a.startup(None).mode.to_string();
+        cfg_a2.permission_rules = places_a.load_checked().expect("rules a2");
+        let mut kernel_rev = RealKernel::start(cfg_a2, sink_rev).expect("start in a2");
+        let target_e = OpenTarget {
+            id: id_e.into(),
+            line: "/resume seed e".into(),
+            title: None,
+            untitled: false,
+        };
+        kernel_rev
+            .switch_folder(&folder_e, &target_e)
+            .expect("switch a -> e");
+        assert_eq!(kernel_rev.session_info().permission_mode, "default");
+        kernel_rev.run_input("try write in clean e").expect("run e");
+        let req =
+            inbox_rev.wait_for(|m| matches!(m, KernelMsg::UiRequest(_) | KernelMsg::RunEnded(_)));
+        let KernelMsg::UiRequest(UiRequest::Permission(perm)) = req else {
+            panic!("folder A allow rule must not carry over to clean folder E: {req:?}");
+        };
+        assert_eq!(perm.tool.name, "Write");
+        kernel_rev.answer(UiResponse::Permission {
+            choice: PermissionChoice::Deny,
+            request_id: perm.request_id,
+            policy_generation: perm.policy_generation,
+            rule_id: None,
+        });
+        let KernelMsg::RunEnded(end) = inbox_rev.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed);
+        assert!(!prompted_file.exists());
     });
 }
 
@@ -516,5 +587,58 @@ fn deleted_other_folder_remains_listed_and_refuses_switch_while_keeping_origin()
             .expect_err("deleted folder must be refused");
         assert!(err.contains("no longer exists"), "{err}");
         assert_eq!(kernel.session_info().cwd, folder_a.display().to_string());
+    });
+}
+
+#[test]
+fn archived_cross_folder_session_can_be_resumed_via_switch_folder() {
+    kernel_support::run_on_big_stack(|| {
+        let _lock = PROCESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cwd = CwdGuard::capture();
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let state_dir = real_dir(&root.path().join("state"));
+        let sessions_dir = real_dir(&root.path().join("sessions"));
+        let home_dir = real_dir(&root.path().join("home"));
+        let folder_a = real_dir(&root.path().join("folder-a"));
+        let folder_b = real_dir(&root.path().join("folder-b"));
+
+        let provider = MockProvider::start(vec![Step::Text("archived reply".into())]);
+        let id_b = "aaaa77770000000000000007";
+        {
+            let (sink, mut inbox) = kernel_support::channel_sink();
+            let mut cfg = make_config(&state_dir, &sessions_dir, &home_dir, &folder_b, &provider);
+            cfg.new_session_id = Some(id_b.into());
+            let mut kb = RealKernel::start(cfg, sink).expect("start in b");
+            kb.run_input("archived prompt").expect("run in b");
+            inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        }
+
+        let projects_root = sessions_dir.join("projects");
+        for entry in std::fs::read_dir(&projects_root).unwrap() {
+            let p = entry.unwrap().path().join(id_b).join("meta.json");
+            if p.is_file() {
+                let mut meta: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+                meta["archived"] = serde_json::Value::Bool(true);
+                std::fs::write(&p, serde_json::to_string(&meta).unwrap()).unwrap();
+            }
+        }
+
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let cfg = make_config(&state_dir, &sessions_dir, &home_dir, &folder_a, &provider);
+        let mut kernel = RealKernel::start(cfg, sink).expect("start in a");
+        let target_b = OpenTarget {
+            id: id_b.into(),
+            line: "/resume archived prompt".into(),
+            title: None,
+            untitled: false,
+        };
+        let outcome = kernel
+            .switch_folder(&folder_b, &target_b)
+            .expect("archived cross-folder session must open via switch_folder");
+        assert!(outcome.deferred_target.is_none());
+        assert!(!outcome.messages.is_empty());
+        assert_eq!(kernel.session_id().as_deref(), Some(id_b));
     });
 }

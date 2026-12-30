@@ -306,7 +306,7 @@ pub fn isProtectedSessionPath(sessions_root: []const u8, path: []const u8) bool 
     for ([_][]const u8{ "meta.json", "session.lock", "handoff.request", "handoff.reply", "copy.incomplete" }) |name| {
         if (segmentNames(leaf, name)) return true;
     }
-    if (below.len == 3 and isFolderMetaEntry(alloc, below[2])) return true;
+    if (below.len >= 3 and isFolderMetaEntry(alloc, below[2])) return true;
     return below.len >= 4 and isSessionDirName(below[2]) and isEngineSessionEntry(alloc, below[3]);
 }
 

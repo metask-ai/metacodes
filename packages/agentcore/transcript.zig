@@ -32,7 +32,7 @@ const DEFAULT_PAGE: usize = 100;
 const MAX_PAGE: usize = 1000;
 
 const ListRequest = struct {
-    cwd: []const u8,
+    cwd: ?[]const u8 = null,
     scope: []const u8 = "project",
     query: []const u8 = "",
     match_mode: []const u8 = "picker",
@@ -40,6 +40,8 @@ const ListRequest = struct {
     sort: []const u8 = "updated_desc",
     include_archived: bool = false,
     modified_after_ms: ?i64 = null,
+    modified_before_ms: ?i64 = null,
+    only_archived: ?bool = null,
     limit: ?usize = null,
 };
 
@@ -367,10 +369,14 @@ pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
     else
         return provider.invalid(failure, "invalid_sort", &.{.{ .key = "sort", .value = request.sort }});
 
-    const cwd = try canonicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
-    const project_dir = transcript.projectDir(arena, root, cwd.canonical) catch return auth.outOfMemory(failure);
     if (!all_scope) {
+        if (request.modified_after_ms != null or request.modified_before_ms != null or request.only_archived != null or request.limit != null) {
+            return provider.invalid(failure, "invalid_filter_for_scope", &.{.{ .key = "scope", .value = request.scope }});
+        }
+        const raw_cwd = request.cwd orelse return provider.invalid(failure, "invalid_cwd", &.{});
+        const cwd = try canonicalCwd(arena, raw_cwd, failure);
+        const project_dir = transcript.projectDir(arena, root, cwd.canonical) catch return auth.outOfMemory(failure);
         const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
         const listed = session_query.list(arena, sessions, .{
             .query = request.query,
@@ -388,13 +394,25 @@ pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
     if (request.modified_after_ms) |after_ms| {
         if (after_ms < 0) return provider.invalid(failure, "invalid_modified_after_ms", &.{});
     }
+    if (request.modified_before_ms) |before_ms| {
+        if (before_ms < 0) return provider.invalid(failure, "invalid_modified_before_ms", &.{});
+    }
     const limit = request.limit orelse MAX_PAGE;
     if (limit == 0 or limit > MAX_PAGE) {
         return provider.invalid(failure, "invalid_limit", &.{});
     }
 
-    const all = transcript.listSessionsAllFolders(cwd.raw, root, legacyRoot(), .{
+    var cwd_raw: ?[]const u8 = null;
+    var project_dir: []const u8 = "";
+    if (request.cwd) |raw_cwd| {
+        const cwd = try canonicalCwd(arena, raw_cwd, failure);
+        cwd_raw = cwd.raw;
+        project_dir = transcript.projectDir(arena, root, cwd.canonical) catch return auth.outOfMemory(failure);
+    }
+
+    const all = transcript.listSessionsAllFolders(cwd_raw, root, legacyRoot(), .{
         .modified_after_ms = request.modified_after_ms,
+        .modified_before_ms = request.modified_before_ms,
     }, arena) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.RootUnreadable => unreadable(failure),
@@ -405,6 +423,7 @@ pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
         .source = request.source,
         .sort = sort,
         .include_archived = request.include_archived,
+        .only_archived = request.only_archived orelse false,
     }) catch return auth.outOfMemory(failure);
     const truncated = listed.len > limit;
     const capped = if (truncated) listed[0..limit] else listed;
@@ -533,7 +552,7 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(RenameRequest, arena, request_json, failure);
-    const cwd = try canonicalCwd(arena, request.cwd, failure);
+    _ = try lexicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
     transcript.validateCustomTitle(request.custom_title) catch {
         return provider.reject(
@@ -544,8 +563,14 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
             &.{},
         );
     };
-    const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
-    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return sessionNotFound(failure, request.session_id);
+    const id = SessionId.fromSlice(request.session_id) orelse {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    };
+    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    }
 
     const reserved = core_runtime.tryReserveSessionId(id) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
@@ -562,12 +587,11 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
-        return sessionNotFound(failure, request.session_id);
-    const dir = found.path;
+    const lookup = try resolveSessionLexicalFirst(arena, root, request.cwd, id, failure);
+    const dir = lookup.found.path;
 
     var move_reason: ?[]const u8 = null;
-    session_migrate.renameSessionMigrating(arena, mutationRoots(root), cwd.raw, id, request.custom_title, &move_reason) catch |err| return if (move_reason) |why| moveRefused(arena, failure, dir, request.session_id, why, err, "transcript_rename_failed") else switch (err) {
+    session_migrate.renameSessionMigratingForHashes(arena, mutationRoots(root), lookup.hashes, id, request.custom_title, &move_reason) catch |err| return if (move_reason) |why| moveRefused(arena, failure, dir, request.session_id, why, err, "transcript_rename_failed") else switch (err) {
         error.InvalidCustomTitle, error.TitleTooLong => provider.reject(
             failure,
             wire.STATUS_INVALID_ARGUMENT,
@@ -595,7 +619,7 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
         ),
     };
 
-    const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
+    const sessions = transcript.listSessionsMergedForHashes(lookup.hashes, root, legacyRoot(), arena) catch return unreadable(failure);
     const label_info = (findDisplayLabelForSession(arena, sessions, request.session_id) catch return auth.outOfMemory(failure)) orelse
         return unreadable(failure);
     const entry = sessions[label_info.entry_index];
@@ -611,10 +635,16 @@ pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failur
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(SetArchivedRequest, arena, request_json, failure);
-    const cwd = try canonicalCwd(arena, request.cwd, failure);
+    _ = try lexicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
-    const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
-    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return sessionNotFound(failure, request.session_id);
+    const id = SessionId.fromSlice(request.session_id) orelse {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    };
+    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    }
 
     const reserved = core_runtime.tryReserveSessionId(id) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
@@ -631,12 +661,11 @@ pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failur
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
-        return sessionNotFound(failure, request.session_id);
-    const dir = found.path;
+    const lookup = try resolveSessionLexicalFirst(arena, root, request.cwd, id, failure);
+    const dir = lookup.found.path;
 
     var move_reason: ?[]const u8 = null;
-    session_migrate.setArchivedMigrating(arena, mutationRoots(root), cwd.raw, id, request.archived, &move_reason) catch |err| return if (move_reason) |why| moveRefused(arena, failure, dir, request.session_id, why, err, "transcript_archive_failed") else switch (err) {
+    session_migrate.setArchivedMigratingForHashes(arena, mutationRoots(root), lookup.hashes, id, request.archived, &move_reason) catch |err| return if (move_reason) |why| moveRefused(arena, failure, dir, request.session_id, why, err, "transcript_archive_failed") else switch (err) {
         error.NotFound => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
         error.SessionOpen => provider.reject(
@@ -719,14 +748,19 @@ pub fn readMessages(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(ReadRequest, arena, request_json, failure);
-    const cwd = try canonicalCwd(arena, request.cwd, failure);
+    _ = try lexicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
     if (request.limit == 0 or request.limit > MAX_PAGE) return provider.invalid(failure, "invalid_limit", &.{});
-    const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
-    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return sessionNotFound(failure, request.session_id);
-    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
+    const id = SessionId.fromSlice(request.session_id) orelse {
+        _ = try canonicalCwd(arena, request.cwd, failure);
         return sessionNotFound(failure, request.session_id);
-    const dir = found.path;
+    };
+    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    }
+    const lookup = try resolveSessionLexicalFirst(arena, root, request.cwd, id, failure);
+    const dir = lookup.found.path;
 
     const file = std.fmt.allocPrintSentinel(arena, "{s}/transcript.jsonl", .{dir}, 0) catch return auth.outOfMemory(failure);
     if (!pfs.exists(file.ptr)) return sessionNotFound(failure, request.session_id);
@@ -752,10 +786,16 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     const request = try provider.parse(DeleteRequest, arena, request_json, failure);
     const expected: ?content_id.ContentId = if (request.expected_content_id) |text| content_id.ContentId.parse(text) orelse
         return provider.invalid(failure, "invalid_content_id", &.{.{ .key = "content_id", .value = text }}) else null;
-    const cwd = try canonicalCwd(arena, request.cwd, failure);
+    const raw_cwd = try lexicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
-    const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
-    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return sessionNotFound(failure, request.session_id);
+    const id = SessionId.fromSlice(request.session_id) orelse {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    };
+    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    }
 
     const reserved = core_runtime.tryReserveSessionId(id) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
@@ -772,9 +812,16 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
+    const lex_hashes = transcript.lexicalSessionCwdHashes(arena, raw_cwd) catch return auth.outOfMemory(failure);
+    const has_lex = transcript.hasAnySessionCopyForHashes(arena, root, legacyRoot(), lex_hashes, id) catch return auth.outOfMemory(failure);
+    const hashes = if (has_lex) lex_hashes else blk: {
+        const cwd = try canonicalCwd(arena, request.cwd, failure);
+        break :blk transcript.sessionCwdHashes(arena, cwd.raw) catch return auth.outOfMemory(failure);
+    };
+
     var on_disk: content_id.ContentId = .none;
     const condition: ?transcript.ExpectedContent = if (expected) |wanted| .{ .id = wanted, .found = &on_disk } else null;
-    const outcome = transcript.deleteSessionIfUnchanged(arena, root, legacyRoot(), cwd.raw, id, condition) catch |err| return switch (err) {
+    const outcome = transcript.deleteSessionIfUnchangedForHashes(arena, root, legacyRoot(), hashes, id, condition) catch |err| return switch (err) {
         error.ContentChanged => contentChanged(failure, request.session_id, on_disk),
         error.NotFound => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
@@ -909,6 +956,37 @@ pub const CwdPair = struct {
     canonical: []const u8,
     raw: []const u8,
 };
+
+pub fn lexicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failure) Error![]const u8 {
+    const cwd = try host_path.fromJson(arena, failure, "cwd", host_cwd);
+    if (cwd.len == 0 or !std.fs.path.isAbsolute(cwd))
+        return provider.invalid(failure, "invalid_cwd", &.{.{ .key = "cwd", .value = cwd }});
+    return cwd;
+}
+
+pub const ResolvedLookup = struct {
+    hashes: transcript.CwdHashes,
+    found: transcript.ResolvedSessionPath,
+};
+
+pub fn resolveSessionLexicalFirst(
+    arena: std.mem.Allocator,
+    root: transcript.StateRoot,
+    host_cwd: []const u8,
+    id: SessionId,
+    failure: *Failure,
+) Error!ResolvedLookup {
+    const raw_cwd = try lexicalCwd(arena, host_cwd, failure);
+    const lex_hashes = transcript.lexicalSessionCwdHashes(arena, raw_cwd) catch return auth.outOfMemory(failure);
+    if (transcript.resolveExistingSessionDirForHashes(arena, root, legacyRoot(), lex_hashes, id) catch return auth.outOfMemory(failure)) |found| {
+        return .{ .hashes = lex_hashes, .found = found };
+    }
+    const cwd = try canonicalCwd(arena, host_cwd, failure);
+    const real_hashes = transcript.sessionCwdHashes(arena, cwd.raw) catch return auth.outOfMemory(failure);
+    const found = (transcript.resolveExistingSessionDirForHashes(arena, root, legacyRoot(), real_hashes, id) catch return auth.outOfMemory(failure)) orelse
+        return sessionNotFound(failure, id.asSlice());
+    return .{ .hashes = real_hashes, .found = found };
+}
 
 pub fn canonicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failure) Error!CwdPair {
     const cwd = try host_path.fromJson(arena, failure, "cwd", host_cwd);
@@ -1537,4 +1615,134 @@ test "agentcore listSessions scope all returns folder metadata, honors limit and
     defer a.free(bad_scope);
     try std.testing.expectError(error.Refused, listSessions(bad_scope, &failure));
     if (failure.result) |r| allocator.free(r);
+
+    const no_cwd_all = try listSessions("{\"scope\":\"all\"}", &failure);
+    defer allocator.free(no_cwd_all);
+    var no_cwd_parsed = try std.json.parseFromSlice(std.json.Value, a, no_cwd_all, .{});
+    defer no_cwd_parsed.deinit();
+    for (no_cwd_parsed.value.object.get("sessions").?.array.items) |item| {
+        try std.testing.expectEqual(false, item.object.get("in_current_folder").?.bool);
+    }
+
+    const bad_proj_filter = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_a, .scope = "project", .modified_before_ms = 1000 }, .{});
+    defer a.free(bad_proj_filter);
+    try std.testing.expectError(error.Refused, listSessions(bad_proj_filter, &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.result.?, "invalid_filter_for_scope") != null);
+    allocator.free(failure.result.?);
+
+    const bad_proj_archived = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_a, .scope = "project", .only_archived = true }, .{});
+    defer a.free(bad_proj_archived);
+    try std.testing.expectError(error.Refused, listSessions(bad_proj_archived, &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.result.?, "invalid_filter_for_scope") != null);
+    allocator.free(failure.result.?);
+
+    try std.testing.expectError(error.Refused, listSessions("{\"scope\":\"project\"}", &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.result.?, "invalid_cwd") != null);
+    allocator.free(failure.result.?);
+
+    var runtime = try AgentRuntime.create(a, .{});
+    defer runtime.destroy() catch {};
+    const arch_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_b, .session_id = sid_b.asSlice(), .archived = true }, .{});
+    defer a.free(arch_req);
+    const arch_json = try setArchived(runtime, arch_req, &failure);
+    defer allocator.free(arch_json);
+
+    const only_arch_json = try listSessions("{\"scope\":\"all\",\"only_archived\":true}", &failure);
+    defer allocator.free(only_arch_json);
+    var only_arch_parsed = try std.json.parseFromSlice(std.json.Value, a, only_arch_json, .{});
+    defer only_arch_parsed.deinit();
+    const arch_items = only_arch_parsed.value.object.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), arch_items.len);
+    try std.testing.expectEqualStrings(sid_b.asSlice(), arch_items[0].object.get("session_id").?.string);
+
+    const zero_before_json = try listSessions("{\"scope\":\"all\",\"modified_before_ms\":0}", &failure);
+    defer allocator.free(zero_before_json);
+    var zero_before_parsed = try std.json.parseFromSlice(std.json.Value, a, zero_before_json, .{});
+    defer zero_before_parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), zero_before_parsed.value.object.get("sessions").?.array.items.len);
+}
+
+test "lexical-first lookup allows read, rename, archive, occupancy, handoff and delete after cwd deletion and returns invalid_cwd when missing" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const sessions_dir = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_dir);
+    const gone_work = try std.fmt.allocPrint(a, "{s}/gone-work", .{base});
+    defer a.free(gone_work);
+    const util_fs = @import("metacodes-base").util.fs;
+    try util_fs.mkdirParents(sessions_dir);
+    try util_fs.mkdirParents(gone_work);
+
+    const root_sr: transcript.StateRoot = .{ .path = sessions_dir };
+    const sid = transcript.genSessionId();
+    {
+        var w = try transcript.Writer.init(a, gone_work, root_sr, "m", sid);
+        defer w.deinit();
+        var c = Conversation.init(a);
+        defer c.deinit();
+        try c.appendText(.user, "hello deleted folder");
+        w.flush(&c);
+    }
+
+    const gone_z = try a.dupeZ(u8, gone_work);
+    defer a.free(gone_z);
+    try pfs.rmdir(gone_z.ptr);
+
+    state_root_mod.resetForTest();
+    defer state_root_mod.resetForTest();
+    try state_root_mod.setFlagOverride(sessions_dir);
+    try state_root_mod.setSessionsFlagOverride(sessions_dir);
+
+    var runtime = try AgentRuntime.create(a, .{});
+    defer runtime.destroy() catch {};
+    const sharing = @import("session_sharing.zig");
+    var outbox: sharing.Outbox = .{};
+    var failure: Failure = undefined;
+
+    const read_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice() }, .{});
+    defer a.free(read_req);
+    const read_json = try readMessages(read_req, &failure);
+    defer allocator.free(read_json);
+    try std.testing.expect(std.mem.indexOf(u8, read_json, "hello deleted folder") != null);
+
+    const occ_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_ids = &[_][]const u8{sid.asSlice()} }, .{});
+    defer a.free(occ_req);
+    const occ_json = try sharing.occupancy(runtime, &outbox, occ_req, &failure);
+    defer allocator.free(occ_json);
+    try std.testing.expect(std.mem.indexOf(u8, occ_json, "\"exists\":true") != null);
+
+    const handoff_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice(), .action = "request" }, .{});
+    defer a.free(handoff_req);
+    const handoff_json = try sharing.requestHandoff(runtime, &outbox, handoff_req, &failure);
+    defer allocator.free(handoff_json);
+    try std.testing.expect(std.mem.indexOf(u8, handoff_json, "\"outcome\":\"free\"") != null);
+
+    const ren_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice(), .custom_title = "Renamed After Delete" }, .{});
+    defer a.free(ren_req);
+    const ren_json = try renameSession(runtime, ren_req, &failure);
+    defer allocator.free(ren_json);
+    try std.testing.expect(std.mem.indexOf(u8, ren_json, "Renamed After Delete") != null);
+
+    const arch_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice(), .archived = true }, .{});
+    defer a.free(arch_req);
+    const arch_json = try setArchived(runtime, arch_req, &failure);
+    defer allocator.free(arch_json);
+    try std.testing.expect(std.mem.indexOf(u8, arch_json, "\"archived\":true") != null);
+
+    const missing_sid = transcript.genSessionId();
+    const missing_read = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = missing_sid.asSlice() }, .{});
+    defer a.free(missing_read);
+    try std.testing.expectError(error.Refused, readMessages(missing_read, &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.result.?, "invalid_cwd") != null);
+    allocator.free(failure.result.?);
+
+    const del_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice() }, .{});
+    defer a.free(del_req);
+    const del_json = try deleteSession(runtime, del_req, &failure);
+    defer allocator.free(del_json);
+    try std.testing.expect(std.mem.indexOf(u8, del_json, "\"deleted\":true") != null);
 }

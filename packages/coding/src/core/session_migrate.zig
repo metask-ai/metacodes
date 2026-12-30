@@ -1805,6 +1805,20 @@ pub const MutationRoots = struct {
     legacy_root: ?[]const u8 = null,
 };
 
+pub fn renameSessionMigratingForHashes(
+    allocator: std.mem.Allocator,
+    roots: MutationRoots,
+    hashes: transcript.CwdHashes,
+    id: SessionId,
+    custom_title: []const u8,
+    reason_out: ?*?[]const u8,
+) transcript.MetaMutationError!void {
+    try transcript.validateCustomTitle(custom_title);
+    const dir = try sessionDirForMutationForHashes(allocator, roots, hashes, id, reason_out);
+    defer allocator.free(dir);
+    try transcript.renameSessionDir(allocator, dir, custom_title);
+}
+
 pub fn renameSessionMigrating(
     allocator: std.mem.Allocator,
     roots: MutationRoots,
@@ -1813,10 +1827,21 @@ pub fn renameSessionMigrating(
     custom_title: []const u8,
     reason_out: ?*?[]const u8,
 ) transcript.MetaMutationError!void {
-    try transcript.validateCustomTitle(custom_title);
-    const dir = try sessionDirForMutation(allocator, roots, cwd, id, reason_out);
+    const hashes = try transcript.sessionCwdHashes(allocator, cwd);
+    return renameSessionMigratingForHashes(allocator, roots, hashes, id, custom_title, reason_out);
+}
+
+pub fn setArchivedMigratingForHashes(
+    allocator: std.mem.Allocator,
+    roots: MutationRoots,
+    hashes: transcript.CwdHashes,
+    id: SessionId,
+    archived: bool,
+    reason_out: ?*?[]const u8,
+) transcript.MetaMutationError!void {
+    const dir = try sessionDirForMutationForHashes(allocator, roots, hashes, id, reason_out);
     defer allocator.free(dir);
-    try transcript.renameSessionDir(allocator, dir, custom_title);
+    try transcript.setArchivedDir(allocator, dir, archived);
 }
 
 pub fn setArchivedMigrating(
@@ -1827,9 +1852,8 @@ pub fn setArchivedMigrating(
     archived: bool,
     reason_out: ?*?[]const u8,
 ) transcript.MetaMutationError!void {
-    const dir = try sessionDirForMutation(allocator, roots, cwd, id, reason_out);
-    defer allocator.free(dir);
-    try transcript.setArchivedDir(allocator, dir, archived);
+    const hashes = try transcript.sessionCwdHashes(allocator, cwd);
+    return setArchivedMigratingForHashes(allocator, roots, hashes, id, archived, reason_out);
 }
 
 pub fn migrationFailureReason(err: SingleMigrateError) []const u8 {
@@ -1845,24 +1869,23 @@ pub fn migrationFailureReason(err: SingleMigrateError) []const u8 {
     };
 }
 
-fn sessionDirForMutation(
+fn sessionDirForMutationForHashes(
     allocator: std.mem.Allocator,
     roots: MutationRoots,
-    cwd: []const u8,
+    hashes: transcript.CwdHashes,
     id: SessionId,
     reason_out: ?*?[]const u8,
 ) transcript.MetaMutationError![]u8 {
     if (reason_out) |out| out.* = null;
     const sessions_root: transcript.StateRoot = .{ .path = roots.sessions_root };
     const legacy_root: ?transcript.StateRoot = if (roots.legacy_root) |l| .{ .path = l } else null;
-    const found = (try transcript.resolveExistingSessionDirWithLegacyRoot(allocator, sessions_root, legacy_root, cwd, id)) orelse
-        return transcript.sessionDir(allocator, sessions_root, cwd, id);
+    const found = (try transcript.resolveExistingSessionDirForHashes(allocator, sessions_root, legacy_root, hashes, id)) orelse
+        return transcript.sessionDirForHash(allocator, sessions_root, hashes.canonical[0..], id);
     if (!found.is_legacy_root) return found.path;
     defer found.deinit(allocator);
     if (session_handoff.isReservedForOther(found.path, &.{})) return error.HandoffInProgress;
     try transcript.checkWritableFormat(found.path, allocator);
-    const canonical_hash = try transcript.sessionCwdHash(allocator, cwd);
-    _ = migrateSingleSession(allocator, found.path, roots.sessions_root, canonical_hash[0..], id) catch |err| {
+    _ = migrateSingleSession(allocator, found.path, roots.sessions_root, hashes.canonical[0..], id) catch |err| {
         if (transcript.isSessionDeleted(roots.sessions_root, id.asSlice())) return error.NotFound;
         if (reason_out) |out| out.* = migrationFailureReason(err);
         return switch (err) {
@@ -1874,7 +1897,7 @@ fn sessionDirForMutation(
             error.UnsafeSource, error.ChecksumMismatch, error.CopyFailed, error.RenameFailed => error.WriteFailed,
         };
     };
-    return transcript.sessionDirForHash(allocator, sessions_root, canonical_hash[0..], id);
+    return transcript.sessionDirForHash(allocator, sessions_root, hashes.canonical[0..], id);
 }
 
 const TargetState = enum { absent, payload, no_payload, occupied, unreadable };
