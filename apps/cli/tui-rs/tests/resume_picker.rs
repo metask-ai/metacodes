@@ -991,7 +991,7 @@ fn a_bare_resume_at_startup_opens_the_picker_on_the_latest_session_without_numbe
     assert!(d.state.resume_picker.is_none());
     assert_eq!(d.state.session_title.as_deref(), Some("fix the build"));
     let rows = d.rows();
-    let echo = row_with(&rows, "/resume");
+    let echo = row_with(&rows, "❯ /resume");
     assert_eq!(echo.trim(), "❯ /resume fix the build", "{rows:#?}");
 }
 

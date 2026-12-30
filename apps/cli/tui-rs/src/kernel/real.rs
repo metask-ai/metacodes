@@ -1014,6 +1014,12 @@ struct OnceRoute {
     used: bool,
 }
 
+#[derive(Default)]
+struct AllSessionsListState {
+    busy: bool,
+    pending: Option<(u64, super::SessionListQuery)>,
+}
+
 pub struct RealKernel {
     api: sys::Api,
     config: RealConfig,
@@ -1042,7 +1048,7 @@ pub struct RealKernel {
     offers_asked: u64,
     listing: Option<JoinHandle<()>>,
     all_sessions_worker: Option<JoinHandle<()>>,
-    all_sessions_state: Arc<Mutex<(bool, Option<(u64, super::SessionListQuery)>)>>,
+    all_sessions_state: Arc<Mutex<AllSessionsListState>>,
     binding: Option<Binding>,
     hooks: Option<Result<String, String>>,
     mcp_connected: bool,
@@ -1122,7 +1128,7 @@ impl RealKernel {
             offers_asked: 0,
             listing: None,
             all_sessions_worker: None,
-            all_sessions_state: Arc::new(Mutex::new((false, None))),
+            all_sessions_state: Arc::new(Mutex::new(AllSessionsListState::default())),
             binding: None,
             hooks: None,
             mcp_connected: false,
@@ -2917,11 +2923,11 @@ impl Kernel for RealKernel {
                 .all_sessions_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.1 = Some((seq, query.clone()));
-            if state.0 {
+            state.pending = Some((seq, query.clone()));
+            if state.busy {
                 false
             } else {
-                state.0 = true;
+                state.busy = true;
                 true
             }
         };
@@ -2947,10 +2953,10 @@ impl Kernel for RealKernel {
                         let mut guard = state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        match guard.1.take() {
+                        match guard.pending.take() {
                             Some(item) => Some(item),
                             None => {
-                                guard.0 = false;
+                                guard.busy = false;
                                 None
                             }
                         }
@@ -2993,8 +2999,8 @@ impl Kernel for RealKernel {
                     .all_sessions_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.0 = false;
-                guard.1 = None;
+                guard.busy = false;
+                guard.pending = None;
             }
         }
     }
@@ -3118,7 +3124,7 @@ impl Kernel for RealKernel {
 
         cwd_restore.0 = None;
         if let Ok(mut state) = self.all_sessions_state.lock() {
-            state.1 = None;
+            state.pending = None;
         }
         if let Some(worker) = self.all_sessions_worker.take() {
             let _ = worker.join();
@@ -3792,7 +3798,7 @@ impl Drop for RealKernel {
         self.bridge.cancel_pending();
         self.join_worker();
         if let Ok(mut state) = self.all_sessions_state.lock() {
-            state.1 = None;
+            state.pending = None;
         }
         if let Some(handle) = self.all_sessions_worker.take() {
             if handle.is_finished() {

@@ -1122,7 +1122,7 @@ impl UiState {
             return OverlaySignature::Skills;
         }
         if let Some(picker) = &self.resume_picker {
-            return OverlaySignature::Resume {
+            return OverlaySignature::Resume(Box::new(ResumeSignature {
                 len: picker.sessions.len(),
                 query: picker.query.clone(),
                 sel: picker.sel,
@@ -1134,7 +1134,7 @@ impl UiState {
                 notice: picker.notice.clone(),
                 unlisted: picker.unlisted.clone(),
                 start: self.start.clone(),
-            };
+            }));
         }
         if self.teamwork.as_ref().is_some_and(|p| p.shows_dialog()) {
             return OverlaySignature::Teamwork;
@@ -1195,6 +1195,21 @@ impl UiState {
 }
 
 #[derive(PartialEq, Eq)]
+struct ResumeSignature {
+    len: usize,
+    query: String,
+    sel: usize,
+    source: sessions::SourceTab,
+    sort: sessions::SortOrder,
+    show_archived: bool,
+    renaming: Option<sessions::RenameDraft>,
+    confirm_folder: Option<sessions::FolderSwitchConfirm>,
+    notice: Option<String>,
+    unlisted: Option<String>,
+    start: load_failure::Start,
+}
+
+#[derive(PartialEq, Eq)]
 enum OverlaySignature {
     None,
     Card(Vec<String>),
@@ -1216,19 +1231,7 @@ enum OverlaySignature {
         offers: usize,
     },
     Skills,
-    Resume {
-        len: usize,
-        query: String,
-        sel: usize,
-        source: sessions::SourceTab,
-        sort: sessions::SortOrder,
-        show_archived: bool,
-        renaming: Option<sessions::RenameDraft>,
-        confirm_folder: Option<sessions::FolderSwitchConfirm>,
-        notice: Option<String>,
-        unlisted: Option<String>,
-        start: load_failure::Start,
-    },
+    Resume(Box<ResumeSignature>),
     Teamwork,
     Picker {
         status: model_picker::Status,
