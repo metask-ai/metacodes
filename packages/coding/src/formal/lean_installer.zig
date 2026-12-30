@@ -628,15 +628,50 @@ fn isReadOnlyErrno() bool {
     return pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS);
 }
 
+fn isSep(c: u8, windows: bool) bool {
+    return c == '/' or (windows and c == '\\');
+}
+
+fn skipSeps(dir_path: []const u8, start: usize) usize {
+    var i = start;
+    while (i < dir_path.len and isSep(dir_path[i], true)) : (i += 1) {}
+    return i;
+}
+
+fn pastComponents(dir_path: []const u8, start: usize, count: usize) usize {
+    var remaining = count;
+    var i = start;
+    while (i < dir_path.len) : (i += 1) {
+        if (!isSep(dir_path[i], true)) continue;
+        remaining -= 1;
+        if (remaining == 0) return skipSeps(dir_path, i + 1);
+    }
+    return dir_path.len;
+}
+
+fn dirWalkStart(dir_path: []const u8, windows: bool) usize {
+    if (!windows) return 1;
+    if (dir_path.len >= 2 and isSep(dir_path[0], true) and isSep(dir_path[1], true)) {
+        const device_root = dir_path.len >= 4 and (dir_path[2] == '?' or dir_path[2] == '.') and isSep(dir_path[3], true);
+        if (!device_root) return pastComponents(dir_path, 2, 2);
+        const unc_marker = dir_path.len >= 8 and std.ascii.eqlIgnoreCase(dir_path[4..7], "UNC") and isSep(dir_path[7], true);
+        return if (unc_marker) pastComponents(dir_path, 8, 2) else pastComponents(dir_path, 4, 1);
+    }
+    if (dir_path.len >= 2 and std.ascii.isAlphabetic(dir_path[0]) and dir_path[1] == ':') {
+        if (dir_path.len >= 3 and isSep(dir_path[2], true)) return skipSeps(dir_path, 3);
+        return 2;
+    }
+    return 1;
+}
+
 fn ensureDirOrReadOnly(arena: std.mem.Allocator, dir_path: []const u8, mode: c_uint) error{ ReadOnly, MkdirFailed, OutOfMemory }!void {
     if (dir_path.len == 0) return;
     const full_z = try arena.dupeZ(u8, dir_path);
     if (pfs.exists(full_z.ptr)) return;
     var buf = try arena.dupeZ(u8, dir_path);
-    var i: usize = 1;
-    if (is_windows and dir_path.len >= 2 and dir_path[1] == ':') i = 3;
+    var i: usize = dirWalkStart(dir_path, is_windows);
     while (i < dir_path.len) : (i += 1) {
-        if (dir_path[i] != '/' and !(is_windows and dir_path[i] == '\\')) continue;
+        if (!isSep(dir_path[i], is_windows)) continue;
         buf[i] = 0;
         if (pfs.mkdir(buf.ptr, mode) != 0 and !pfs.lastErrnoIs(.EXIST)) {
             return if (isReadOnlyErrno()) error.ReadOnly else error.MkdirFailed;
@@ -4115,4 +4150,58 @@ test "a damaged Lean kernel in the prefix does not hide a valid kernel in the st
     try testing.expectEqualStrings(placed.path, repaired.path);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, damaged, .{}));
     try testing.expectEqual(requests, srv.requests.load(.monotonic));
+}
+
+fn expectWalkSequence(dir_path: []const u8, windows: bool, expected: []const []const u8) !void {
+    var got: std.ArrayList([]const u8) = .empty;
+    defer got.deinit(testing.allocator);
+    var i = dirWalkStart(dir_path, windows);
+    while (i < dir_path.len) : (i += 1) {
+        if (isSep(dir_path[i], windows)) try got.append(testing.allocator, dir_path[0..i]);
+    }
+    try got.append(testing.allocator, dir_path);
+    try testing.expectEqual(expected.len, got.items.len);
+    for (expected, got.items) |want, have| try testing.expectEqualStrings(want, have);
+}
+
+test "ensureDirOrReadOnly skips Windows UNC, verbatim UNC, verbatim drive, and regular drive prefixes" {
+    try expectWalkSequence("\\\\srv\\share", true, &.{"\\\\srv\\share"});
+    try expectWalkSequence("\\\\srv\\share\\", true, &.{"\\\\srv\\share\\"});
+    try expectWalkSequence("\\\\srv\\share\\a\\b", true, &.{ "\\\\srv\\share\\a", "\\\\srv\\share\\a\\b" });
+    try expectWalkSequence("\\\\srv\\share\\\\a\\b", true, &.{ "\\\\srv\\share\\\\a", "\\\\srv\\share\\\\a\\b" });
+    try expectWalkSequence("//srv/share/a/b", true, &.{ "//srv/share/a", "//srv/share/a/b" });
+    try expectWalkSequence("\\\\srv/share\\a/b", true, &.{ "\\\\srv/share\\a", "\\\\srv/share\\a/b" });
+    try expectWalkSequence("\\\\?\\UNC\\srv\\share", true, &.{"\\\\?\\UNC\\srv\\share"});
+    try expectWalkSequence("\\\\?\\UNC\\srv\\share\\", true, &.{"\\\\?\\UNC\\srv\\share\\"});
+    try expectWalkSequence("\\\\?\\UNC\\srv\\share\\a\\b", true, &.{ "\\\\?\\UNC\\srv\\share\\a", "\\\\?\\UNC\\srv\\share\\a\\b" });
+    try expectWalkSequence("\\\\?\\unc\\srv\\share\\a\\b", true, &.{ "\\\\?\\unc\\srv\\share\\a", "\\\\?\\unc\\srv\\share\\a\\b" });
+    try expectWalkSequence("//?/UNC/srv/share/a/b", true, &.{ "//?/UNC/srv/share/a", "//?/UNC/srv/share/a/b" });
+    try expectWalkSequence("\\\\?\\C:\\", true, &.{"\\\\?\\C:\\"});
+    try expectWalkSequence("\\\\?\\C:\\a\\b", true, &.{ "\\\\?\\C:\\a", "\\\\?\\C:\\a\\b" });
+    try expectWalkSequence("//?/C:/a/b", true, &.{ "//?/C:/a", "//?/C:/a/b" });
+    try expectWalkSequence("\\\\.\\C:\\a\\b", true, &.{ "\\\\.\\C:\\a", "\\\\.\\C:\\a\\b" });
+    try expectWalkSequence("C:", true, &.{"C:"});
+    try expectWalkSequence("C:\\", true, &.{"C:\\"});
+    try expectWalkSequence("C:\\a\\b", true, &.{ "C:\\a", "C:\\a\\b" });
+    try expectWalkSequence("C:\\\\a\\b", true, &.{ "C:\\\\a", "C:\\\\a\\b" });
+    try expectWalkSequence("C:/a/b", true, &.{ "C:/a", "C:/a/b" });
+    try expectWalkSequence("C:foo\\bar", true, &.{ "C:foo", "C:foo\\bar" });
+    try expectWalkSequence("\\\\srv", true, &.{"\\\\srv"});
+    try expectWalkSequence("\\\\srv\\", true, &.{"\\\\srv\\"});
+    try expectWalkSequence("/a/b", false, &.{ "/a", "/a/b" });
+    try expectWalkSequence("//srv/share/a", false, &.{ "/", "//srv", "//srv/share", "//srv/share/a" });
+    try expectWalkSequence("\\\\srv\\share\\a", false, &.{"\\\\srv\\share\\a"});
+    try expectWalkSequence("C:\\a/b", false, &.{ "C:\\a", "C:\\a/b" });
+    try expectWalkSequence("/", false, &.{"/"});
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const nested = try std.fs.path.join(arena, &.{ root, "a", "b", "c" });
+    try ensureDirOrReadOnly(arena, nested, 0o755);
+    try std.Io.Dir.cwd().access(testing.io, nested, .{});
 }
