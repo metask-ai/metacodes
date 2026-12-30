@@ -920,6 +920,8 @@ test "L2 startup: explicit Metask API-key hanging /v1/models falls back within t
         stop: std.atomic.Value(bool) = .init(false),
         models_accepted: std.atomic.Value(u32) = .init(0),
         messages_accepted: std.atomic.Value(u32) = .init(0),
+        models_accepted_ms: std.atomic.Value(i64) = .init(0),
+        messages_accepted_ms: std.atomic.Value(i64) = .init(0),
         thread: std.Thread = undefined,
 
         fn handleConn(self: *@This(), conn: std.Io.net.Stream) void {
@@ -932,11 +934,13 @@ test "L2 startup: explicit Metask API-key hanging /v1/models falls back within t
             var r = c.reader(io, &rbuf);
             const first_line = r.interface.takeDelimiter('\n') catch return orelse return;
             if (std.mem.indexOf(u8, first_line, "/v1/models") != null) {
+                _ = self.models_accepted_ms.cmpxchgStrong(0, core.util_time.nowMs(), .acq_rel, .acquire);
                 _ = self.models_accepted.fetchAdd(1, .release);
                 while (!self.stop.load(.acquire)) core.util_time.sleepMs(20);
                 return;
             }
             if (std.mem.indexOf(u8, first_line, "/v1/messages") != null) {
+                _ = self.messages_accepted_ms.cmpxchgStrong(0, core.util_time.nowMs(), .acq_rel, .acquire);
                 _ = self.messages_accepted.fetchAdd(1, .release);
                 const sse =
                     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -1032,6 +1036,10 @@ test "L2 startup: explicit Metask API-key hanging /v1/models falls back within t
 
     try std.testing.expect(hs.models_accepted.load(.acquire) >= 1);
     try std.testing.expect(hs.messages_accepted.load(.acquire) >= 1);
-    try std.testing.expect(elapsed_ms < 4_200);
+    const models_at = hs.models_accepted_ms.load(.acquire);
+    const messages_at = hs.messages_accepted_ms.load(.acquire);
+    try std.testing.expect(models_at > 0 and messages_at >= models_at);
+    try std.testing.expect(messages_at - models_at < 4_200);
+    try std.testing.expect(elapsed_ms < 8_000);
     try std.testing.expect(result.term == .exited and result.term.exited == 0);
 }
