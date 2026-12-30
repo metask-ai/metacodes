@@ -8908,6 +8908,7 @@ metacodes-core.client.ANTHROPIC_API_URL: const = metask_profile.BASE_URL ++ "/v1
 metacodes-core.client.StreamResult: struct
 metacodes-core.client.StreamResult.request: *http.Client.Request
 metacodes-core.client.StreamResult.manager_client: ?*http.Client = null
+metacodes-core.client.StreamResult.proxied_client: ?*http_proxy.ProxiedClient = null
 metacodes-core.client.StreamResult.response: http.Client.Response
 metacodes-core.client.StreamResult.transfer_buf: [8192]u8
 metacodes-core.client.StreamResult.id: log.RequestId
@@ -8948,6 +8949,7 @@ metacodes-core.client.reportRedirect: fn reportRedirect(comptime module: []const
 metacodes-core.client.reportBodyStall: fn reportBodyStall(comptime module: []const u8, rid: log.RequestId, stall: provider_mod.RequestAbortRegistry.Stall) void
 metacodes-core.client.requestSetupFailure: fn requestSetupFailure(comptime module: []const u8, rid: log.RequestId, raw_err: anyerror) anyerror
 metacodes-core.client.requestTransportFailure: fn requestTransportFailure(comptime module: []const u8, rid: log.RequestId, comptime stage: []const u8, err: anyerror) anyerror
+metacodes-core.client.requestProxyFailure: fn requestProxyFailure(comptime module: []const u8, rid: log.RequestId, err: http_proxy.Error) anyerror
 metacodes-core.client.noteConnectFailure: fn noteConnectFailure(err: anyerror) void
 metacodes-core.client.reportServerError: fn reportServerError(comptime module: []const u8, rid: log.RequestId, err_obj: []const u8, credential: ?model_error.SecretPrint) error{ ApiError, ServiceUnavailable }
 metacodes-core.client.ReadFailure: struct
@@ -9031,6 +9033,7 @@ metacodes-core.client.Client.resolveMaxInputTokens: fn resolveMaxInputTokens(cli
 metacodes-core.client.Client.resolveMaxInputTokensFor: fn resolveMaxInputTokensFor(client: *const Client, model: []const u8) u32
 metacodes-core.client.Client.probeModels: fn probeModels(client: *Client) void
 metacodes-core.client.Client.fetchModelsList: fn fetchModelsList(client: *Client) ![]u8
+metacodes-core.client.Client.fetchModelsListWithin: fn fetchModelsListWithin(client: *Client, page_timeout_ms: u32) ![]u8
 metacodes-core.client.Client.sendMessage: fn sendMessage( client: *Client, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, ) !ApiResponse
 metacodes-core.client.Client.sendMessageWithModel: fn sendMessageWithModel( client: *Client, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, model_override: ?[]const u8, ) !ApiResponse
 metacodes-core.client.Client.sendMessageStream: fn sendMessageStream( client: *Client, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, ) !StreamResponse
@@ -9041,6 +9044,7 @@ metacodes-core.client.ModelsAuth: union(enum)
 metacodes-core.client.ModelsAuth.header: http.Header
 metacodes-core.client.ModelsAuth.credential: struct { credential: credential_mod.Credential, scheme: ?auth_header_mod.AuthScheme, }
 metacodes-core.client.MODELS_PAGE_TIMEOUT_MS: const u32 = 10_000
+metacodes-core.client.STARTUP_PROBE_TIMEOUT_MS: const u32 = 2_000
 metacodes-core.client.getModelsList: fn getModelsList( allocator: std.mem.Allocator, http_client: *http.Client, messages_url: []const u8, auth: ModelsAuth, status: *u16, page_timeout_ms: u32, ) ![]u8
 metacodes-core.client.HttpFailureError: const = error{ TokenExpired, CredentialRejected, Unauthorized, RateLimited, ServerError, BadGateway, ServiceUnavailable, ContextWindowExceeded, HttpError, }
 metacodes-core.client.errorBodyInfo: fn errorBodyInfo(status_code: u16, preview: []const u8) ErrorBodyInfo
@@ -9416,6 +9420,7 @@ metacodes-core.api_model_error.noteTransportFailure: fn noteTransportFailure(cat
 metacodes-core.api_model_error.noteStreamFailure: fn noteStreamFailure(category: Category, retry: Retry, message: []const u8) void
 metacodes-core.api_model_error.noteAbnormalStop: fn noteAbnormalStop(category: Category, code: []const u8, message: []const u8) void
 metacodes-core.api_model_error.ensureAbnormalStop: fn ensureAbnormalStop(category: Category, code: []const u8, message: []const u8) void
+metacodes-core.api_model_error.isAbnormalStopCode: fn isAbnormalStopCode(expected: []const u8) bool
 metacodes-core.api_model_error.noteContextWindowUnrecovered: fn noteContextWindowUnrecovered(message: []const u8) void
 metacodes-core.api_model_error.explainContextWindow: fn explainContextWindow(message: []const u8) void
 metacodes-core.api_model_error.noteRequestError: fn noteRequestError(err: anyerror) void
@@ -11379,7 +11384,7 @@ metacodes-core.tools.ToolOffer.agent_teams: bool = false
 metacodes-core.tools.ToolOffer.tinykg: bool = true
 metacodes-core.tools.SEARCH_TOOLS: const = [_][]const u8{ "Glob", "Grep" }
 metacodes-core.tools.searchToolsRegistered: fn searchToolsRegistered() bool
-metacodes-core.tools.registry: const []const ToolEntry = <47232 bytes, sha256 103bb4ff2d87>
+metacodes-core.tools.registry: const []const ToolEntry = <47426 bytes, sha256 1780615c508c>
 metacodes-core.tools.displayName: fn displayName(name: []const u8) []const u8
 metacodes-core.tools.builtinCategory: fn builtinCategory(name: []const u8) ?permission_category.ToolCategory
 metacodes-core.tools.getTool: fn getTool(name: []const u8) ?*const ToolEntry
@@ -14582,6 +14587,7 @@ metacodes-core.evaluation_backend.EvaluationBudget.abort: ?*AbortSignal = null
 metacodes-core.evaluation_backend.EvaluationBudget.configureRequestReserve: fn configureRequestReserve( self: *EvaluationBudget, max_input_tokens: u64, max_output_tokens: u64, model: []const u8, ) void
 metacodes-core.evaluation_backend.EvaluationBudget.allowsAnotherRequest: fn allowsAnotherRequest(self: *const EvaluationBudget) bool
 metacodes-core.evaluation_backend.EvaluationBudget.allowsRequest: fn allowsRequest(self: *const EvaluationBudget, bound: request_gate.RequestBound) bool
+metacodes-core.evaluation_backend.EvaluationBudget.allowsRequestWithPending: fn allowsRequestWithPending( self: *const EvaluationBudget, bound: request_gate.RequestBound, pending: request_gate.UsageCharge, ) bool
 metacodes-core.evaluation_backend.EvaluationBudget.gate: fn gate(self: *EvaluationBudget, abort: *AbortSignal) request_gate.Gate
 metacodes-core.evaluation_backend.RuntimeConfig: struct
 metacodes-core.evaluation_backend.RuntimeConfig.allocator: std.mem.Allocator

@@ -21029,7 +21029,7 @@ test "issue #430: context-window recovery is bounded and never trims durable his
         };
         const execution = try fixture.run(1, "again", &script);
         try std.testing.expectEqual(core.agent_loop.StopReason.api_error, try completedStop(execution));
-        try std.testing.expectEqual(@as(u32, 1), script.summary_calls);
+        try std.testing.expectEqual(@as(u32, 3), script.summary_calls);
         try std.testing.expect(script.sampling_calls <= 2);
         const recorded = fixture.session.core_session.last_model_error orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(core.api_model_error.Category.context_window, recorded.category);

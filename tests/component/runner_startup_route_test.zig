@@ -1353,6 +1353,58 @@ test "runner start #1559: the Metask key route keeps its compiled Messages route
     try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/messages "));
 }
 
+test "runner start #1560: the Metask key route sends a chat-only model to /v1/chat/completions and nothing to /v1/messages" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ MESSAGES_FALSE, OPENAI_SSE }, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    const out = try case.runProbing(&.{}, &.{ "--provider", "metask", "--api-key", LISTING_KEY, "--base-url", origin, "--model", GLM_FLASH_NICE, "-p", "hi" });
+    errdefer {
+        std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+        for (0..gateway.requestCount()) |index| std.debug.print("request {d}: {s}\n", .{ index, requestLine(gateway.requestAt(index).?) });
+    }
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+    try testing.expectEqual(@as(usize, 0), messagesRequests(gateway));
+    try testing.expectEqual(@as(usize, 1), chatTurns(gateway));
+    const turn = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/chat/completions "));
+    try testing.expectEqualStrings("Bearer " ++ LISTING_KEY, headerValue(turn, "authorization") orelse "");
+    try testing.expectEqualStrings("\"" ++ GLM_FLASH_NICE ++ "\"", turn.jsonField("model") orelse "");
+}
+
+test "runner start #1560: the Metask key route keeps /v1/messages for a model served on both wires" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    const both_models =
+        \\{"object":"list","data":[
+        \\ {"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}},
+        \\ {"id":"GLM-5.3-Flash-Nice","capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":true}}}}
+        \\]}
+    ;
+    var gateway = try harness.MockServer.startCassette(&.{ both_models, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    const out = try case.runProbing(&.{}, &.{ "--provider", "metask", "--api-key", LISTING_KEY, "--base-url", origin, "--model", "glm-5.3-flash", "-p", "hi" });
+    errdefer {
+        std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+        for (0..gateway.requestCount()) |index| std.debug.print("request {d}: {s}\n", .{ index, requestLine(gateway.requestAt(index).?) });
+    }
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+    try testing.expectEqual(@as(usize, 1), messagesRequests(gateway));
+    try testing.expectEqual(@as(usize, 0), chatTurns(gateway));
+    const turn = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/messages "));
+    try testing.expectEqualStrings("Bearer " ++ LISTING_KEY, headerValue(turn, "authorization") orelse "");
+    try testing.expectEqualStrings("\"glm-5.3-flash\"", turn.jsonField("model") orelse "");
+}
+
 const UNSUPPORTED_ENDPOINT_BODY = "{\"error\":{\"code\":\"unsupported_endpoint\",\"message\":\"该模型不支持接口 /v1/messages: GLM-5.3-Flash-Nice\",\"type\":\"invalid_request_error\"}}";
 
 test "runner -p #1559: on the Metask key route a chat-only model still goes to /v1/messages, and the gateway's unsupported_endpoint ends with the Chat Completions flags" {

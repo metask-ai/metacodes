@@ -708,6 +708,13 @@ pub fn ensureAbnormalStop(category: Category, code: []const u8, message: []const
     noteAbnormalStop(category, code, message);
 }
 
+pub fn isAbnormalStopCode(expected: []const u8) bool {
+    const capture = active orelse return false;
+    if (!capture.has_failure) return false;
+    const code = capture.failure.view().code orelse return false;
+    return std.mem.eql(u8, code, expected);
+}
+
 /// The Run stops on a context-window rejection that automatic compaction could
 /// not recover from. The provider's own rejection stays the reported failure
 /// when it is still the latest one; when a later recovery request replaced or

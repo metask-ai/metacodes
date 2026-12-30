@@ -14,6 +14,8 @@ const msg = @import("metacodes-kernel").message;
 const log = @import("metacodes-base").util.log;
 const json_mod = @import("metacodes-ai").json;
 const provider_mod = @import("metacodes-ai").api.provider;
+const client_mod = @import("metacodes-ai").client;
+const model_error = @import("metacodes-ai").api.model_error;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const UsageDelta = @import("metacodes-ai").api.stream.UsageDelta;
 const StopReason = @import("metacodes-ai").api.stream.StopReason;
@@ -25,6 +27,9 @@ const DEFAULT_SUMMARY_PREFIX = @embedFile("templates/compact/summary_prefix.md")
 const COMPACT_PROMPT_FILE_ENV = "METACODES_COMPACT_PROMPT_FILE";
 const COMPACT_SUMMARY_PREFIX_FILE_ENV = "METACODES_COMPACT_SUMMARY_PREFIX_FILE";
 const SUMMARY_CUT_NOTE = "\n\n[This summary was cut off at the output token limit, so details from the end of the earlier conversation may be missing.]";
+
+const SUMMARY_MAX_ATTEMPTS: u32 = 3;
+const SUMMARY_RETRY_BASE_MS: u64 = 500;
 
 pub fn defaultSystemPrompt() []const u8 {
     return DEFAULT_COMPACT_SYSTEM;
@@ -49,6 +54,17 @@ pub fn summarizeWithModel(
     provider: provider_mod.Provider,
     drop_msgs: []const msg.Message,
     model_override: ?[]const u8,
+) ?[]u8 {
+    return summarizeWithModelRetry(allocator, provider, drop_msgs, model_override, SUMMARY_MAX_ATTEMPTS, SUMMARY_RETRY_BASE_MS);
+}
+
+fn summarizeWithModelRetry(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    drop_msgs: []const msg.Message,
+    model_override: ?[]const u8,
+    max_attempts: u32,
+    retry_base_ms: u64,
 ) ?[]u8 {
     if (drop_msgs.len == 0) return null;
 
@@ -96,19 +112,31 @@ pub fn summarizeWithModel(
         .role = .user,
         .content = &[_]types.ApiContent{.{ .text = user_text }},
     }};
-    const resp = provider.sendWithModel(
-        &api_msgs,
-        system_prompt,
-        null,
-        model_override,
-    ) catch |err| {
-        if (err == error.NotImplemented) {
-            var abort = AbortSignal.init();
-            var ignored_usage: UsageDelta = .{};
-            return summarizeAbortable(allocator, provider, drop_msgs, model_override, &abort, &ignored_usage) catch null;
+    const resp = blk: {
+        var attempt: u32 = 0;
+        while (true) {
+            attempt += 1;
+            break :blk provider.sendWithModel(
+                &api_msgs,
+                system_prompt,
+                null,
+                model_override,
+            ) catch |err| {
+                if (err == error.NotImplemented) {
+                    var abort = AbortSignal.init();
+                    var ignored_usage: UsageDelta = .{};
+                    return summarizeAbortable(allocator, provider, drop_msgs, model_override, &abort, &ignored_usage) catch null;
+                }
+                if (isRetriableSummaryError(err) and attempt < max_attempts) {
+                    const delay_ms = model_error.responseRetryAfterMs() orelse client_mod.retryDelayMs(attempt, retry_base_ms);
+                    log.warn("compact", "summarize API call failed ({s}), retrying {d}/{d} after {d}ms", .{ @errorName(err), attempt, max_attempts, delay_ms });
+                    _ = client_mod.interruptibleSleepMs(delay_ms, null);
+                    continue;
+                }
+                log.warn("compact", "summarize API call failed: {s} (falling back to keep-recent)", .{@errorName(err)});
+                return null;
+            };
         }
-        log.warn("compact", "summarize API call failed: {s} (falling back to keep-recent)", .{@errorName(err)});
-        return null;
     };
     defer {
         if (resp.content.len > 0) allocator.free(resp.content);
@@ -228,6 +256,10 @@ fn unadoptedFailure(text: []const u8, stop_reason: StopReason) SummaryFailure {
     };
 }
 
+fn isRetriableSummaryError(err: anyerror) bool {
+    return err == error.StreamIncomplete or client_mod.isRetriableError(err);
+}
+
 pub fn attemptSummary(
     allocator: std.mem.Allocator,
     provider: provider_mod.Provider,
@@ -236,6 +268,30 @@ pub fn attemptSummary(
     abort: *const AbortSignal,
     usage_out: *UsageDelta,
     gate: ?@import("request_gate.zig").Gate,
+) SummaryAttempt {
+    return attemptSummaryWithRetry(
+        allocator,
+        provider,
+        drop_msgs,
+        model_override,
+        abort,
+        usage_out,
+        gate,
+        SUMMARY_MAX_ATTEMPTS,
+        SUMMARY_RETRY_BASE_MS,
+    );
+}
+
+fn attemptSummaryWithRetry(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    drop_msgs: []const msg.Message,
+    model_override: ?[]const u8,
+    abort: *const AbortSignal,
+    usage_out: *UsageDelta,
+    gate: ?@import("request_gate.zig").Gate,
+    max_attempts: u32,
+    retry_base_ms: u64,
 ) SummaryAttempt {
     usage_out.* = .{};
     if (drop_msgs.len == 0) return .{ .failed = .{ .request_failed = .empty } };
@@ -290,61 +346,106 @@ pub fn attemptSummary(
         .role = .user,
         .content = &[_]types.ApiContent{.{ .text = user_text }},
     }};
-    if (gate) |request_gate| {
-        const reserve = @import("agent_loop.zig").serializedRequestInputTokenReserve(allocator, provider, &api_msgs, system_prompt, &.{}, model_override) catch std.math.maxInt(u64);
-        if (!request_gate.allowsRequest(.{ .max_input_tokens = reserve, .max_output_tokens = provider.maxTokensFor(model_override) })) return .{ .failed = .budget };
-    }
-    var stream = provider.sendStream(
-        &api_msgs,
-        system_prompt,
-        null,
-        abort,
-        model_override,
-        null,
-        "",
-    ) catch |err| {
-        if (abort.isAborted() or err == error.Aborted) return .{ .failed = .cancelled };
-        log.warn("compact", "summary stream failed: {s} (falling back to keep-recent)", .{@errorName(err)});
-        return requestFailed(err);
-    };
-    defer stream.deinit();
-
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(allocator);
+    const reserve: u64 = if (gate != null)
+        @import("agent_loop.zig").serializedRequestInputTokenReserve(allocator, provider, &api_msgs, system_prompt, &.{}, model_override) catch std.math.maxInt(u64)
+    else
+        0;
+    const effective_max_attempts: u32 = @max(max_attempts, 1);
+    usage_out.* = .{};
+    var stream_attempt: u32 = 0;
+    var need_admission = true;
     while (true) {
+        stream_attempt += 1;
         if (abort.isAborted()) return .{ .failed = .cancelled };
-        const event = stream.next() catch |err| {
+        if (need_admission) {
+            if (gate) |request_gate| {
+                if (!request_gate.allowsRequestWithPending(
+                    .{
+                        .max_input_tokens = reserve,
+                        .max_output_tokens = provider.maxTokensFor(model_override),
+                    },
+                    .{
+                        .input_tokens = usage_out.input_tokens,
+                        .output_tokens = usage_out.output_tokens,
+                        .cache_read_input_tokens = usage_out.cache_read_input_tokens,
+                        .cache_creation_input_tokens = usage_out.cache_creation_input_tokens,
+                    },
+                )) return .{ .failed = .budget };
+            }
+            need_admission = false;
+        }
+        var stream = provider.sendStreamRetry(
+            &api_msgs,
+            system_prompt,
+            null,
+            abort,
+            model_override,
+            null,
+            1,
+            retry_base_ms,
+            null,
+            "",
+        ) catch |err| {
             if (abort.isAborted() or err == error.Aborted) return .{ .failed = .cancelled };
+            if (isRetriableSummaryError(err) and stream_attempt < effective_max_attempts) {
+                const delay_ms = model_error.responseRetryAfterMs() orelse client_mod.retryDelayMs(stream_attempt, retry_base_ms);
+                log.warn("compact", "summary stream failed ({s}), retrying {d}/{d} after {d}ms", .{ @errorName(err), stream_attempt, effective_max_attempts, delay_ms });
+                if (!client_mod.interruptibleSleepMs(delay_ms, abort)) return .{ .failed = .cancelled };
+                continue;
+            }
+            log.warn("compact", "summary stream failed: {s} (falling back to keep-recent)", .{@errorName(err)});
+            return requestFailed(err);
+        };
+        defer stream.deinit();
+
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        var stream_failed: ?anyerror = null;
+        while (true) {
+            if (abort.isAborted()) return .{ .failed = .cancelled };
+            const event = stream.next() catch |err| {
+                if (abort.isAborted() or err == error.Aborted) return .{ .failed = .cancelled };
+                stream_failed = err;
+                break;
+            } orelse break;
+            switch (event) {
+                .text => |bytes| {
+                    defer allocator.free(bytes);
+                    text.appendSlice(allocator, bytes) catch |err| return requestFailed(err);
+                },
+                .thinking => |bytes| allocator.free(bytes),
+                .reasoning_item => |bytes| allocator.free(bytes),
+                .usage => |delta| accumulateUsage(usage_out, delta),
+                .tool_use_start => |tool| {
+                    allocator.free(tool.id);
+                    allocator.free(tool.name);
+                    allocator.free(tool.input_json);
+                },
+                .web_search_result => |result| {
+                    allocator.free(result.ui_text);
+                    allocator.free(result.content_json);
+                },
+                .web_search_query => |query| allocator.free(query),
+                .done => {},
+            }
+        }
+        if (stream_failed) |err| {
+            if (isRetriableSummaryError(err) and stream_attempt < effective_max_attempts) {
+                const delay_ms = model_error.responseRetryAfterMs() orelse client_mod.retryDelayMs(stream_attempt, retry_base_ms);
+                log.warn("compact", "summary stream read failed ({s}), retrying {d}/{d} after {d}ms", .{ @errorName(err), stream_attempt, effective_max_attempts, delay_ms });
+                if (!client_mod.interruptibleSleepMs(delay_ms, abort)) return .{ .failed = .cancelled };
+                need_admission = true;
+                continue;
+            }
             log.warn("compact", "summary stream read failed: {s} (falling back to keep-recent)", .{@errorName(err)});
             return requestFailed(err);
-        } orelse break;
-        switch (event) {
-            .text => |bytes| {
-                defer allocator.free(bytes);
-                text.appendSlice(allocator, bytes) catch |err| return requestFailed(err);
-            },
-            .thinking => |bytes| allocator.free(bytes), // 思考过程不进 summary
-            // 摘要子请求是一次性的,没有下一轮可回传;续传项就地释放。
-            .reasoning_item => |bytes| allocator.free(bytes),
-            .usage => |delta| accumulateUsage(usage_out, delta),
-            .tool_use_start => |tool| {
-                allocator.free(tool.id);
-                allocator.free(tool.name);
-                allocator.free(tool.input_json);
-            },
-            .web_search_result => |result| {
-                allocator.free(result.ui_text);
-                allocator.free(result.content_json);
-            },
-            .web_search_query => |query| allocator.free(query),
-            .done => {},
         }
+        if (abort.isAborted()) return .{ .failed = .cancelled };
+        const stop_reason = stream.stopReason();
+        const summary = adoptSummary(allocator, text.items, stop_reason) orelse
+            return .{ .failed = unadoptedFailure(text.items, stop_reason) };
+        return .{ .summary = summary };
     }
-    if (abort.isAborted()) return .{ .failed = .cancelled };
-    const stop_reason = stream.stopReason();
-    const summary = adoptSummary(allocator, text.items, stop_reason) orelse
-        return .{ .failed = unadoptedFailure(text.items, stop_reason) };
-    return .{ .summary = summary };
 }
 
 fn accumulateUsage(total: *UsageDelta, delta: UsageDelta) void {
@@ -1034,4 +1135,136 @@ fn adoptCutSummary(a: std.mem.Allocator) !void {
 
 test "compact summary cut at the output limit leaks nothing when an allocation fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, adoptCutSummary, .{});
+}
+
+test "compact summary retries disconnect, 429, and 500 across streaming and non-streaming paths" {
+    const RetryFake = struct {
+        allocator: std.mem.Allocator,
+        connect_failures: []const anyerror = &.{},
+        stream_failures: []const anyerror = &.{},
+        send_failures: []const anyerror = &.{},
+        connect_calls: u32 = 0,
+        stream_calls: u32 = 0,
+        send_calls: u32 = 0,
+        seen_max_retries: u32 = 0,
+        seen_base_ms: u64 = 0,
+        sent_text: bool = false,
+        stop_reason: StopReason = .end_turn,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn next(ctx: *anyopaque) anyerror!?@import("metacodes-ai").api.stream.StreamEvent {
+            const self = state(ctx);
+            if (self.stream_calls <= self.stream_failures.len) {
+                return self.stream_failures[self.stream_calls - 1];
+            }
+            if (self.sent_text) return null;
+            self.sent_text = true;
+            return .{ .text = try self.allocator.dupe(u8, "retried summary") };
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(ctx: *anyopaque) StopReason {
+            return state(ctx).stop_reason;
+        }
+        fn requestId(_: *anyopaque) log.RequestId {
+            return .{ .bytes = .{0} ** 12 };
+        }
+        fn send(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            const self = state(ctx);
+            self.send_calls += 1;
+            if (self.send_calls <= self.send_failures.len) {
+                return self.send_failures[self.send_calls - 1];
+            }
+            return .{ .content = try self.allocator.dupe(u8, "retried whole summary"), .stop_reason = "end_turn" };
+        }
+        fn sendStream(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: []const u8) anyerror!provider_mod.StreamHandle {
+            const self = state(ctx);
+            self.stream_calls += 1;
+            self.sent_text = false;
+            return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+        }
+        fn sendStreamRetry(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, max_retries: u32, retry_base_ms: u64, _: ?provider_mod.RetryReporter, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            const self = state(ctx);
+            self.connect_calls += 1;
+            self.seen_max_retries = max_retries;
+            self.seen_base_ms = retry_base_ms;
+            if (self.connect_calls <= self.connect_failures.len) {
+                return self.connect_failures[self.connect_calls - 1];
+            }
+            return sendStream(ctx, messages, system, tools, abort, model_override, tool_choice, user_query);
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "retry-summary-fake";
+        }
+        fn tokens(_: *anyopaque) u32 {
+            return 4096;
+        }
+        fn effort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = tokens, .maxInputTokensFn = tokens, .reasoningEffortFn = effort, .supportsFn = supports };
+        }
+    };
+
+    const a = std.testing.allocator;
+    var input = try msg.textMessage(.user, "hello", a);
+    defer input.deinit(a);
+    var abort = AbortSignal.init();
+    var usage: UsageDelta = .{};
+
+    var stream_fake = RetryFake{
+        .allocator = a,
+        .stream_failures = &.{ error.StreamIncomplete, error.ConnectionResetByPeer },
+    };
+    const stream_res = attemptSummaryWithRetry(a, stream_fake.provider(), &.{input}, null, &abort, &usage, null, SUMMARY_MAX_ATTEMPTS, 1);
+    switch (stream_res) {
+        .summary => |s| {
+            defer a.free(s);
+            try std.testing.expect(std.mem.indexOf(u8, s, "retried summary") != null);
+        },
+        .failed => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(u32, 3), stream_fake.connect_calls);
+    try std.testing.expectEqual(@as(u32, 1), stream_fake.seen_max_retries);
+    try std.testing.expectEqual(@as(u64, 1), stream_fake.seen_base_ms);
+
+    var forward_fake = RetryFake{ .allocator = a };
+    const forward_res = attemptSummary(a, forward_fake.provider(), &.{input}, null, &abort, &usage, null);
+    switch (forward_res) {
+        .summary => |s| a.free(s),
+        .failed => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(u32, 1), forward_fake.seen_max_retries);
+    try std.testing.expectEqual(SUMMARY_RETRY_BASE_MS, forward_fake.seen_base_ms);
+
+    var connect_exhausted = RetryFake{
+        .allocator = a,
+        .connect_failures = &.{ error.RateLimited, error.ServerError, error.RateLimited },
+    };
+    const failed_res = attemptSummaryWithRetry(a, connect_exhausted.provider(), &.{input}, null, &abort, &usage, null, SUMMARY_MAX_ATTEMPTS, 1);
+    try std.testing.expect(failed_res == .failed);
+    try std.testing.expectEqual(@as(u32, 3), connect_exhausted.connect_calls);
+
+    for ([_]anyerror{ error.RateLimited, error.ServerError, error.ConnectionResetByPeer }) |transient| {
+        var whole_fake = RetryFake{
+            .allocator = a,
+            .send_failures = &.{transient},
+        };
+        const got = summarizeWithModelRetry(a, whole_fake.provider(), &.{input}, null, SUMMARY_MAX_ATTEMPTS, 1) orelse return error.TestUnexpectedResult;
+        defer a.free(got);
+        try std.testing.expect(std.mem.indexOf(u8, got, "retried whole summary") != null);
+        try std.testing.expectEqual(@as(u32, 2), whole_fake.send_calls);
+    }
+
+    var perm_fake = RetryFake{
+        .allocator = a,
+        .send_failures = &.{error.Unauthorized},
+    };
+    try std.testing.expect(summarizeWithModelRetry(a, perm_fake.provider(), &.{input}, null, SUMMARY_MAX_ATTEMPTS, 1) == null);
+    try std.testing.expectEqual(@as(u32, 1), perm_fake.send_calls);
 }

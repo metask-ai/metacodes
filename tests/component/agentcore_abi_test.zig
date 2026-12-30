@@ -31416,6 +31416,38 @@ test "L2 run policy: each wire reports exactly the request overrides it leaves o
     }
 }
 
+test "L2 run policy: switching from Bedrock Converse to Anthropic Messages re-emits request_overrides_unsent for response_format" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const bedrock_reply = try bedrockEndTurn(a, "converse");
+    defer a.free(bedrock_reply);
+    var server = try harness.MockServer.startCassette(&.{ bedrock_reply, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const origin = url[0 .. std.mem.indexOf(u8, url, "/v1/") orelse url.len];
+    var probe = UnsentProbe{ .server = server };
+    var fixture = try PublicSessionFixture.initObservedProviderConfigured(root, origin, "us.anthropic.claude-sonnet-4-6", null, wire.RUN_JOURNAL_EPHEMERAL, wire.PROVIDER_BEDROCK, wire.PROTOCOL_DEFAULT, &.{}, &probe, UnsentProbe.event);
+    defer fixture.deinit();
+
+    try setPolicy(&fixture, RESPONSE_FORMAT_OVERRIDE);
+    _ = try fixture.runText(1, "bedrock turn");
+    try probe.expectLatest(1, "response_format", "bedrock_converse", 0);
+
+    const to_anthropic = try std.fmt.allocPrint(a, "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"anthropic-key\",\"model\":\"claude-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(url, .{}) });
+    defer a.free(to_anthropic);
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer fixture.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRoute()(fixture.session, sdk.bytesView(to_anthropic), &out, &fixture.diagnostic));
+
+    _ = try fixture.runText(2, "messages turn");
+    try probe.expectLatest(2, "response_format", "anthropic_messages", 1);
+    try expectNoOverrideField(try requestBody(server, 1));
+}
+
 fn openaiToolSse(comptime id: []const u8, comptime name: []const u8, comptime arguments: []const u8) []const u8 {
     return "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"" ++ id ++ "\",\"type\":\"function\",\"function\":{\"name\":\"" ++ name ++ "\",\"arguments\":\"" ++ arguments ++ "\"}}]}}]}\n\n" ++
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
@@ -39036,6 +39068,42 @@ test "L2 models: a cold Metask list with no sign-in in memory is the list kept o
     try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
 }
 
+test "L2 models #1560: a Metask API-key list offers a chat-only model on /v1/chat/completions and keeps Messages for both-wire models" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var gateway = try harness.MockServer.startCassette(&.{COLD_CHAT_ONLY_LISTING}, 0);
+    defer gateway.stop();
+    const messages_url = try gateway.urlOwned(a);
+    const req = try std.fmt.allocPrint(a, "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-key-chat-only\",\"base_url\":{f}}}}}", .{std.json.fmt(messages_url, .{})});
+
+    const listed = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), req));
+    const offers = listed.get("offers").?.array.items;
+    var chat_only: usize = 0;
+    var both_messages: usize = 0;
+    var both_chat: usize = 0;
+    for (offers) |item| {
+        const obj = item.object;
+        if (!std.mem.eql(u8, obj.get("provider").?.string, "metask")) continue;
+        const model = obj.get("model").?.string;
+        const protocol = obj.get("protocol").?.string;
+        const endpoint = obj.get("endpoint").?.string;
+        if (std.mem.eql(u8, model, "GLM-5.3-Flash-Nice")) {
+            chat_only += 1;
+            try std.testing.expectEqualStrings("openai_chat", protocol);
+            try std.testing.expect(std.mem.endsWith(u8, endpoint, "/v1/chat/completions"));
+        } else if (std.mem.eql(u8, model, "glm-5")) {
+            if (std.mem.eql(u8, protocol, "anthropic_messages")) both_messages += 1;
+            if (std.mem.eql(u8, protocol, "openai_chat")) both_chat += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), chat_only);
+    try std.testing.expectEqual(@as(usize, 1), both_messages);
+    try std.testing.expectEqual(@as(usize, 1), both_chat);
+    try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
+}
+
 const SEARCH_ROUTE_KEY = "route-key-1551";
 const SEARCH_BACKEND_KEY = "backend-key-1551";
 const SEARCH_BACKEND_MODEL = "search-model-1551";
@@ -41301,6 +41369,7 @@ const AbnormalStopCase = struct {
     code: []const u8,
     message: ?[]const u8 = null,
     category: sdk.protocol.ModelErrorCategory = .unknown,
+    expected_requests: usize = 1,
 };
 
 const ABNORMAL_PARTIAL = "PARTIAL_LEAK_MARK";
@@ -41319,7 +41388,10 @@ fn expectAbnormalStop(case: AbnormalStopCase) !void {
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try rootPath(&tmp, &root_buf);
-    var server = try harness.MockServer.startCassette(&.{ case.reply, case.reply }, 0);
+    const replies = try a.alloc([]const u8, case.expected_requests + 1);
+    defer a.free(replies);
+    @memset(replies, case.reply);
+    var server = try harness.MockServer.startCassette(replies, 0);
     defer server.stop();
     server.extra_response_headers = "x-request-id: req-1742\r\n";
     const url = try server.urlOwned(a);
@@ -41331,7 +41403,7 @@ fn expectAbnormalStop(case: AbnormalStopCase) !void {
 
     const result = try fixture.runTextTurns(1, "first question", 4);
     try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
-    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expectEqual(case.expected_requests, server.requestCount());
     var message_buf: [160]u8 = undefined;
     try probe.expect(1, .{
         .category = case.category,
@@ -41340,10 +41412,11 @@ fn expectAbnormalStop(case: AbnormalStopCase) !void {
         .http_status = 200,
         .request_id = "req-1742",
         .retry = .not_retryable,
+        .attempts = @intCast(case.expected_requests),
     });
 
     _ = try fixture.runTextTurns(2, "second question", 1);
-    const body = try requestBody(server, 1);
+    const body = try requestBody(server, case.expected_requests);
     try std.testing.expect(contains(body, "second question"));
     try std.testing.expect(!contains(body, ABNORMAL_PARTIAL));
 }
@@ -41366,7 +41439,8 @@ test "L2 #1742 an answer the provider stops abnormally ends the Run with its own
         .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .code = "content_filter", .reply = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"" ++ ABNORMAL_PARTIAL ++ "\"}\n\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n" },
         .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .code = "refusal", .message = "I cannot help.", .reply = "data: {\"type\":\"response.refusal.delta\",\"delta\":\"I cannot help.\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\"}}\n\n" },
         .{ .provider = wire.PROVIDER_GEMINI, .code = "SAFETY", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" ++ ABNORMAL_PARTIAL ++ "\"}]},\"finishReason\":\"SAFETY\"}]}\n\n" },
-        .{ .provider = wire.PROVIDER_GEMINI, .code = "MALFORMED_FUNCTION_CALL", .message = "Malformed function call.", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"finishMessage\":\"Malformed function call.\"}]}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "MALFORMED_FUNCTION_CALL", .message = "Malformed function call.", .expected_requests = 2, .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"finishMessage\":\"Malformed function call.\"}]}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "MALFORMED_FUNCTION_CALL", .message = "Malformed function call.", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" ++ ABNORMAL_PARTIAL ++ "\"}]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"finishMessage\":\"Malformed function call.\"}]}\n\n" },
         .{ .provider = wire.PROVIDER_GEMINI, .code = "SAFETY", .reply = "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n" },
         .{ .provider = wire.PROVIDER_BEDROCK, .model = bedrock_model, .code = "content_filtered", .reply = filtered },
         .{ .provider = wire.PROVIDER_BEDROCK, .model = bedrock_model, .code = "malformed_tool_use", .reply = malformed },

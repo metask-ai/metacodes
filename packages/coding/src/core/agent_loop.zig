@@ -3919,6 +3919,7 @@ const TurnDriver = struct {
         var request_overload_retries: u32 = 0;
         var request_image_retries: u8 = 0;
         var request_thinking_retries: u8 = 0;
+        var malformed_call_retries: u8 = 0;
         var suspected_replay: model_error.ReplayedReasoning = .none;
         var request_attempts_spent: u32 = 0;
         var stream_attempts: u32 = 0;
@@ -5017,6 +5018,28 @@ const TurnDriver = struct {
             const malformed_unexplained_stop = turn_stop_reason == .unknown and repaired_calls.items.len != 0;
             if (malformed_unexplained_stop) turn_stop_reason = .malformed_tool_call;
             if (turn_stop_reason.isAbnormalTerminal()) {
+                const retry_malformed_call = turn_stop_reason == .malformed_tool_call and
+                    !malformed_unexplained_stop and
+                    malformed_call_retries < 1 and
+                    !draft.hasSubstantiveOutput() and
+                    !stream.toolCallStarted() and
+                    !(if (opts.abort) |a| a.isAborted() else false) and
+                    model_error.isAbnormalStopCode("MALFORMED_FUNCTION_CALL");
+                if (retry_malformed_call) {
+                    malformed_call_retries += 1;
+                    settleCandidate(
+                        opts.response_observer,
+                        &candidate_open,
+                        candidate,
+                        .{ .discarded = .stream_error },
+                    );
+                    output_channel.close(.discarded, assistant_text.items);
+                    prefetch.joinAll();
+                    draft.clear();
+                    visible_model_text_bytes = 0;
+                    log.warnId("agent", rid, "provider stopped with MALFORMED_FUNCTION_CALL and no visible output; retrying once", .{});
+                    continue :request_recovery;
+                }
                 settleCandidate(
                     opts.response_observer,
                     &candidate_open,
@@ -8627,8 +8650,8 @@ fn testProvider(state: *TestProviderState) provider_mod.Provider {
         fn streamRequestId(_: *anyopaque) log.RequestId {
             return log.RequestId{ .bytes = [_]u8{1} ** 12 };
         }
-        fn sendStreamRetry(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
-            return error.UnexpectedTestCall;
+        fn sendStreamRetry(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStream(ctx, messages, system, tools, abort, model_override, tool_choice, user_query);
         }
         fn send(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, model_override: ?[]const u8) anyerror!provider_mod.ApiResponse {
             const st = asState(ctx);
@@ -10565,8 +10588,11 @@ const ContextRecoveryFixture = struct {
         fn model(_: *anyopaque) []const u8 {
             return "fake";
         }
-        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, system: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
             const st = asState(ctx);
+            if (system) |s| if (std.mem.eql(u8, s, @import("compact_summary.zig").defaultSystemPrompt())) {
+                st.summary_sends += 1;
+            };
             if (st.sends >= st.streams.len) return error.UnexpectedTestCall;
             const attempt = st.sends;
             st.streams[attempt] = .{ .allocator = st.allocator, .reject = st.reject_first and attempt == 0, .rid = log.genRequestId() };
@@ -10580,7 +10606,6 @@ const ContextRecoveryFixture = struct {
             };
         }
         fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
-            asState(ctx).summary_sends += 1;
             return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
         }
         fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
@@ -12621,7 +12646,8 @@ test "issue #1731: abnormal provider stop reasons end as api_error with modelErr
             );
 
             try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
-            try std.testing.expectEqual(@as(u32, 1), fake.sends);
+            const expected_sends: u32 = if (case.reason == .malformed_tool_call and std.mem.eql(u8, case.code, "MALFORMED_FUNCTION_CALL") and partial_text.len == 0) 2 else 1;
+            try std.testing.expectEqual(expected_sends, fake.sends);
             try std.testing.expectEqual(@as(u32, 1), result.turns);
             // Partial / refused text must NOT be committed to Conversation or surfaced as finalText.
             try std.testing.expectEqual(@as(usize, 1), conversation.len());
@@ -13005,6 +13031,154 @@ test "an unrecognized stop reason with malformed tool arguments runs nothing and
     try std.testing.expectEqualSlices(output_semantics.Disposition, &.{.partial}, fixture.segments.dispositions.items);
     try std.testing.expectEqualStrings("malformed_tool_call", fixture.detail.?.view().code.?);
     try std.testing.expectEqualStrings(MALFORMED_UNEXPLAINED_STOP, fixture.detail.?.view().message);
+}
+
+test "MALFORMED_FUNCTION_CALL with no visible output retries once, and does not retry with visible output or other stop codes" {
+    const MalformedFake = struct {
+        const Attempt = struct {
+            stop_reason: api_stream.StopReason,
+            stop_code: ?[]const u8 = null,
+            text: ?[]const u8 = null,
+            thinking: ?[]const u8 = null,
+        };
+        allocator: std.mem.Allocator,
+        attempts: []const Attempt,
+        sends: u32 = 0,
+        step: usize = 0,
+        rid: log.RequestId = undefined,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn current(self: *const @This()) Attempt {
+            const idx = @min(self.sends -| 1, self.attempts.len - 1);
+            return self.attempts[idx];
+        }
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self = state(ctx);
+            const cur = self.current();
+            if (self.step == 0) {
+                self.step += 1;
+                if (cur.thinking) |t| return .{ .thinking = try self.allocator.dupe(u8, t) };
+                if (cur.text) |t| return .{ .text = try self.allocator.dupe(u8, t) };
+            }
+            if (self.step == 1 and cur.thinking != null and cur.text != null) {
+                self.step += 1;
+                return .{ .text = try self.allocator.dupe(u8, cur.text.?) };
+            }
+            if (cur.stop_code) |code| model_error.noteAbnormalStop(.unknown, code, "");
+            return null;
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(ctx: *anyopaque) api_stream.StopReason {
+            return state(ctx).current().stop_reason;
+        }
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            return state(ctx).rid;
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            const self = state(ctx);
+            self.sends += 1;
+            self.step = 0;
+            self.rid = log.genRequestId();
+            return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+        }
+        fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "gemini-2.5-pro";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = maxTokens, .maxInputTokensFn = maxInputTokens, .reasoningEffortFn = reasoningEffort, .supportsFn = supports };
+        }
+        fn runCase(attempts: []const Attempt) !struct { stop_reason: StopReason, sends: u32, text: []const u8, conv: Conversation, detail: ?model_error.Detail } {
+            const a = std.testing.allocator;
+            var conv = Conversation.init(a);
+            errdefer conv.deinit();
+            try conv.appendText(.user, "hi");
+            var fake = @This(){ .allocator = a, .attempts = attempts };
+            var detail: ?model_error.Detail = null;
+            var segments = CandidateSegments{ .allocator = a };
+            defer segments.deinit();
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+            const perm = permission_mod.createContext(.bypass_permissions, a);
+            const result = try run(&conv, fake.provider(), &.{}, &perm, .{
+                .max_turns = 2,
+                .colorize = false,
+                .model_error_out = &detail,
+            }, &backend, a);
+            const last = conv.messages.items[conv.messages.items.len - 1];
+            var out_text: []const u8 = "";
+            if (last.role == .assistant) {
+                for (last.blocks) |b| if (b == .text) {
+                    out_text = b.text;
+                    break;
+                };
+            }
+            return .{ .stop_reason = result.stop_reason, .sends = fake.sends, .text = out_text, .conv = conv, .detail = detail };
+        }
+    };
+
+    var ok = try MalformedFake.runCase(&.{
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "MALFORMED_FUNCTION_CALL" },
+        .{ .stop_reason = .end_turn, .text = "recovered" },
+    });
+    defer ok.conv.deinit();
+    try std.testing.expectEqual(StopReason.end_turn, ok.stop_reason);
+    try std.testing.expectEqual(@as(u32, 2), ok.sends);
+    try std.testing.expectEqualStrings("recovered", ok.text);
+
+    var thinking_only = try MalformedFake.runCase(&.{
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "MALFORMED_FUNCTION_CALL", .thinking = "hmm" },
+        .{ .stop_reason = .end_turn, .text = "recovered after thought" },
+    });
+    defer thinking_only.conv.deinit();
+    try std.testing.expectEqual(StopReason.end_turn, thinking_only.stop_reason);
+    try std.testing.expectEqual(@as(u32, 2), thinking_only.sends);
+    try std.testing.expectEqualStrings("recovered after thought", thinking_only.text);
+
+    var exhausted = try MalformedFake.runCase(&.{
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "MALFORMED_FUNCTION_CALL" },
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "MALFORMED_FUNCTION_CALL" },
+    });
+    defer exhausted.conv.deinit();
+    try std.testing.expectEqual(StopReason.api_error, exhausted.stop_reason);
+    try std.testing.expectEqual(@as(u32, 2), exhausted.sends);
+    try std.testing.expectEqualStrings("MALFORMED_FUNCTION_CALL", exhausted.detail.?.view().code.?);
+
+    var with_text = try MalformedFake.runCase(&.{
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "MALFORMED_FUNCTION_CALL", .text = "partial" },
+        .{ .stop_reason = .end_turn, .text = "should not run" },
+    });
+    defer with_text.conv.deinit();
+    try std.testing.expectEqual(StopReason.api_error, with_text.stop_reason);
+    try std.testing.expectEqual(@as(u32, 1), with_text.sends);
+    try std.testing.expectEqualStrings("MALFORMED_FUNCTION_CALL", with_text.detail.?.view().code.?);
+
+    var unexpected = try MalformedFake.runCase(&.{
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "UNEXPECTED_TOOL_CALL" },
+        .{ .stop_reason = .end_turn, .text = "should not run" },
+    });
+    defer unexpected.conv.deinit();
+    try std.testing.expectEqual(StopReason.api_error, unexpected.stop_reason);
+    try std.testing.expectEqual(@as(u32, 1), unexpected.sends);
+    try std.testing.expectEqualStrings("UNEXPECTED_TOOL_CALL", unexpected.detail.?.view().code.?);
 }
 
 test "malformed tool arguments are still repaired and run when the provider said how it stopped" {

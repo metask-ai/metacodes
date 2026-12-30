@@ -26,6 +26,7 @@ const name_lookup = @import("platform").name_lookup;
 const platform_paths = @import("platform").paths;
 const connection_gate = @import("api/connection_gate.zig");
 const http_connection = @import("api/http_connection.zig");
+const http_proxy = @import("api/http_proxy.zig");
 const models_pages = @import("api/models_pages.zig");
 const dialect_mod = @import("api/dialect.zig");
 const auth_header_mod = @import("api/auth_header.zig");
@@ -58,6 +59,7 @@ const RequestResult = union(enum) {
 pub const StreamResult = struct {
     request: *http.Client.Request,
     manager_client: ?*http.Client = null,
+    proxied_client: ?*http_proxy.ProxiedClient = null,
     response: http.Client.Response,
     transfer_buf: [8192]u8,
     id: log.RequestId,
@@ -554,6 +556,14 @@ pub fn requestTransportFailure(comptime module: []const u8, rid: log.RequestId, 
 
 /// A connection-level failure before any response head, for the structured
 /// detail. Shared by the three provider clients.
+pub fn requestProxyFailure(comptime module: []const u8, rid: log.RequestId, err: http_proxy.Error) anyerror {
+    log.errId(module, rid, "proxy setup failed: {s}", .{@errorName(err)});
+    last_error.recordNamed("Proxy setup failed", @errorName(err));
+    var buf: [96]u8 = undefined;
+    model_error.noteTransportFailure(.connection, .not_retryable, std.fmt.bufPrint(&buf, "Invalid proxy configuration: {s}.", .{@errorName(err)}) catch "Invalid proxy configuration.");
+    return error.RequestFailed;
+}
+
 pub fn noteConnectFailure(err: anyerror) void {
     var buf: [96]u8 = undefined;
     model_error.noteTransportFailure(.connection, .retryable, std.fmt.bufPrint(&buf, "Could not reach the model endpoint: {s}.", .{@errorName(err)}) catch "Could not reach the model endpoint.");
@@ -1102,6 +1112,10 @@ pub const Client = struct {
     /// GET <base>/v1/models with this client's route and credential: the body,
     /// owned by `client.allocator`.
     pub fn fetchModelsList(client: *Client) ![]u8 {
+        return client.fetchModelsListWithin(MODELS_PAGE_TIMEOUT_MS);
+    }
+
+    pub fn fetchModelsListWithin(client: *Client, page_timeout_ms: u32) ![]u8 {
         var status: u16 = 0;
         defer if (status != 0) {
             client.last_http_status = status;
@@ -1109,7 +1123,7 @@ pub const Client = struct {
         return getModelsList(client.allocator, &client.http_client, client.base_url, .{ .credential = .{
             .credential = client.credential,
             .scheme = client.auth_scheme,
-        } }, &status, MODELS_PAGE_TIMEOUT_MS);
+        } }, &status, page_timeout_ms);
     }
 
     /// 发送非流式消息请求
@@ -1414,7 +1428,11 @@ pub const Client = struct {
         // 发送失败的连接靠 http_connection 丢弃。
         const manager = try http_connection.managerClient(&client.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
-        const transport = manager orelse &client.http_client;
+        const proxied = if (manager == null) http_proxy.openClient(&client.http_client, uri) catch |err| {
+            return requestProxyFailure("client", rid, err);
+        } else null;
+        errdefer http_proxy.releaseClient(proxied);
+        const transport = manager orelse if (proxied) |p| &p.client else &client.http_client;
         req_ptr.* = http_connection.openRequest(transport, .POST, uri, .{
             .keep_alive = false,
             // The key rides in a header; a redirect would carry it to another host.
@@ -1555,6 +1573,7 @@ pub const Client = struct {
                 .streaming_response = .{
                     .request = req_ptr,
                     .manager_client = manager,
+                    .proxied_client = proxied,
                     .response = http_response,
                     .transfer_buf = undefined,
                     .id = rid,
@@ -1591,6 +1610,7 @@ pub const Client = struct {
         req_ptr.deinit();
         client.allocator.destroy(req_ptr);
         http_connection.releaseManagerClient(manager);
+        http_proxy.releaseClient(proxied);
         log.infoId("client", rid, "response complete bytes={d} total_ms={d}", .{ response_body.len, timestampMs() - t_start });
         out.* = .{ .full_body = .{ .body = response_body, .id = rid, .server_request_id = client.serverRequestId() } };
     }
@@ -1612,6 +1632,7 @@ pub const ModelsAuth = union(enum) {
 };
 
 pub const MODELS_PAGE_TIMEOUT_MS: u32 = 10_000;
+pub const STARTUP_PROBE_TIMEOUT_MS: u32 = 2_000;
 
 pub fn getModelsList(
     allocator: std.mem.Allocator,
@@ -1631,6 +1652,7 @@ pub fn getModelsList(
     // key's models over several, and the first alone drops the rest. A
     // single page comes back byte for byte; a continuation that fails keeps
     // the pages already read.
+    const deadline_ms = time.nowMs() + @as(i64, @intCast(page_timeout_ms));
     const first = try getModelsPageWithin(allocator, http_client, url, auth, status, page_timeout_ms);
     var pages: std.ArrayList([]u8) = .empty;
     defer {
@@ -1642,12 +1664,15 @@ pub fn getModelsList(
         return error.OutOfMemory;
     };
     while (pages.items.len < models_pages.MAX_PAGES) {
+        const remaining = deadline_ms - time.nowMs();
+        if (remaining <= 0) break;
         const cursor = (try models_pages.nextCursor(allocator, pages.items[pages.items.len - 1])) orelse break;
         defer allocator.free(cursor);
         const next_url = try models_pages.continuationUrl(allocator, url, cursor);
         defer allocator.free(next_url);
+        const budget_ms: u32 = @intCast(@min(remaining, @as(i64, page_timeout_ms)));
         var page_status: u16 = 0;
-        const page = getModelsPageWithin(allocator, http_client, next_url, auth, &page_status, page_timeout_ms) catch break;
+        const page = getModelsPageWithin(allocator, http_client, next_url, auth, &page_status, budget_ms) catch break;
         pages.append(allocator, page) catch {
             allocator.free(page);
             return error.OutOfMemory;
@@ -1700,7 +1725,9 @@ fn getModelsPage(
     };
     const manager = try http_connection.managerClient(http_client, uri, header.value);
     defer http_connection.releaseManagerClient(manager);
-    const transport = manager orelse http_client;
+    const proxied = if (manager == null) http_proxy.openClient(http_client, uri) catch return error.RequestFailed else null;
+    defer http_proxy.releaseClient(proxied);
+    const transport = manager orelse if (proxied) |p| &p.client else http_client;
     var req = transport.request(.GET, uri, .{
         .keep_alive = false, // 同 POST:不复用陈旧连接
         .redirect_behavior = no_redirects, // 同 POST:key 不随重定向去别的主机
@@ -2001,6 +2028,7 @@ pub const StreamResponse = struct {
         self.stream_result.request.deinit();
         self.allocator.destroy(self.stream_result.request);
         http_connection.releaseManagerClient(self.stream_result.manager_client);
+        http_proxy.releaseClient(self.stream_result.proxied_client);
     }
 
     // ── 中立化:把 *堆分配* 的 StreamResponse 包成 provider 无关的 StreamHandle ──
@@ -2670,4 +2698,80 @@ test "Client: aborting during stalled DNS resolution returns Aborted promptly wi
         if (waited_ms >= 10_000) return error.TestUnexpectedResult;
         try io_rt.io().sleep(.fromMilliseconds(5), .awake);
     }
+}
+
+test "getModelsList shares one monotonic deadline across continuation pages" {
+    const Server = struct {
+        listener: std.Io.net.Server,
+        requests: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
+            defer threaded.deinit();
+            const io = threaded.io();
+            var rbuf: [4096]u8 = undefined;
+            while (!self.stop.load(.acquire)) {
+                var stream = self.listener.accept(io) catch break;
+                defer stream.close(io);
+                if (self.stop.load(.acquire)) break;
+                var r = stream.reader(io, &rbuf);
+                _ = r.interface.peekByte() catch {};
+                _ = r.interface.discardDelimiterExclusive('\n') catch {};
+                const n = self.requests.fetchAdd(1, .acq_rel) + 1;
+                io.sleep(.fromMilliseconds(140), .awake) catch {};
+                var body_buf: [256]u8 = undefined;
+                const body = std.fmt.bufPrint(
+                    &body_buf,
+                    "{{\"data\":[{{\"id\":\"m-{d}\"}}],\"has_more\":true,\"last_id\":\"m-{d}\"}}",
+                    .{ n, n },
+                ) catch continue;
+                var wbuf: [1024]u8 = undefined;
+                var w = stream.writer(io, &wbuf);
+                w.interface.print(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: keep-alive\r\n\r\n{s}",
+                    .{ body.len, body },
+                ) catch {};
+                w.interface.flush() catch {};
+            }
+        }
+    };
+
+    var io_rt = @import("platform").signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var srv = Server{ .listener = try loopback.listen(io_rt.io(), .{}) };
+    const port = srv.listener.socket.address.getPort();
+    srv.thread = try std.Thread.spawn(.{}, Server.run, .{&srv});
+    defer {
+        srv.stop.store(true, .release);
+        if (std.Io.net.IpAddress.connect(&.{ .ip4 = std.Io.net.Ip4Address.loopback(port) }, io_rt.io(), .{ .mode = .stream })) |stream| {
+            var s = stream;
+            s.close(io_rt.io());
+        } else |_| {}
+        srv.thread.join();
+        srv.listener.deinit(io_rt.io());
+    }
+
+    var url_buf: [128]u8 = undefined;
+    const messages_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/messages", .{port});
+    var http_client = http.Client{ .allocator = std.testing.allocator, .io = io_rt.io() };
+    defer http_client.deinit();
+    var status: u16 = 0;
+    const started_ms = time.nowMs();
+    const body = try getModelsList(
+        std.testing.allocator,
+        &http_client,
+        messages_url,
+        .{ .header = .{ .name = "x-api-key", .value = "test-key" } },
+        &status,
+        250,
+    );
+    defer std.testing.allocator.free(body);
+    const elapsed_ms = time.nowMs() - started_ms;
+    try std.testing.expectEqual(@as(u16, 200), status);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"m-1\"") != null);
+    try std.testing.expect(srv.requests.load(.acquire) <= 2);
+    try std.testing.expect(elapsed_ms < 800);
 }

@@ -855,3 +855,191 @@ test "L2 startup: a Metask sign-in list fetch that fails at the start takes the 
     defer a.free(kept);
     try std.testing.expectEqualStrings(GATEWAY_LIST_GREW_AGAIN, kept);
 }
+
+test "L2 startup: without the models cache, a hung /v1/models endpoint does not block startup for 10s" {
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const a = std.testing.allocator;
+
+    const HangingServer = struct {
+        listener: std.Io.net.Server,
+        stop: std.atomic.Value(bool) = .init(false),
+        accepted: std.atomic.Value(u32) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
+            defer threaded.deinit();
+            const io = threaded.io();
+            var conn = self.listener.accept(io) catch return;
+            defer conn.close(io);
+            _ = self.accepted.fetchAdd(1, .release);
+            while (!self.stop.load(.acquire)) {
+                core.util_time.sleepMs(20);
+            }
+        }
+    };
+
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var hs = HangingServer{ .listener = try loopback.listen(fx.io_rt.io(), .{}) };
+    const port = hs.listener.socket.address.getPort();
+    hs.thread = try std.Thread.spawn(.{}, HangingServer.run, .{&hs});
+    defer {
+        hs.stop.store(true, .release);
+        if (std.Io.net.IpAddress.connect(&.{ .ip4 = std.Io.net.Ip4Address.loopback(port) }, fx.io_rt.io(), .{ .mode = .stream })) |stream| {
+            var s = stream;
+            s.close(fx.io_rt.io());
+        } else |_| {}
+        hs.thread.join();
+        hs.listener.deinit(fx.io_rt.io());
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/messages", .{port});
+    defer a.free(url);
+
+    const started_ms = core.util_time.nowMs();
+    const app = try fx.start(url, .{ .models_cache = false });
+    defer app.deinit();
+    const elapsed_ms = core.util_time.nowMs() - started_ms;
+
+    try std.testing.expect(hs.accepted.load(.acquire) >= 1);
+    try std.testing.expect(elapsed_ms < 4_500);
+    try std.testing.expect(app.api_client.resolveMaxTokens() > 0);
+}
+
+test "L2 startup: explicit Metask API-key hanging /v1/models falls back within the 2s probe bound" {
+    const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    try fx.clearSignInEnv();
+
+    const HangingModelsServer = struct {
+        listener: std.Io.net.Server,
+        stop: std.atomic.Value(bool) = .init(false),
+        models_accepted: std.atomic.Value(u32) = .init(0),
+        messages_accepted: std.atomic.Value(u32) = .init(0),
+        models_accepted_ms: std.atomic.Value(i64) = .init(0),
+        messages_accepted_ms: std.atomic.Value(i64) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn handleConn(self: *@This(), conn: std.Io.net.Stream) void {
+            var c = conn;
+            var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
+            defer threaded.deinit();
+            const io = threaded.io();
+            defer c.close(io);
+            var rbuf: [4096]u8 = undefined;
+            var r = c.reader(io, &rbuf);
+            const first_line = r.interface.takeDelimiter('\n') catch return orelse return;
+            if (std.mem.indexOf(u8, first_line, "/v1/models") != null) {
+                _ = self.models_accepted_ms.cmpxchgStrong(0, core.util_time.nowMs(), .acq_rel, .acquire);
+                _ = self.models_accepted.fetchAdd(1, .release);
+                while (!self.stop.load(.acquire)) core.util_time.sleepMs(20);
+                return;
+            }
+            if (std.mem.indexOf(u8, first_line, "/v1/messages") != null) {
+                _ = self.messages_accepted_ms.cmpxchgStrong(0, core.util_time.nowMs(), .acq_rel, .acquire);
+                _ = self.messages_accepted.fetchAdd(1, .release);
+                const sse =
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                var wbuf: [1024]u8 = undefined;
+                var w = c.writer(io, &wbuf);
+                w.interface.print(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
+                    .{ sse.len, sse },
+                ) catch {};
+                w.interface.flush() catch {};
+            }
+        }
+
+        fn run(self: *@This()) void {
+            var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
+            defer threaded.deinit();
+            const io = threaded.io();
+            var workers: [4]?std.Thread = [_]?std.Thread{null} ** 4;
+            var worker_count: usize = 0;
+            defer for (workers[0..worker_count]) |t| if (t) |th| th.join();
+            while (!self.stop.load(.acquire)) {
+                const conn = self.listener.accept(io) catch break;
+                if (self.stop.load(.acquire)) {
+                    var c = conn;
+                    c.close(io);
+                    break;
+                }
+                if (worker_count < workers.len) {
+                    workers[worker_count] = std.Thread.spawn(.{}, handleConn, .{ self, conn }) catch blk: {
+                        var c = conn;
+                        c.close(io);
+                        break :blk null;
+                    };
+                    worker_count += 1;
+                } else {
+                    var c = conn;
+                    c.close(io);
+                }
+            }
+        }
+    };
+
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var hs = HangingModelsServer{ .listener = try loopback.listen(fx.io_rt.io(), .{}) };
+    const port = hs.listener.socket.address.getPort();
+    hs.thread = try std.Thread.spawn(.{}, HangingModelsServer.run, .{&hs});
+    defer {
+        hs.stop.store(true, .release);
+        if (std.Io.net.IpAddress.connect(&.{ .ip4 = std.Io.net.Ip4Address.loopback(port) }, fx.io_rt.io(), .{ .mode = .stream })) |stream| {
+            var s = stream;
+            s.close(fx.io_rt.io());
+        } else |_| {}
+        hs.thread.join();
+        hs.listener.deinit(fx.io_rt.io());
+    }
+
+    const a = std.testing.allocator;
+    const arena = fx.arena.allocator();
+    const cli = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, std.mem.span(raw_cli), arena);
+    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/v1/messages", .{port});
+    var env = std.process.Environ.Map.init(arena);
+    defer env.deinit();
+    try env.put("HOME", fx.home);
+    try env.put("METACODES_STATE_DIR", fx.state);
+    try env.put("METASK_API_KEY", "test-metask-key");
+    try env.put("METASK_GATEWAY_URL", url);
+    try env.put("METACODES_KG_AUTOSTART", "0");
+    try env.put("METACODES_JEV_URL", "");
+    try env.put("PATH", "/usr/bin:/bin");
+
+    const started_ms = core.util_time.nowMs();
+    const result = try std.process.run(a, fx.io_rt.io(), .{
+        .argv = &.{
+            cli,
+            "--provider",
+            "metask",
+            "--model",
+            "claude-sonnet-4-5",
+            "--base-url",
+            url,
+            "--permission",
+            "bypassPermissions",
+            "-p",
+            "hi",
+        },
+        .environ_map = &env,
+    });
+    const elapsed_ms = core.util_time.nowMs() - started_ms;
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+
+    try std.testing.expect(hs.models_accepted.load(.acquire) >= 1);
+    try std.testing.expect(hs.messages_accepted.load(.acquire) >= 1);
+    const models_at = hs.models_accepted_ms.load(.acquire);
+    const messages_at = hs.messages_accepted_ms.load(.acquire);
+    try std.testing.expect(models_at > 0 and messages_at >= models_at);
+    try std.testing.expect(messages_at - models_at < 4_200);
+    try std.testing.expect(elapsed_ms < 8_000);
+    try std.testing.expect(result.term == .exited and result.term.exited == 0);
+}

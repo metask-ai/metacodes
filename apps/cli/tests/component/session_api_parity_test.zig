@@ -142,12 +142,24 @@ test "parity: serve's note for an unregistered name is metacodes-tui's, word for
         .string => |text| text,
         else => return error.InvalidUnregisteredNote,
     };
-    var buffer: [256]u8 = undefined;
+    var buffer: [320]u8 = undefined;
     const note = session_intent.unregisteredNote(&buffer, "x");
     try std.testing.expect(std.mem.startsWith(u8, note, "/x "));
     const expected = try std.fmt.allocPrint(a, "{{head}}{s}", .{note[2..]});
     defer a.free(expected);
     try std.testing.expectEqualStrings(expected, template);
+
+    const suggest_value = parsed.value.object.get("cmd.unregistered_suggest") orelse return error.MissingUnregisteredNote;
+    const suggest_template = switch (suggest_value) {
+        .string => |text| text,
+        else => return error.InvalidUnregisteredNote,
+    };
+    const suggest_note = session_intent.unregisteredNote(&buffer, "modle");
+    try std.testing.expectEqualStrings("/modle is not a registered command or skill, so it was sent as a message. Did you mean /model?", suggest_note);
+    const tail_idx = std.mem.indexOf(u8, suggest_note, "/model?").?;
+    const expected_suggest = try std.fmt.allocPrint(a, "{{head}}{s}{{suggestion}}{s}", .{ suggest_note[6..tail_idx], suggest_note[tail_idx + "/model".len ..] });
+    defer a.free(expected_suggest);
+    try std.testing.expectEqualStrings(expected_suggest, suggest_template);
 }
 
 test "parity: the terminal commands serve knows are the ones metacodes-tui registers" {
