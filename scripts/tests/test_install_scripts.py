@@ -2157,6 +2157,10 @@ class InstallPs1Test(unittest.TestCase):
     def test_install_ps1_nopath_passes_no_path_only_when_supported_and_leaves_user_path_unchanged(self):
         import winreg
 
+        shell = shutil.which("powershell")
+        self.assertIsNotNone(shell)
+        environ = {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cs = root / "stub.cs"
@@ -2185,12 +2189,13 @@ class InstallPs1Test(unittest.TestCase):
             exe = unit / "bin" / "metacodes.exe"
             build = subprocess.run(
                 [
-                    powershell(),
+                    shell,
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
                     f"Add-Type -Path '{cs}' -OutputAssembly '{exe}' -OutputType ConsoleApplication",
                 ],
+                env=environ,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -2198,8 +2203,7 @@ class InstallPs1Test(unittest.TestCase):
                 timeout=60,
                 check=False,
             )
-            if build.returncode != 0:
-                self.skipTest(f"could not compile stub exe: {build.stderr}")
+            self.assertEqual(build.returncode, 0, build.stderr)
 
             def read_user_path():
                 try:
@@ -2212,7 +2216,7 @@ class InstallPs1Test(unittest.TestCase):
             argv_new = root / "argv-new.txt"
             res_new = subprocess.run(
                 [
-                    powershell(),
+                    shell,
                     "-NoProfile",
                     "-NonInteractive",
                     "-ExecutionPolicy",
@@ -2225,7 +2229,7 @@ class InstallPs1Test(unittest.TestCase):
                     str(unit),
                 ],
                 env={
-                    **os.environ,
+                    **environ,
                     "MC_STUB_HELP": "usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade] [--no-path] [--ensure-path]",
                     "MC_STUB_ARGV": str(argv_new),
                 },
@@ -2245,7 +2249,7 @@ class InstallPs1Test(unittest.TestCase):
             argv_old = root / "argv-old.txt"
             res_old = subprocess.run(
                 [
-                    powershell(),
+                    shell,
                     "-NoProfile",
                     "-NonInteractive",
                     "-ExecutionPolicy",
@@ -2258,7 +2262,7 @@ class InstallPs1Test(unittest.TestCase):
                     str(unit),
                 ],
                 env={
-                    **os.environ,
+                    **environ,
                     "MC_STUB_HELP": "usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade]",
                     "MC_STUB_ARGV": str(argv_old),
                 },
