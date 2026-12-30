@@ -60,7 +60,12 @@ job.
 also runs it on `main` as a pre-channel rehearsal, so a change that breaks a
 release-only leg (arm64 Linux, Intel macOS, the Windows clean-tree check) shows
 up before the next tag; `publish` runs only on a tag push or a dispatch with
-`dry_run=false`, so the rehearsal never creates a draft. The stable path is normally
+`dry_run=false`, so the rehearsal never creates a draft. Nightly `schedule` runs
+and `workflow_dispatch` runs with `dry_run=true` share one `release-rehearsal`
+concurrency group with `cancel-in-progress: true`, so a newer rehearsal
+supersedes an older one instead of stacking two runs against GitHub's hosted
+macOS runner limit; tag pushes and `dry_run=false` dispatches stay in per-ref
+`release-<ref>` groups with `cancel-in-progress: false`. The stable path is normally
 reached through `release-tag.yml`, which tags a merged release PR and
 dispatches `release.yml` explicitly (a tag created with the repository token
 does not fire the push trigger). Pre-releases (`0.x.y-dev+<commit12>`) stay on

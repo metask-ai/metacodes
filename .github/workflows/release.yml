@@ -33,8 +33,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
-  cancel-in-progress: false
+  group: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)) && 'release-rehearsal' || format('release-{0}', inputs.tag || github.ref_name) }}
+  cancel-in-progress: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
 
 # bindgen for the AgentCore bindings-regen gate; the hosted images ship cargo
 # but not bindgen. Pinned to the version doc/RELEASE_RUNNER.md names.
