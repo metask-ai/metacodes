@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 
 use kernel_support::MockProvider;
 use kernel_support::Step;
@@ -23,6 +24,35 @@ use metacodes_tui::kernel::real::RealConfig;
 use metacodes_tui::kernel::real::RealKernel;
 
 static PROCESS_LOCK: Mutex<()> = Mutex::new(());
+
+struct SharedDirs {
+    _root: tempfile::TempDir,
+    state_dir: PathBuf,
+    sessions_dir: PathBuf,
+}
+
+fn shared_dirs() -> (PathBuf, PathBuf) {
+    static SHARED: OnceLock<SharedDirs> = OnceLock::new();
+    let dirs = SHARED.get_or_init(|| {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state_dir = real_dir(&root.path().join("state"));
+        let sessions_dir = real_dir(&root.path().join("sessions"));
+        SharedDirs {
+            _root: root,
+            state_dir,
+            sessions_dir,
+        }
+    });
+    let projects = dirs.sessions_dir.join("projects");
+    if projects.exists() {
+        let _ = std::fs::remove_dir_all(&projects);
+    }
+    let deleted = dirs.sessions_dir.join(".deleted-sessions");
+    if deleted.exists() {
+        let _ = std::fs::remove_dir_all(&deleted);
+    }
+    (dirs.state_dir.clone(), dirs.sessions_dir.clone())
+}
 
 struct CwdGuard(PathBuf);
 
@@ -109,8 +139,7 @@ fn all_folders_listing_orders_current_first_and_hints_other_folder_on_title_resu
         let _cwd = CwdGuard::capture();
 
         let root = tempfile::tempdir().expect("tempdir");
-        let state_dir = real_dir(&root.path().join("state"));
-        let sessions_dir = real_dir(&root.path().join("sessions"));
+        let (state_dir, sessions_dir) = shared_dirs();
         let home_dir = real_dir(&root.path().join("home"));
         let folder_a = real_dir(&root.path().join("folder-a"));
         let folder_b = real_dir(&root.path().join("folder-b"));
@@ -198,8 +227,7 @@ fn folder_switch_isolates_permissions_and_keeps_origin_when_target_settings_are_
         let _cwd = CwdGuard::capture();
 
         let root = tempfile::tempdir().expect("tempdir");
-        let state_dir = real_dir(&root.path().join("state"));
-        let sessions_dir = real_dir(&root.path().join("sessions"));
+        let (state_dir, sessions_dir) = shared_dirs();
         let home_dir = real_dir(&root.path().join("home"));
         let folder_a = real_dir(&root.path().join("folder-a"));
         let folder_b = real_dir(&root.path().join("folder-b"));
@@ -208,6 +236,13 @@ fn folder_switch_isolates_permissions_and_keeps_origin_when_target_settings_are_
         for dir in [&folder_a, &folder_b, &folder_c, &folder_e] {
             std::fs::create_dir_all(dir.join(".git")).unwrap();
         }
+
+        std::fs::create_dir_all(home_dir.join(".claude")).unwrap();
+        std::fs::write(
+            home_dir.join(".claude").join("settings.json"),
+            r#"{"permissions":{"defaultMode":"default"}}"#,
+        )
+        .unwrap();
 
         std::fs::create_dir_all(folder_a.join(".claude")).unwrap();
         std::fs::write(
@@ -397,8 +432,7 @@ fn metawork_0_3_12_automatic_workspace_without_folder_json_e2e_resume_and_contin
         let _cwd = CwdGuard::capture();
 
         let root = tempfile::tempdir().expect("tempdir");
-        let state_dir = real_dir(&root.path().join("state"));
-        let sessions_dir = real_dir(&root.path().join("sessions"));
+        let (state_dir, sessions_dir) = shared_dirs();
         let fake_home = real_dir(&root.path().join("fake-home"));
         let folder_a = real_dir(&root.path().join("folder-a"));
 
@@ -544,8 +578,7 @@ fn deleted_other_folder_remains_listed_and_refuses_switch_while_keeping_origin()
         let _cwd = CwdGuard::capture();
 
         let root = tempfile::tempdir().expect("tempdir");
-        let state_dir = real_dir(&root.path().join("state"));
-        let sessions_dir = real_dir(&root.path().join("sessions"));
+        let (state_dir, sessions_dir) = shared_dirs();
         let home_dir = real_dir(&root.path().join("home"));
         let folder_a = real_dir(&root.path().join("folder-a"));
         let folder_d = real_dir(&root.path().join("folder-d"));
@@ -597,8 +630,7 @@ fn archived_cross_folder_session_can_be_resumed_via_switch_folder() {
         let _cwd = CwdGuard::capture();
 
         let root = tempfile::tempdir().expect("tempdir");
-        let state_dir = real_dir(&root.path().join("state"));
-        let sessions_dir = real_dir(&root.path().join("sessions"));
+        let (state_dir, sessions_dir) = shared_dirs();
         let home_dir = real_dir(&root.path().join("home"));
         let folder_a = real_dir(&root.path().join("folder-a"));
         let folder_b = real_dir(&root.path().join("folder-b"));
