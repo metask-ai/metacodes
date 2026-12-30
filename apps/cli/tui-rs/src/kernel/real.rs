@@ -2671,10 +2671,25 @@ impl Kernel for RealKernel {
     }
 
     fn adopt_metask_sign_out(&mut self) -> super::MetaskSignOut {
+        use crate::route::credentials::AuthPrecedence;
+        use crate::route::credentials::Origin;
         use crate::route::start::METASK;
-        let on_metask = self.config.route.as_ref().is_some_and(|r| {
-            r.provider == METASK && r.origin != crate::route::credentials::Origin::Flag
+        let has_metask_env_key = self
+            .binding
+            .as_ref()
+            .and_then(|b| b.credentials.metask_env_key(b.file_key_counts));
+        let kept_metask_route = self.config.route.as_ref().is_some_and(|r| {
+            r.provider == METASK
+                && (r.origin == Origin::Flag
+                    || (r.origin == Origin::Metask
+                        && has_metask_env_key.as_ref().is_some_and(|k| k == &r.key)))
         });
+        let on_metask = self
+            .config
+            .route
+            .as_ref()
+            .is_some_and(|r| r.provider == METASK)
+            && !kept_metask_route;
         if !on_metask {
             return super::MetaskSignOut::Kept;
         }
@@ -2682,6 +2697,36 @@ impl Kernel for RealKernel {
             let _ = self.abort_run();
         }
         self.join_worker();
+        if has_metask_env_key.is_some() {
+            let env_chosen = self.start_input.clone().and_then(|mut input| {
+                input.flags.auth_precedence = Some(AuthPrecedence::ApiKeyFirst);
+                input.now = crate::route::start::now_seconds();
+                crate::route::start::choose(input, self).ok()
+            });
+            if let Some(chosen) = env_chosen {
+                let env_key = chosen.credentials.metask_env_key(chosen.file_key_counts);
+                if let Some(route) = chosen.route.filter(|r| {
+                    r.provider == METASK
+                        && r.origin == Origin::Metask
+                        && env_key.as_ref().is_some_and(|k| k == &r.key)
+                }) {
+                    let label = format!("{} · {}", route.provider_name, route.model);
+                    let credentials = chosen.credentials;
+                    let file_key_counts = chosen.file_key_counts;
+                    let metask_key_requested = chosen.metask_key_requested;
+                    let preset = chosen.preset;
+                    if self.switch_route(route).is_ok() {
+                        if let Some(binding) = &mut self.binding {
+                            binding.credentials = credentials;
+                            binding.file_key_counts = file_key_counts;
+                            binding.metask_key_requested = metask_key_requested;
+                            binding.preset = preset;
+                        }
+                        return super::MetaskSignOut::Switched(label);
+                    }
+                }
+            }
+        }
         let chosen = self.start_input.clone().and_then(|mut input| {
             input.flags = input.flags.session_wide();
             input.env = input
