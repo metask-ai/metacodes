@@ -3033,8 +3033,8 @@ const FolderAnnotation = struct {
     folder_source: FolderSource = .unknown,
     in_current_folder: bool = false,
     folder_hash: []const u8 = "",
-    modified_after_ns: ?i128 = null,
-    modified_before_ns: ?i128 = null,
+    modified_after_ms: ?i64 = null,
+    modified_before_ms: ?i64 = null,
 };
 
 fn appendProjectDirSessionsWith(
@@ -3076,18 +3076,21 @@ fn appendProjectDirSessionsWith(
         const seen_key = try seen_alloc.dupe(u8, name);
         try seen_ids.put(seen_alloc, seen_key, {});
 
-        if (annotation.modified_after_ns) |min_ns| {
-            if (meta_owned.last_modified_ns < min_ns) {
-                meta_owned.deinit(allocator);
-                allocator.free(full_path);
-                continue;
+        if (annotation.modified_after_ms != null or annotation.modified_before_ms != null) {
+            const mod_ms = @divFloor(meta_owned.last_modified_ns, std.time.ns_per_ms);
+            if (annotation.modified_after_ms) |min_ms| {
+                if (mod_ms < @as(i128, min_ms)) {
+                    meta_owned.deinit(allocator);
+                    allocator.free(full_path);
+                    continue;
+                }
             }
-        }
-        if (annotation.modified_before_ns) |max_ns| {
-            if (meta_owned.last_modified_ns > max_ns) {
-                meta_owned.deinit(allocator);
-                allocator.free(full_path);
-                continue;
+            if (annotation.modified_before_ms) |max_ms| {
+                if (mod_ms > @as(i128, max_ms)) {
+                    meta_owned.deinit(allocator);
+                    allocator.free(full_path);
+                    continue;
+                }
             }
         }
 
@@ -3383,6 +3386,46 @@ fn isCurrentFolderHash(hashes: CwdHashes, dir_hash: []const u8) bool {
     return false;
 }
 
+const ResolvedProjectFolder = struct {
+    folder: ?[]const u8 = null,
+    source: FolderSource = .unknown,
+};
+
+fn resolveProjectFolderInfo(
+    scratch: std.mem.Allocator,
+    primary_proj_dir: []const u8,
+    fallback_proj_dir: ?[]const u8,
+    dir_hash: []const u8,
+    metawork_index: *MetaWorkWorkspaceIndex,
+) error{OutOfMemory}!ResolvedProjectFolder {
+    if (try readVerifiedFolderPath(scratch, primary_proj_dir, dir_hash)) |recorded| {
+        return .{ .folder = recorded, .source = .recorded };
+    }
+    if (fallback_proj_dir) |fb| {
+        if (try readVerifiedFolderPath(scratch, fb, dir_hash)) |recorded| {
+            return .{ .folder = recorded, .source = .recorded };
+        }
+    }
+    if (try metawork_index.lookup(scratch, dir_hash)) |auto_path| {
+        return .{ .folder = auto_path, .source = .metawork_automatic };
+    }
+    return .{};
+}
+
+fn checkSessionsRootReadable(scratch: std.mem.Allocator, sessions_root: StateRoot) error{ RootUnreadable, OutOfMemory }!void {
+    const root_z = try scratch.dupeZ(u8, sessions_root.path);
+    const st = pfs.statNoFollow(root_z.ptr) catch |err| switch (err) {
+        error.NotFound => return,
+        error.Unavailable => return error.RootUnreadable,
+    };
+    if (st.kind != .directory and st.kind != .symlink) return error.RootUnreadable;
+    var root_it = pdir.open(root_z.ptr) orelse {
+        if (isNotFoundErrno()) return;
+        return error.RootUnreadable;
+    };
+    pdir.close(&root_it);
+}
+
 const LegacyFolderAlias = struct {
     canonical_hash: []const u8,
     folder: ?[]const u8 = null,
@@ -3441,14 +3484,6 @@ pub fn listSessionsAllFolders(
     try checkSessionsRootReadable(scratch, sessions_root);
 
     const current_hashes: ?CwdHashes = if (cwd) |c| try sessionCwdHashes(scratch, c) else null;
-    const modified_after_ns: ?i128 = if (options.modified_after_ms) |ms|
-        @as(i128, ms) * std.time.ns_per_ms
-    else
-        null;
-    const modified_before_ns: ?i128 = if (options.modified_before_ms) |ms|
-        @as(i128, ms) * std.time.ns_per_ms
-    else
-        null;
 
     var list = std.ArrayList(SessionListEntry).empty;
     errdefer {
@@ -3557,8 +3592,8 @@ pub fn listSessionsAllFolders(
                 .folder_source = item.source,
                 .in_current_folder = item.in_current_folder,
                 .folder_hash = item.canonical_hash,
-                .modified_after_ns = modified_after_ns,
-                .modified_before_ns = modified_before_ns,
+                .modified_after_ms = options.modified_after_ms,
+                .modified_before_ms = options.modified_before_ms,
             }) catch |err| switch (err) {
                 error.FolderUnreadable => unreadable_folders += 1,
                 error.OutOfMemory => return error.OutOfMemory,
@@ -3629,8 +3664,8 @@ pub fn listSessionsAllFolders(
                     .folder_source = item.source,
                     .in_current_folder = item.in_current_folder,
                     .folder_hash = item.canonical_hash,
-                    .modified_after_ns = modified_after_ns,
-                    .modified_before_ns = modified_before_ns,
+                    .modified_after_ms = options.modified_after_ms,
+                    .modified_before_ms = options.modified_before_ms,
                 }) catch |err| switch (err) {
                     error.FolderUnreadable => unreadable_folders += 1,
                     error.OutOfMemory => return error.OutOfMemory,
@@ -9243,14 +9278,14 @@ test "listSessionsAllFolders hides deleted sessions in unknown dirs and prefers 
     const canon_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/{s}", .{ sessions_path, canon_b_hash[0..], sid_dup.asSlice() });
     defer a.free(canon_dir);
     try util_fs.mkdirParents(canon_dir);
-    try ensureFolderRecord(a, root_sr, canon_b);
-    try writeTestFile(a, canon_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1000,\"message_count\":2,\"archived\":true,\"title_guess\":\"canonical archived\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    ensureFolderRecord(a, root_sr, canon_b);
+    try writeTestFile(a, canon_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":10500000,\"message_count\":2,\"archived\":true,\"title_guess\":\"canonical archived\",\"compact_boundary\":0,\"compact_summary\":null}\n");
     try writeTestFile(a, canon_dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"canonical archived\"}]}\n");
 
     const legacy_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/{s}", .{ sessions_path, legacy_b_hash[0..], sid_dup.asSlice() });
     defer a.free(legacy_dir);
     try util_fs.mkdirParents(legacy_dir);
-    try writeTestFile(a, legacy_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":9000,\"message_count\":1,\"archived\":false,\"title_guess\":\"stale legacy unarchived\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try writeTestFile(a, legacy_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":25000000,\"message_count\":1,\"archived\":false,\"title_guess\":\"stale legacy unarchived\",\"compact_boundary\":0,\"compact_summary\":null}\n");
     try writeTestFile(a, legacy_dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"stale legacy unarchived\"}]}\n");
 
     const res = try listSessionsAllFolders(null, root_sr, null, .{}, a);
@@ -9260,7 +9295,16 @@ test "listSessionsAllFolders hides deleted sessions in unknown dirs and prefers 
     try std.testing.expect(res.sessions[0].archived);
     try std.testing.expect(!res.sessions[0].in_current_folder);
 
-    const filtered = try listSessionsAllFolders(null, root_sr, null, .{ .modified_after_ms = 5 }, a);
+    const filtered = try listSessionsAllFolders(null, root_sr, null, .{ .modified_after_ms = 20 }, a);
     defer filtered.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), filtered.sessions.len);
+
+    const before_inc = try listSessionsAllFolders(null, root_sr, null, .{ .modified_before_ms = 10 }, a);
+    defer before_inc.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), before_inc.sessions.len);
+    try std.testing.expectEqualStrings(sid_dup.asSlice(), before_inc.sessions[0].id);
+
+    const before_exc = try listSessionsAllFolders(null, root_sr, null, .{ .modified_before_ms = 9 }, a);
+    defer before_exc.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), before_exc.sessions.len);
 }

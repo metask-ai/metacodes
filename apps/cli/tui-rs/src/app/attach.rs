@@ -2707,6 +2707,8 @@ pub fn reset_for_folder_switch(state: &mut UiState, on_screen: Option<String>) {
     state.share.renaming = None;
     state.share.cancelled.clear();
     state.share.cancelled_forks.clear();
+    state.share.saving = false;
+    state.share.turn_at_risk = false;
     state.share.on_screen = on_screen;
 }
 

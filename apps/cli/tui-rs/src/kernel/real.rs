@@ -1042,7 +1042,7 @@ pub struct RealKernel {
     offers_asked: u64,
     listing: Option<JoinHandle<()>>,
     all_sessions_worker: Option<JoinHandle<()>>,
-    all_sessions_pending: Arc<Mutex<Option<(u64, super::SessionListQuery)>>>,
+    all_sessions_state: Arc<Mutex<(bool, Option<(u64, super::SessionListQuery)>)>>,
     binding: Option<Binding>,
     hooks: Option<Result<String, String>>,
     mcp_connected: bool,
@@ -1122,7 +1122,7 @@ impl RealKernel {
             offers_asked: 0,
             listing: None,
             all_sessions_worker: None,
-            all_sessions_pending: Arc::new(Mutex::new(None)),
+            all_sessions_state: Arc::new(Mutex::new((false, None))),
             binding: None,
             hooks: None,
             mcp_connected: false,
@@ -2909,33 +2909,52 @@ impl Kernel for RealKernel {
     }
 
     fn start_all_sessions_list(&mut self, seq: u64, query: &super::SessionListQuery) {
-        if let Ok(mut pending) = self.all_sessions_pending.lock() {
-            *pending = Some((seq, query.clone()));
-        }
-        if let Some(handle) = &self.all_sessions_worker
-            && !handle.is_finished()
-        {
+        let Some(call) = self.api.transcript().list_sessions() else {
+            return;
+        };
+        let need_spawn = {
+            let mut state = self
+                .all_sessions_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.1 = Some((seq, query.clone()));
+            if state.0 {
+                false
+            } else {
+                state.0 = true;
+                true
+            }
+        };
+        if !need_spawn {
             return;
         }
         if let Some(handle) = self.all_sessions_worker.take() {
             let _ = handle.join();
         }
-        let Some(call) = self.api.transcript().list_sessions() else {
-            return;
-        };
         let cwd = self.config.workspace_root.display().to_string();
         let api = Shared(self.api);
         let runtime = Shared(self.runtime.raw);
         let sink = self.bridge.sink.clone();
-        let pending = self.all_sessions_pending.clone();
-        if let Ok(handle) = std::thread::Builder::new()
+        let state = self.all_sessions_state.clone();
+        match std::thread::Builder::new()
             .name("agentcore-list-all".into())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let api = api;
                 let runtime = runtime;
                 loop {
-                    let next = pending.lock().ok().and_then(|mut slot| slot.take());
+                    let next = {
+                        let mut guard = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match guard.1.take() {
+                            Some(item) => Some(item),
+                            None => {
+                                guard.0 = false;
+                                None
+                            }
+                        }
+                    };
                     let Some((seq, query)) = next else {
                         break;
                     };
@@ -2965,9 +2984,18 @@ impl Kernel for RealKernel {
                         .map_err(|err| err.to_string());
                     sink(KernelMsg::AllSessionsListed { seq, listed });
                 }
-            })
-        {
-            self.all_sessions_worker = Some(handle);
+            }) {
+            Ok(handle) => {
+                self.all_sessions_worker = Some(handle);
+            }
+            Err(_) => {
+                let mut guard = self
+                    .all_sessions_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.0 = false;
+                guard.1 = None;
+            }
         }
     }
 
@@ -3089,28 +3117,27 @@ impl Kernel for RealKernel {
         };
 
         cwd_restore.0 = None;
-        if let Ok(mut pending) = self.all_sessions_pending.lock() {
-            pending.take();
+        if let Ok(mut state) = self.all_sessions_state.lock() {
+            state.1 = None;
         }
         if let Some(worker) = self.all_sessions_worker.take() {
             let _ = worker.join();
         }
         self.join_session_job();
         self.join_interview();
-        self.finish_compaction();
-        self.finish_shell();
+        self.stop_compaction();
+        self.stop_shell();
         self.save_goal_before_leaving();
         let live_sink = self.bridge.sink.clone();
         *self = next;
-        let drained = {
+        {
             let mut guard = switch_sink_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.live = Some(live_sink.clone());
-            std::mem::take(&mut guard.buffered)
-        };
-        for msg in drained {
-            live_sink(msg);
+            for msg in std::mem::take(&mut guard.buffered) {
+                live_sink(msg);
+            }
+            guard.live = Some(live_sink);
         }
         Ok(super::SwitchOutcome {
             messages,
@@ -3764,8 +3791,8 @@ impl Drop for RealKernel {
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
-        if let Ok(mut pending) = self.all_sessions_pending.lock() {
-            pending.take();
+        if let Ok(mut state) = self.all_sessions_state.lock() {
+            state.1 = None;
         }
         if let Some(handle) = self.all_sessions_worker.take() {
             if handle.is_finished() {

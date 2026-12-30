@@ -1821,13 +1821,14 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     fx.extend(attach::start_up(state, deferred));
                     return fx;
                 }
+                attach::reset_for_folder_switch(state, None);
                 fx.extend(sessions::resumed(
                     state,
                     &target.line,
                     &switched.messages,
                     target.untitled,
                 ));
-                attach::reset_for_folder_switch(state, Some(target.id.clone()));
+                state.share.on_screen = Some(target.id.clone());
                 for notice in notices {
                     state.transcript.push(CellKind::ResultWarn, &notice);
                 }

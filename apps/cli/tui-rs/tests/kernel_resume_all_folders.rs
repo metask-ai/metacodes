@@ -376,7 +376,7 @@ fn folder_switch_isolates_permissions_and_keeps_origin_when_target_settings_are_
         };
         assert_eq!(perm.tool.name, "Write");
         kernel_rev.answer(UiResponse::Permission {
-            choice: PermissionChoice::Deny,
+            choice: PermissionChoice::DenyOnce,
             request_id: perm.request_id,
             policy_generation: perm.policy_generation,
             rule_id: None,

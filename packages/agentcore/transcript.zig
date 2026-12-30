@@ -1690,7 +1690,7 @@ test "lexical-first lookup allows read, rename, archive, occupancy, handoff and 
 
     const gone_z = try a.dupeZ(u8, gone_work);
     defer a.free(gone_z);
-    try pfs.rmdir(gone_z.ptr);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(gone_z.ptr));
 
     state_root_mod.resetForTest();
     defer state_root_mod.resetForTest();
