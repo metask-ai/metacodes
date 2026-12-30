@@ -9671,7 +9671,7 @@ test "L2 invalid UTF-8 Host tool result is released and does not poison Session"
     runtime = null;
 }
 
-fn resultPluginHost(fixture: *AuthFixture, server: *harness.MockServer, plugins: *const wire.RuntimePluginConfigV1, name: []const u8) !SessionHost {
+fn resultPluginHost(fixture: *AuthFixture, server: *harness.MockServer, plugins: *const wire.RuntimePluginConfigV1, name: []const u8, profile: ?*const wire.ModelProfileV1) !SessionHost {
     var host = SessionHost{ .fixture = fixture };
     errdefer host.deinit();
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
@@ -9680,7 +9680,7 @@ fn resultPluginHost(fixture: *AuthFixture, server: *harness.MockServer, plugins:
     defer fixture.api.bufferRelease()(&diagnostic);
     try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&config, plugins, &host.runtime, &diagnostic));
     const url = try server.urlOwned(fixture.arena());
-    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(fixture, host.runtime.?, wire.PROVIDER_ANTHROPIC, url, fixture.settings.root, &.{sdk.bytesView(name)}, wire.RUN_JOURNAL_EPHEMERAL, 0, &host.session));
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSessionWithProfile(fixture, host.runtime.?, wire.PROVIDER_ANTHROPIC, url, fixture.settings.root, &.{sdk.bytesView(name)}, wire.RUN_JOURNAL_EPHEMERAL, 0, &host.session, profile));
     return host;
 }
 
@@ -9694,6 +9694,7 @@ fn expectReusableToolSession(host: *SessionHost) !void {
 
 const ByteStreamTool = struct {
     bytes: []const u8,
+    profile: ?*const wire.ModelProfileV1 = null,
 
     fn open(self: *@This(), fixture: *AuthFixture, server: *harness.MockServer) !SessionHost {
         var tool = std.mem.zeroes(wire.HostStreamToolV1);
@@ -9708,7 +9709,7 @@ const ByteStreamTool = struct {
         plugins.struct_size = @sizeOf(wire.RuntimePluginConfigV1);
         plugins.host_stream_tools = @ptrCast(&tool);
         plugins.host_stream_tool_count = 1;
-        return resultPluginHost(fixture, server, &plugins, "HostStream");
+        return resultPluginHost(fixture, server, &plugins, "HostStream", self.profile);
     }
 
     fn execute(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1, sink_ptr: ?*const wire.HostResultSinkV1, media: ?*u32, detail: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -9752,33 +9753,59 @@ test "L2 UTF-8 tool results: Grep preserves matching lines in a file and a mixed
 }
 
 test "L2 UTF-8 tool results: ReadArtifact recovers invalid streams including a partial final character" {
-    for ([_][]const u8{ "\xff\x80\x00", "text\xe4\xb8" }) |payload| {
-        var fixture: AuthFixture = undefined;
-        try fixture.init();
-        defer fixture.deinit();
-        const a = fixture.arena();
-        var bodies = [_][]const u8{ HOST_STREAM_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE };
-        var server = try harness.MockServer.startCassette(&bodies, 0);
-        defer server.stop();
-        var stream = ByteStreamTool{ .bytes = payload };
-        var host = try stream.open(&fixture, server);
-        defer host.deinit();
-        try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("stream")).stop_reason_code);
-        const envelope = try fixture.object(try issue494ToolResult(a, try requestBody(server, 1), "tu_stream"));
-        const id = envelope.get("artifact_id").?.string;
-        const args = try std.json.Stringify.valueAlloc(a, .{ .artifact_id = id }, .{});
-        bodies[2] = try issue494ToolTurnSse(a, &.{.{ .id = "recover", .name = "ReadArtifact", .args = args }});
-        try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("recover")).stop_reason_code);
-        const recovered = try fixture.object(try issue494ToolResult(a, try requestBody(server, 3), "recover"));
-        try std.testing.expectEqualStrings(id, recovered.get("artifact_id").?.string);
-        try std.testing.expectEqualStrings("base64", recovered.get("encoding").?.string);
-        const encoded = recovered.get("data").?.string;
-        const decoder = std.base64.standard.Decoder;
-        const decoded = try a.alloc(u8, try decoder.calcSizeForSlice(encoded));
-        try decoder.decode(decoded, encoded);
-        try std.testing.expectEqualSlices(u8, payload, decoded);
-        try std.testing.expect(try issue1453ExportBytes(fixture.api, host.session, publicCheckpointLimits().hard_bytes) > 0);
+    try expectRecoverableStream("\xff\x80\x00", 1);
+    try expectRecoverableStream("text\xe4\xb8", 1);
+}
+
+test "L2 UTF-8 tool results: parallel binary streams share the turn budget and remain readable" {
+    try expectRecoverableStream("\xff" ** 4096, 16);
+}
+
+fn expectRecoverableStream(payload: []const u8, comptime count: usize) !void {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var calls: [count]Issue494Call = undefined;
+    for (&calls, 0..) |*call, i| {
+        call.* = .{ .id = try std.fmt.allocPrint(a, "stream_{d}", .{i}), .name = "HostStream", .args = "{}" };
     }
+    var bodies = [_][]const u8{ try issue494ToolTurnSse(a, &calls), FINAL_SSE, FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const profile = wire.ModelProfileV1{ .max_input_tokens = 32_000, .max_tokens = 1024 };
+    var stream = ByteStreamTool{ .bytes = payload, .profile = &profile };
+    var host = try stream.open(&fixture, server);
+    defer host.deinit();
+    try expectDescribedLimits(fixture.api, host.session, 32_000, 1024);
+    const result = try host.run("stream");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(count, result.tool_calls);
+    const request = try requestBody(server, 1);
+    var total: usize = 0;
+    var id: []const u8 = "";
+    for (&calls, 0..) |call, i| {
+        const text = try issue494ToolResult(a, request, call.id);
+        const envelope = try fixture.object(text);
+        try std.testing.expectEqual(@as(i64, @intCast(payload.len)), envelope.get("original_bytes").?.integer);
+        const artifact_id = envelope.get("artifact_id").?.string;
+        if (i == 0) id = artifact_id;
+        try std.testing.expectEqualStrings(id, artifact_id);
+        total += text.len;
+    }
+    try std.testing.expect(total <= 38_400);
+    const args = try std.json.Stringify.valueAlloc(a, .{ .artifact_id = id }, .{});
+    bodies[2] = try issue494ToolTurnSse(a, &.{.{ .id = "recover", .name = "ReadArtifact", .args = args }});
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("recover")).stop_reason_code);
+    const recovered = try fixture.object(try issue494ToolResult(a, try requestBody(server, 3), "recover"));
+    try std.testing.expectEqualStrings(id, recovered.get("artifact_id").?.string);
+    try std.testing.expectEqualStrings("base64", recovered.get("encoding").?.string);
+    const encoded = recovered.get("data").?.string;
+    const decoder = std.base64.standard.Decoder;
+    const decoded = try a.alloc(u8, try decoder.calcSizeForSlice(encoded));
+    try decoder.decode(decoded, encoded);
+    try std.testing.expectEqualSlices(u8, payload, decoded);
+    try std.testing.expect(try issue1453ExportBytes(fixture.api, host.session, publicCheckpointLimits().hard_bytes) > 0);
 }
 
 test "L2 UTF-8 tool results: valid stream with control characters is inlined verbatim" {
@@ -10942,7 +10969,7 @@ test "L2 UTF-8 tool results: process plugin numeric content array" {
     plugins.struct_size = @sizeOf(wire.RuntimePluginConfigV1);
     plugins.process_plugins = @ptrCast(&source);
     plugins.process_plugin_count = 1;
-    var host = try resultPluginHost(&fixture, server, &plugins, AGENTCORE_PROCESS_TOOL_NAME);
+    var host = try resultPluginHost(&fixture, server, &plugins, AGENTCORE_PROCESS_TOOL_NAME, null);
     defer host.deinit();
     try expectReusableToolSession(&host);
     try std.testing.expectEqualStrings("\u{fffd}", try issue494ToolResult(a, try requestBody(server, 1), "tu_process"));
@@ -30879,6 +30906,10 @@ fn providerEndpoint(buffer: []u8, url: []const u8, provider_code: u32, protocol_
 }
 
 fn createControlSession(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, provider_code: u32, url: []const u8, root: []const u8, tools: []const wire.BytesViewV1, journal: u32, run_control_flags: u32, session: *?*wire.SessionHandle) u32 {
+    return createControlSessionWithProfile(fixture, runtime, provider_code, url, root, tools, journal, run_control_flags, session, null);
+}
+
+fn createControlSessionWithProfile(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, provider_code: u32, url: []const u8, root: []const u8, tools: []const wire.BytesViewV1, journal: u32, run_control_flags: u32, session: *?*wire.SessionHandle, profile: ?*const wire.ModelProfileV1) u32 {
     var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
     host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
     host_config.provider_kind_code = provider_code;
@@ -30892,6 +30923,12 @@ fn createControlSession(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, pro
     host_config.allowed_tools = if (tools.len == 0) null else tools.ptr;
     host_config.allowed_tool_count = tools.len;
     host_config.run_journal_mode_code = journal;
+    var capability: wire.ModelCapabilityV1 = undefined;
+    if (profile) |limits| {
+        capability = modelProfileCapability("test-model", 0, limits);
+        host_config.model_capabilities = @ptrCast(&capability);
+        host_config.model_capability_count = 1;
+    }
     var config = sessionCreateConfig(&host_config, "test-model");
     config.run_control_flags = run_control_flags;
     const callbacks = eventCallbacks(null, acceptEvent);

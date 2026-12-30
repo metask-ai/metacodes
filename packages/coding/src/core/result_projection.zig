@@ -522,6 +522,39 @@ fn validArtifactId(id: []const u8) bool {
 
 const Regrow = enum { unchanged, rewritten, invalid_utf8 };
 
+fn artifactIsUtf8(allocator: std.mem.Allocator, root: []const u8, identity: EnvelopeIdentity) !bool {
+    if (identity.original_bytes <= artifact.MAX_READ_BYTES) {
+        var chunk = try artifact.readChunk(allocator, root, identity.artifact_id, 0, artifact.MAX_READ_BYTES);
+        defer chunk.deinit();
+        if (chunk.total_bytes != identity.original_bytes) return error.ArtifactChangedDuringRead;
+        return std.unicode.utf8ValidateSlice(chunk.bytes);
+    }
+
+    const pfs = @import("platform").fs;
+    const path = try artifact.resolveSearchPath(allocator, root, identity.artifact_id);
+    defer allocator.free(path);
+    const fd = try pfs.openZ(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    defer _ = pfs.close(fd);
+    const info = try pfs.fileInfo(fd);
+    if (!info.is_regular or info.size != identity.original_bytes or info.size > artifact.MAX_ARTIFACT_BYTES)
+        return error.ArtifactChangedDuringRead;
+    var buffer: [artifact.MAX_READ_BYTES]u8 = undefined;
+    var pending: usize = 0;
+    var remaining = info.size;
+    while (remaining > 0) {
+        const want = @min(remaining, buffer.len - pending);
+        const count = try pfs.readZ(fd, buffer[pending..][0..want]);
+        if (count == 0) return error.ArtifactChangedDuringRead;
+        remaining -= count;
+        const bytes = buffer[0 .. pending + count];
+        const end = @import("metacodes-base").util.utf8.incompleteTailStart(bytes) orelse bytes.len;
+        if (!std.unicode.utf8ValidateSlice(bytes[0..end])) return false;
+        pending = bytes.len - end;
+        std.mem.copyForwards(u8, buffer[0..pending], bytes[end..]);
+    }
+    return pending == 0;
+}
+
 /// Re-render a committed artifact envelope against the current allowance.
 ///
 /// The capture path fills `artifact.Preview` from a **compile-time** array
@@ -567,6 +600,9 @@ fn regrowCommittedEnvelope(
             item.content.* = whole;
             return .rewritten;
         } else |_| {}
+    } else if (current.len > allowance.ceiling) {
+        const valid = artifactIsUtf8(allocator, config.session_root, identity) catch return .unchanged;
+        if (!valid) return .invalid_utf8;
     }
 
     const target = allowance.previewBytes();
@@ -2053,18 +2089,49 @@ test "UTF-8 tool results: retained binary envelopes share the turn budget" {
     const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
     const root = root_buffer[0..root_len];
     const budget = result_budget.Budget.floor;
+    for ([_][]const u8{ "\xff" ** 1536, "\xff" ** 4096 }) |payload| {
+        var contents = [_][]const u8{""} ** 8;
+        defer for (contents) |content| a.free(content);
+        var items: [contents.len]Item = undefined;
+        for (&items, &contents) |*item, *content| {
+            content.* = try captureTimeEnvelope(a, root, payload);
+            item.* = .{ .tool_name = "HostStream", .content = content, .is_error = false };
+        }
+        const stats = try project(a, &items, .{ .session_root = root, .budget = budget });
+        try std.testing.expectEqual(0, stats.envelope_reinlined_count);
+        try std.testing.expect(!stats.budget_exhausted);
+        try std.testing.expect(stats.projected_bytes <= budget.per_turn_bytes);
+        for (contents) |content| try std.testing.expect(isRecoverableEnvelope(content));
+    }
+}
+
+test "UTF-8 tool results: over-budget previews distinguish control bytes from malformed omitted text" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const budget = result_budget.Budget.floor;
+    const prefix = "\x00" ** (artifact.MAX_READ_BYTES - 1);
+    const valid = try captureTimeEnvelope(a, root, prefix ++ "中" ++ "a" ** 4096);
+    defer a.free(valid);
+    const invalid = try captureTimeEnvelope(a, root, prefix ++ "中\xff" ++ "a" ** 4096);
+    defer a.free(invalid);
     var contents = [_][]const u8{""} ** 8;
     defer for (contents) |content| a.free(content);
     var items: [contents.len]Item = undefined;
-    for (&items, &contents) |*item, *content| {
-        content.* = try captureTimeEnvelope(a, root, "\xff" ** 1536);
+    for (&items, &contents, 0..) |*item, *content, i| {
+        content.* = try a.dupe(u8, if (i == 0) valid else invalid);
         item.* = .{ .tool_name = "HostStream", .content = content, .is_error = false };
     }
     const stats = try project(a, &items, .{ .session_root = root, .budget = budget });
-    try std.testing.expectEqual(0, stats.envelope_reinlined_count);
-    try std.testing.expect(!stats.budget_exhausted);
+    try std.testing.expectEqualStrings(valid, contents[0]);
     try std.testing.expect(stats.projected_bytes <= budget.per_turn_bytes);
-    for (contents) |content| try std.testing.expect(isRecoverableEnvelope(content));
+    for (contents[1..]) |content| {
+        try std.testing.expect(content.len < invalid.len);
+        try std.testing.expect(isRecoverableEnvelope(content));
+    }
 }
 
 test "a capture-time envelope small enough for the budget is re-inlined" {
