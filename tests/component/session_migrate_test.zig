@@ -4310,7 +4310,7 @@ test "L2 session_migrate: Windows legacy-hash copy refreshed during downgrade up
     try std.testing.expect(repeat.skipped_unchanged);
 }
 
-test "L2 transcript: readSessionMeta caches rederived legacy title_guess back to meta.json without rescanning (#1795)" {
+test "L2 transcript: readSessionMeta caches rederived legacy title_guess in memory without mutating meta.json (#1795)" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4333,42 +4333,22 @@ test "L2 transcript: readSessionMeta caches rederived legacy title_guess back to
     try std.testing.expectEqualStrings("/review pr42", first.title_guess);
     try std.testing.expectEqual(@as(i128, 12345), first.last_modified_ns);
 
-    const cached_raw = try readFile(a, dir, "meta.json");
-    defer a.free(cached_raw);
-    try std.testing.expect(std.mem.indexOf(u8, cached_raw, "\"title_guess\":\"/review pr42\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cached_raw, "\"last_modified_ns\":12345") != null);
+    const after_first = try readFile(a, dir, "meta.json");
+    defer a.free(after_first);
+    try std.testing.expectEqualStrings(meta_raw, after_first);
 
-    try writeFile(a, dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"should not be rescanned\"}]}\n");
     const second = try transcript.readSessionMeta(dir, a);
     defer second.deinit(a);
     try std.testing.expectEqualStrings("/review pr42", second.title_guess);
 
-    const sid_v2 = transcript.genSessionId();
-    const dir_v2 = try transcript.sessionDir(a, root, "/work/legacy-title", sid_v2);
-    defer a.free(dir_v2);
-    const meta_v2 = "{\"format_version\":2,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":12345,\"message_count\":1,\"title_guess\":\"{\\\"type\\\":\\\"metask.skill-invocation/v1\\\",\",\"compact_boundary\":0,\"compact_summary\":null}\n";
-    try writeFile(a, dir_v2, "meta.json", meta_v2);
-    try writeFile(a, dir_v2, "transcript.jsonl", tr_raw);
-    const v2_meta = try transcript.readSessionMeta(dir_v2, a);
-    defer v2_meta.deinit(a);
-    try std.testing.expectEqualStrings("/review pr42", v2_meta.title_guess);
-    const v2_after = try readFile(a, dir_v2, "meta.json");
-    defer a.free(v2_after);
-    try std.testing.expectEqualStrings(meta_v2, v2_after);
+    try writeFile(a, dir, "transcript.jsonl", "{not json\n");
+    const invalidated = try transcript.readSessionMeta(dir, a);
+    defer invalidated.deinit(a);
+    try std.testing.expectEqualStrings("{\"type\":\"metask.skill-invocation/v1\",", invalidated.title_guess);
 
-    const sid_locked = transcript.genSessionId();
-    const dir_locked = try transcript.sessionDir(a, root, "/work/legacy-title", sid_locked);
-    defer a.free(dir_locked);
-    try writeFile(a, dir_locked, "meta.json", meta_raw);
-    try writeFile(a, dir_locked, "transcript.jsonl", tr_raw);
-    var held = try session_lock.SessionLock.acquireWith(dir_locked, .{ .wait_ms = 0 });
-    defer held.release();
-    const locked_meta = try transcript.readSessionMeta(dir_locked, a);
-    defer locked_meta.deinit(a);
-    try std.testing.expectEqualStrings("/review pr42", locked_meta.title_guess);
-    const locked_after = try readFile(a, dir_locked, "meta.json");
-    defer a.free(locked_after);
-    try std.testing.expectEqualStrings(meta_raw, locked_after);
+    const after_invalidated = try readFile(a, dir, "meta.json");
+    defer a.free(after_invalidated);
+    try std.testing.expectEqualStrings(meta_raw, after_invalidated);
 }
 
 test "L2 transcript: oversized transcript (>128 MiB) fails fast with actionable recovery diagnostic (#1795)" {

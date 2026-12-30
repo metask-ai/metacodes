@@ -3378,14 +3378,9 @@ pub fn readSessionMeta(session_dir: []const u8, allocator: std.mem.Allocator) !S
 
     const stored_title = if (title_v == .string) title_v.string else "";
     const rederived = if (context_blocks.isRenderedPrefix(stored_title) or std.mem.startsWith(u8, stored_title, SKILL_INVOCATION_LEAD))
-        try rederivedTitle(session_dir, allocator)
+        try cachedRederivedTitle(session_dir, stored_title, allocator)
     else
         null;
-    if (rederived) |r| {
-        if (fmt_ver <= FORMAT_VERSION and !std.mem.eql(u8, r, stored_title)) {
-            cacheTitleGuessBestEffort(allocator, session_dir, stored_title, r);
-        }
-    }
     const title_guess = if (rederived) |r| r else if (stored_title.len > 0) try allocator.dupe(u8, stored_title) else "";
     errdefer if (title_guess.len > 0) allocator.free(title_guess);
     const model_src = if (model_v == .string) model_v.string else "";
@@ -3516,32 +3511,87 @@ const MetaPatch = union(enum) {
     rename: []const u8,
     set_archived: bool,
     set_auto_title_if_not_custom: []const u8,
-    cache_title_guess: struct { expected: []const u8, derived: []const u8 },
 };
 
-fn cacheTitleGuessBestEffort(
+const LEGACY_TITLE_CACHE_LEN: usize = 64;
+const LEGACY_TITLE_CACHE_MAX_DIR: usize = 512;
+
+const LegacyTitleCacheEntry = struct {
+    valid: bool = false,
+    dir_len: u16 = 0,
+    dir_buf: [LEGACY_TITLE_CACHE_MAX_DIR]u8 = undefined,
+    stored_hash: u64 = 0,
+    size: u64 = 0,
+    modified_ns: i128 = 0,
+    changed_ns: i128 = 0,
+    title_len: u16 = 0,
+    title_buf: [MAX_CUSTOM_TITLE_BYTES]u8 = undefined,
+};
+
+var legacy_title_cache_mutex: sync.Mutex = .{};
+var legacy_title_cache: [LEGACY_TITLE_CACHE_LEN]LegacyTitleCacheEntry = [_]LegacyTitleCacheEntry{.{}} ** LEGACY_TITLE_CACHE_LEN;
+var legacy_title_cache_next: usize = 0;
+
+fn cachedRederivedTitle(session_dir: []const u8, stored_title: []const u8, allocator: std.mem.Allocator) !?[]u8 {
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&path_buf, "{s}/transcript.jsonl", .{session_dir}) catch return try rederivedTitle(session_dir, allocator);
+    const st = pfs.statNoFollow(path.ptr) catch return try rederivedTitle(session_dir, allocator);
+    if (st.kind != .regular) return null;
+    const stored_hash = std.hash.Wyhash.hash(0, stored_title);
+    if (try lookupLegacyTitleCache(allocator, session_dir, stored_hash, st)) |hit| return hit;
+    const derived = try rederivedTitle(session_dir, allocator);
+    if (derived) |title| storeLegacyTitleCache(session_dir, stored_hash, st, title);
+    return derived;
+}
+
+fn lookupLegacyTitleCache(
     allocator: std.mem.Allocator,
     session_dir: []const u8,
-    expected_title: []const u8,
-    derived_title: []const u8,
+    stored_hash: u64,
+    st: pfs.PathStat,
+) error{OutOfMemory}!?[]u8 {
+    if (session_dir.len > LEGACY_TITLE_CACHE_MAX_DIR) return null;
+    legacy_title_cache_mutex.lock();
+    defer legacy_title_cache_mutex.unlock();
+    for (&legacy_title_cache) |*entry| {
+        if (!entry.valid) continue;
+        if (entry.stored_hash != stored_hash or entry.size != st.size or entry.modified_ns != st.modified_ns or entry.changed_ns != st.changed_ns) continue;
+        if (entry.dir_len != session_dir.len) continue;
+        if (!std.mem.eql(u8, entry.dir_buf[0..entry.dir_len], session_dir)) continue;
+        return try allocator.dupe(u8, entry.title_buf[0..entry.title_len]);
+    }
+    return null;
+}
+
+fn storeLegacyTitleCache(
+    session_dir: []const u8,
+    stored_hash: u64,
+    st: pfs.PathStat,
+    title: []const u8,
 ) void {
-    var held = session_lock.SessionLock.acquireWith(session_dir, .{ .wait_ms = 0 }) catch return;
-    defer held.release();
-    var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{session_dir}) catch return;
-    var lock = file_lock.acquire(lock_path, .{ .retries = 0 }) catch return;
-    defer lock.release();
-    _ = applyMetaPatchUnderLocks(
-        allocator,
-        session_dir,
-        .{ .cache_title_guess = .{ .expected = expected_title, .derived = derived_title } },
-        null,
-        null,
-    ) catch |err| {
-        if (err != error.OutOfMemory) {
-            log.warn("transcript", "could not cache derived title_guess in {s}: {s}", .{ session_dir, @errorName(err) });
+    if (session_dir.len > LEGACY_TITLE_CACHE_MAX_DIR or title.len > MAX_CUSTOM_TITLE_BYTES) return;
+    legacy_title_cache_mutex.lock();
+    defer legacy_title_cache_mutex.unlock();
+    const idx = blk: {
+        for (&legacy_title_cache, 0..) |*entry, i| {
+            if (entry.valid and entry.dir_len == session_dir.len and std.mem.eql(u8, entry.dir_buf[0..entry.dir_len], session_dir)) break :blk i;
         }
+        const slot = legacy_title_cache_next;
+        legacy_title_cache_next = (legacy_title_cache_next + 1) % LEGACY_TITLE_CACHE_LEN;
+        break :blk slot;
     };
+    var entry: LegacyTitleCacheEntry = .{
+        .valid = true,
+        .dir_len = @intCast(session_dir.len),
+        .stored_hash = stored_hash,
+        .size = st.size,
+        .modified_ns = st.modified_ns,
+        .changed_ns = st.changed_ns,
+        .title_len = @intCast(title.len),
+    };
+    @memcpy(entry.dir_buf[0..session_dir.len], session_dir);
+    @memcpy(entry.title_buf[0..title.len], title);
+    legacy_title_cache[idx] = entry;
 }
 
 fn mapFileLockError(err: file_lock.LockError) MetaMutationError {
@@ -3672,10 +3722,6 @@ fn applyMetaPatchUnderLocks(
             if (persistence.custom_title.len > 0) return false;
             persistence.auto_title = new_auto;
             persistence.auto_title_updated_at_ns = @max(patch_ns, persistence.auto_title_updated_at_ns + 1);
-        },
-        .cache_title_guess => |update| {
-            if (!std.mem.eql(u8, fields.title_guess, update.expected)) return false;
-            fields.title_guess = update.derived;
         },
     }
 
