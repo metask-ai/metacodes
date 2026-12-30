@@ -433,7 +433,127 @@ text alone, for example a JSON receipt. So is a result
 `onUiRequest` answer that cannot be encoded is not answered: the run's promise
 rejects with that error.
 
+## Streaming Host tools
+
+Register a tool in `hostStreamTools` to write its result in chunks. The
+handler receives the same call context as a regular Host tool, plus a
+write-only `sink`. Here `reportChunks` yields UTF-8 bytes.
+
+```js
+const runtime = new metacodes.Runtime({
+  hostStreamTools: [{
+    name: 'Report',
+    description: 'Produce the workspace report.',
+    async handler(args, { sink, signal }) {
+      for await (const chunk of reportChunks(signal)) {
+        const status = sink.write(chunk);
+        if (status !== 'ok') return { status: 'failed', detail: status };
+      }
+      return { status: 'ok', media: 'text_utf8' };
+    },
+  }],
+});
+```
+
+Each `write(Uint8Array)` waits for the native callback thread to write that
+chunk and returns its actual status, one of `ok`, `aborted`, `too_large`,
+`failed` or `closed`. Stop on the first non-`ok` result. The limit is
+`sink.maxBytes` (134217728n). Use bounded chunks and yield to the event
+loop so it can process cancellation. Finish all writes before returning.
+Late writes return `closed`. A background sub-agent's signal follows the
+job, independently of the parent Run.
+
+Success requires `media` to be `text_utf8`, `json` or `binary`, with no
+`detail`. Every success commits an artifact, even for a few bytes. The
+`tool_result` event carries its receipt. Large results reach the model
+as a preview with an `artifact_id` for `ReadArtifact`, which AgentCore
+adds automatically. The kernel can put the full content back into the
+model request when it fits the result budget.
+
+Return `{ status: 'failed', detail }` or `{ status: 'rejected', detail }`
+with optional text, or throw as in an ordinary Host tool. Use
+`{ status: 'fatal' }` for a fatal callback failure. Failure, rejection,
+cancellation or a failed write discards the whole capture.
+
+## Process plugins
+
+```js
+const runtime = new metacodes.Runtime({
+  processPlugins: [{ root: '/opt/plugins/review', layer: 'project' }],
+});
+const session = runtime.session(model, { tools: ['acme_dreview__Echo'] });
+```
+
+Use the absolute package directory containing `.metacodes-plugin/plugin.json`
+and `.metacodes-plugin/process.json`. The layer is `builtin`, `personal`,
+`project`, `session` or `managed`. On macOS and Linux, `new Runtime()`
+starts each plugin for its handshake and blocks until it finishes. A bad
+package or handshake throws an `AgentCoreError` with the kernel diagnostic.
+On Windows any nonempty list fails at construction.
+
+Select each process tool explicitly in the Session's `tools`. In the plugin
+id replace `.` with `_d` and `-` with `_h`, then append `__` and the local
+tool name. The example selects `Echo` from `acme.review`. See the
+[process protocol](../../doc/PLUGIN_PROCESS_PROTOCOL.md) for package,
+hash and framing requirements.
+
+## Host-scheduled teams
+
+Set `enableTeams: 1n` on the Runtime and list the desired tools on each
+Session. The four team tools (`TeamCreate`, `TeamDelete`, `SpawnTeammate`
+and `SendMessage`) cannot appear in the Runtime's `tools`. The host starts
+each requested member and drives its Runs.
+
+```js
+const { randomBytes } = require('node:crypto');
+const runtime = new metacodes.Runtime({ enableTeams: 1n });
+const common = { workspace, workspaceHome, apiKey };
+const lead = runtime.session(model, {
+  ...common, team: { role: 'lead' }, tools: ['TeamCreate', 'SpawnTeammate', 'SendMessage'],
+});
+await lead.run('Create team crew and spawn solver to check the parser.');
+const { team } = lead.describeTeam();
+if (team) {
+  const { spawn } = lead.takeSpawn();
+  if (spawn) {
+    const membership = {
+      role: 'member', teamName: team.name, memberName: spawn.name,
+      leadSessionId: lead.describe().session_id, memberLease: randomBytes(12).toString('hex'),
+    };
+    const member = runtime.session(spawn.model ?? model, {
+      ...common, team: membership, tools: ['SendMessage'],
+    });
+    lead.deliverMessage({ to: spawn.name, text: 'Send your findings to team-lead.' });
+    const { input } = member.pollTeam();
+    await member.run([spawn.prompt, input].filter(Boolean).join('\n'));
+    const { messages } = lead.readInbox();
+    const reply = lead.pollTeam();
+    if (reply.input !== null) await lead.run(reply.input);
+  }
+}
+```
+
+Use the same workspace home for all members. The lead may supply a
+`teamName` or let `TeamCreate` name it. Generate a fresh 24-character
+lowercase hex lease for each spawn. Checkpoints omit membership. To rejoin
+the same team on restore, pass the original `team` again together with
+`workspaceHome` and the selected `tools` to `runtime.restoreSession()`.
+
+All five methods are synchronous and throw `BUSY` during a Run.
+`describeTeam()` returns `{ team: null }` without an active team.
+`takeSpawn()` removes the oldest pending request or returns `{ spawn: null }`.
+`deliverMessage({ to, text, summary })` accepts a member, `team-lead` or
+`*` and returns `{ to, delivered }`. The summary is optional.
+`readInbox()` leaves messages unread. `pollTeam()` consumes the next input,
+returning `{ input: null }` when empty. JSON keys such as `pending_spawns`
+and `lease_id` retain their ABI spelling.
+
 ## Events and streaming
+
+Set `progressUpdates: 1n` on the Runtime when displaying commentary. After
+at least three silent tool rounds and ten seconds, AgentCore can add a
+`[progress update]` reminder to the next model request, up to twice per Run.
+It consumes tokens. The default is `0n`.
 
 ```js
 const stream = session.stream('Fix the failing test');
@@ -661,6 +781,34 @@ to the first Runtime. A later Runtime may repeat them or leave them all out;
 different ones throw an `Error` with `code` `INVALID_ARGUMENT`, and so does a
 `stateDir` given after an earlier Runtime has already settled on another one.
 
+The same process-wide rule applies to these additional `settings`.
+
+```js
+const settings = {
+  modelPrices: [{
+    model: 'example', inputPerMtok: 2.5, outputPerMtok: 10,
+    cacheReadPerMtok: 0.25, cacheWritePerMtok: 3,
+  }],
+  installLayout: 'release',
+  signalPolicy: 'default',
+  telemetry: 'off',
+  kgServiceExecutable: '/opt/metacodes/bin/metacodes',
+  writerProduct: 'report-host',
+};
+const runtime = new metacodes.Runtime({ settings });
+```
+
+Prices are finite nonnegative JavaScript numbers in USD per million tokens.
+`installLayout` defaults to `development`. With `release` the library looks
+beside the executable for bundled tools first. Set `signalPolicy` to
+`sigpipe_ignored` only on the first create if the host ignores SIGPIPE.
+`telemetry: 'on'` records spans for persisted transcripts and enables the
+configured OTLP exporter. `kgServiceExecutable` is the absolute executable
+path for starting the knowledge graph service. An empty path disables
+startup. `writerProduct` identifies the writer in saved `meta.json` files
+and defaults to `metacodes-agentcore`. A rejected settings change leaves
+the current values intact. See [Runtime settings](../../doc/AGENTCORE_BINARY_ABI.md#runtime-settings).
+
 ## Saved sessions
 
 With `persistTranscript: true` a session saves its conversation as it goes, by
@@ -765,7 +913,7 @@ Experimental, like the AgentCore ABI it wraps. The addon builds on macOS,
 Linux and Windows, where an x64 host also builds it for an ARM64 bundle.
 On Windows, Node does not ship its headers, so point
 `NODE_INCLUDE_DIR` at the `include` directory of the `node-api-headers`
-package. MCP configuration-file inspection, edits, login and logout, the
-remaining Team operations and incremental checkpoint export are still unwrapped.
+package. MCP configuration-file inspection, edits, login and logout, and
+incremental checkpoint export are still unwrapped.
 
 `session.abortTeamworkInterview(runId)` targets an active interview on the same Session. `session.listJobs().teamwork` reports the pending proposal ID and the liveness of workers started by this Session.
