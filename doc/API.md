@@ -282,7 +282,14 @@ for persisted interactive ABI sessions that opt in via `AUTO_TITLE_ON`. `list_se
 `(cwd_hash, effective_source)` group append a local-time suffix computed from
 UTC `created_at_ms` (note: Windows uses the current timezone offset only rather
 than historical DST offsets, so historical sessions across a DST boundary may
-shift by 1 hour in `display_label`).
+shift by 1 hour in `display_label`). `transcript->list_sessions` also accepts
+`"scope": "all"` (with optional `"modified_after_ms"` and `"limit"` `1..=1000`,
+default `1000`) to list saved sessions across all folders under the shared
+sessions root without changing `ABI_REVISION`: each entry adds `"folder"`,
+`"folder_source"` (`"recorded"`, `"metawork_automatic"`, or `"unknown"`), and
+`"in_current_folder"`, and the response adds `"truncated"` and
+`"unreadable_folders"`; `"scope": "project"` (or omitted) remains unchanged
+byte-for-byte.
 
 AgentCore ABI revision 39 carries `RunContextV1.job_id`, set only on a Host tool
 call made by a background sub-agent, and the Session callback flag

@@ -187,7 +187,7 @@ fn buildPreparedItems(
 
     var groups = std.StringHashMap(std.ArrayList(usize)).init(arena);
     for (items.items, 0..) |item, i| {
-        const key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ item.source, item.norm_title });
+        const key = try std.fmt.allocPrint(arena, "{s}\x00{s}\x00{s}", .{ item.entry.folder_hash, item.source, item.norm_title });
         const gop = try groups.getOrPut(key);
         if (!gop.found_existing) {
             gop.value_ptr.* = .empty;

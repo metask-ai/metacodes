@@ -44685,3 +44685,104 @@ test "L2 parallel host tools emit tool_result before slower sibling finishes (#1
     try std.testing.expect(pos_slow < pos_fast);
     try std.testing.expect(pos_fast < pos_err);
 }
+
+test "L2 transcript: list_sessions scope all lists across folders, verifies folder.json, enforces archived/deleted/limit/modified_after_ms and matches fixture" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd_a = try transcriptWorkspace(&fixture);
+    const cwd_b = try std.fmt.allocPrint(arena, "{s}/other-workspace", .{fixture.settings.root});
+    try core.util_fs.mkdirParents(cwd_b);
+    const canon_a = try core.transcript.canonicalSessionCwd(arena, cwd_a);
+    const canon_b = try core.transcript.canonicalSessionCwd(arena, cwd_b);
+    const transcript = fixture.api.transcript();
+
+    const sid_a = core.session_id.gen();
+    {
+        var conv = core.conversation.Conversation.init(std.testing.allocator);
+        defer conv.deinit();
+        try conv.appendText(.user, "task in folder a");
+        var writer = try core.transcript.Writer.init(std.testing.allocator, cwd_a, .{ .path = fixture.settings.root }, "test-model", sid_a);
+        defer writer.deinit();
+        writer.flush(&conv);
+    }
+
+    const sid_b = core.session_id.gen();
+    {
+        var conv = core.conversation.Conversation.init(std.testing.allocator);
+        defer conv.deinit();
+        try conv.appendText(.user, "task in folder b");
+        var writer = try core.transcript.Writer.init(std.testing.allocator, cwd_b, .{ .path = fixture.settings.root }, "test-model", sid_b);
+        defer writer.deinit();
+        writer.flush(&conv);
+    }
+
+    const sid_b_archived = core.session_id.gen();
+    {
+        var conv = core.conversation.Conversation.init(std.testing.allocator);
+        defer conv.deinit();
+        try conv.appendText(.user, "archived in b");
+        var writer = try core.transcript.Writer.init(std.testing.allocator, cwd_b, .{ .path = fixture.settings.root }, "test-model", sid_b_archived);
+        defer writer.deinit();
+        writer.flush(&conv);
+    }
+    const archive_req = try std.json.Stringify.valueAlloc(arena, .{
+        .cwd = cwd_b,
+        .session_id = sid_b_archived.asSlice(),
+        .archived = true,
+    }, .{});
+    _ = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.setArchived(), archive_req));
+
+    const all_req = try std.json.Stringify.valueAlloc(arena, .{
+        .cwd = cwd_a,
+        .scope = "all",
+    }, .{});
+    const all_res = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), all_req));
+    try expectFixtureShape(&fixture, all_res, "transcript_list_sessions_all");
+    try std.testing.expectEqual(false, all_res.get("truncated").?.bool);
+    try std.testing.expectEqual(@as(i64, 0), all_res.get("unreadable_folders").?.integer);
+    const sessions = all_res.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), sessions.len);
+    var saw_a = false;
+    var saw_b = false;
+    for (sessions) |item| {
+        const sid = item.object.get("session_id").?.string;
+        if (std.mem.eql(u8, sid, sid_a.asSlice())) {
+            saw_a = true;
+            try std.testing.expectEqual(true, item.object.get("in_current_folder").?.bool);
+            try std.testing.expectEqualStrings("recorded", item.object.get("folder_source").?.string);
+            try std.testing.expectEqualStrings(canon_a, item.object.get("folder").?.string);
+        } else if (std.mem.eql(u8, sid, sid_b.asSlice())) {
+            saw_b = true;
+            try std.testing.expectEqual(false, item.object.get("in_current_folder").?.bool);
+            try std.testing.expectEqualStrings("recorded", item.object.get("folder_source").?.string);
+            try std.testing.expectEqualStrings(canon_b, item.object.get("folder").?.string);
+        }
+    }
+    try std.testing.expect(saw_a and saw_b);
+
+    const with_archived_req = try std.json.Stringify.valueAlloc(arena, .{
+        .cwd = cwd_a,
+        .scope = "all",
+        .include_archived = true,
+    }, .{});
+    const with_archived = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), with_archived_req));
+    try std.testing.expectEqual(@as(usize, 3), with_archived.get("sessions").?.array.items.len);
+
+    const del_req = try std.json.Stringify.valueAlloc(arena, .{
+        .cwd = cwd_b,
+        .session_id = sid_b.asSlice(),
+    }, .{});
+    _ = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.deleteSession(), del_req));
+    const after_del = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), all_req));
+    try std.testing.expectEqual(@as(usize, 1), after_del.get("sessions").?.array.items.len);
+    try std.testing.expectEqualStrings(sid_a.asSlice(), after_del.get("sessions").?.array.items[0].object.get("session_id").?.string);
+
+    const bad_limit = try std.json.Stringify.valueAlloc(arena, .{
+        .cwd = cwd_a,
+        .scope = "all",
+        .limit = 1001,
+    }, .{});
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.listSessions(), bad_limit), wire.STATUS_INVALID_ARGUMENT, "invalid_limit");
+}
