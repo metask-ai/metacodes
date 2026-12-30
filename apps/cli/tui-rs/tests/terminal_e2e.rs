@@ -1415,6 +1415,34 @@ fn an_ss3_arrow_key_split_after_its_esc_does_not_end_search_or_close_the_viewer(
     retry_stalled(3, || arrow_split_in_search_and_viewer(false, b"OA"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_slow_ssh_split_left_arrow_keeps_the_viewer_and_moves_the_cursor() {
+    let mut s = launch(Setup {
+        env: vec![("SSH_TTY", "/dev/pts/9".to_string())],
+        ..Setup::default()
+    });
+    ready(&mut s);
+    open_viewer(&mut s);
+    s.send(ESC);
+    std::thread::sleep(Duration::from_millis(250));
+    s.send(b"[D");
+    s.settle(Duration::from_millis(200));
+    assert!(viewer_open(&s), "{}", s.dump());
+    s.send(b"q");
+    s.wait_for("viewer closed by q", |s| !viewer_open(s));
+    s.send(b"ab");
+    s.wait_for("draft has ab", |s| s.draft_lines() == ["ab"]);
+    s.send(ESC);
+    std::thread::sleep(Duration::from_millis(250));
+    s.send(b"[D");
+    s.send(b"X");
+    s.wait_for("cursor moved left before inserting X", |s| {
+        s.draft_lines() == ["aXb"]
+    });
+    quit(&mut s);
+}
+
 #[test]
 fn a_lone_esc_still_closes_the_viewer_at_once() {
     let mut s = launch(Setup::default());

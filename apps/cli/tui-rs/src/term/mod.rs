@@ -382,6 +382,29 @@ fn panic_event(info: &std::panic::PanicHookInfo) -> String {
     }
 }
 
+fn handle_panic(
+    info: &std::panic::PanicHookInfo,
+    restore: impl FnOnce(),
+    previous: impl FnOnce(&std::panic::PanicHookInfo),
+) {
+    console_log::record(|| panic_event(info));
+    let caught = CATCHING.with(std::cell::Cell::get);
+    if !caught {
+        restore();
+    }
+    if caught || DEFER_PANIC.with(std::cell::Cell::get) {
+        let name = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_string();
+        if let Ok(mut slot) = DEFERRED_PANIC.lock() {
+            *slot = Some(format!("\nthread '{name}' {info}"));
+            return;
+        }
+    }
+    previous(info);
+}
+
 fn install_panic_hook() {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     if INSTALLED.swap(true, Ordering::SeqCst) {
@@ -389,22 +412,7 @@ fn install_panic_hook() {
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        console_log::record(|| panic_event(info));
-        let caught = CATCHING.with(std::cell::Cell::get);
-        if !caught {
-            restore_after_panic();
-        }
-        if caught || DEFER_PANIC.with(std::cell::Cell::get) {
-            let name = std::thread::current()
-                .name()
-                .unwrap_or("<unnamed>")
-                .to_string();
-            if let Ok(mut slot) = DEFERRED_PANIC.lock() {
-                *slot = Some(format!("\nthread '{name}' {info}"));
-                return;
-            }
-        }
-        previous(info);
+        handle_panic(info, restore_after_panic, |info| previous(info));
     }));
 }
 
@@ -451,8 +459,11 @@ pub fn print_deferred_panic() {
 mod tests {
     use super::*;
 
+    static HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_panic_is_logged_by_where_it_happened_and_never_by_what_it_said() {
+        let _guard = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let me = std::thread::current().id();
         let previous = std::panic::take_hook();
@@ -477,5 +488,59 @@ mod tests {
                 format!("panic at={}:{expected}", file!()),
             ]
         );
+    }
+
+    #[test]
+    fn caught_panic_skips_restore_while_uncaught_panic_restores() {
+        let _guard = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static RESTORED: AtomicBool = AtomicBool::new(false);
+        static SAW_CATCHING: AtomicBool = AtomicBool::new(false);
+        static PREVIOUS_CALLED: AtomicBool = AtomicBool::new(false);
+        let me = std::thread::current().id();
+        let saved_deferred = DEFERRED_PANIC.lock().ok().and_then(|mut s| s.take());
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().id() == me {
+                SAW_CATCHING.store(CATCHING.with(std::cell::Cell::get), Ordering::SeqCst);
+                handle_panic(
+                    info,
+                    || RESTORED.store(true, Ordering::SeqCst),
+                    |_| PREVIOUS_CALLED.store(true, Ordering::SeqCst),
+                );
+            }
+        }));
+
+        RESTORED.store(false, Ordering::SeqCst);
+        PREVIOUS_CALLED.store(false, Ordering::SeqCst);
+        let caught = catch_in_job(|| panic!("caught callback panic"));
+        assert!(caught.is_err());
+        assert!(SAW_CATCHING.load(Ordering::SeqCst));
+        assert!(!RESTORED.load(Ordering::SeqCst));
+        assert!(!PREVIOUS_CALLED.load(Ordering::SeqCst));
+        assert!(!CATCHING.with(std::cell::Cell::get));
+
+        let outer = catch_in_job(|| {
+            RESTORED.store(false, Ordering::SeqCst);
+            let inner = catch_in_job(|| panic!("nested caught panic"));
+            assert!(inner.is_err());
+            assert!(SAW_CATCHING.load(Ordering::SeqCst));
+            assert!(!RESTORED.load(Ordering::SeqCst));
+            assert!(CATCHING.with(std::cell::Cell::get));
+        });
+        assert!(outer.is_ok());
+        assert!(!CATCHING.with(std::cell::Cell::get));
+
+        RESTORED.store(false, Ordering::SeqCst);
+        PREVIOUS_CALLED.store(false, Ordering::SeqCst);
+        let uncaught = std::panic::catch_unwind(|| panic!("uncaught panic"));
+        assert!(uncaught.is_err());
+        assert!(!SAW_CATCHING.load(Ordering::SeqCst));
+        assert!(RESTORED.load(Ordering::SeqCst));
+        assert!(PREVIOUS_CALLED.load(Ordering::SeqCst));
+
+        std::panic::set_hook(previous);
+        if let Ok(mut slot) = DEFERRED_PANIC.lock() {
+            *slot = saved_deferred;
+        }
     }
 }

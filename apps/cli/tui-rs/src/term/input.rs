@@ -16,6 +16,16 @@ static IDLE: AtomicBool = AtomicBool::new(false);
 
 const POLL: Duration = Duration::from_millis(50);
 const PAUSE_WAIT: Duration = Duration::from_millis(500);
+pub const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
+pub const LONE_ESC_WAIT_SSH: Duration = Duration::from_millis(500);
+
+pub fn lone_esc_wait(ssh: bool) -> Duration {
+    if ssh {
+        LONE_ESC_WAIT_SSH
+    } else {
+        LONE_ESC_WAIT
+    }
+}
 
 pub enum Read {
     Event(crossterm::event::Event),
@@ -175,6 +185,9 @@ where
     F: FnMut(Read) -> bool + Send + 'static,
 {
     thread::spawn(move || {
+        crossterm::event::set_lone_esc_wait(lone_esc_wait(
+            super::env::TerminalEnv::from_process().ssh,
+        ));
         let mut filter = AnswerFilter::default();
         for ev in held {
             for ev in taken(&mut filter, ev) {
@@ -282,5 +295,11 @@ mod tests {
         let mut filter = AnswerFilter::default();
         let out = filter.feed(key(KeyCode::Char(']'), KeyModifiers::ALT));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn lone_esc_wait_extends_only_for_ssh() {
+        assert_eq!(lone_esc_wait(false), Duration::from_millis(100));
+        assert_eq!(lone_esc_wait(true), Duration::from_millis(500));
     }
 }
