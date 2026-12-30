@@ -157,9 +157,12 @@ pub fn windowsAliasBody(arena: std.mem.Allocator) ![]const u8 {
             ">&2 echo To remove the previous MetaCode CLI, uninstall or remove it from its own directory.\r\n" ++
             "exit /b 1\r\n" ++
             ":missing\r\n" ++
+            "if exist \"%~dp0metacode-legacy.cmd\" goto :legacy\r\n" ++
             "endlocal\r\n" ++
             ">&2 echo MetaCodes has been removed.\r\n" ++
-            "exit /b 127\r\n",
+            "exit /b 127\r\n" ++
+            ":legacy\r\n" ++
+            "endlocal & goto #_undefined_# 2>NUL || @\"%~dp0metacode-legacy.cmd\" %*\r\n",
     );
 }
 
@@ -334,6 +337,8 @@ test "windowsAliasBody uses npm cmd-shim form and safe uninstall check" {
     try std.testing.expect(isWindowsAlias(body));
     try std.testing.expect(!isWindowsLegacyAlias(body));
     try std.testing.expect(std.mem.indexOf(u8, body, "endlocal & goto #_undefined_# 2>NUL || @\"%~dp0metacodes.exe\" %*\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "if exist \"%~dp0metacode-legacy.cmd\" goto :legacy\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "endlocal & goto #_undefined_# 2>NUL || @\"%~dp0metacode-legacy.cmd\" %*\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "%~1") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "setlocal DisableDelayedExpansion\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "set _a=.%1.\r\n") != null);
@@ -374,40 +379,73 @@ test "windowsAliasBody passes special arguments, keeps exit code, and blocks uni
     const paths = @import("platform").paths;
     const system_root = (try paths.envUtf8(arena, "SystemRoot")) orelse "C:\\Windows";
     const cmd_exe = try std.fmt.allocPrintSentinel(arena, "{s}\\System32\\cmd.exe", .{std.mem.trimEnd(u8, system_root, "\\/")}, 0);
+    const driver = try std.fs.path.join(arena, &.{ root, "run.cmd" });
+    const driver_z = try arena.dupeZ(u8, driver);
 
-    {
-        const cmdline = try std.fmt.allocPrintSentinel(arena, "\"{s}\" uninstall", .{alias}, 0);
-        const argv = [_]?[*:0]const u8{ cmd_exe.ptr, "/d", "/c", cmdline.ptr, null };
-        const res = try process.capture(&argv, arena, .{ .timeout_ms = 30_000, .inherit_env = true });
-        try std.testing.expectEqual(@as(i32, 1), res.exit_code);
-        try std.testing.expect(std.mem.indexOf(u8, res.stderr, "metacodes uninstall") != null);
-    }
+    const runDriver = struct {
+        fn call(a: std.mem.Allocator, io_ctx: std.Io, cmd: [*:0]const u8, drv: []const u8, drv_z: [*:0]const u8, script: []const u8) !process.Captured {
+            try std.Io.Dir.cwd().writeFile(io_ctx, .{ .sub_path = drv, .data = script });
+            const argv = [_]?[*:0]const u8{ cmd, "/d", "/c", drv_z, null };
+            return try process.capture(&argv, a, .{ .timeout_ms = 30_000, .inherit_env = true });
+        }
+        fn pctEscape(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+            var buf: std.ArrayList(u8) = .empty;
+            try appendWindowsPercentQuoted(a, &buf, s);
+            return buf.items;
+        }
+    };
 
-    {
-        const cmdline = try std.fmt.allocPrintSentinel(arena, "\"{s}\" \"u\"ninstall", .{alias}, 0);
-        const argv = [_]?[*:0]const u8{ cmd_exe.ptr, "/d", "/c", cmdline.ptr, null };
-        const res = try process.capture(&argv, arena, .{ .timeout_ms = 30_000, .inherit_env = true });
-        try std.testing.expectEqual(@as(i32, 1), res.exit_code);
-        try std.testing.expect(std.mem.indexOf(u8, res.stderr, "metacodes uninstall") != null);
-    }
-
+    const alias_q = try runDriver.pctEscape(arena, alias);
     const marker = try std.fs.path.join(arena, &.{ root, "injected.txt" });
+    const marker_q = try runDriver.pctEscape(arena, marker);
+
     {
-        const cmdline = try std.fmt.allocPrintSentinel(arena, "\"{s}\" --flag=\"a&echo PWNED>{s}\"", .{ alias, marker }, 0);
-        const argv = [_]?[*:0]const u8{ cmd_exe.ptr, "/d", "/c", cmdline.ptr, null };
-        _ = try process.capture(&argv, arena, .{ .timeout_ms = 30_000, .inherit_env = true });
+        const script = try std.fmt.allocPrint(arena, "@echo off\r\n\"{s}\" uninstall\r\n", .{alias_q});
+        const res = try runDriver.call(arena, io, cmd_exe.ptr, driver, driver_z.ptr, script);
+        try std.testing.expectEqual(@as(i32, 1), res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, res.stderr, "metacodes uninstall") != null);
+    }
+
+    {
+        const script = try std.fmt.allocPrint(arena, "@echo off\r\n\"{s}\" \"u\"ninstall\r\n", .{alias_q});
+        const res = try runDriver.call(arena, io, cmd_exe.ptr, driver, driver_z.ptr, script);
+        try std.testing.expectEqual(@as(i32, 1), res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, res.stderr, "metacodes uninstall") != null);
+    }
+
+    {
+        const script = try std.fmt.allocPrint(arena, "@echo off\r\n\"{s}\" \"a&echo PWNED>{s}\"\r\n", .{ alias_q, marker_q });
+        const res = try runDriver.call(arena, io, cmd_exe.ptr, driver, driver_z.ptr, script);
+        try std.testing.expectEqual(@as(i32, 127), res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, res.stderr, "removed") != null);
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, marker, .{}));
     }
 
     {
-        const cmdline = try std.fmt.allocPrintSentinel(arena, "\"{s}\" --version", .{alias}, 0);
-        const argv = [_]?[*:0]const u8{ cmd_exe.ptr, "/d", "/c", cmdline.ptr, null };
-        const res = try process.capture(&argv, arena, .{ .timeout_ms = 30_000, .inherit_env = true });
+        const script = try std.fmt.allocPrint(arena, "@echo off\r\n\"{s}\" a\"b&echo PWNED>{s}\"\r\n", .{ alias_q, marker_q });
+        const res = try runDriver.call(arena, io, cmd_exe.ptr, driver, driver_z.ptr, script);
+        try std.testing.expectEqual(@as(i32, 127), res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, res.stderr, "removed") != null);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, marker, .{}));
+    }
+
+    {
+        const script = try std.fmt.allocPrint(arena, "@echo off\r\n\"{s}\" \"a\"\"&echo PWNED>{s}\"\r\n", .{ alias_q, marker_q });
+        const res = try runDriver.call(arena, io, cmd_exe.ptr, driver, driver_z.ptr, script);
+        try std.testing.expectEqual(@as(i32, 127), res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, res.stderr, "removed") != null);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, marker, .{}));
+    }
+
+    {
+        const script = try std.fmt.allocPrint(arena, "@echo off\r\n\"{s}\" --version\r\n", .{alias_q});
+        const res = try runDriver.call(arena, io, cmd_exe.ptr, driver, driver_z.ptr, script);
         try std.testing.expectEqual(@as(i32, 127), res.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, res.stderr, "removed") != null);
     }
 
     const exe_target = try std.fs.path.join(arena, &.{ bin_dir, "metacodes.exe" });
+    const legacy_exe = try std.fs.path.join(arena, &.{ root, "legacy-probe.exe" });
     const ps_exe = try std.fmt.allocPrintSentinel(arena, "{s}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", .{std.mem.trimEnd(u8, system_root, "\\/")}, 0);
     const cs_path = try std.fs.path.join(arena, &.{ root, "probe.cs" });
     const cs_src =
@@ -425,28 +463,73 @@ test "windowsAliasBody passes special arguments, keeps exit code, and blocks uni
     const compile_script = try std.fmt.allocPrintSentinel(
         arena,
         "Add-Type -Path '{s}' -OutputAssembly '{s}' -OutputType ConsoleApplication",
-        .{ cs_path, exe_target },
+        .{ cs_path, legacy_exe },
         0,
     );
     const ps_argv = [_]?[*:0]const u8{ ps_exe.ptr, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", compile_script.ptr, null };
     const built = try process.capture(&ps_argv, arena, .{ .timeout_ms = 60_000, .inherit_env = true });
     if (built.exit_code != 0) return error.SkipZigTest;
 
+    const legacy_cmd = try std.fs.path.join(arena, &.{ bin_dir, "metacode-legacy.cmd" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = legacy_cmd, .data = try windowsLegacyAliasBody(arena, legacy_exe) });
+    const legacy_record = try std.fs.path.join(arena, &.{ root, "legacy-args.txt" });
+    const legacy_record_q = try runDriver.pctEscape(arena, legacy_record);
+    {
+        const script = try std.fmt.allocPrint(
+            arena,
+            "@echo off\r\nchcp 65001 >nul\r\nset \"MC_PROBE_OUT={s}\"\r\n\"{s}\" \"from legacy\" \"a & b\"\r\n",
+            .{ legacy_record_q, alias_q },
+        );
+        const res = try runDriver.call(arena, io, cmd_exe.ptr, driver, driver_z.ptr, script);
+        try std.testing.expectEqual(@as(i32, 23), res.exit_code);
+        const recorded = try std.Io.Dir.cwd().readFileAlloc(io, legacy_record, arena, .limited(64 << 10));
+        try std.testing.expect(std.mem.indexOf(u8, recorded, "from legacy") != null);
+        try std.testing.expect(std.mem.indexOf(u8, recorded, "a & b") != null);
+    }
+    {
+        const script = try std.fmt.allocPrint(arena, "@echo off\r\n\"{s}\" uninstall\r\n", .{alias_q});
+        const res = try runDriver.call(arena, io, cmd_exe.ptr, driver, driver_z.ptr, script);
+        try std.testing.expectEqual(@as(i32, 1), res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, res.stderr, "metacodes uninstall") != null);
+    }
+
+    try std.Io.Dir.cwd().copyFile(legacy_exe, std.Io.Dir.cwd(), exe_target, io, .{});
+
     const record_path = try std.fs.path.join(arena, &.{ root, "args.txt" });
-    const run_cmd = try std.fmt.allocPrintSentinel(
-        arena,
-        "set \"MC_PROBE_OUT={s}\" && \"{s}\" \"hello world\" \"say \\\"hi\\\"\" \"100%!bang!\" \"a^b&c\" \"中文参数\" --flag=\"x&y\"",
-        .{ record_path, alias },
-        0,
-    );
-    const run_argv = [_]?[*:0]const u8{ cmd_exe.ptr, "/d", "/c", run_cmd.ptr, null };
-    const run_res = try process.capture(&run_argv, arena, .{ .timeout_ms = 30_000, .inherit_env = true });
-    try std.testing.expectEqual(@as(i32, 23), run_res.exit_code);
-    const recorded = try std.Io.Dir.cwd().readFileAlloc(io, record_path, arena, .limited(64 << 10));
-    try std.testing.expect(std.mem.indexOf(u8, recorded, "hello world") != null);
-    try std.testing.expect(std.mem.indexOf(u8, recorded, "say \"hi\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, recorded, "100%!bang!") != null);
-    try std.testing.expect(std.mem.indexOf(u8, recorded, "a^b&c") != null);
-    try std.testing.expect(std.mem.indexOf(u8, recorded, "中文参数") != null);
-    try std.testing.expect(std.mem.indexOf(u8, recorded, "--flag=x&y") != null);
+    const record_path_q = try runDriver.pctEscape(arena, record_path);
+    const first_arg_cases = [_][]const u8{
+        "你好 世界",
+        "a & b",
+        "100%!bang!",
+        "a^b&c",
+    };
+    for (first_arg_cases) |arg1| {
+        const arg1_q = try runDriver.pctEscape(arena, arg1);
+        const script = try std.fmt.allocPrint(
+            arena,
+            "@echo off\r\nchcp 65001 >nul\r\nset \"MC_PROBE_OUT={s}\"\r\n\"{s}\" \"{s}\"\r\n",
+            .{ record_path_q, alias_q, arg1_q },
+        );
+        const run_res = try runDriver.call(arena, io, cmd_exe.ptr, driver, driver_z.ptr, script);
+        try std.testing.expectEqual(@as(i32, 23), run_res.exit_code);
+        const recorded = try std.Io.Dir.cwd().readFileAlloc(io, record_path, arena, .limited(64 << 10));
+        try std.testing.expectEqualStrings(arg1, std.mem.trimEnd(u8, recorded, "\r\n"));
+    }
+
+    {
+        const script = try std.fmt.allocPrint(
+            arena,
+            "@echo off\r\nchcp 65001 >nul\r\nset \"MC_PROBE_OUT={s}\"\r\n\"{s}\" \"hello world\" \"say \\\"hi\\\"\" \"100%%!bang!\" \"a^b&c\" \"中文参数\" --flag=\"x&y\"\r\n",
+            .{ record_path_q, alias_q },
+        );
+        const run_res = try runDriver.call(arena, io, cmd_exe.ptr, driver, driver_z.ptr, script);
+        try std.testing.expectEqual(@as(i32, 23), run_res.exit_code);
+        const recorded = try std.Io.Dir.cwd().readFileAlloc(io, record_path, arena, .limited(64 << 10));
+        try std.testing.expect(std.mem.indexOf(u8, recorded, "hello world") != null);
+        try std.testing.expect(std.mem.indexOf(u8, recorded, "say \"hi\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, recorded, "100%!bang!") != null);
+        try std.testing.expect(std.mem.indexOf(u8, recorded, "a^b&c") != null);
+        try std.testing.expect(std.mem.indexOf(u8, recorded, "中文参数") != null);
+        try std.testing.expect(std.mem.indexOf(u8, recorded, "--flag=x&y") != null);
+    }
 }

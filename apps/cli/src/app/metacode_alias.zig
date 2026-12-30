@@ -97,13 +97,37 @@ fn resolveDataDir(arena: std.mem.Allocator, home: ?[]const u8, explicit: ?[]cons
     return try std.fs.path.join(arena, &.{ home_dir, ".metacode" });
 }
 
-fn readOldInstallRecord(arena: std.mem.Allocator, io: std.Io, home: ?[]const u8, metacode_data_dir: ?[]const u8) !?ProvenRecord {
+fn readRegularFileLimited(arena: std.mem.Allocator, path_z: [*:0]const u8, limit: usize) !?[]u8 {
+    const flags: pfs.O = if (is_windows)
+        .{ .ACCMODE = .RDONLY }
+    else
+        .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true };
+    const fd = pfs.open(path_z, flags, 0);
+    if (fd < 0) return null;
+    defer pfs.close(fd);
+    const info = pfs.fileInfo(fd) catch return null;
+    if (!info.is_regular) return null;
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, &buf);
+        if (n < 0) return null;
+        if (n == 0) break;
+        const len: usize = @intCast(n);
+        if (out.items.len + len > limit) return null;
+        try out.appendSlice(arena, buf[0..len]);
+    }
+    return out.items;
+}
+
+fn readOldInstallRecord(arena: std.mem.Allocator, _: std.Io, home: ?[]const u8, metacode_data_dir: ?[]const u8) !?ProvenRecord {
     const data_dir = (try resolveDataDir(arena, home, metacode_data_dir)) orelse return null;
     const record_path = try std.fs.path.join(arena, &.{ data_dir, "install.json" });
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, record_path, arena, .limited(max_record_bytes)) catch return null;
+    const record_z = try arena.dupeZ(u8, record_path);
+    const bytes = (try readRegularFileLimited(arena, record_z.ptr, max_record_bytes)) orelse return null;
     const parsed = std.json.parseFromSliceLeaky(OldInstallRecord, arena, bytes, .{ .ignore_unknown_fields = true }) catch return null;
     if (!std.mem.eql(u8, parsed.source, old_source)) return null;
-    if (parsed.install_dir.len == 0) return null;
+    if (parsed.install_dir.len == 0 or !std.fs.path.isAbsolute(parsed.install_dir)) return null;
     if (!isSafeVersion(parsed.installed_version)) return null;
     return .{
         .install_dir = parsed.install_dir,
@@ -171,7 +195,10 @@ pub fn fileContainsBytesChunked(
     if (needle.len == 0) return false;
     const st = pfs.statNoFollow(path_z) catch return false;
     if (st.kind != .regular) return false;
-    const flags: pfs.O = if (is_windows) .{ .ACCMODE = .RDONLY } else .{ .ACCMODE = .RDONLY, .NOFOLLOW = true };
+    const flags: pfs.O = if (is_windows)
+        .{ .ACCMODE = .RDONLY }
+    else
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true };
     const fd = pfs.open(path_z, flags, 0);
     if (fd < 0) return false;
     defer pfs.close(fd);
@@ -221,13 +248,20 @@ fn filesEqualBytes(arena: std.mem.Allocator, a: []const u8, b: []const u8) bool 
     const sa = pfs.statNoFollow(az.ptr) catch return false;
     const sb = pfs.statNoFollow(bz.ptr) catch return false;
     if (sa.kind != .regular or sb.kind != .regular or sa.size != sb.size) return false;
-    const flags: pfs.O = if (is_windows) .{ .ACCMODE = .RDONLY } else .{ .ACCMODE = .RDONLY, .NOFOLLOW = true };
+    const flags: pfs.O = if (is_windows)
+        .{ .ACCMODE = .RDONLY }
+    else
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true };
     const fa = pfs.open(az.ptr, flags, 0);
     if (fa < 0) return false;
     defer pfs.close(fa);
+    const ia = pfs.fileInfo(fa) catch return false;
+    if (!ia.is_regular) return false;
     const fb = pfs.open(bz.ptr, flags, 0);
     if (fb < 0) return false;
     defer pfs.close(fb);
+    const ib = pfs.fileInfo(fb) catch return false;
+    if (!ib.is_regular) return false;
     var ba: [scan_chunk_bytes]u8 = undefined;
     var bb: [scan_chunk_bytes]u8 = undefined;
     while (true) {
@@ -261,8 +295,8 @@ fn writePosixScriptAtomic(arena: std.mem.Allocator, io: std.Io, path: []const u8
     const tmp_path = try std.fmt.allocPrint(arena, "{s}.metacodes-tmp-{s}", .{ path, &hex });
     const tmp_z = try arena.dupeZ(u8, tmp_path);
     const dst_z = try arena.dupeZ(u8, path);
-    try cwd.writeFile(io, .{ .sub_path = tmp_path, .data = body });
     errdefer cwd.deleteFile(io, tmp_path) catch {};
+    try cwd.writeFile(io, .{ .sub_path = tmp_path, .data = body });
     if (!is_windows) _ = pfs.chmod(tmp_z.ptr, 0o755);
     if (replace) {
         try pfs.replaceFile(tmp_z.ptr, dst_z.ptr);
@@ -314,7 +348,7 @@ fn earlierOnPosixPath(arena: std.mem.Allocator, path_env: []const u8, alias_dir:
 fn isPosixExecutableFile(arena: std.mem.Allocator, path: []const u8) bool {
     if (is_windows) return false;
     const path_z = arena.dupeZ(u8, path) catch return false;
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
     if (fd < 0) return false;
     defer pfs.close(fd);
     const info = pfs.fileInfo(fd) catch return false;
@@ -647,8 +681,8 @@ fn writeWindowsFileAtomic(arena: std.mem.Allocator, io: std.Io, path: []const u8
     if (!platform.rng.randomBytes(&raw)) return error.Unexpected;
     const hex = std.fmt.bytesToHex(raw, .lower);
     const tmp_path = try std.fmt.allocPrint(arena, "{s}.metacodes-tmp-{s}", .{ path, &hex });
-    try cwd.writeFile(io, .{ .sub_path = tmp_path, .data = body });
     errdefer cwd.deleteFile(io, tmp_path) catch {};
+    try cwd.writeFile(io, .{ .sub_path = tmp_path, .data = body });
     const tmp_z = try arena.dupeZ(u8, tmp_path);
     const dst_z = try arena.dupeZ(u8, path);
     try pfs.replaceFile(tmp_z.ptr, dst_z.ptr);
@@ -656,7 +690,7 @@ fn writeWindowsFileAtomic(arena: std.mem.Allocator, io: std.Io, path: []const u8
 
 fn applyWindows(arena: std.mem.Allocator, io: std.Io, options: ApplyOptions, log: *std.Io.Writer) !void {
     if (!is_windows) return;
-    if (options.link_dir != null and !std.mem.eql(u8, options.link_name, "metacodes")) return;
+    if (!std.mem.eql(u8, options.link_name, "metacodes")) return;
     const local_app_data = options.local_app_data orelse (try platform.paths.envOwned(arena, "LOCALAPPDATA")) orelse return;
     if (local_app_data.len == 0) return;
     const default_prefix = try std.fs.path.join(arena, &.{ local_app_data, "Programs", "metacodes" });
@@ -668,6 +702,7 @@ fn applyWindows(arena: std.mem.Allocator, io: std.Io, options: ApplyOptions, log
     const alias_body = try launcher.windowsAliasBody(arena);
 
     var can_write_alias = true;
+    var alias_was_ours = false;
     if (pfs.statNoFollow(alias_z.ptr)) |st| {
         if (st.kind != .regular) {
             try log.print("warning: left {s} alone: it is not a regular file\n", .{alias_path});
@@ -680,6 +715,8 @@ fn applyWindows(arena: std.mem.Allocator, io: std.Io, options: ApplyOptions, log
             if (!launcher.isWindowsAlias(existing)) {
                 try log.print("warning: left {s} alone: it is not a metacodes command shim\n", .{alias_path});
                 can_write_alias = false;
+            } else {
+                alias_was_ours = true;
             }
         }
     } else |err| switch (err) {
@@ -745,11 +782,7 @@ fn applyWindows(arena: std.mem.Allocator, io: std.Io, options: ApplyOptions, log
             if (write_legacy) {
                 try writeWindowsFileAtomic(arena, io, legacy_cmd, try launcher.windowsLegacyAliasBody(arena, old_exe));
             }
-            const orig_type: u32 = if (user_val) |u| u.reg_type else winreg.REG_EXPAND_SZ;
-            const reg_type: u32 = if (orig_type == winreg.REG_EXPAND_SZ or std.mem.indexOfScalar(u8, rw.new_value, '%') != null)
-                winreg.REG_EXPAND_SZ
-            else
-                winreg.REG_SZ;
+            const reg_type: u32 = if (user_val) |u| u.reg_type else winreg.REG_EXPAND_SZ;
             try winreg.writePathValue(arena, reg.user_hkey, reg.user_subkey, reg.value_name, rw.new_value, reg_type, reg.broadcast);
             try log.writeAll("warning: `metacode` will start MetaCodes in new terminals (open a new terminal for the PATH change to take effect); use `metacode-legacy` to start the previous MetaCode CLI\n");
             if (!hasSignIn(arena, io, options.state_root, options.has_sign_in)) {
@@ -769,6 +802,12 @@ fn applyWindows(arena: std.mem.Allocator, io: std.Io, options: ApplyOptions, log
                 error.NotFound => try writeWindowsFileAtomic(arena, io, legacy_cmd, try launcher.windowsLegacyAliasBody(arena, old_exe)),
                 else => {},
             }
+            if (!alias_was_ours) {
+                try log.writeAll("warning: `metacode` now starts MetaCodes; use `metacode-legacy` to start the previous MetaCode CLI\n");
+                if (!hasSignIn(arena, io, options.state_root, options.has_sign_in)) {
+                    try log.writeAll("warning: MetaCodes is not signed in yet; sign in with `metacodes login` (your previous MetaCode account does not work directly)\n");
+                }
+            }
         },
         .old_not_on_path => {},
     }
@@ -782,7 +821,7 @@ pub fn removeAndRestorePosix(arena: std.mem.Allocator, io: std.Io, options: Clea
 fn removeAndRestorePosixInner(arena: std.mem.Allocator, io: std.Io, options: CleanupOptions, log: *std.Io.Writer) !void {
     var dirs: std.ArrayList([]const u8) = .empty;
     if (options.launcher) |path| {
-        if (!std.mem.eql(u8, std.fs.path.basename(path), "metacode")) {
+        if (std.mem.eql(u8, std.fs.path.basename(path), "metacodes")) {
             if (std.fs.path.dirname(path)) |dir| try dirs.append(arena, dir);
         }
     }
@@ -832,7 +871,9 @@ fn removeAndRestorePosixInner(arena: std.mem.Allocator, io: std.Io, options: Cle
                         if (pfs.renameNoReplace(cand_z.ptr, alias_z.ptr)) |_| {
                             try log.print("{s}: restored {s} from {s}\n", .{ options.log_prefix, alias_path, cand });
                             break;
-                        } else |_| {}
+                        } else |rerr| {
+                            try log.print("{s}: could not restore {s} from {s} ({s}); the previous MetaCode CLI remains at {s}\n", .{ options.log_prefix, alias_path, cand, @errorName(rerr), cand });
+                        }
                     }
                 }
                 continue;
@@ -890,6 +931,8 @@ const winreg = if (is_windows) struct {
     const HKEY = ?*anyopaque;
     const ERROR_SUCCESS: u32 = 0;
     const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_MORE_DATA: u32 = 234;
+    const max_reg_bytes: u32 = 1 << 20;
     const KEY_READ: u32 = 0x20019;
     const KEY_SET_VALUE: u32 = 0x0002;
     const KEY_ALL_ACCESS: u32 = 0xF003F;
@@ -927,17 +970,30 @@ const winreg = if (is_windows) struct {
         if (probe_rc == ERROR_FILE_NOT_FOUND) return null;
         if (probe_rc != ERROR_SUCCESS) return error.RegistryReadFailed;
         if (reg_type != REG_SZ and reg_type != REG_EXPAND_SZ) return error.RegistryReadFailed;
+        if (byte_len > max_reg_bytes) return error.RegistryReadFailed;
         if (byte_len == 0) return .{ .value = "", .reg_type = reg_type };
 
-        const unit_count = (byte_len + 1) / 2;
-        const units = try arena.alloc(u16, unit_count + 1);
-        var actual_bytes: u32 = @intCast(units.len * 2);
-        const read_rc = RegQueryValueExW(key, name_w.ptr, null, &reg_type, @ptrCast(units.ptr), &actual_bytes);
-        if (read_rc != ERROR_SUCCESS) return error.RegistryReadFailed;
-        var used_units = actual_bytes / 2;
-        while (used_units > 0 and units[used_units - 1] == 0) : (used_units -= 1) {}
-        const utf8 = try std.unicode.utf16LeToUtf8Alloc(arena, units[0..used_units]);
-        return .{ .value = utf8, .reg_type = reg_type };
+        var attempts: usize = 0;
+        while (attempts < 4) : (attempts += 1) {
+            if (byte_len > max_reg_bytes) return error.RegistryReadFailed;
+            const unit_count = (byte_len + 1) / 2;
+            const units = try arena.alloc(u16, unit_count + 1);
+            var actual_bytes: u32 = @intCast(units.len * 2);
+            reg_type = 0;
+            const read_rc = RegQueryValueExW(key, name_w.ptr, null, &reg_type, @ptrCast(units.ptr), &actual_bytes);
+            if (read_rc == ERROR_MORE_DATA) {
+                byte_len = actual_bytes;
+                continue;
+            }
+            if (read_rc != ERROR_SUCCESS) return error.RegistryReadFailed;
+            if (reg_type != REG_SZ and reg_type != REG_EXPAND_SZ) return error.RegistryReadFailed;
+            if (actual_bytes > max_reg_bytes) return error.RegistryReadFailed;
+            var used_units = actual_bytes / 2;
+            while (used_units > 0 and units[used_units - 1] == 0) : (used_units -= 1) {}
+            const utf8 = try std.unicode.utf16LeToUtf8Alloc(arena, units[0..used_units]);
+            return .{ .value = utf8, .reg_type = reg_type };
+        }
+        return error.RegistryReadFailed;
     }
 
     fn writePathValue(arena: std.mem.Allocator, root_hkey: usize, subkey: []const u8, value_name: []const u8, value: []const u8, reg_type: u32, broadcast: bool) !void {
@@ -956,7 +1012,7 @@ const winreg = if (is_windows) struct {
         if (broadcast) {
             const env_w = std.unicode.utf8ToUtf16LeStringLiteral("Environment");
             var result: usize = 0;
-            _ = SendMessageTimeoutW(@ptrFromInt(0xffff), WM_SETTINGCHANGE, 0, @intFromPtr(env_w.ptr), SMTO_ABORTIFHUNG, 5000, &result);
+            _ = SendMessageTimeoutW(@ptrFromInt(0xffff), WM_SETTINGCHANGE, 0, @intFromPtr(env_w), SMTO_ABORTIFHUNG, 5000, &result);
         }
     }
 
@@ -1587,6 +1643,91 @@ test "metacode_alias: Windows injectable registry preserves REG_EXPAND_SZ, write
     try testing.expectEqualStrings(nopath_with_bin, after_nopath_reorder.value);
     try testing.expectError(error.FileNotFound, cwd.access(io, try std.fs.path.join(arena, &.{ bin_dir, "metacode-legacy.cmd" }), .{}));
     try testing.expect(std.mem.indexOf(u8, nopath_reorder_log.written(), "still starts") != null);
+
+    const reg_sz_with_pct = try std.fmt.allocPrint(arena, "%SystemRoot%\\System32;{s};D:\\keep;{s}", .{ old_dir, bin_dir });
+    try winreg.writePathValue(arena, 0x80000001, user_key, "Path", reg_sz_with_pct, winreg.REG_SZ, false);
+    var reg_sz_log: std.Io.Writer.Allocating = .init(arena);
+    apply(arena, io, .{
+        .prefix = prefix,
+        .executable = exe,
+        .state_root = state_dir,
+        .local_app_data = local_app,
+        .metacode_data_dir = data_dir,
+        .has_sign_in = alwaysSignedIn,
+        .windows_registry = reg_target,
+    }, &reg_sz_log.writer);
+    const after_reg_sz = (try winreg.readPathValue(arena, 0x80000001, user_key, "Path")).?;
+    try testing.expectEqual(winreg.REG_SZ, after_reg_sz.reg_type);
+    try testing.expectEqualStrings(expected_path, after_reg_sz.value);
+
+    cwd.deleteFile(io, try std.fs.path.join(arena, &.{ bin_dir, "metacode.cmd" })) catch {};
+    cwd.deleteFile(io, try std.fs.path.join(arena, &.{ bin_dir, "metacode-legacy.cmd" })) catch {};
+    var already_before_log: std.Io.Writer.Allocating = .init(arena);
+    apply(arena, io, .{
+        .prefix = prefix,
+        .executable = exe,
+        .state_root = state_dir,
+        .local_app_data = local_app,
+        .metacode_data_dir = data_dir,
+        .has_sign_in = neverSignedIn,
+        .windows_registry = reg_target,
+    }, &already_before_log.writer);
+    try testing.expect(std.mem.indexOf(u8, already_before_log.written(), "metacode-legacy") != null);
+    try testing.expect(std.mem.indexOf(u8, already_before_log.written(), "sign in") != null);
+    try cwd.access(io, try std.fs.path.join(arena, &.{ bin_dir, "metacode-legacy.cmd" }), .{});
+}
+
+test "metacode_alias: POSIX FIFO safety and relative install_dir rejection" {
+    if (is_windows) return error.SkipZigTest;
+    const posix_fifo = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = std.Io.Dir.cwd();
+
+    var fx: AliasFixture = .{ .tmp = undefined };
+    try fx.init(arena);
+    defer fx.deinit();
+
+    const earlier_dir = try std.fs.path.join(arena, &.{ fx.root, "earlier-fifo" });
+    try cwd.createDirPath(testing.io, earlier_dir);
+    const earlier_fifo = try std.fs.path.join(arena, &.{ earlier_dir, "metacode" });
+    try testing.expectEqual(@as(c_int, 0), posix_fifo.mkfifo((try arena.dupeZ(u8, earlier_fifo)).ptr, 0o755));
+
+    try cwd.createDirPath(testing.io, fx.metacode_data);
+    const record_fifo = try std.fs.path.join(arena, &.{ fx.metacode_data, "install.json" });
+    try testing.expectEqual(@as(c_int, 0), posix_fifo.mkfifo((try arena.dupeZ(u8, record_fifo)).ptr, 0o600));
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    apply(arena, testing.io, .{
+        .prefix = fx.prefix,
+        .executable = fx.executable,
+        .state_root = fx.state_root,
+        .link_dir = fx.link_dir,
+        .home = fx.home,
+        .metacode_data_dir = fx.metacode_data,
+        .path_env = try std.fmt.allocPrint(arena, "{s}:{s}", .{ earlier_dir, fx.link_dir }),
+        .has_sign_in = alwaysSignedIn,
+    }, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "comes before") == null);
+    const alias_path = try std.fs.path.join(arena, &.{ fx.link_dir, "metacode" });
+    try cwd.access(testing.io, alias_path, .{});
+
+    cwd.deleteFile(testing.io, record_fifo) catch {};
+    const rel_record = try std.json.Stringify.valueAlloc(arena, .{
+        .source = "website-install-script",
+        .install_dir = "relative/bin",
+        .installed_version = "0.2.33",
+    }, .{});
+    try cwd.writeFile(testing.io, .{ .sub_path = record_fifo, .data = rel_record });
+    const fake_target = try std.fs.path.join(arena, &.{ fx.link_dir, "fake-old" });
+    try cwd.writeFile(testing.io, .{
+        .sub_path = fake_target,
+        .data = "\"format\":\"metacode-distribution-identity-v1\",\"product_version\":\"0.2.33\"",
+    });
+    try testing.expect((try proveOldProgram(arena, testing.io, fake_target, "relative/bin", fx.home, fx.metacode_data)) == null);
 }
 
 test "metacode_alias: POSIX skips dev, custom prefix, custom link-name, no-alias, and auto-detects on upgrade" {
