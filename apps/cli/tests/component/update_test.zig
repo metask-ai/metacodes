@@ -1576,7 +1576,7 @@ test "update: the real installer names every option update passes to a release u
     const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ cli, "install", "--help" } });
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
-    for ([_][]const u8{ "--prefix", "--upgrade", "--sdk", "--no-sdk", "--allow-downgrade", "--release-base", "--checkout", "--skip-lean" }) |flag| {
+    for ([_][]const u8{ "--prefix", "--upgrade", "--sdk", "--no-sdk", "--allow-downgrade", "--release-base", "--checkout", "--skip-lean", "--no-alias", "--no-path", "--ensure-path" }) |flag| {
         if (std.mem.indexOf(u8, result.stdout, flag) == null) {
             std.debug.print("`metacodes install --help` no longer names {s}:\n{s}\n", .{ flag, result.stdout });
             return error.TestExpectedEqual;
@@ -3582,4 +3582,86 @@ test "update: cross-version downgrade replaces Lean with the target version's ma
     try testing.expectEqual(update.Action.downgrade, skipped.action);
     try testing.expect(!present(try libexecPath(&env, LEAN_KERNEL)));
     try testing.expect(!present(try std.fs.path.join(a, &.{ env.prefix, "libexec" })));
+}
+
+test "update: upgrade adds metacode alias with warnings and downgrade to an older unit removes it and restores legacy" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const cwd = std.Io.Dir.cwd();
+
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const default_prefix = try std.fs.path.join(a, &.{ home, ".local", "opt", "metacodes" });
+    const link_dir = try std.fs.path.join(a, &.{ home, ".local", "bin" });
+    const data_dir = try std.fs.path.join(a, &.{ home, ".metacode" });
+    env.prefix = default_prefix;
+    try cwd.createDirPath(testing.io, link_dir);
+    try cwd.createDirPath(testing.io, data_dir);
+
+    const staged_old = try env.stage(.{ .version = "0.19.2" });
+    var init_log: std.Io.Writer.Allocating = .init(a);
+    _ = try install.run(a, testing.io, staged_old.dir, .{
+        .prefix = default_prefix,
+        .link_dir = link_dir,
+        .no_alias = true,
+        .home = home,
+        .self_check = false,
+    }, &init_log.writer);
+
+    const old_path = try std.fs.path.join(a, &.{ link_dir, "metacode" });
+    const legacy_path = try std.fs.path.join(a, &.{ link_dir, "metacode-legacy" });
+    const old_bytes = "ELF...\"format\":\"metacode-distribution-identity-v1\",\"product_version\":\"0.2.33\"...";
+    try cwd.writeFile(testing.io, .{ .sub_path = old_path, .data = old_bytes });
+    try cwd.writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(a, &.{ data_dir, "install.json" }),
+        .data = try std.json.Stringify.valueAlloc(a, .{
+            .source = "website-install-script",
+            .install_dir = link_dir,
+            .installed_version = "0.2.33",
+        }, .{}),
+    });
+
+    platform.paths.setEnv(PROBE_HOME_ENV, try a.dupeZ(u8, home));
+    platform.paths.setEnv("METACODES_UPDATE_PROBE_METACODE_DATA_DIR", try a.dupeZ(u8, data_dir));
+    platform.paths.setEnv("METACODES_UPDATE_PROBE_PATH", try a.dupeZ(u8, link_dir));
+    defer platform.paths.unsetEnv("METACODES_UPDATE_PROBE_METACODE_DATA_DIR");
+    defer platform.paths.unsetEnv("METACODES_UPDATE_PROBE_PATH");
+
+    try env.publish(.{ .version = "0.19.3" }, false);
+    try env.setLatest("0.19.3");
+    var up_env = std.process.Environ.Map.init(testing.allocator);
+    defer up_env.deinit();
+    try up_env.put("HOME", home);
+    try up_env.put("METACODE_DATA_DIR", data_dir);
+    try up_env.put("METACODES_LAUNCHER", try std.fs.path.join(a, &.{ link_dir, "metacodes" }));
+
+    const upgraded = try update.run(a, testing.io, .{
+        .prefix = default_prefix,
+        .release_base = try env.mirror.base(a),
+        .environ = &up_env,
+        .hooks = .{ .self_pid = 1 },
+    }, &env.log.writer);
+    try testing.expectEqual(update.Action.upgrade, upgraded.action);
+    try testing.expectEqualStrings(old_bytes, try readText(&env, legacy_path));
+    const alias_body = try readText(&env, old_path);
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ default_prefix, "bin", "metacodes" }), (try install.launcherTarget(a, alias_body)).?);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "warning: `metacode` now starts MetaCodes") != null);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "warning: MetaCodes is not signed in yet") != null);
+
+    try env.publish(.{ .version = "0.19.2" }, false);
+    platform.paths.setEnv(HELP_ENV, "usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade]\n");
+    env.log.clearRetainingCapacity();
+    const downgraded = try update.run(a, testing.io, .{
+        .prefix = default_prefix,
+        .version = "0.19.2",
+        .allow_downgrade = true,
+        .release_base = try env.mirror.base(a),
+        .environ = &up_env,
+        .hooks = .{ .self_pid = 1 },
+    }, &env.log.writer);
+    try testing.expectEqual(update.Action.downgrade, downgraded.action);
+    try testing.expectEqualStrings(old_bytes, try readText(&env, old_path));
+    try testing.expect(!present(legacy_path));
 }

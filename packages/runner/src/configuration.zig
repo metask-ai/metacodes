@@ -100,6 +100,56 @@ pub fn pendingLocalSetup(root: []const u8, buffer: []u8) ?launch.LocalSetup {
     return .{ .path = path, .example = state_env_mod.example_file_name };
 }
 
+pub fn hasUsableSignIn(allocator: std.mem.Allocator, root: []const u8) bool {
+    if (root.len == 0) return false;
+    if (provider_oauth_mod.Session.initHome(allocator, root, provider_ids.Slug.lit("metask"))) |s| {
+        var session = s;
+        defer session.deinit();
+        if (session.load() catch false) return true;
+    } else |_| {}
+    if (@import("metacodes-internal").core.auth.loadDefault(allocator, root)) |s| {
+        var stored = s;
+        defer stored.deinit(allocator);
+        const has_key = if (stored.api_key) |k| std.mem.trim(u8, k, " \t\r\n").len > 0 else false;
+        if (has_key or stored.oauth != null) return true;
+    } else |_| {}
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const host = provider_host.Host.create(a) catch return false;
+    defer host.destroy();
+    var store_opt: ?provider_config_store.Store = provider_config_store.Store.initHome(a, root) catch null;
+    defer if (store_opt) |*store| store.deinit();
+    if (store_opt) |*store| host.adoptDurableState(store);
+    for (host.registry.profiles.items) |*profile| {
+        if (providerSignInStored(allocator, root, profile)) return true;
+        if (provider_api_key_store.load(allocator, root, profile.id) catch null) |k| {
+            var stored = k;
+            stored.deinit();
+            return true;
+        }
+    }
+    if (state_env_mod.exists(root)) {
+        const text: ?[]u8 = if (store_opt) |*store| (store.readText() catch null) else null;
+        defer if (text) |bytes| a.free(bytes);
+        var document: ?provider_config_doc.Document = if (store_opt) |*store| (store.load() catch null) else null;
+        defer if (document) |*doc| doc.deinit();
+        const allowlist = state_env_mod.allowlistFrom(
+            a,
+            host.registry.profiles.items,
+            if (document) |*doc| doc else null,
+            text,
+        ) catch state_env_mod.Allowlist{};
+        var loaded = state_env_mod.load(allocator, root, allowlist) catch return false;
+        defer loaded.deinit();
+        if (loaded.key_providers.len > 0) return true;
+        for (allowlist.others) |other| {
+            if (loaded.get(other) != null) return true;
+        }
+    }
+    return false;
+}
+
 /// Set once the configuration warning has been shown.
 var startup_warning_reported: bool = false;
 
@@ -664,4 +714,57 @@ test "countTools ignores a tools document nested 300 levels deep" {
     const arena = arena_state.allocator();
     const deep = try json_depth.nested(arena, "{\"tools\":[{\"name\":\"t\"}],\"x\":", 300, "}");
     try std.testing.expectEqual(@as(usize, 0), countTools(arena, deep));
+}
+
+test "hasUsableSignIn detects auth.json, oauth, keys, and .env without reading empty files as signed in" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const cwd = std.Io.Dir.cwd();
+
+    try std.testing.expect(!hasUsableSignIn(a, ""));
+    try std.testing.expect(!hasUsableSignIn(a, root));
+
+    const auth_path = try std.fs.path.join(a, &.{ root, "auth.json" });
+    try cwd.writeFile(io, .{ .sub_path = auth_path, .data = "{}" });
+    if (@import("builtin").os.tag != .windows) _ = pfs.chmod((try a.dupeZ(u8, auth_path)).ptr, 0o600);
+    try std.testing.expect(!hasUsableSignIn(a, root));
+
+    try cwd.writeFile(io, .{ .sub_path = auth_path, .data = "{\"api_key\":\"sk-test-123\"}" });
+    if (@import("builtin").os.tag != .windows) _ = pfs.chmod((try a.dupeZ(u8, auth_path)).ptr, 0o600);
+    try std.testing.expect(hasUsableSignIn(a, root));
+    try cwd.deleteFile(io, auth_path);
+
+    const oauth_dir = try std.fs.path.join(a, &.{ root, "oauth" });
+    try cwd.createDirPath(io, oauth_dir);
+    const metask_oauth = try std.fs.path.join(a, &.{ oauth_dir, "metask.json" });
+    try cwd.writeFile(io, .{
+        .sub_path = metask_oauth,
+        .data = "{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\",\"expires_at\":2000000000,\"token_type\":\"Bearer\"}",
+    });
+    if (@import("builtin").os.tag != .windows) _ = pfs.chmod((try a.dupeZ(u8, metask_oauth)).ptr, 0o600);
+    try std.testing.expect(hasUsableSignIn(a, root));
+    try cwd.deleteFile(io, metask_oauth);
+
+    const keys_dir = try std.fs.path.join(a, &.{ root, "keys" });
+    try cwd.createDirPath(io, keys_dir);
+    const or_key = try std.fs.path.join(a, &.{ keys_dir, "openrouter.json" });
+    try cwd.writeFile(io, .{
+        .sub_path = or_key,
+        .data = "{\"schema_version\":1,\"kind\":\"api_key\",\"key\":\"sk-or-test\"}",
+    });
+    if (@import("builtin").os.tag != .windows) _ = pfs.chmod((try a.dupeZ(u8, or_key)).ptr, 0o600);
+    try std.testing.expect(hasUsableSignIn(a, root));
+    try cwd.deleteFile(io, or_key);
+
+    const env_path = try std.fs.path.join(a, &.{ root, ".env" });
+    try cwd.writeFile(io, .{ .sub_path = env_path, .data = "# comment only\n" });
+    try std.testing.expect(!hasUsableSignIn(a, root));
+    try cwd.writeFile(io, .{ .sub_path = env_path, .data = "OPENAI_API_KEY=sk-test\n" });
+    try std.testing.expect(hasUsableSignIn(a, root));
 }

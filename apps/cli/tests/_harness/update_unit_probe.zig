@@ -37,6 +37,7 @@ const contract_help =
     \\usage: metacodes install --prefix <dir> [--state-dir <dir>] [--sdk <agentcore-bundle-dir> | --no-sdk]
     \\                         [--upgrade] [--allow-downgrade] [--force]
     \\                         [--release-base <url> | --checkout <dir>] [--skip-lean]
+    \\                         [--no-alias] [--no-path] [--ensure-path]
     \\
 ;
 
@@ -118,6 +119,12 @@ pub fn main(init: std.process.Init) !u8 {
             options.sdk = .drop;
         } else if (std.mem.eql(u8, arg, "--skip-lean")) {
             options.skip_lean = true;
+        } else if (std.mem.eql(u8, arg, "--no-alias")) {
+            options.no_alias = true;
+        } else if (std.mem.eql(u8, arg, "--no-path")) {
+            options.no_path = true;
+        } else if (std.mem.eql(u8, arg, "--ensure-path")) {
+            options.ensure_user_path = true;
         } else if (i + 1 < a.len and std.mem.eql(u8, arg, "--prefix")) {
             i += 1;
             options.prefix = a[i];
@@ -136,6 +143,9 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     options.home = init.environ_map.get("METACODES_UPDATE_PROBE_HOME");
+    options.metacode_data_dir = init.environ_map.get("METACODES_UPDATE_PROBE_METACODE_DATA_DIR");
+    options.path_env = init.environ_map.get("METACODES_UPDATE_PROBE_PATH");
+    options.launcher_env = init.environ_map.get("METACODES_UPDATE_PROBE_LAUNCHER");
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe = platform.paths.selfExeRealPath(&exe_buf) orelse return error.NoSelfPath;
     const unit = root.state_root.prefixOf(exe) orelse return error.NotInAUnit;

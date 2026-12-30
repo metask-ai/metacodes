@@ -91,6 +91,7 @@ pub fn commands(io: std.Io) launch.Commands {
         .install = .{
             .defaults = configuration.installDefaults,
             .pending_setup = configuration.pendingLocalSetup,
+            .has_sign_in = configuration.hasUsableSignIn,
         },
         .mcp = .{ .io = io, .check = configuration.checkMcp },
         .provider_keys = configuration.providerKeys,

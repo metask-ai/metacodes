@@ -177,7 +177,7 @@ const install_usage =
     \\                         [--link <bin-dir> [--link-name <name>]] [--upgrade]
     \\                         [--allow-downgrade] [--force]
     \\                         [--release-base <url> | --checkout <dir>] [--verbose]
-    \\                         [--skip-lean]
+    \\                         [--skip-lean] [--no-alias] [--no-path] [--ensure-path]
     \\
     \\Installs the release unit this executable belongs to at <dir> as one isolated
     \\install: its own state root (default <dir>/state), kernels, TinyKG and, with
@@ -185,6 +185,13 @@ const install_usage =
     \\a previous install left there, unless a link or a running process uses it.
     \\--link writes a launcher into a directory on PATH. Ends with the installed
     \\`doctor --strict`.
+    \\For standard release installs, also installs a `metacode` command (`metacode.cmd`
+    \\on Windows; --no-alias skips it). Use `metacode` only for interactive typing;
+    \\scripts and other programs should call `metacodes` directly (on Windows, an
+    \\argument with quotes nested in quotes plus `&` or `|` inside `metacode.cmd`
+    \\can cause cmd to run the rest as a command). On Windows, --no-path leaves the
+    \\user PATH untouched and --ensure-path places <dir>\bin ahead of a verified
+    \\previous MetaCode CLI entry in the user PATH.
     \\A release install prints only its version, how to run it, whether
     \\--shared-state moved earlier state, what it copied back from <dir>/state
     \\into the home .metacodes directory an earlier script switched to (one line;
@@ -252,6 +259,12 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
             options.force = true;
         } else if (std.mem.eql(u8, arg, "--skip-lean")) {
             options.skip_lean = true;
+        } else if (std.mem.eql(u8, arg, "--no-alias")) {
+            options.no_alias = true;
+        } else if (std.mem.eql(u8, arg, "--no-path")) {
+            options.no_path = true;
+        } else if (std.mem.eql(u8, arg, "--ensure-path")) {
+            options.ensure_user_path = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
             options.verbose = true;
         } else if (std.mem.eql(u8, arg, "--release-base") or std.mem.eql(u8, arg, "--checkout")) {
@@ -301,6 +314,7 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
     options.bundled_models = defaults.models;
     options.local_config_template = defaults.template;
     options.blocks_migration = @import("app/update.zig").blocksMigration;
+    options.has_sign_in = installation.has_sign_in;
     var log: std.Io.Writer.Allocating = .init(allocator);
     defer log.deinit();
     const outcome = install.run(allocator, io, source_root, options, &log.writer) catch |err| {

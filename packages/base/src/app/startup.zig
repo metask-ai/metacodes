@@ -239,6 +239,7 @@ pub const Commands = struct {
 pub const Installation = struct {
     defaults: *const fn (std.mem.Allocator) anyerror!InstallDefaults,
     pending_setup: *const fn ([]const u8, []u8) ?LocalSetup,
+    has_sign_in: *const fn (std.mem.Allocator, []const u8) bool,
 };
 
 pub const InstallDefaults = struct {
