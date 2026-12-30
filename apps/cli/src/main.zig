@@ -53,6 +53,7 @@ const platform_fs = @import("platform").fs;
 // Integration binds the MCP server here; all preparation and lifecycle
 // ownership remain in teamwork_command (stdin/stdout belong to the callback).
 pub const app_install = @import("app/install.zig");
+pub const app_metacode_alias = @import("app/metacode_alias.zig");
 pub const app_update = @import("app/update.zig");
 pub const app_uninstall = @import("app/uninstall.zig");
 pub const app_release_source = @import("app/release_source.zig");
@@ -2244,6 +2245,7 @@ test "Metask login dispatch uses JSON device flow except token import" {
 
 test {
     _ = &@import("app/install.zig");
+    _ = &@import("app/metacode_alias.zig");
     _ = &@import("app/release_source.zig");
     _ = &@import("app/release_fetch.zig");
     _ = &@import("app/update.zig");
