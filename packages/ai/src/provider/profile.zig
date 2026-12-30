@@ -433,7 +433,7 @@ pub fn defaultClassifyError(status: u16, body: []const u8) ErrorClass {
         404 => .wrong_endpoint,
         429 => .rate_limited,
         400, 422 => .bad_request,
-        500, 502, 503, 504, 529 => .transient_overload,
+        408, 500, 502, 503, 504, 507, 520, 522, 524, 529 => .transient_overload,
         else => .unknown,
     };
 }
@@ -1481,4 +1481,20 @@ test "a sign-in's redirect host, ports and revocation are checked at registratio
     // A refresh token is never sent in the clear.
     profile.oauth_revocation = .{ .url = "http://auth.example.test/oauth/revoke" };
     try std.testing.expectError(error.InvalidOAuthSignIn, validateProfile(profile));
+}
+
+test "defaultClassifyError marks transient gateway and timeout statuses retryable" {
+    for ([_]u16{ 408, 500, 502, 503, 504, 507, 520, 522, 524, 529 }) |status| {
+        const class = defaultClassifyError(status, "");
+        try std.testing.expectEqual(ErrorClass.transient_overload, class);
+        try std.testing.expect(class.isRetryableTransport());
+    }
+    for ([_]u16{ 409, 501 }) |status| {
+        const class = defaultClassifyError(status, "");
+        try std.testing.expectEqual(ErrorClass.unknown, class);
+        try std.testing.expect(!class.isRetryableTransport());
+    }
+    try std.testing.expectEqual(ErrorClass.rate_limited, defaultClassifyError(429, ""));
+    try std.testing.expectEqual(ErrorClass.bad_request, defaultClassifyError(400, ""));
+    try std.testing.expect(!defaultClassifyError(400, "").isRetryableTransport());
 }

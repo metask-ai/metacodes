@@ -4956,6 +4956,7 @@ const TurnDriver = struct {
                 // The response began a tool call: one the loop received, or
                 // one the parser saw open whose arguments never finished.
                 const tool_call_started = draft.tool_uses.items.len != 0 or stream.toolCallStarted();
+                const tool_executed = prefetch.entries.items.len != 0;
                 // See STREAM_RETRIES_PER_REQUEST.
                 const request_retry_eligible = connection_failure and !tool_call_started;
                 const overloaded = if (stream_failure) |failure| failure == error.ServiceUnavailable else false;
@@ -5032,7 +5033,7 @@ const TurnDriver = struct {
                 const reissue: ?enum { request, overload, run } = if (abort_pending)
                     null
                 else if (overloaded)
-                    (if (!tool_call_started and attempts_used < overload_attempts) .overload else null)
+                    (if (!tool_executed and attempts_used < overload_attempts) .overload else null)
                 else if (request_retry_eligible and request_stream_retries < STREAM_RETRIES_PER_REQUEST)
                     .request
                 else if (stream_turn_retries < run_retry_cap)
@@ -13861,4 +13862,134 @@ test "formatClearedDeliveredImagesNotice formats singular, plural, and fallback 
         "image limit: replaced earlier images in conversation history with placeholders to fit the image budget",
         formatClearedDeliveredImagesNotice(&tiny, .{ .cleared = 2, .bytes_before = 8192 }, 4224),
     );
+}
+
+test "mid-stream overload after tool_start and tool_stop retries and discards partial tool call when no tool executed" {
+    const a = std.testing.allocator;
+    const OverloadAfterToolFake = struct {
+        allocator: std.mem.Allocator,
+        sends: u32 = 0,
+        step: u8 = 0,
+        started: bool = false,
+        rid: log.RequestId = undefined,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self = state(ctx);
+            defer self.step += 1;
+            if (self.sends == 1) {
+                if (self.step == 0) {
+                    self.started = true;
+                    return .{ .tool_use_start = .{
+                        .id = try self.allocator.dupe(u8, "call_partial_1"),
+                        .name = try self.allocator.dupe(u8, "Write"),
+                        .input_json = try self.allocator.dupe(u8, "{\"file_path\":\"bad.txt\",\"content\":\"partial\"}"),
+                    } };
+                }
+                model_error.noteStreamError("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}");
+                return error.ServiceUnavailable;
+            }
+            if (self.step == 0) {
+                return .{ .text = try self.allocator.dupe(u8, "recovered") };
+            }
+            return null;
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(ctx: *anyopaque) api_stream.StopReason {
+            return if (state(ctx).sends == 1) .unknown else .end_turn;
+        }
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            return state(ctx).rid;
+        }
+        fn toolCallStarted(ctx: *anyopaque) bool {
+            return state(ctx).started;
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            const self = state(ctx);
+            self.sends += 1;
+            self.step = 0;
+            self.started = false;
+            self.rid = log.genRequestId();
+            model_error.noteResponseHead(200, "req_overload", 0, "");
+            return .{
+                .ctx = ctx,
+                .nextFn = next,
+                .deinitFn = streamDeinit,
+                .stopReasonFn = stop,
+                .requestIdFn = requestId,
+                .toolCallStartedFn = toolCallStarted,
+            };
+        }
+        fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "overload-tool-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{
+                .ctx = @ptrCast(self),
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "hi");
+
+    var fake = OverloadAfterToolFake{ .allocator = a };
+    var noop_ctx: u8 = 0;
+    const noop_emit = struct {
+        fn emit(_: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId, _: CoreEvent) void {}
+        fn poll(_: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId) ?@import("metacodes-guard").core.protocol.ui_event.UiEvent {
+            return null;
+        }
+    };
+    const backend = UiBackend{ .ctx = @ptrCast(&noop_ctx), .emit = noop_emit.emit, .poll = noop_emit.poll };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+    var ledger = output_semantics.Ledger.init(a);
+    defer ledger.deinit();
+
+    const result = try run(&conversation, fake.provider(), &.{}, &perm, .{
+        .max_turns = 4,
+        .colorize = false,
+        .output_ledger = &ledger,
+    }, &backend, a);
+
+    try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(u32, 2), fake.sends);
+    try std.testing.expectEqual(@as(u32, 0), result.tool_calls);
+    try std.testing.expectEqual(@as(usize, 3), conversation.len());
+    try std.testing.expectEqual(msg.Message.Origin.host, conversation.messages.items[1].origin);
+    for (conversation.messages.items) |message| {
+        for (message.blocks) |block| {
+            try std.testing.expect(block != .tool_use);
+        }
+    }
+    try std.testing.expectEqualStrings("recovered", ledger.finalText().?);
 }
