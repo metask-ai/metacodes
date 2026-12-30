@@ -525,6 +525,7 @@ typedef struct runtime_s {
     owned_t *tool_strings; /* 3 per tool: name, description, schema */
     uint32_t tool_count;
     size_t transfers;
+    struct catalog_s *catalogs;
     int destroyed;
     mutex_t host_mutex;
     host_call_t *host_calls;
@@ -873,7 +874,7 @@ static napi_value json_output(napi_env env, const char *operation, uint32_t stat
     return value;
 }
 
-static napi_value runtime_transcript_json(
+static napi_value runtime_json(
     napi_env env,
     napi_callback_info info,
     const char *operation,
@@ -894,43 +895,43 @@ static napi_value runtime_transcript_json(
 }
 
 static napi_value runtime_transcript_list_sessions(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.list_sessions", g_api->transcript->list_sessions);
+    return runtime_json(env, info, "transcript.list_sessions", g_api->transcript->list_sessions);
 }
 
 static napi_value runtime_transcript_read_messages(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.read_messages", g_api->transcript->read_messages);
+    return runtime_json(env, info, "transcript.read_messages", g_api->transcript->read_messages);
 }
 
 static napi_value runtime_transcript_resolve_session_id(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.resolve_session_id", g_api->transcript->resolve_session_id);
+    return runtime_json(env, info, "transcript.resolve_session_id", g_api->transcript->resolve_session_id);
 }
 
 static napi_value runtime_transcript_rename_session(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.rename_session", g_api->transcript->rename_session);
+    return runtime_json(env, info, "transcript.rename_session", g_api->transcript->rename_session);
 }
 
 static napi_value runtime_transcript_set_archived(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.set_archived", g_api->transcript->set_archived);
+    return runtime_json(env, info, "transcript.set_archived", g_api->transcript->set_archived);
 }
 
 static napi_value runtime_transcript_migrate_sessions(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.migrate_sessions", g_api->transcript->migrate_sessions);
+    return runtime_json(env, info, "transcript.migrate_sessions", g_api->transcript->migrate_sessions);
 }
 
 static napi_value runtime_transcript_session_occupancy(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.session_occupancy", g_api->transcript->session_occupancy);
+    return runtime_json(env, info, "transcript.session_occupancy", g_api->transcript->session_occupancy);
 }
 
 static napi_value runtime_transcript_delete_session(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.delete_session", g_api->transcript->delete_session);
+    return runtime_json(env, info, "transcript.delete_session", g_api->transcript->delete_session);
 }
 
 static napi_value runtime_transcript_request_handoff(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.request_handoff", g_api->transcript->request_handoff);
+    return runtime_json(env, info, "transcript.request_handoff", g_api->transcript->request_handoff);
 }
 
 static napi_value runtime_describe_directories(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "runtime.describe_directories", g_api->runtime->describe_directories);
+    return runtime_json(env, info, "runtime.describe_directories", g_api->runtime->describe_directories);
 }
 
 static napi_value runtime_connect_configured(napi_env env, napi_callback_info info) {
@@ -960,6 +961,82 @@ static napi_value runtime_describe_mcp(napi_env env, napi_callback_info info) {
     return json_output(env, "mcp.describe", status, &output, &diagnostic);
 }
 
+typedef struct catalog_s {
+    runtime_t *runtime;
+    metask_agentcore_skill_catalog *handle;
+    struct catalog_s *next;
+} catalog_t;
+
+static const napi_type_tag catalog_tag = {0x7087ac81de954cc2ULL, 0xb250569ef9270383ULL};
+
+static catalog_t *get_catalog(napi_env env, napi_value value) {
+    bool tagged = false;
+    void *data = NULL;
+    if (napi_check_object_type_tag(env, value, &catalog_tag, &tagged) != napi_ok || !tagged ||
+        napi_unwrap(env, value, &data) != napi_ok || !data) {
+        napi_throw_type_error(env, NULL, "expected a Skill catalog handle");
+        return NULL;
+    }
+    catalog_t *catalog = data;
+    if (!catalog->handle) {
+        napi_throw_error(env, "INVALID_STATE", "Skill catalog is released");
+        return NULL;
+    }
+    return catalog;
+}
+
+static bool get_optional_catalog(napi_env env, napi_value value, metask_agentcore_skill_catalog **out) {
+    napi_valuetype type;
+    if (napi_typeof(env, value, &type) != napi_ok) return false;
+    if (type == napi_undefined) return true;
+    catalog_t *catalog = get_catalog(env, value);
+    if (!catalog) return false;
+    *out = catalog->handle;
+    return true;
+}
+
+static bool release_catalog(napi_env env, catalog_t *catalog) {
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    uint32_t status = g_api->skill->release_catalog(catalog->handle, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK && env) {
+        throw_status(env, "skill.release_catalog", status, &diagnostic);
+        return false;
+    }
+    g_api->buffer_release(&diagnostic);
+    catalog_t **link = &catalog->runtime->catalogs;
+    while (*link != catalog) link = &(*link)->next;
+    *link = catalog->next;
+    catalog->handle = NULL;
+    catalog->runtime = NULL;
+    return true;
+}
+
+static void catalog_finalize(napi_env env, void *data, void *hint) {
+    catalog_t *catalog = data;
+    if (catalog->handle) release_catalog(NULL, catalog);
+    free(catalog);
+}
+
+static napi_value skill_release_catalog(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    runtime_t *runtime = get_runtime(env, argv[0]);
+    if (!runtime) return NULL;
+    catalog_t *catalog = get_catalog(env, argv[1]);
+    if (!catalog) return NULL;
+    if (catalog->runtime != runtime) {
+        napi_throw_type_error(env, NULL, "Skill catalog belongs to another Runtime");
+        return NULL;
+    }
+    release_catalog(env, catalog);
+    return NULL;
+}
+
+static napi_value skill_set_overrides(napi_env env, napi_callback_info info) {
+    return runtime_json(env, info, "skill.set_overrides", g_api->skill->set_overrides);
+}
+
 static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -970,6 +1047,9 @@ static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
     if (runtime->transfers) {
         throw_status(env, "runtime.destroy", METASK_AGENTCORE_STATUS_BUSY, NULL);
         return NULL;
+    }
+    while (runtime->catalogs) {
+        if (!release_catalog(env, runtime->catalogs)) return NULL;
     }
     uint32_t status = g_api->runtime->destroy(runtime->handle, &diagnostic);
     if (status != METASK_AGENTCORE_STATUS_OK) {
@@ -1085,16 +1165,19 @@ static int get_context_blocks(napi_env env, napi_value value, context_blocks_t *
 
 typedef struct {
     owned_t text;
+    owned_t skill_id, catalog_revision, arguments_json;
     input_parts_t parts;
     context_blocks_t context;
 } run_payload_t;
 
 static void free_run_payload(run_payload_t *payload) {
     free(payload->text.ptr);
-    payload->text.ptr = NULL;
-    payload->text.len = 0;
+    free(payload->skill_id.ptr);
+    free(payload->catalog_revision.ptr);
+    free(payload->arguments_json.ptr);
     free_input_parts(&payload->parts);
     free_context_blocks(&payload->context);
+    memset(payload, 0, sizeof(*payload));
 }
 
 typedef struct session_s {
@@ -1602,6 +1685,52 @@ static napi_value session_update_permission_rules(napi_env env, napi_callback_in
     return NULL;
 }
 
+typedef struct {
+    metask_agentcore_skill_policy_v1 value;
+    string_list_t ids;
+} skill_policy_t;
+
+static bool get_skill_policy(napi_env env, napi_value value, skill_policy_t *policy) {
+    napi_value states;
+    napi_valuetype type;
+    if (!get_string_list(env, value, "grantedSkillIds", &policy->ids) ||
+        napi_get_named_property(env, value, "grantedSkillStates", &states) != napi_ok ||
+        napi_typeof(env, states, &type) != napi_ok) return false;
+    policy->value.struct_size = sizeof(policy->value);
+    policy->value.granted_skill_ids = policy->ids.views;
+    policy->value.granted_skill_id_count = policy->ids.count;
+    if (type == napi_undefined) return true;
+    napi_typedarray_type element;
+    size_t count;
+    void *data;
+    if (napi_get_typedarray_info(env, states, &element, &count, &data, NULL, NULL) != napi_ok ||
+        element != napi_uint32_array || count != policy->ids.count) {
+        napi_throw_type_error(env, NULL, "grantedSkillStates needs one state per granted Skill id");
+        return false;
+    }
+    policy->value.granted_skill_states = count ? data : NULL;
+    return true;
+}
+
+static napi_value skill_bind_policy(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    skill_policy_t policy = {0};
+    metask_agentcore_skill_catalog *catalog = NULL;
+    if (get_skill_policy(env, argv[2], &policy) && get_optional_catalog(env, argv[1], &catalog)) {
+        session_t *session = get_session(env, argv[0]);
+        if (session) {
+            metask_agentcore_owned_bytes_v1 diagnostic = {0};
+            uint32_t status = g_api->skill->bind_policy(session->handle, catalog, &policy.value, &diagnostic);
+            if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "skill.bind_policy", status, &diagnostic);
+            else g_api->buffer_release(&diagnostic);
+        }
+    }
+    free_list(&policy.ids);
+    return NULL;
+}
+
 /* sessionCreate(runtime, config, dispatch, output: { restoreReport }) */
 static napi_value session_create(napi_env env, napi_callback_info info) {
     size_t argc = 4;
@@ -1620,6 +1749,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     uint32_t pending_input_enabled = 0;
     string_list_t tools = {0};
     permission_rules_t rules = {0};
+    skill_policy_t policy = {0};
     metask_agentcore_durable_budget_profile_v1 budget = {0};
     metask_agentcore_checkpoint_limits_v1 limits;
     model_capabilities_t model_capabilities = {0};
@@ -1657,6 +1787,12 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         goto done;
     if (!get_property_checkpoint(env, cfg, "checkpoint", &checkpoint)) goto done;
     if (checkpoint.ptr && !get_checkpoint_limits(env, cfg, &limits)) goto done;
+    napi_value skill_policy, skill_catalog;
+    if (!get_optional_object(env, cfg, "skillPolicy", &skill_policy) ||
+        (skill_policy && !get_skill_policy(env, skill_policy, &policy)) ||
+        napi_get_named_property(env, cfg, "skillCatalog", &skill_catalog) != napi_ok ||
+        !get_optional_catalog(env, skill_catalog, &host.skill_catalog)) goto done;
+    if (skill_policy) host.skill_policy = &policy.value;
 
     host.api_key = view_of(&api_key);
     host.base_url = view_of(&base_url);
@@ -1772,6 +1908,7 @@ done:
     free(initial_goal.ptr);
     free_list(&tools);
     free_permission_rules(&rules);
+    free_list(&policy.ids);
     free_model_capabilities(&model_capabilities);
     free_prompt_profile(&prompt_profile);
     return external;
@@ -1784,6 +1921,11 @@ static THREAD_RESULT run_thread(void *arg) {
     input.struct_size = (uint32_t)sizeof(input);
     input.kind_code = session->input_kind;
     if (input.kind_code == METASK_AGENTCORE_RUN_INPUT_TEXT) input.text = view_of(&session->payload.text);
+    if (input.kind_code == METASK_AGENTCORE_RUN_INPUT_SKILL) {
+        input.skill_id = view_of(&session->payload.skill_id);
+        input.catalog_revision = view_of(&session->payload.catalog_revision);
+        input.arguments_json = view_of(&session->payload.arguments_json);
+    }
     input.parts = session->payload.parts.parts;
     input.part_count = session->payload.parts.count;
     metask_agentcore_run_options_v1 options;
@@ -1850,28 +1992,31 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
     uint32_t stream_retry_budget = 0;
     uint32_t input_kind = METASK_AGENTCORE_RUN_INPUT_TEXT;
     run_payload_t payload = {0};
-    bool parts = false;
     if (argc < 13 || !get_u64(env, argv[1], "runId", &run_id) ||
         napi_get_value_uint32(env, argv[11], &session->time_context_code) != napi_ok ||
         napi_get_value_int32(env, argv[12], &session->utc_offset_minutes) != napi_ok ||
         napi_get_value_uint32(env, argv[3], &max_turns) != napi_ok ||
         napi_get_value_uint32(env, argv[4], &stream_retry_budget) != napi_ok ||
-        napi_is_array(env, argv[2], &parts) != napi_ok ||
-        !(parts ? get_input_parts(env, argv[2], &payload.parts) : get_string(env, argv[2], &payload.text))) {
+        napi_get_value_uint32(env, argv[5], &input_kind) != napi_ok) {
         bool pending = false;
         napi_is_exception_pending(env, &pending);
         if (!pending) napi_throw_type_error(env, NULL, "invalid Run arguments");
         return NULL;
     }
+    if (input_kind == METASK_AGENTCORE_RUN_INPUT_SKILL) {
+        if (!get_property_string(env, argv[2], "skillId", &payload.skill_id) ||
+            !get_property_string(env, argv[2], "catalogRevision", &payload.catalog_revision) ||
+            !get_property_string(env, argv[2], "argumentsJson", &payload.arguments_json)) {
+            free_run_payload(&payload);
+            return NULL;
+        }
+    } else if (input_kind == METASK_AGENTCORE_RUN_INPUT_MULTIMODAL) {
+        if (!get_input_parts(env, argv[2], &payload.parts)) return NULL;
+    } else if (!get_string(env, argv[2], &payload.text)) return NULL;
     session->run_id = run_id;
     atomic_store(&session->abort_run_id, 0);
     atomic_store(&session->abort_sent_run_id, 0);
     session->held_admitted_run_id = 0;
-    if (argc >= 6 && napi_get_value_uint32(env, argv[5], &input_kind) != napi_ok) {
-        free_run_payload(&payload);
-        napi_throw_type_error(env, NULL, "invalid input kind");
-        return NULL;
-    }
     if (argc >= 11 && !get_context_blocks(env, argv[10], &payload.context)) {
         free_run_payload(&payload);
         return NULL;
@@ -2022,7 +2167,7 @@ static napi_value runtime_transcript_import_progress(napi_env env, napi_callback
         napi_throw_error(env, "UNSUPPORTED", "the library has no import_progress extension");
         return NULL;
     }
-    return runtime_transcript_json(env, info, "transcript.import_progress", g_api->transcript->import_progress);
+    return runtime_json(env, info, "transcript.import_progress", g_api->transcript->import_progress);
 }
 
 static napi_value transcript_table_has_import_progress(napi_env env, napi_callback_info info) {
@@ -2045,6 +2190,100 @@ static napi_value transcript_table_has_import_progress(napi_env env, napi_callba
 }
 
 typedef struct {
+    metask_agentcore_skill_catalog_query_v1 value;
+    owned_t root, home, epoch;
+    metask_agentcore_skill_source_v1 *sources;
+    owned_t *strings;
+    metask_agentcore_skill_catalog *handle;
+} catalog_query_t;
+
+static void free_catalog_query(catalog_query_t *query) {
+    if (query->handle) {
+        metask_agentcore_owned_bytes_v1 diagnostic = {0};
+        g_api->skill->release_catalog(query->handle, &diagnostic);
+        g_api->buffer_release(&diagnostic);
+    }
+    free(query->root.ptr);
+    free(query->home.ptr);
+    free(query->epoch.ptr);
+    for (size_t i = 0; i < query->value.additional_source_count * 3; ++i) free(query->strings[i].ptr);
+    free(query->strings);
+    free(query->sources);
+}
+
+static bool get_property_i32(napi_env env, napi_value object, const char *name, int32_t *out) {
+    napi_value value;
+    return napi_get_named_property(env, object, name, &value) == napi_ok &&
+           napi_get_value_int32(env, value, out) == napi_ok;
+}
+
+static bool get_catalog_query(napi_env env, napi_value request, catalog_query_t *query) {
+    metask_agentcore_skill_catalog_query_v1 *value = &query->value;
+    napi_value sources;
+    uint32_t count;
+    if (!get_property_string(env, request, "workspaceRoot", &query->root) ||
+        !get_property_string(env, request, "workspaceHome", &query->home) ||
+        !get_property_string(env, request, "workspaceEpoch", &query->epoch) ||
+        !get_property_i32(env, request, "defaultUserSourcePriority", &value->default_user_source_priority) ||
+        !get_property_i32(env, request, "defaultWorkspaceSourcePriority", &value->default_workspace_source_priority) ||
+        napi_get_named_property(env, request, "additionalSources", &sources) != napi_ok ||
+        napi_get_array_length(env, sources, &count) != napi_ok) return false;
+    value->struct_size = sizeof(*value);
+    value->workspace_root = view_of(&query->root);
+    value->workspace_home = view_of(&query->home);
+    value->workspace_epoch = view_of(&query->epoch);
+    if (!count) return true;
+    query->sources = calloc(count, sizeof(*query->sources));
+    query->strings = calloc(count, 3 * sizeof(*query->strings));
+    if (!query->sources || !query->strings) {
+        napi_throw_error(env, NULL, "out of memory");
+        return false;
+    }
+    value->additional_sources = query->sources;
+    value->additional_source_count = count;
+    for (uint32_t i = 0; i < count; i++) {
+        napi_value entry;
+        metask_agentcore_skill_source_v1 *source = &query->sources[i];
+        owned_t *strings = &query->strings[(size_t)i * 3];
+        if (napi_get_element(env, sources, i, &entry) != napi_ok ||
+            !get_property_u32(env, entry, "scopeCode", &source->scope_code) ||
+            !get_property_i32(env, entry, "priority", &source->priority) ||
+            !get_property_string(env, entry, "root", &strings[0]) ||
+            !get_property_string(env, entry, "sourceInstanceId", &strings[1]) ||
+            !get_property_string(env, entry, "skillNamespace", &strings[2])) return false;
+        source->struct_size = sizeof(*source);
+        source->root = view_of(&strings[0]);
+        source->source_instance_id = view_of(&strings[1]);
+        source->skill_namespace = view_of(&strings[2]);
+    }
+    return true;
+}
+
+static napi_value catalog_result(napi_env env, runtime_t *runtime, catalog_query_t *query, napi_value descriptor) {
+    napi_value result, object;
+    catalog_t *catalog = calloc(1, sizeof(*catalog));
+    if (!catalog || napi_create_object(env, &result) != napi_ok ||
+        napi_create_object(env, &object) != napi_ok ||
+        napi_type_tag_object(env, object, &catalog_tag) != napi_ok ||
+        napi_set_named_property(env, result, "catalog", object) != napi_ok ||
+        napi_set_named_property(env, result, "descriptor", descriptor) != napi_ok ||
+        napi_wrap(env, object, catalog, catalog_finalize, NULL, NULL) != napi_ok) {
+        free(catalog);
+        napi_throw_error(env, NULL, "cannot create Skill catalog");
+        return NULL;
+    }
+    catalog->handle = query->handle;
+    query->handle = NULL;
+    catalog->runtime = runtime;
+    catalog->next = runtime->catalogs;
+    runtime->catalogs = catalog;
+    return result;
+}
+
+typedef enum { WORK_COMPACT, WORK_TRANSFER, WORK_CATALOG } work_kind_t;
+
+typedef struct {
+    work_kind_t kind;
     napi_threadsafe_function completion;
     napi_ref owner;
     napi_deferred deferred;
@@ -2056,9 +2295,18 @@ typedef struct {
     metask_agentcore_compact_result_v1 compact;
     runtime_t *runtime;
     metask_agentcore_json_request_fn_v1 transfer;
-    owned_t request;
+    union {
+        catalog_query_t query;
+        owned_t request;
+    };
     metask_agentcore_owned_bytes_v1 output;
 } session_work_t;
+
+static void free_session_work(session_work_t *work) {
+    if (work->kind == WORK_CATALOG) free_catalog_query(&work->query);
+    if (work->kind == WORK_TRANSFER) free(work->request.ptr);
+    free(work);
+}
 
 static void set_bigint(napi_env env, napi_value result, const char *name, uint64_t n) {
     napi_value value;
@@ -2097,15 +2345,16 @@ static void session_work_complete(napi_env env, napi_value callback, void *conte
         g_api->buffer_release(&work->diagnostic);
     } else {
         napi_value result = NULL;
-        if (work->session) {
+        if (work->kind == WORK_COMPACT) {
             work->session->running = 0;
             if (work->status == METASK_AGENTCORE_STATUS_OK) {
                 result = compact_result(env, work);
                 g_api->buffer_release(&work->diagnostic);
             } else throw_status(env, work->operation, work->status, &work->diagnostic);
         } else {
-            work->runtime->transfers--;
             result = json_output(env, work->operation, work->status, &work->output, &work->diagnostic);
+            if (result && work->kind == WORK_CATALOG) result = catalog_result(env, work->runtime, &work->query, result);
+            work->runtime->transfers--;
         }
         if (result) napi_resolve_deferred(env, work->deferred, result);
         else {
@@ -2115,16 +2364,18 @@ static void session_work_complete(napi_env env, napi_value callback, void *conte
         }
         napi_delete_reference(env, work->owner);
     }
-    free(work->request.ptr);
-    free(work);
+    free_session_work(work);
 }
 
 static THREAD_RESULT session_work_thread(void *arg) {
     session_work_t *work = arg;
     napi_threadsafe_function completion = work->completion;
-    if (work->session) {
+    if (work->kind == WORK_COMPACT) {
         work->status = g_api->session_control->compact(work->session->handle, work->operation_id,
                                                        &work->compact, &work->diagnostic);
+    } else if (work->kind == WORK_CATALOG) {
+        work->status = g_api->skill->resolve_catalog(work->runtime->handle, &work->query.value, &work->query.handle,
+                                                      &work->output, &work->diagnostic);
     } else {
         work->status = work->transfer(work->runtime->handle, view_of(&work->request), &work->output, &work->diagnostic);
     }
@@ -2149,7 +2400,7 @@ static napi_value session_abort_compact(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
-static napi_value start_session_work(napi_env env, napi_callback_info info, const char *operation,
+static napi_value start_session_work(napi_env env, napi_callback_info info, const char *operation, work_kind_t kind,
                                      metask_agentcore_json_request_fn_v1 transfer) {
     size_t argc = 2;
     napi_value argv[2], name, promise;
@@ -2160,10 +2411,14 @@ static napi_value start_session_work(napi_env env, napi_callback_info info, cons
         return NULL;
     }
     work->operation = operation;
-    if (transfer) {
+    work->kind = kind;
+    if (kind != WORK_COMPACT) {
         work->runtime = get_runtime(env, argv[0]);
+        if (!work->runtime) goto fail;
         work->transfer = transfer;
-        if (!work->runtime || !get_string(env, argv[1], &work->request)) goto fail;
+        if (kind == WORK_CATALOG) {
+            if (!get_catalog_query(env, argv[1], &work->query)) goto fail;
+        } else if (!get_string(env, argv[1], &work->request)) goto fail;
     } else {
         work->session = get_session(env, argv[0]);
         if (!work->session) goto fail;
@@ -2182,7 +2437,7 @@ static napi_value start_session_work(napi_env env, napi_callback_info info, cons
         throw_status(env, operation, METASK_AGENTCORE_STATUS_INTERNAL_ERROR, NULL);
         goto fail;
     }
-    if (transfer) work->runtime->transfers++;
+    if (kind != WORK_COMPACT) work->runtime->transfers++;
     else work->session->running = 1;
     if (spawn_detached_thread(session_work_thread, work, 8 * 1024 * 1024)) {
         napi_release_threadsafe_function(work->completion, napi_tsfn_abort);
@@ -2193,21 +2448,24 @@ static napi_value start_session_work(napi_env env, napi_callback_info info, cons
 fail:
     if (work->completion) napi_release_threadsafe_function(work->completion, napi_tsfn_abort);
     if (work->owner) napi_delete_reference(env, work->owner);
-    free(work->request.ptr);
-    free(work);
+    free_session_work(work);
     return NULL;
 }
 
 static napi_value session_compact(napi_env env, napi_callback_info info) {
-    return start_session_work(env, info, "session_control.compact", NULL);
+    return start_session_work(env, info, "session_control.compact", WORK_COMPACT, NULL);
+}
+
+static napi_value skill_resolve_catalog(napi_env env, napi_callback_info info) {
+    return start_session_work(env, info, "skill.resolve_catalog", WORK_CATALOG, NULL);
 }
 
 static napi_value runtime_transcript_import_session(napi_env env, napi_callback_info info) {
-    return start_session_work(env, info, "transcript.import_session", g_api->transcript->import_session);
+    return start_session_work(env, info, "transcript.import_session", WORK_TRANSFER, g_api->transcript->import_session);
 }
 
 static napi_value runtime_transcript_export_session(napi_env env, napi_callback_info info) {
-    return start_session_work(env, info, "transcript.export_session", g_api->transcript->export_session);
+    return start_session_work(env, info, "transcript.export_session", WORK_TRANSFER, g_api->transcript->export_session);
 }
 
 /* sessionSubmit(session, runId, inputId, text) -> receipt sequence */
@@ -2348,6 +2606,81 @@ static napi_value session_set_route(napi_env env, napi_callback_info info) {
     uint32_t status = g_api->session_control->set_route(session->handle, view_of(&request), &output, &diagnostic);
     erase_and_free(&request);
     return json_output(env, "session.set_route", status, &output, &diagnostic);
+}
+
+static napi_value goal_get(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (!session) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {0}, diagnostic = {0};
+    uint32_t status = g_api->goal->get(session->handle, &output, &diagnostic);
+    return json_output(env, "goal.get", status, &output, &diagnostic);
+}
+
+static napi_value goal_set(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    metask_agentcore_goal_set_v1 request = { .struct_size = sizeof(request) };
+    owned_t objective;
+    if (!session || !get_u64(env, argv[2], "tokenBudget", &request.token_budget) ||
+        !get_string(env, argv[1], &objective)) return NULL;
+    request.objective = view_of(&objective);
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    uint32_t status = g_api->goal->set(session->handle, &request, &diagnostic);
+    free(objective.ptr);
+    if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "goal.set", status, &diagnostic);
+    else g_api->buffer_release(&diagnostic);
+    return NULL;
+}
+
+static napi_value goal_update(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (!session) return NULL;
+    metask_agentcore_goal_update_v1 update = { .struct_size = sizeof(update) };
+    napi_valuetype type;
+    if (napi_typeof(env, argv[3], &type) != napi_ok) return NULL;
+    if (type != napi_undefined) {
+        if (napi_get_value_uint32(env, argv[3], &update.action_code) != napi_ok) return NULL;
+        update.fields |= METASK_AGENTCORE_GOAL_FIELD_ACTION;
+    }
+    if (napi_typeof(env, argv[2], &type) != napi_ok) return NULL;
+    if (type != napi_undefined) {
+        if (!get_u64(env, argv[2], "tokenBudget", &update.token_budget)) return NULL;
+        update.fields |= METASK_AGENTCORE_GOAL_FIELD_TOKEN_BUDGET;
+    }
+    owned_t objective = {0};
+    if (napi_typeof(env, argv[1], &type) != napi_ok) return NULL;
+    if (type != napi_undefined) {
+        if (!get_string(env, argv[1], &objective)) return NULL;
+        update.objective = view_of(&objective);
+        update.fields |= METASK_AGENTCORE_GOAL_FIELD_OBJECTIVE;
+    }
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    uint32_t status = g_api->goal->update(session->handle, &update, &diagnostic);
+    free(objective.ptr);
+    if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "goal.update", status, &diagnostic);
+    else g_api->buffer_release(&diagnostic);
+    return NULL;
+}
+
+static napi_value goal_clear(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (!session) return NULL;
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    uint32_t status = g_api->goal->clear(session->handle, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "goal.clear", status, &diagnostic);
+    else g_api->buffer_release(&diagnostic);
+    return NULL;
 }
 
 static napi_value session_describe(napi_env env, napi_callback_info info) {
@@ -2771,6 +3104,19 @@ static napi_value complete_call(napi_env env, napi_callback_info info) {
 }
 
 /* load(path) -> ABI revision */
+static const char *missing_skill_or_goal_api(const metask_agentcore_api_v1 *api) {
+    if (!api || (uintptr_t)api % sizeof(void *) || api->struct_size != sizeof(*api) ||
+        api->abi_version != METASK_AGENTCORE_ABI_V1 || api->abi_revision != METASK_AGENTCORE_ABI_REVISION) return NULL;
+    const metask_agentcore_skill_api_v1 *skill = api->skill;
+    const metask_agentcore_goal_api_v1 *goal = api->goal;
+    if ((uintptr_t)skill % sizeof(void *) || (uintptr_t)goal % sizeof(void *)) return NULL;
+    if (!skill || skill->struct_size < sizeof(*skill) || !skill->resolve_catalog || !skill->release_catalog ||
+        !skill->bind_policy || !skill->set_overrides) return "the library lacks a required Skill operation";
+    if (!goal || goal->struct_size < sizeof(*goal) || !goal->get || !goal->set || !goal->update || !goal->clear)
+        return "the library lacks a required Goal operation";
+    return NULL;
+}
+
 static napi_value load_library(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -2798,7 +3144,12 @@ static napi_value load_library(napi_env env, napi_callback_info info) {
         const metask_agentcore_api_v1 *api = (const metask_agentcore_api_v1 *)get_api(METASK_AGENTCORE_ABI_V1_EXTENSIONS);
         if (api == NULL) api = (const metask_agentcore_api_v1 *)get_api(METASK_AGENTCORE_ABI_V1);
         if (!metask_agentcore_api_v1_is_compatible(api)) {
+            const char *missing = missing_skill_or_goal_api(api);
             close_library(library);
+            if (missing) {
+                napi_throw_error(env, "UNSUPPORTED", missing);
+                return NULL;
+            }
             char message[96];
             snprintf(message, sizeof message,
                      "library does not provide AgentCore ABI v1 revision %u with the expected layout",
@@ -2827,6 +3178,14 @@ NAPI_MODULE_INIT() {
     EXPORT("load", load_library);
     EXPORT("runtimeCreate", runtime_create);
     EXPORT("runtimeDestroy", runtime_destroy);
+    EXPORT("skillResolveCatalog", skill_resolve_catalog);
+    EXPORT("skillReleaseCatalog", skill_release_catalog);
+    EXPORT("skillBindPolicy", skill_bind_policy);
+    EXPORT("skillSetOverrides", skill_set_overrides);
+    EXPORT("goalGet", goal_get);
+    EXPORT("goalSet", goal_set);
+    EXPORT("goalUpdate", goal_update);
+    EXPORT("goalClear", goal_clear);
     EXPORT("runtimeConnectConfigured", runtime_connect_configured);
     EXPORT("runtimeDescribeMcp", runtime_describe_mcp);
     EXPORT("runtimeTranscriptListSessions", runtime_transcript_list_sessions);
