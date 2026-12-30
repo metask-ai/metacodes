@@ -1,0 +1,1 @@
+- Keep legacy `agentcore/sessions/<id>` tool-result blobs intact when deleting a session retains or leaves another legacy copy, removing them only once no legacy copy remains.
