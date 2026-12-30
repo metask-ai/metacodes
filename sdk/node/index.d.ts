@@ -308,6 +308,115 @@ export interface GoalUpdate {
   action?: 'pause' | 'activate' | 'complete' | 'block';
 }
 
+export interface McpCatalogLimits {
+  maxServers: bigint;
+  maxNamespaceBytes: bigint;
+  maxIssues: bigint;
+}
+
+export interface McpProtocolLimits {
+  maxFrameBytes: bigint;
+  maxTools: bigint;
+  maxToolNameBytes: bigint;
+  maxTextBytes: bigint;
+  maxSchemaBytes: bigint;
+  maxJsonDepth: bigint;
+  maxJsonNodes: bigint;
+  maxCursorBytes: bigint;
+  maxVersions: bigint;
+}
+
+export type McpOpenFailure = 'timeout' | 'network_error' | 'auth_error' | 'server_error' | 'child_exit' | 'fatal';
+export type McpExchangeFailure = McpOpenFailure | 'cancelled' | 'indeterminate';
+export type McpOpenResult<C> = { status: 'ok'; connection: C } | { status: McpOpenFailure };
+export type McpResponse = { status: 'response'; httpStatus: number; body: Uint8Array } | { status: McpExchangeFailure };
+export interface McpRequest<C> {
+  connection: C;
+  requestJson: string;
+  timeoutMs: number;
+  signal: AbortSignal;
+}
+export interface McpResultSink {
+  readonly maxBytes: bigint;
+  write(chunk: Uint8Array): 'ok' | 'aborted' | 'too_large' | 'failed' | 'closed';
+}
+type McpCallback<T> = T | Promise<T>;
+export interface McpConnector<C = unknown> {
+  open(options: {
+    purpose: 'disposable_probe' | 'actual';
+    requestedEra: '2026-07-28' | '2025-11-25' | '2025-06-18';
+    timeoutMs: number;
+  }): McpCallback<McpOpenResult<C>>;
+  request(options: McpRequest<C>): McpCallback<McpResponse>;
+  requestToolStream(options: McpRequest<C> & { sink: McpResultSink }): McpCallback<'response' | McpExchangeFailure>;
+  notify(options: { connection: C; notificationJson: string; timeoutMs: number; signal: AbortSignal }): McpCallback<'ok' | 'failed'>;
+  close(connection: C): McpCallback<void>;
+}
+
+export interface McpServer<C = unknown> {
+  transport: 'stdio' | 'streamable_http';
+  negotiationPolicy: 'auto' | 'modern_only' | 'legacy_only' | 'legacy_2025_06_only';
+  serverBindingIdentity: Uint8Array;
+  namespace: string;
+  clientName: string;
+  clientVersion: string;
+  timeoutMs: number;
+  connector: McpConnector<C>;
+  protocolLimits?: McpProtocolLimits;
+  configurationFingerprint: Uint8Array;
+}
+
+export interface McpConfiguration {
+  desiredRevision: bigint;
+  servers: readonly McpServer[];
+}
+export interface McpApplyReport {
+  disposition: 'applied' | 'superseded' | 'rejected';
+  desiredRevision: bigint;
+  activeRevision: bigint;
+  catalogGeneration: bigint;
+}
+export interface McpSelector {
+  serverBindingIdentity: Uint8Array;
+  toolName: string;
+}
+export interface McpSelection {
+  selectors: readonly McpSelector[];
+}
+
+export interface McpCatalog extends Record<string, unknown> {
+  schema: 'agentcore.mcp-catalog/v1';
+  catalog_generation: number;
+  desired_revision: number;
+  active_revision: number;
+  convergence: 'converged' | 'rejected';
+  catalog_fingerprint: string;
+  servers: Array<{
+    server_binding_identity: string;
+    namespace: string;
+    negotiated_protocol: string;
+    server_fingerprint: string;
+    cache_scope: string;
+    fresh: boolean;
+    ttl_remaining_ms: number;
+    tool_offset: number;
+    tool_count: number;
+  }>;
+  tools: Array<{
+    server_binding_identity: string;
+    canonical_name: string;
+    schema_fingerprint: string;
+    permission_binding: string;
+  }>;
+  issues: Array<{
+    issue_id: string;
+    server_binding_identity: string;
+    tool_name: string | null;
+    kind: string;
+    detail: string;
+  }>;
+}
+
 export interface SessionOptions {
   provider?: 'anthropic' | 'openai' | 'gemini' | 'bedrock';
   apiKey?: string;
@@ -317,6 +426,7 @@ export interface SessionOptions {
   workspaceHome?: string;
   skillCatalog?: SkillCatalog;
   skillPolicy?: SkillPolicy;
+  mcpSelection?: McpSelection;
   newSessionId?: string;
   /** Opens this saved session of `workspace` instead of a fresh one; implies `persistTranscript`. */
   savedSessionId?: string;
@@ -357,7 +467,7 @@ export type RestoreOptions = Pick<SessionOptions,
   | 'provider' | 'apiKey' | 'baseUrl' | 'workspace' | 'workspaceHome'
   | 'diagnosticEvents' | 'extendedEvents' | 'backgroundHostTools' | 'hasPendingInput' | 'tools' | 'permissionMode'
   | 'shell' | 'openaiProtocol' | 'allow' | 'ask' | 'deny' | 'modelCapabilities' | 'webSearch' | 'onEvent' | 'onUiRequest'
-  | 'durableBudget' | 'runJournalMode' | 'skillCatalog' | 'skillPolicy'
+  | 'durableBudget' | 'runJournalMode' | 'skillCatalog' | 'skillPolicy' | 'mcpSelection'
 > & { checkpoint: Uint8Array; limits?: CheckpointLimits };
 
 export type RestoreReport = Record<string, unknown> & {
@@ -421,6 +531,7 @@ export class Session {
   compact(operationId?: bigint): Promise<CompactResult>;
   abortCompact(operationId?: bigint): void;
   updatePermissionRules(rules: Pick<SessionOptions, 'allow' | 'ask' | 'deny'>): void;
+  updateMcpSelection(selection: McpSelection): void;
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
   describe(): Record<string, unknown>;
@@ -515,6 +626,8 @@ export class Runtime {
     library?: string;
     preview?: boolean;
     settings?: RuntimeSettings;
+    mcpServers?: readonly McpServer[];
+    mcpCatalogLimits?: McpCatalogLimits;
     sessionsDir?: string;
   });
   readonly tools: string[];
@@ -525,7 +638,9 @@ export class Runtime {
   releaseSkillCatalog(catalog: SkillCatalog): void;
   setSkillOverrides(request: SkillOverridesRequest): SkillOverridesResult;
   connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
-  describeMcp(): Record<string, unknown>;
+  describeMcp(): McpCatalog;
+  refreshMcp(): Promise<bigint>;
+  applyMcpConfiguration(configuration: McpConfiguration): Promise<McpApplyReport>;
   listSessions(request: Record<string, unknown>): Record<string, unknown>;
   readMessages(request: Record<string, unknown>): Record<string, unknown>;
   exportSession(request: Record<string, unknown> & { cwd: string; session_id: string; dest_dir: string }): Promise<ExportSessionResult>;

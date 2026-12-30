@@ -59,7 +59,7 @@ const GOAL_ACTIONS = { pause: 1, activate: 2, complete: 3, block: 4 };
 const COMPACT_OUTCOMES = { 1: 'compacted', 2: 'no_change', 3: 'degraded', 4: 'aborted' };
 const OPENAI_PROTOCOL_RESPONSES = 1;
 const RESTORE_OPTIONS = [
-  'durableBudget', 'runJournalMode', 'limits', 'skillCatalog', 'skillPolicy',
+  'durableBudget', 'runJournalMode', 'limits', 'skillCatalog', 'skillPolicy', 'mcpSelection',
   'provider', 'apiKey', 'baseUrl', 'workspace', 'workspaceHome',
   'diagnosticEvents', 'extendedEvents', 'backgroundHostTools', 'hasPendingInput', 'tools', 'permissionMode',
   'shell', 'openaiProtocol', 'allow', 'ask', 'deny', 'modelCapabilities', 'webSearch', 'onEvent', 'onUiRequest',
@@ -468,6 +468,119 @@ function requireString(name, value) {
   return value;
 }
 
+const MCP_TRANSPORTS = { stdio: 1, streamable_http: 2 };
+const MCP_POLICIES = { auto: 1, modern_only: 2, legacy_only: 3, legacy_2025_06_only: 4 };
+const MCP_PURPOSES = { 1: 'disposable_probe', 2: 'actual' };
+const MCP_ERAS = { 1: '2026-07-28', 2: '2025-11-25', 3: '2025-06-18' };
+const MCP_ERRORS = { timeout: 1, network_error: 2, auth_error: 3, server_error: 4, child_exit: 5 };
+const MCP_OPEN = { ok: 0, ...MCP_ERRORS, fatal: 6 };
+const MCP_EXCHANGE = { response: 0, ...MCP_ERRORS, cancelled: 6, indeterminate: 7, fatal: 8 };
+const MCP_NOTIFY = { ok: 0, failed: 1 };
+const MCP_WRITE = ['ok', 'aborted', 'too_large', 'failed', 'closed'];
+
+function mcpDispatcher(connector) {
+  requireObject('connector', connector);
+  for (const name of ['open', 'request', 'requestToolStream', 'notify', 'close']) {
+    if (typeof connector[name] !== 'function') throw new TypeError(`connector.${name} must be a function`);
+  }
+  const connections = new Map();
+  const pending = new Map();
+  async function close(connection) {
+    try { await connector.close(connection); } catch {}
+  }
+  return async (kind, id, handle, timeoutMs, target, payload, maxBytes) => {
+    if (kind === 'close') {
+      const connection = connections.get(id);
+      connections.delete(id);
+      return close(connection);
+    }
+    if (kind === 'abort') {
+      const controller = pending.get(id);
+      pending.delete(id);
+      controller?.abort();
+      return;
+    }
+    function finish(code, ...response) {
+      const accepted = native.completeMcp(handle, code, ...response);
+      if (accepted) pending.delete(id);
+      return accepted;
+    }
+    try {
+      if (kind === 'open') {
+        const { status, connection } = await connector.open({
+          purpose: MCP_PURPOSES[target], requestedEra: MCP_ERAS[payload], timeoutMs,
+        });
+        const code = enumCode(MCP_OPEN, 'open status', status);
+        if (code === MCP_OPEN.ok && connection == null) throw new TypeError('open requires a connection');
+        const accepted = finish(code);
+        if (code === MCP_OPEN.ok) {
+          if (accepted) connections.set(id, connection);
+          else await close(connection);
+        }
+        return;
+      }
+      const controller = new AbortController();
+      pending.set(id, controller);
+      const context = { connection: connections.get(target), timeoutMs, signal: controller.signal };
+      if (kind === 'notify') {
+        const status = await connector.notify({ ...context, notificationJson: payload });
+        finish(enumCode(MCP_NOTIFY, 'notify status', status));
+      } else if (kind === 'requestToolStream') {
+        const sink = {
+          maxBytes,
+          write(chunk) {
+            if (!isUint8Array(chunk)) throw new TypeError('chunk must be a Uint8Array');
+            return MCP_WRITE[native.writeMcp(handle, chunk)];
+          },
+        };
+        const status = await connector.requestToolStream({ ...context, requestJson: payload, sink });
+        finish(enumCode(MCP_EXCHANGE, 'exchange status', status));
+      } else {
+        const { status, httpStatus, body } = await connector.request({ ...context, requestJson: payload });
+        const code = enumCode(MCP_EXCHANGE, 'exchange status', status);
+        if (code === MCP_EXCHANGE.response) {
+          if (!Number.isInteger(httpStatus) || httpStatus < 0 || httpStatus > 0xffffffff || !isUint8Array(body)) {
+            throw new TypeError('response requires a uint32 httpStatus and Uint8Array body');
+          }
+          finish(code, httpStatus, body);
+        } else finish(code);
+      }
+    } catch {
+      finish(kind === 'open' ? MCP_OPEN.fatal : kind === 'notify' ? MCP_NOTIFY.failed : MCP_EXCHANGE.fatal);
+    }
+  };
+}
+
+function mcpServers(servers) {
+  if (!Array.isArray(servers)) throw new TypeError('MCP servers must be an array');
+  return Array.from(servers, (server) => {
+    requireObject('MCP server', server);
+    const { transport, negotiationPolicy, namespace, clientName, clientVersion, timeoutMs, connector,
+      protocolLimits, serverBindingIdentity, configurationFingerprint } = server;
+    if (typeof timeoutMs !== 'number') throw new TypeError('timeoutMs must be a number');
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff) {
+      throw new RangeError('timeoutMs must fit in a uint32');
+    }
+    return {
+      transport: enumCode(MCP_TRANSPORTS, 'transport', transport),
+      negotiationPolicy: enumCode(MCP_POLICIES, 'negotiationPolicy', negotiationPolicy),
+      namespace: requireString('namespace', namespace),
+      clientName: requireString('clientName', clientName),
+      clientVersion: requireString('clientVersion', clientVersion),
+      timeoutMs, dispatch: mcpDispatcher(connector), protocolLimits, serverBindingIdentity, configurationFingerprint,
+    };
+  });
+}
+
+function mcpSelectors(selection) {
+  requireObject('mcpSelection', selection);
+  if (!Array.isArray(selection.selectors)) throw new TypeError('selectors must be an array');
+  return Array.from(selection.selectors, (selector) => {
+    requireObject('MCP selector', selector);
+    return { serverBindingIdentity: selector.serverBindingIdentity, toolName: requireString('toolName', selector.toolName) };
+  });
+}
+
 function catalogQuery(query) {
   requireObject('query', query);
   const {
@@ -527,10 +640,8 @@ function transcriptStatus({ transcriptOutcomeCode, transcriptErrorCode }) {
 }
 
 class Runtime {
-  /**
-   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, settings?: object, sessionsDir?: string}} [options]
-   */
-  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, settings = {}, sessionsDir } = {}) {
+  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, settings = {}, sessionsDir,
+    mcpServers: servers = [], mcpCatalogLimits } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
     const processSettings = runtimeSettings(settings, sessionsDir);
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
@@ -545,9 +656,9 @@ class Runtime {
       description: hostTool.description,
       schema: JSON.stringify(hostTool.inputSchema),
     }));
-    this._handle = this._native.runtimeCreate(this.tools, specs, (kind, handle, index, args, sessionId, runId, jobId) => {
+    this._handle = coreCall('runtime.create', this._native.runtimeCreate, this.tools, specs, (kind, handle, index, args, sessionId, runId, jobId) => {
       this._dispatchTool(handle, index, args, { sessionId, runId, jobId: jobId === '' ? null : jobId });
-    }, preview, processSettings);
+    }, preview, processSettings, { servers: mcpServers(servers), mcpCatalogLimits });
   }
 
   _dispatchTool(handle, index, args, context) {
@@ -594,8 +705,9 @@ class Runtime {
 
   close() {
     if (!this._handle) return;
+    if (this.sessions.size) coreCall('runtime.destroy', this._native.runtimeCheckClose, this._handle);
     for (const session of [...this.sessions]) session.close();
-    this._native.runtimeDestroy(this._handle);
+    coreCall('runtime.destroy', this._native.runtimeDestroy, this._handle);
     this._handle = null;
   }
 
@@ -626,7 +738,19 @@ class Runtime {
   }
 
   describeMcp() {
-    return JSON.parse(this._native.runtimeDescribeMcp(this._handle));
+    return JSON.parse(coreCall('mcp.describe', this._native.runtimeDescribeMcp, this._handle));
+  }
+
+  async refreshMcp() {
+    return coreCall('mcp.refresh', this._native.runtimeRefreshMcp, this._handle);
+  }
+
+  async applyMcpConfiguration(configuration) {
+    requireObject('MCP configuration', configuration);
+    const desiredRevision = uint64('desiredRevision', configuration.desiredRevision);
+    const { dispositionCode, ...report } = await coreCall('mcp.apply_configuration',
+      this._native.runtimeApplyMcpConfiguration, this._handle, { desiredRevision, servers: mcpServers(configuration.servers) });
+    return { disposition: ['applied', 'superseded', 'rejected'][dispositionCode - 1], ...report };
   }
 
   listSessions(request) {
@@ -695,6 +819,7 @@ class Session {
       workspaceHome = '',
       skillCatalog,
       skillPolicy,
+      mcpSelection,
       newSessionId = '',
       savedSessionId,
       initialGoalJson = '',
@@ -800,6 +925,7 @@ class Session {
         workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
         skillCatalog,
         skillPolicy: skillPolicy === undefined ? undefined : copySkillPolicy(skillPolicy),
+        mcpSelection: mcpSelection === undefined ? undefined : mcpSelectors(mcpSelection),
         newSessionId,
         savedSessionId,
         initialGoalJson,
@@ -1214,6 +1340,10 @@ class Session {
   _idleCall(operation, fn, ...args) {
     if (this._active || this._compactId !== null) throw new AgentCoreError(operation, 3, 'BUSY');
     return coreCall(operation, fn, this._handle, ...args);
+  }
+
+  updateMcpSelection(selection) {
+    this._idleCall('mcp.update_selection', this._native.sessionUpdateMcpSelection, mcpSelectors(selection));
   }
 
   bindSkillPolicy(policy, catalog) {
