@@ -764,6 +764,11 @@ fn runStartupMigrationOnce(
         state.deinit(allocator);
         state = .{};
         state = try readStateForLegacy(allocator, target_sessions_root, legacy_state_root, .with_signatures);
+        for (state.diverged.items) |prev| {
+            if (state.signatures.fetchRemove(prev.session_id)) |kv| {
+                allocator.free(kv.key);
+            }
+        }
     }
     var blob_failed_start: usize = 0;
     var report = try migrateWithBlobSplit(allocator, legacy_state_root, target_sessions_root, .{
@@ -797,6 +802,30 @@ fn runStartupMigrationOnce(
     const notice: ?[]u8 = if (notice_buf.items.len > 0) try notice_buf.toOwnedSlice(allocator) else null;
     errdefer if (notice) |n| allocator.free(n);
 
+    var diverged_to_persist: std.ArrayList(DivergedEntry) = .empty;
+    defer diverged_to_persist.deinit(allocator);
+    try diverged_to_persist.appendSlice(allocator, report.diverged);
+    if (same_legacy and report.skipped_locked.len > 0) {
+        for (state.diverged.items) |prev| {
+            var locked = false;
+            for (report.skipped_locked) |sid| {
+                if (std.mem.eql(u8, sid, prev.session_id)) {
+                    locked = true;
+                    break;
+                }
+            }
+            if (!locked) continue;
+            var present = false;
+            for (diverged_to_persist.items) |cur| {
+                if (std.mem.eql(u8, cur.session_id, prev.session_id)) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) try diverged_to_persist.append(allocator, prev);
+        }
+    }
+
     updateStateForLegacy(allocator, target_sessions_root, .{
         .legacy = legacy_state_root,
         .fingerprint = if (reportComplete(&report, fingerprint)) fingerprint.value else 0,
@@ -804,6 +833,7 @@ fn runStartupMigrationOnce(
         .notified_diverged = if (diverged_digest != 0) diverged_digest else state.notified_diverged,
         .signatures = report.signatures,
         .failed = report.failed,
+        .diverged = diverged_to_persist.items,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.WriteFailed => log.warn("session_migrate", "cannot record the migration state under the shared sessions directory; the next start scans the legacy sessions again", .{}),
@@ -1079,12 +1109,18 @@ const MigrationState = struct {
     notified_diverged: u64 = 0,
     signatures: SignatureMap = .empty,
     retries: std.ArrayList(RetryEntry) = .empty,
+    diverged: std.ArrayList(DivergedEntry) = .empty,
 
     fn deinit(self: *MigrationState, allocator: std.mem.Allocator) void {
         if (self.legacy) |l| allocator.free(l);
         self.legacy = null;
         for (self.retries.items) |entry| allocator.free(entry.path);
         self.retries.deinit(allocator);
+        for (self.diverged.items) |entry| {
+            allocator.free(entry.session_id);
+            allocator.free(entry.legacy_path);
+        }
+        self.diverged.deinit(allocator);
         var it = self.signatures.keyIterator();
         while (it.next()) |key| allocator.free(key.*);
         self.signatures.deinit(allocator);
@@ -1103,6 +1139,7 @@ const StateRecord = struct {
     notified_diverged: u64,
     signatures: []const SignatureEntry,
     failed: []const FailedEntry = &.{},
+    diverged: []const DivergedEntry = &.{},
 };
 
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
@@ -1164,9 +1201,85 @@ fn readStateForLegacy(
             try parseSignatureLine(allocator, &state.signatures, line["sig=".len..]);
         } else if (std.mem.startsWith(u8, line, "retry=")) {
             try parseRetryLine(allocator, &state.retries, line["retry=".len..]);
+        } else if (std.mem.startsWith(u8, line, "diverged=")) {
+            try parseDivergedLine(allocator, &state.diverged, line["diverged=".len..]);
         }
     }
     return state;
+}
+
+pub fn readDivergedSessions(allocator: std.mem.Allocator, target_sessions_root: []const u8) error{OutOfMemory}![]DivergedEntry {
+    const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
+    defer allocator.free(path_z);
+    const bytes = (try readSmallFile(allocator, path_z, MAX_STATE_BYTES)) orelse return &.{};
+    defer allocator.free(bytes);
+
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const schema = lines.next() orelse return &.{};
+    if (!std.mem.eql(u8, schema, STATE_SCHEMA)) return &.{};
+
+    var out: std.ArrayList(DivergedEntry) = .empty;
+    errdefer {
+        for (out.items) |entry| {
+            allocator.free(entry.session_id);
+            allocator.free(entry.legacy_path);
+        }
+        out.deinit(allocator);
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "diverged=")) continue;
+        const text = line["diverged=".len..];
+        const colon = std.mem.indexOfScalar(u8, text, ':') orelse continue;
+        const sid = text[0..colon];
+        const legacy_path = text[colon + 1 ..];
+        if (SessionId.fromSlice(sid) == null or legacy_path.len == 0 or seen.contains(sid)) continue;
+        const owned_sid = try allocator.dupe(u8, sid);
+        errdefer allocator.free(owned_sid);
+        const owned_path = try allocator.dupe(u8, legacy_path);
+        errdefer allocator.free(owned_path);
+        try out.ensureUnusedCapacity(allocator, 1);
+        try seen.put(allocator, owned_sid, {});
+        out.appendAssumeCapacity(.{ .session_id = owned_sid, .legacy_path = owned_path });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn divergedLegacyPath(allocator: std.mem.Allocator, target_sessions_root: []const u8, session_id: []const u8) error{OutOfMemory}!?[]u8 {
+    if (SessionId.fromSlice(session_id) == null) return null;
+    const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
+    defer allocator.free(path_z);
+    const bytes = (try readSmallFile(allocator, path_z, MAX_STATE_BYTES)) orelse return null;
+    defer allocator.free(bytes);
+
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const schema = lines.next() orelse return null;
+    if (!std.mem.eql(u8, schema, STATE_SCHEMA)) return null;
+
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "diverged=")) continue;
+        const text = line["diverged=".len..];
+        const colon = std.mem.indexOfScalar(u8, text, ':') orelse continue;
+        if (!std.mem.eql(u8, text[0..colon], session_id)) continue;
+        const legacy_path = text[colon + 1 ..];
+        if (legacy_path.len == 0) continue;
+        return try allocator.dupe(u8, legacy_path);
+    }
+    return null;
+}
+
+fn parseDivergedLine(allocator: std.mem.Allocator, list: *std.ArrayList(DivergedEntry), text: []const u8) error{OutOfMemory}!void {
+    const colon = std.mem.indexOfScalar(u8, text, ':') orelse return;
+    const sid = text[0..colon];
+    const path = text[colon + 1 ..];
+    if (SessionId.fromSlice(sid) == null or path.len == 0) return;
+    const owned_sid = try allocator.dupe(u8, sid);
+    errdefer allocator.free(owned_sid);
+    const owned_path = try allocator.dupe(u8, path);
+    errdefer allocator.free(owned_path);
+    try list.append(allocator, .{ .session_id = owned_sid, .legacy_path = owned_path });
 }
 
 fn parseSignatureLine(allocator: std.mem.Allocator, map: *SignatureMap, text: []const u8) error{OutOfMemory}!void {
@@ -1205,7 +1318,8 @@ fn isStateSectionFieldLine(line: []const u8) bool {
         std.mem.startsWith(u8, line, "notified_unmoved=") or
         std.mem.startsWith(u8, line, "notified_diverged=") or
         std.mem.startsWith(u8, line, "sig=") or
-        std.mem.startsWith(u8, line, "retry=");
+        std.mem.startsWith(u8, line, "retry=") or
+        std.mem.startsWith(u8, line, "diverged=");
 }
 
 fn writeStateWithPreserve(
@@ -1234,6 +1348,11 @@ fn writeStateWithPreserve(
         const path = entry.source_path.?;
         if (std.mem.indexOfScalar(u8, path, '\n') != null) continue;
         out.writer.print("retry={x:0>16}:{s}\n", .{ retrySignature(path), path }) catch return error.OutOfMemory;
+    }
+    for (record.diverged) |entry| {
+        if (SessionId.fromSlice(entry.session_id) == null) continue;
+        if (std.mem.indexOfScalar(u8, entry.legacy_path, '\n') != null) continue;
+        out.writer.print("diverged={s}:{s}\n", .{ entry.session_id, entry.legacy_path }) catch return error.OutOfMemory;
     }
     if (existing_bytes) |prior| {
         var lines = std.mem.splitScalar(u8, prior, '\n');

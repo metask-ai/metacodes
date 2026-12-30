@@ -98,6 +98,28 @@ pub fn formatUnsupportedDiagnostic(allocator: std.mem.Allocator, info: FormatInf
     );
 }
 
+pub fn transcriptTooLargeDiagnostic(allocator: std.mem.Allocator, session_dir: []const u8, byte_size: u64) error{OutOfMemory}![]u8 {
+    const mib_whole = byte_size / (1024 * 1024);
+    const mib_tenths = ((byte_size % (1024 * 1024)) * 10) / (1024 * 1024);
+    const limit_mib = MAX_TRANSCRIPT_BYTES / (1024 * 1024);
+    return std.fmt.allocPrint(
+        allocator,
+        "transcript at '{s}/transcript.jsonl' is {d}.{d} MiB, exceeding the {d} MiB load limit; back up and trim older lines from transcript.jsonl (keeping complete JSONL lines) or start a new session to recover",
+        .{ session_dir, mib_whole, mib_tenths, limit_mib },
+    );
+}
+
+fn logTranscriptTooLarge(session_dir: []const u8, byte_size: u64) void {
+    const mib_whole = byte_size / (1024 * 1024);
+    const mib_tenths = ((byte_size % (1024 * 1024)) * 10) / (1024 * 1024);
+    const limit_mib = MAX_TRANSCRIPT_BYTES / (1024 * 1024);
+    log.warn(
+        "transcript",
+        "transcript at '{s}/transcript.jsonl' is {d}.{d} MiB, exceeding the {d} MiB load limit; back up and trim older lines from transcript.jsonl (keeping complete JSONL lines) or start a new session to recover",
+        .{ session_dir, mib_whole, mib_tenths, limit_mib },
+    );
+}
+
 /// Recovery must remain bounded even when a hand-edited or corrupted session
 /// contains an unbounded line. Normal sessions are far smaller; this is a
 /// fail-closed parser limit, not a prompt/output limit.
@@ -1391,6 +1413,9 @@ const MetaPersistence = struct {
     auto_title: []const u8 = "",
     custom_title: []const u8 = "",
     archived: bool = false,
+    custom_title_updated_at_ns: i128 = 0,
+    auto_title_updated_at_ns: i128 = 0,
+    archived_updated_at_ns: i128 = 0,
 
     fn deinit(self: MetaPersistence, allocator: std.mem.Allocator) void {
         if (self.creator_product.len > 0) allocator.free(self.creator_product);
@@ -1398,6 +1423,12 @@ const MetaPersistence = struct {
         if (self.custom_title.len > 0) allocator.free(self.custom_title);
     }
 };
+
+fn parsePositiveNsField(obj: std.json.ObjectMap, key: []const u8) i128 {
+    const v = obj.get(key) orelse return 0;
+    if (v != .integer or v.integer <= 0) return 0;
+    return v.integer;
+}
 
 fn extractPersistedMetaFields(bytes: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!MetaPersistence {
     const repaired = if (std.unicode.utf8ValidateSlice(bytes)) null else try utf8.repairInvalidUtf8(allocator, bytes);
@@ -1432,6 +1463,9 @@ fn extractPersistedMetaFields(bytes: []const u8, allocator: std.mem.Allocator) e
         .auto_title = auto_title,
         .custom_title = custom_title,
         .archived = archived,
+        .custom_title_updated_at_ns = parsePositiveNsField(obj, "custom_title_updated_at_ns"),
+        .auto_title_updated_at_ns = parsePositiveNsField(obj, "auto_title_updated_at_ns"),
+        .archived_updated_at_ns = parsePositiveNsField(obj, "archived_updated_at_ns"),
     };
 }
 
@@ -1478,10 +1512,17 @@ fn renderMeta(
     }
     try w.writeAll(",\"custom_title\":");
     try util_json.writeJsonString(w, persistence.custom_title);
-    try w.print(",\"archived\":{s},\"compact_boundary\":{d},\"compact_summary\":", .{
-        if (persistence.archived) "true" else "false",
-        fields.compact_boundary,
-    });
+    if (persistence.custom_title_updated_at_ns > 0) {
+        try w.print(",\"custom_title_updated_at_ns\":{d}", .{persistence.custom_title_updated_at_ns});
+    }
+    if (persistence.auto_title_updated_at_ns > 0) {
+        try w.print(",\"auto_title_updated_at_ns\":{d}", .{persistence.auto_title_updated_at_ns});
+    }
+    try w.print(",\"archived\":{s}", .{if (persistence.archived) "true" else "false"});
+    if (persistence.archived_updated_at_ns > 0) {
+        try w.print(",\"archived_updated_at_ns\":{d}", .{persistence.archived_updated_at_ns});
+    }
+    try w.print(",\"compact_boundary\":{d},\"compact_summary\":", .{fields.compact_boundary});
     if (fields.compact_summary) |summary| {
         try util_json.writeJsonString(w, summary);
     } else {
@@ -1706,11 +1747,20 @@ pub const Claim = struct {
         defer bytes.deinit(allocator);
         {
             defer _ = pfs.close(fd);
+            if (pfs.fileInfo(fd)) |info| {
+                if (info.is_regular and info.size > MAX_TRANSCRIPT_BYTES) {
+                    logTranscriptTooLarge(self.dir, info.size);
+                    return error.TranscriptTooLarge;
+                }
+            } else |_| {}
             var buf: [4096]u8 = undefined;
             while (true) {
                 const n = try readChunk(fd, &buf);
                 if (n == 0) break;
-                if (bytes.items.len > MAX_TRANSCRIPT_BYTES - n) return error.TranscriptTooLarge;
+                if (bytes.items.len > MAX_TRANSCRIPT_BYTES - n) {
+                    logTranscriptTooLarge(self.dir, @as(u64, bytes.items.len) + @as(u64, n));
+                    return error.TranscriptTooLarge;
+                }
                 try bytes.appendSlice(allocator, buf[0..n]);
             }
         }
@@ -1807,13 +1857,22 @@ pub const Claim = struct {
         const fd = openSessionFile(@ptrCast(path.ptr));
         if (fd < 0) return errnoOpenError();
         defer _ = pfs.close(fd);
+        if (pfs.fileInfo(fd)) |info| {
+            if (info.is_regular and info.size > MAX_TRANSCRIPT_BYTES) {
+                logTranscriptTooLarge(self.dir, info.size);
+                return error.TranscriptTooLarge;
+            }
+        } else |_| {}
         var bytes: std.ArrayList(u8) = .empty;
         errdefer bytes.deinit(self.allocator);
         var buf: [4096]u8 = undefined;
         while (true) {
             const n = try readChunk(fd, &buf);
             if (n == 0) return bytes.toOwnedSlice(self.allocator);
-            if (bytes.items.len > MAX_TRANSCRIPT_BYTES - n) return error.TranscriptTooLarge;
+            if (bytes.items.len > MAX_TRANSCRIPT_BYTES - n) {
+                logTranscriptTooLarge(self.dir, @as(u64, bytes.items.len) + @as(u64, n));
+                return error.TranscriptTooLarge;
+            }
             try bytes.appendSlice(self.allocator, buf[0..n]);
         }
     }
@@ -2207,13 +2266,23 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
         if (source_open) _ = pfs.close(fd);
     }
 
+    if (pfs.fileInfo(fd)) |info| {
+        if (info.is_regular and info.size > MAX_TRANSCRIPT_BYTES) {
+            logTranscriptTooLarge(session_dir, info.size);
+            return error.TranscriptTooLarge;
+        }
+    } else |_| {}
+
     var all = std.ArrayList(u8).empty;
     defer all.deinit(allocator);
     var buf: [4096]u8 = undefined;
     while (true) {
         const n = try readChunk(fd, &buf);
         if (n == 0) break;
-        if (all.items.len > MAX_TRANSCRIPT_BYTES - @as(usize, @intCast(n))) return error.TranscriptTooLarge;
+        if (all.items.len > MAX_TRANSCRIPT_BYTES - @as(usize, @intCast(n))) {
+            logTranscriptTooLarge(session_dir, @as(u64, all.items.len) + @as(u64, @intCast(n)));
+            return error.TranscriptTooLarge;
+        }
         try all.appendSlice(allocator, buf[0..@intCast(n)]);
     }
 
@@ -3190,7 +3259,10 @@ fn isKnownMetaKey(key: []const u8) bool {
         std.mem.eql(u8, key, "title_guess") or
         std.mem.eql(u8, key, "auto_title") or
         std.mem.eql(u8, key, "custom_title") or
+        std.mem.eql(u8, key, "custom_title_updated_at_ns") or
+        std.mem.eql(u8, key, "auto_title_updated_at_ns") or
         std.mem.eql(u8, key, "archived") or
+        std.mem.eql(u8, key, "archived_updated_at_ns") or
         std.mem.eql(u8, key, "compact_boundary") or
         std.mem.eql(u8, key, "compact_summary");
 }
@@ -3309,6 +3381,11 @@ pub fn readSessionMeta(session_dir: []const u8, allocator: std.mem.Allocator) !S
         try rederivedTitle(session_dir, allocator)
     else
         null;
+    if (rederived) |r| {
+        if (fmt_ver <= FORMAT_VERSION and !std.mem.eql(u8, r, stored_title)) {
+            cacheTitleGuessBestEffort(allocator, session_dir, stored_title, r);
+        }
+    }
     const title_guess = if (rederived) |r| r else if (stored_title.len > 0) try allocator.dupe(u8, stored_title) else "";
     errdefer if (title_guess.len > 0) allocator.free(title_guess);
     const model_src = if (model_v == .string) model_v.string else "";
@@ -3439,7 +3516,33 @@ const MetaPatch = union(enum) {
     rename: []const u8,
     set_archived: bool,
     set_auto_title_if_not_custom: []const u8,
+    cache_title_guess: struct { expected: []const u8, derived: []const u8 },
 };
+
+fn cacheTitleGuessBestEffort(
+    allocator: std.mem.Allocator,
+    session_dir: []const u8,
+    expected_title: []const u8,
+    derived_title: []const u8,
+) void {
+    var held = session_lock.SessionLock.acquireWith(session_dir, .{ .wait_ms = 0 }) catch return;
+    defer held.release();
+    var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{session_dir}) catch return;
+    var lock = file_lock.acquire(lock_path, .{ .retries = 0 }) catch return;
+    defer lock.release();
+    _ = applyMetaPatchUnderLocks(
+        allocator,
+        session_dir,
+        .{ .cache_title_guess = .{ .expected = expected_title, .derived = derived_title } },
+        null,
+        null,
+    ) catch |err| {
+        if (err != error.OutOfMemory) {
+            log.warn("transcript", "could not cache derived title_guess in {s}: {s}", .{ session_dir, @errorName(err) });
+        }
+    };
+}
 
 fn mapFileLockError(err: file_lock.LockError) MetaMutationError {
     return switch (err) {
@@ -3546,18 +3649,33 @@ fn applyMetaPatchUnderLocks(
         persistence.auto_title = if (obj.get("auto_title")) |v| (if (v == .string) v.string else "") else "";
         persistence.custom_title = if (obj.get("custom_title")) |v| (if (v == .string) v.string else "") else "";
         persistence.archived = if (obj.get("archived")) |v| (if (v == .bool) v.bool else false) else false;
+        persistence.custom_title_updated_at_ns = parsePositiveNsField(obj, "custom_title_updated_at_ns");
+        persistence.auto_title_updated_at_ns = parsePositiveNsField(obj, "auto_title_updated_at_ns");
+        persistence.archived_updated_at_ns = parsePositiveNsField(obj, "archived_updated_at_ns");
         preserved_extras = extractMetaExtrasJson(bytes, arena) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.InvalidMeta,
         };
     }
 
+    const patch_ns = util_time.nowWallNs();
     switch (patch) {
-        .rename => |new_title| persistence.custom_title = new_title,
-        .set_archived => |flag| persistence.archived = flag,
+        .rename => |new_title| {
+            persistence.custom_title = new_title;
+            persistence.custom_title_updated_at_ns = @max(patch_ns, persistence.custom_title_updated_at_ns + 1);
+        },
+        .set_archived => |flag| {
+            persistence.archived = flag;
+            persistence.archived_updated_at_ns = @max(patch_ns, persistence.archived_updated_at_ns + 1);
+        },
         .set_auto_title_if_not_custom => |new_auto| {
             if (persistence.custom_title.len > 0) return false;
             persistence.auto_title = new_auto;
+            persistence.auto_title_updated_at_ns = @max(patch_ns, persistence.auto_title_updated_at_ns + 1);
+        },
+        .cache_title_guess => |update| {
+            if (!std.mem.eql(u8, fields.title_guess, update.expected)) return false;
+            fields.title_guess = update.derived;
         },
     }
 
@@ -3736,6 +3854,35 @@ fn isDefaultUserMetaValue(value: std.json.Value) bool {
     };
 }
 
+fn userMetaTimestampKey(key: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, key, "custom_title")) return "custom_title_updated_at_ns";
+    if (std.mem.eql(u8, key, "archived")) return "archived_updated_at_ns";
+    if (std.mem.eql(u8, key, "auto_title")) return "auto_title_updated_at_ns";
+    return null;
+}
+
+fn isUserMetaTimestampKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "custom_title_updated_at_ns") or
+        std.mem.eql(u8, key, "archived_updated_at_ns") or
+        std.mem.eql(u8, key, "auto_title_updated_at_ns");
+}
+
+fn positiveTimestampNs(obj: std.json.ObjectMap, key: []const u8) ?i128 {
+    const v = obj.get(key) orelse return null;
+    if (v != .integer or v.integer <= 0) return null;
+    return v.integer;
+}
+
+fn putOptionalTimestamp(merged: *std.json.ObjectMap, arena: std.mem.Allocator, ts_key: []const u8, ts: ?i128) error{OutOfMemory}!void {
+    if (ts) |val| {
+        if (val > 0) {
+            try merged.put(arena, ts_key, .{ .integer = std.math.cast(i64, val) orelse return });
+            return;
+        }
+    }
+    _ = merged.swapRemove(ts_key);
+}
+
 pub fn mergeRefreshedMeta(
     allocator: std.mem.Allocator,
     legacy_bytes: []const u8,
@@ -3767,11 +3914,33 @@ pub fn mergeRefreshedMeta(
             if (!merged.contains(key)) try merged.put(arena, key, shared_value);
             continue;
         }
+        if (isUserMetaTimestampKey(key)) continue;
         if (keyIn(&user_meta_keys, key)) {
+            const ts_key = userMetaTimestampKey(key).?;
+            const legacy_ts = positiveTimestampNs(legacy.object, ts_key);
+            const shared_ts = positiveTimestampNs(shared.object, ts_key);
             const legacy_value = merged.get(key) orelse {
                 try merged.put(arena, key, shared_value);
+                if (shared_ts != null) try putOptionalTimestamp(&merged, arena, ts_key, shared_ts);
                 continue;
             };
+            if (legacy_ts != null or shared_ts != null) {
+                const l_ts = legacy_ts orelse 0;
+                const s_ts = shared_ts orelse 0;
+                if (jsonScalarEql(legacy_value, shared_value)) {
+                    try putOptionalTimestamp(&merged, arena, ts_key, @max(l_ts, s_ts));
+                    continue;
+                }
+                if (l_ts > s_ts) {
+                    try putOptionalTimestamp(&merged, arena, ts_key, legacy_ts);
+                    continue;
+                }
+                if (s_ts > l_ts) {
+                    try merged.put(arena, key, shared_value);
+                    try putOptionalTimestamp(&merged, arena, ts_key, shared_ts);
+                    continue;
+                }
+            }
             if (jsonScalarEql(legacy_value, shared_value)) continue;
             if (legacy_written_later and !(isDefaultUserMetaValue(legacy_value) and !isDefaultUserMetaValue(shared_value))) continue;
             try merged.put(arena, key, shared_value);
