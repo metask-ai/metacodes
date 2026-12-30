@@ -24,7 +24,7 @@ export function hostToolsAndTeams(root: string, bytes: Uint8Array, memberLease: 
   };
   const runtime = new Runtime({
     hostStreamTools: [stream], processPlugins: [{ layer: 'project', root }],
-    enableTeams: 1n, progressUpdates: 1n,
+    enableTeams: true, progressUpdates: true,
     settings: {
       modelPrices: [{ model: 'mock-model', inputPerMtok: 1.5, outputPerMtok: 3, cacheReadPerMtok: 0.25, cacheWritePerMtok: 2 }],
       installLayout: 'release', signalPolicy: 'sigpipe_ignored', telemetry: 'on', kgServiceExecutable: '', writerProduct: 'node-app',

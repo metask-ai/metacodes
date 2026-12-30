@@ -1760,13 +1760,15 @@ test('team tools are opt-in and the Host drives spawning, mailbox delivery and r
   const root = workspace(t);
   const base = { apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root, workspaceHome: root, permissionMode: 'full_access' };
   const tools = ['TeamCreate', 'SpawnTeammate'];
-  const disabled = new metacodes.Runtime({ tools: [] });
-  assert.throws(() => disabled.session('mock-model', { ...base, tools }), coreError('INVALID_ARGUMENT'));
-  disabled.close();
-  for (const name of [...tools, 'TeamDelete', 'SendMessage']) {
-    assert.throws(() => new metacodes.Runtime({ enableTeams: 1n, tools: [name] }), /unknown built-in tools/);
+  for (const options of [{}, { enableTeams: false }]) {
+    const disabled = new metacodes.Runtime({ tools: [], ...options });
+    assert.throws(() => disabled.session('mock-model', { ...base, tools }), coreError('INVALID_ARGUMENT'));
+    disabled.close();
   }
-  const { runtime, session: lead } = open(t, { tools: [], enableTeams: 1n }, provider, root, {
+  for (const name of [...tools, 'TeamDelete', 'SendMessage']) {
+    assert.throws(() => new metacodes.Runtime({ enableTeams: true, tools: [name] }), /unknown built-in tools/);
+  }
+  const { runtime, session: lead } = open(t, { tools: [], enableTeams: true }, provider, root, {
     ...base, team: { role: 'lead' }, tools,
   });
   assert.deepEqual(lead.describeTeam(), { team: null });
@@ -1822,10 +1824,13 @@ test('team tools are opt-in and the Host drives spawning, mailbox delivery and r
 test('plugin, team and progress options preserve type and core errors', { skip }, (t) => {
   for (const invalid of [
     { hostStreamTools: {} }, { hostStreamTools: [{ name: 'Stream' }] }, { processPlugins: [null] },
-    { processPlugins: [{ layer: 'project', root: 1 }] }, { enableTeams: 1 }, { progressUpdates: true },
+    { processPlugins: [{ layer: 'project', root: 1 }] },
   ]) assert.throws(() => new metacodes.Runtime(invalid), TypeError);
-  assert.throws(() => new metacodes.Runtime({ progressUpdates: 2n }), coreError('INVALID_ARGUMENT'));
-  const runtime = new metacodes.Runtime({ enableTeams: 1n });
+  for (const value of [0, 1, 0n, 1n, 2n, 'true', null, {}]) {
+    assert.throws(() => new metacodes.Runtime({ enableTeams: value }), TypeError);
+    assert.throws(() => new metacodes.Runtime({ progressUpdates: value }), TypeError);
+  }
+  const runtime = new metacodes.Runtime({ enableTeams: true });
   t.after(() => runtime.close());
   const options = { apiKey: 'test-key', workspace: workspace(t) };
   assert.throws(() => runtime.session('mock-model', { ...options, team: { role: 'lead', teamName: 1 } }), TypeError);
@@ -1837,15 +1842,22 @@ test('plugin, team and progress options preserve type and core errors', { skip }
 });
 
 test('progressUpdates enables reminders after three silent tool rounds', { skip, timeout: TIMEOUT }, async (t) => {
-  const provider = await withProvider(t, [
-    ['tool', 'Slow', {}], ['tool', 'Slow', {}], ['tool', 'Slow', {}], ['text', 'done'],
-  ]);
   const slow = metacodes.tool({ name: 'Slow', handler: () => new Promise((resolve) => setTimeout(resolve, 3500, 'done')) });
-  const { session } = open(t, { tools: [], hostTools: [slow], progressUpdates: 1n }, provider,
-    workspace(t), { permissionMode: 'full_access' });
-  await session.run('work');
-  assert.doesNotMatch(JSON.stringify(provider.requests.slice(0, 3)), /\[progress update\]/);
-  assert.match(JSON.stringify(provider.requests[3]), /\[progress update\]/);
+  const cases = [];
+  for (const options of [{}, { progressUpdates: false }, { progressUpdates: true }]) {
+    const provider = await withProvider(t, [
+      ['tool', 'Slow', {}], ['tool', 'Slow', {}], ['tool', 'Slow', {}], ['text', 'done'],
+    ]);
+    const { session } = open(t, { tools: [], hostTools: [slow], ...options }, provider,
+      workspace(t), { permissionMode: 'full_access' });
+    cases.push({ session, provider, enabled: options.progressUpdates });
+  }
+  await Promise.all(cases.map(({ session }) => session.run('work')));
+  for (const { provider, enabled } of cases) {
+    assert.doesNotMatch(JSON.stringify(provider.requests.slice(0, 3)), /\[progress update\]/);
+    if (enabled) assert.match(JSON.stringify(provider.requests[3]), /\[progress update\]/);
+    else assert.doesNotMatch(JSON.stringify(provider.requests[3]), /\[progress update\]/);
+  }
 });
 
 function mcpFixture(namespace = 'local', binding = 1, overrides = {}) {

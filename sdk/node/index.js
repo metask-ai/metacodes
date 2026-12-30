@@ -701,8 +701,10 @@ function finishStream(finish, result) {
 class Runtime {
   constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, settings = {}, sessionsDir,
     mcpServers: servers = [], mcpCatalogLimits, hostStreamTools = [], processPlugins = [],
-    enableTeams = 0n, progressUpdates = 0n } = {}) {
+    enableTeams = false, progressUpdates = false } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
+    if (typeof enableTeams !== 'boolean') throw new TypeError('enableTeams must be a boolean');
+    if (typeof progressUpdates !== 'boolean') throw new TypeError('progressUpdates must be a boolean');
     if (!Array.isArray(hostStreamTools)) throw new TypeError('hostStreamTools must be an array');
     if (!Array.isArray(processPlugins)) throw new TypeError('processPlugins must be an array');
     const sources = Array.from(processPlugins, (source) => {
@@ -731,7 +733,9 @@ class Runtime {
     this._handle = coreCall('runtime.create', this._native.runtimeCreate, this.tools, this.hostTools.map(descriptor),
       dispatch, preview, processSettings, {
         servers: mcpServers(servers), mcpCatalogLimits, processPlugins: sources,
-        hostStreamTools: this.hostStreamTools.map(descriptor), enableTeams, progressUpdates,
+        hostStreamTools: this.hostStreamTools.map(descriptor),
+        enableTeams: enableTeams ? 1n : 0n,
+        progressUpdates: progressUpdates ? 1n : 0n,
       });
   }
 

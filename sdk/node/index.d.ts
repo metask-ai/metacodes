@@ -692,8 +692,8 @@ export class Runtime {
     hostTools?: Tool<any>[];
     hostStreamTools?: readonly HostStreamTool<any>[];
     processPlugins?: readonly ProcessPluginSource[];
-    enableTeams?: bigint;
-    progressUpdates?: bigint;
+    enableTeams?: boolean;
+    progressUpdates?: boolean;
     library?: string;
     preview?: boolean;
     settings?: RuntimeSettings;
