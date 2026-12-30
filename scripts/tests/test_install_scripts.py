@@ -71,7 +71,7 @@ def posix_shells():
 # check) and records the arguments of the install it is asked to do.
 STUB = """#!/bin/sh
 if [ "$1" = install ] && [ "$2" = --help ]; then
-  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}{shared_option}{verbose_option}{sdk_option}" >&2
+  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}{shared_option}{verbose_option}{sdk_option}{alias_option}" >&2
   exit 0
 fi
 printf '%s\\n' "$@" > "$STUB_ARGV"
@@ -88,7 +88,7 @@ class InstallShTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def unit(self, version, guards, sources=False, parent=None, shared_state=False, verbose=False, drops_sdk=False):
+    def unit(self, version, guards, sources=False, parent=None, shared_state=False, verbose=False, drops_sdk=False, no_alias=False):
         """A release unit of `version`; `guards`: its install refuses
         downgrades; `sources`: it can record where it came from."""
         unit = Path(tempfile.mkdtemp(dir=parent or self.tmp, prefix="unit-"))
@@ -104,7 +104,9 @@ class InstallShTest(unittest.TestCase):
                 "{source_options}", " [--release-base <url> | --checkout <dir>]" if sources else ""
             ).replace("{shared_option}", " [--shared-state]" if shared_state else "").replace(
                 "{verbose_option}", " [--verbose]" if verbose else ""
-            ).replace("{sdk_option}", " [--sdk <agentcore-bundle-dir> | --no-sdk]" if drops_sdk else ""),
+            ).replace("{sdk_option}", " [--sdk <agentcore-bundle-dir> | --no-sdk]" if drops_sdk else "").replace(
+                "{alias_option}", " [--no-alias]" if no_alias else ""
+            ),
             encoding="utf-8",
         )
         exe.chmod(0o755)
@@ -1735,6 +1737,254 @@ class InstallShTest(unittest.TestCase):
                 self.assertEqual(code, 0, err)
                 self.assertEqual(recorded["release-build"][:3], ["--staticlib", rows[target]["rust_target"], rows[target]["cli_target"]])
                 self.assertNotIn("zig-agentcore:archive", recorded)
+
+    def test_no_link_passes_no_alias_only_when_unit_supports_it(self):
+        new_unit = self.unit("0.19.3", guards=True, sources=True, shared_state=True, drops_sdk=True, no_alias=True)
+        old_unit = self.unit("0.19.2", guards=True, sources=True, shared_state=True, drops_sdk=True, no_alias=False)
+        prefix = self.prefix(None)
+
+        code, err, argv = self.install(new_unit, prefix, "--no-link")
+        self.assertEqual(code, 0, err)
+        self.assertIn("--no-alias", argv)
+
+        code, err, argv = self.install(old_unit, prefix, "--no-link")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("--no-alias", argv)
+
+        link_dir = self.tmp / "home" / ".local" / "bin"
+        link_dir.mkdir(parents=True, exist_ok=True)
+        argv_file = self.tmp / "argv-linked"
+        completed = subprocess.run(
+            ["/bin/sh", str(INSTALL_SH), "--no-sdk", "--prefix", str(prefix), "--link", str(link_dir), str(new_unit)],
+            env={
+                "PATH": os.environ.get("PATH", os.defpath),
+                "HOME": str(self.tmp / "home"),
+                "STUB_ARGV": str(argv_file),
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        linked_argv = argv_file.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("--no-alias", linked_argv)
+
+    def test_existing_launcher_ignores_metacode_alias(self):
+        home = self.tmp / "home"
+        prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+        link_dir = home / ".local" / "bin"
+        link_dir.mkdir(parents=True, exist_ok=True)
+        exe_path = f"{prefix.resolve()}/bin/metacodes"
+        launcher_text = (
+            "#!/bin/sh\n"
+            "# metacodes launcher written by `metacodes install`\n"
+            'export METACODES_LAUNCHER="$0"\n'
+            f"exec '{exe_path}' \"$@\"\n"
+        )
+        (link_dir / "mc-custom").write_text(launcher_text, encoding="utf-8")
+        (link_dir / "metacode").write_text(launcher_text, encoding="utf-8")
+
+        unit = self.unit("0.19.3", guards=True, sources=True, shared_state=True, drops_sdk=True, no_alias=True)
+        argv_file = self.tmp / "argv-existing"
+        completed = subprocess.run(
+            ["/bin/sh", str(INSTALL_SH), "--no-sdk", "--prefix", str(prefix), "--link", str(link_dir), str(unit)],
+            env={
+                "PATH": os.environ.get("PATH", os.defpath),
+                "HOME": str(home),
+                "STUB_ARGV": str(argv_file),
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        argv = argv_file.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--link-name", argv)
+        self.assertEqual(argv[argv.index("--link-name") + 1], "mc-custom")
+
+    def test_uninstall_fallback_cleans_metacode_alias_and_restores_proven_legacy(self):
+        for shell in posix_shells():
+            with self.subTest(shell=shell, case="restore-proven-legacy"):
+                case_dir = Path(tempfile.mkdtemp(dir=self.tmp, prefix="fb-restore-"))
+                home = case_dir / "home"
+                prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+                link_dir = home / ".local" / "bin"
+                link_dir.mkdir(parents=True, exist_ok=True)
+                data_dir = case_dir / "metacode-data"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                exe_path = f"{prefix.resolve()}/bin/metacodes"
+                launcher_text = (
+                    "#!/bin/sh\n"
+                    "# metacodes launcher written by `metacodes install`\n"
+                    f"exec '{exe_path}' \"$@\"\n"
+                )
+                (link_dir / "metacodes").write_text(launcher_text, encoding="utf-8")
+                (link_dir / "metacode").write_text(launcher_text, encoding="utf-8")
+                legacy_bytes = b"\x7fELF\x00\x01binary\"format\":\"metacode-distribution-identity-v1\",\"product_version\":\"0.2.33\"\x00end"
+                (link_dir / "metacode-legacy").write_bytes(legacy_bytes)
+                (data_dir / "install.json").write_text(
+                    f'{{"source":"website-install-script","install_dir":"{link_dir.resolve()}","installed_version":"0.2.33"}}\n',
+                    encoding="utf-8",
+                )
+
+                completed = subprocess.run(
+                    [shell, str(INSTALL_SH), "--uninstall", "--prefix", str(prefix)],
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "HOME": str(home),
+                        "METACODE_DATA_DIR": str(data_dir),
+                    },
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertFalse(prefix.exists())
+                self.assertFalse((link_dir / "metacodes").exists())
+                self.assertFalse((link_dir / "metacode-legacy").exists())
+                self.assertEqual((link_dir / "metacode").read_bytes(), legacy_bytes)
+                self.assertIn("restored", completed.stderr)
+
+            with self.subTest(shell=shell, case="no-record-leaves-legacy"):
+                case_dir = Path(tempfile.mkdtemp(dir=self.tmp, prefix="fb-norec-"))
+                home = case_dir / "home"
+                prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+                link_dir = home / ".local" / "bin"
+                link_dir.mkdir(parents=True, exist_ok=True)
+                data_dir = case_dir / "metacode-data"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                exe_path = f"{prefix.resolve()}/bin/metacodes"
+                launcher_text = (
+                    "#!/bin/sh\n"
+                    "# metacodes launcher written by `metacodes install`\n"
+                    f"exec '{exe_path}' \"$@\"\n"
+                )
+                (link_dir / "metacodes").write_text(launcher_text, encoding="utf-8")
+                (link_dir / "metacode").write_text(launcher_text, encoding="utf-8")
+                (link_dir / "metacode-legacy").write_bytes(b"old-binary")
+
+                completed = subprocess.run(
+                    [shell, str(INSTALL_SH), "--uninstall", "--prefix", str(prefix)],
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "HOME": str(home),
+                        "METACODE_DATA_DIR": str(data_dir),
+                    },
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertFalse((link_dir / "metacode").exists())
+                self.assertEqual((link_dir / "metacode-legacy").read_bytes(), b"old-binary")
+                self.assertIn("metacode-legacy", completed.stderr)
+
+            with self.subTest(shell=shell, case="foreign-and-versioned"):
+                case_dir = Path(tempfile.mkdtemp(dir=self.tmp, prefix="fb-foreign-"))
+                home = case_dir / "home"
+                prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+                link_dir = home / ".local" / "bin"
+                link_dir.mkdir(parents=True, exist_ok=True)
+                (link_dir / "metacode").write_text("#!/bin/sh\necho third-party\n", encoding="utf-8")
+
+                completed = subprocess.run(
+                    [shell, str(INSTALL_SH), "--uninstall", "--prefix", str(prefix)],
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "HOME": str(home),
+                        "METACODE_DATA_DIR": str(case_dir / "empty-data"),
+                    },
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual((link_dir / "metacode").read_text(encoding="utf-8"), "#!/bin/sh\necho third-party\n")
+
+            with self.subTest(shell=shell, case="symlink-and-versioned-backup"):
+                case_dir = Path(tempfile.mkdtemp(dir=self.tmp, prefix="fb-ver-"))
+                home = case_dir / "home"
+                prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+                link_dir = home / ".local" / "bin"
+                link_dir.mkdir(parents=True, exist_ok=True)
+                data_dir = case_dir / "metacode-data"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                exe_path = f"{prefix.resolve()}/bin/metacodes"
+                launcher_text = (
+                    "#!/bin/sh\n"
+                    "# metacodes launcher written by `metacodes install`\n"
+                    f"exec '{exe_path}' \"$@\"\n"
+                )
+                (link_dir / "metacodes").write_text(launcher_text, encoding="utf-8")
+                (link_dir / "metacode").write_text(launcher_text, encoding="utf-8")
+                (link_dir / "metacode-legacy").write_bytes(b"unrelated-legacy")
+                ver_bytes = b"\x7fELF\x00\"format\":\"metacode-distribution-identity-v1\",\"product_version\":\"0.2.33\"\x00"
+                (link_dir / "metacode-legacy-0.2.33").write_bytes(ver_bytes)
+                (data_dir / "install.json").write_text(
+                    f'{{"source":"website-install-script","install_dir":"{link_dir.resolve()}","installed_version":"0.2.33"}}\n',
+                    encoding="utf-8",
+                )
+
+                completed = subprocess.run(
+                    [shell, str(INSTALL_SH), "--uninstall", "--prefix", str(prefix)],
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "HOME": str(home),
+                        "METACODE_DATA_DIR": str(data_dir),
+                    },
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertFalse((link_dir / "metacode-legacy-0.2.33").exists())
+                self.assertEqual((link_dir / "metacode").read_bytes(), ver_bytes)
+
+            with self.subTest(shell=shell, case="symlink-metacode-left-alone"):
+                case_dir = Path(tempfile.mkdtemp(dir=self.tmp, prefix="fb-sym-"))
+                home = case_dir / "home"
+                prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+                link_dir = home / ".local" / "bin"
+                link_dir.mkdir(parents=True, exist_ok=True)
+                target_file = case_dir / "other-tool"
+                target_file.write_text("#!/bin/sh\necho keep\n", encoding="utf-8")
+                (link_dir / "metacode").symlink_to(target_file)
+
+                completed = subprocess.run(
+                    [shell, str(INSTALL_SH), "--uninstall", "--prefix", str(prefix)],
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "HOME": str(home),
+                        "METACODE_DATA_DIR": str(case_dir / "empty-data"),
+                    },
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertTrue((link_dir / "metacode").is_symlink())
+                self.assertEqual((link_dir / "metacode").resolve(), target_file.resolve())
 
 
 class ReleaseMirror:
