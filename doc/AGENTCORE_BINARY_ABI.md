@@ -1134,13 +1134,16 @@ so later writes and an attempted successful return cannot hide an earlier
 failure.
 
 `HOST_OK` requires a known non-zero media code, canonical empty detail, and a
-healthy sink. It always commits an artifact receipt—even when the payload is
-small—so this registration type has one deterministic result shape. The
-Conversation receives only the stable content-addressed envelope, SHA-256,
-length, media type, and fixed head/tail preview; no temporary or machine-local
-path enters model input. Equal byte streams therefore produce equal model
-input, and `ReadArtifact` is frozen into the Session tool directory before the
-first provider request, preserving the prompt-cache prefix.
+healthy sink. AgentCore spools even small results. After publication, the
+Conversation receives the complete payload inline when it is valid UTF-8 and
+fits both the per-result and turn budgets. Otherwise the model receives a
+content-addressed envelope with the artifact ID, SHA-256, length, media type,
+and a bounded preview. `ReadArtifact` returns the original bytes, using base64
+for chunks that are not valid UTF-8. If publication fails and AgentCore can
+retain the result inline, it replaces each invalid byte with U+FFFD before
+applying the budgets. No temporary or machine-local path enters model input.
+`ReadArtifact` is frozen into the Session tool directory before the first
+provider request, preserving the prompt-cache prefix.
 
 `HOST_FAILED`, `HOST_REJECTED`, `HOST_FATAL`, malformed status/media/detail,
 callback errors, cancellation, and sink failures discard every partial byte
