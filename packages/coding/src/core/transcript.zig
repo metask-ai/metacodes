@@ -462,6 +462,11 @@ pub fn hasAnySessionInOtherProjectDir(
     for (roots_buf[0..roots_len]) |root| {
         const projects_z = try std.fmt.allocPrintSentinel(allocator, "{s}/projects", .{root.path}, 0);
         defer allocator.free(projects_z);
+        const projects_st = pfs.statNoFollow(projects_z.ptr) catch |err| switch (err) {
+            error.NotFound => continue,
+            error.Unavailable => return true,
+        };
+        if (projects_st.kind != .directory and projects_st.kind != .symlink) return true;
         var it = pdir.open(projects_z.ptr) orelse {
             if (isNotFoundErrno()) continue;
             return true;
@@ -472,13 +477,14 @@ pub fn hasAnySessionInOtherProjectDir(
             if (isCurrentFolderHash(excluded_hashes, ent.name)) continue;
             for (ids) |id| {
                 const session_z = std.fmt.bufPrintZ(&path_buf, "{s}/projects/{s}/{s}", .{ root.path, ent.name, id.asSlice() }) catch return true;
-                const st = pfs.statNoFollow(session_z.ptr) catch |err| switch (err) {
+                _ = pfs.statNoFollow(session_z.ptr) catch |err| switch (err) {
                     error.NotFound => continue,
                     error.Unavailable => return true,
                 };
-                if (st.kind == .directory) return true;
+                return true;
             }
         }
+        if (pdir.cutShort(&it)) return true;
     }
     return false;
 }

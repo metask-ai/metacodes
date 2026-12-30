@@ -150,6 +150,7 @@ pub fn occupancy(core_runtime: *AgentRuntime, outbox: *Outbox, request_json: []c
     const arena = arena_state.allocator();
     const request = try provider.parse(OccupancyRequest, arena, request_json, failure);
     if (request.session_ids.len > MAX_SESSIONS) return provider.invalid(failure, "too_many_sessions", &.{});
+    _ = try saved.lexicalCwd(arena, request.cwd, failure);
     const root = try saved.stateRoot(failure);
     var valid_ids: std.ArrayList(SessionId) = .empty;
     var all_valid = request.session_ids.len > 0;

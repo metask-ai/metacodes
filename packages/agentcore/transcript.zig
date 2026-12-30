@@ -1852,7 +1852,7 @@ test "symlink cwd with canonical and legacy copies selects canonical across all 
     try state_root_mod.setFlagOverride(sessions_dir);
     try state_root_mod.setSessionsFlagOverride(sessions_dir);
 
-    var runtime = try AgentRuntime.create(a, .{});
+    const runtime = try AgentRuntime.create(a, .{});
     defer runtime.destroy() catch {};
     const sharing = @import("session_sharing.zig");
     const session_handoff = @import("core_imports.zig").session_handoff;
@@ -1886,9 +1886,9 @@ test "symlink cwd with canonical and legacy copies selects canonical across all 
     const ren_json = try renameSession(runtime, ren_req, &failure);
     defer allocator.free(ren_json);
     try std.testing.expect(std.mem.indexOf(u8, ren_json, "Canonical Renamed") != null);
-    var real_meta = try transcript.readSessionMeta(real_dir, a);
+    const real_meta = try transcript.readSessionMeta(real_dir, a);
     defer real_meta.deinit(a);
-    var link_meta = try transcript.readSessionMeta(link_dir, a);
+    const link_meta = try transcript.readSessionMeta(link_dir, a);
     defer link_meta.deinit(a);
     try std.testing.expectEqualStrings("Canonical Renamed", real_meta.custom_title);
     try std.testing.expectEqualStrings("", link_meta.custom_title);
@@ -1897,9 +1897,9 @@ test "symlink cwd with canonical and legacy copies selects canonical across all 
     defer a.free(arch_req);
     const arch_json = try setArchived(runtime, arch_req, &failure);
     defer allocator.free(arch_json);
-    var real_meta_arch = try transcript.readSessionMeta(real_dir, a);
+    const real_meta_arch = try transcript.readSessionMeta(real_dir, a);
     defer real_meta_arch.deinit(a);
-    var link_meta_arch = try transcript.readSessionMeta(link_dir, a);
+    const link_meta_arch = try transcript.readSessionMeta(link_dir, a);
     defer link_meta_arch.deinit(a);
     try std.testing.expect(real_meta_arch.archived);
     try std.testing.expect(!link_meta_arch.archived);
@@ -2029,7 +2029,7 @@ test "single copy without folder.json stays readable and deletable after cwd del
     defer allocator.free(read_json);
     try std.testing.expect(std.mem.indexOf(u8, read_json, "solo-without-folder-json") != null);
 
-    var runtime = try AgentRuntime.create(a, .{});
+    const runtime = try AgentRuntime.create(a, .{});
     defer runtime.destroy() catch {};
     const del_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice() }, .{});
     defer a.free(del_req);
