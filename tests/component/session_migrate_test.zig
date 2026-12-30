@@ -4341,6 +4341,27 @@ test "L2 transcript: readSessionMeta caches rederived legacy title_guess in memo
     defer second.deinit(a);
     try std.testing.expectEqualStrings("/review pr42", second.title_guess);
 
+    const tr_path = try std.fs.path.join(a, &.{ dir, "transcript.jsonl" });
+    defer a.free(tr_path);
+    const same_size_raw = try a.dupe(u8, tr_raw);
+    defer a.free(same_size_raw);
+    const needle_idx = std.mem.indexOf(u8, same_size_raw, "pr42") orelse return error.TestUnexpectedResult;
+    @memcpy(same_size_raw[needle_idx .. needle_idx + 4], "pr99");
+    try std.testing.expectEqual(tr_raw.len, same_size_raw.len);
+    const old_stat = try std.Io.Dir.cwd().statFile(std.testing.io, tr_path, .{});
+    const replaced_tmp = try std.fs.path.join(a, &.{ dir, "transcript.jsonl.new" });
+    defer a.free(replaced_tmp);
+    try writeFile(a, dir, "transcript.jsonl.new", same_size_raw);
+    {
+        var f = try std.Io.Dir.cwd().openFile(std.testing.io, replaced_tmp, .{ .mode = .read_write });
+        defer f.close(std.testing.io);
+        try f.setTimestamps(std.testing.io, .{ .access_timestamp = .{ .new = old_stat.atime orelse old_stat.mtime }, .modify_timestamp = .{ .new = old_stat.mtime } });
+    }
+    try std.Io.Dir.rename(std.Io.Dir.cwd(), replaced_tmp, std.Io.Dir.cwd(), tr_path, std.testing.io);
+    const same_size_updated = try transcript.readSessionMeta(dir, a);
+    defer same_size_updated.deinit(a);
+    try std.testing.expectEqualStrings("/review pr99", same_size_updated.title_guess);
+
     try writeFile(a, dir, "transcript.jsonl", "{not json\n");
     const invalidated = try transcript.readSessionMeta(dir, a);
     defer invalidated.deinit(a);

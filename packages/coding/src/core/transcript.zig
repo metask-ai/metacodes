@@ -3524,6 +3524,8 @@ const LegacyTitleCacheEntry = struct {
     size: u64 = 0,
     modified_ns: i128 = 0,
     changed_ns: i128 = 0,
+    device: u64 = 0,
+    inode: u64 = 0,
     title_len: u16 = 0,
     title_buf: [MAX_CUSTOM_TITLE_BYTES]u8 = undefined,
 };
@@ -3535,7 +3537,7 @@ var legacy_title_cache_next: usize = 0;
 fn cachedRederivedTitle(session_dir: []const u8, stored_title: []const u8, allocator: std.mem.Allocator) !?[]u8 {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = std.fmt.bufPrintZ(&path_buf, "{s}/transcript.jsonl", .{session_dir}) catch return try rederivedTitle(session_dir, allocator);
-    const st = pfs.statNoFollow(path.ptr) catch return try rederivedTitle(session_dir, allocator);
+    const st = pfs.statNoFollowByHandle(path.ptr) catch return try rederivedTitle(session_dir, allocator);
     if (st.kind != .regular) return null;
     const stored_hash = std.hash.Wyhash.hash(0, stored_title);
     if (try lookupLegacyTitleCache(allocator, session_dir, stored_hash, st)) |hit| return hit;
@@ -3555,7 +3557,7 @@ fn lookupLegacyTitleCache(
     defer legacy_title_cache_mutex.unlock();
     for (&legacy_title_cache) |*entry| {
         if (!entry.valid) continue;
-        if (entry.stored_hash != stored_hash or entry.size != st.size or entry.modified_ns != st.modified_ns or entry.changed_ns != st.changed_ns) continue;
+        if (entry.stored_hash != stored_hash or entry.size != st.size or entry.modified_ns != st.modified_ns or entry.changed_ns != st.changed_ns or entry.device != st.device or entry.inode != st.inode) continue;
         if (entry.dir_len != session_dir.len) continue;
         if (!std.mem.eql(u8, entry.dir_buf[0..entry.dir_len], session_dir)) continue;
         return try allocator.dupe(u8, entry.title_buf[0..entry.title_len]);
@@ -3587,6 +3589,8 @@ fn storeLegacyTitleCache(
         .size = st.size,
         .modified_ns = st.modified_ns,
         .changed_ns = st.changed_ns,
+        .device = st.device,
+        .inode = st.inode,
         .title_len = @intCast(title.len),
     };
     @memcpy(entry.dir_buf[0..session_dir.len], session_dir);
