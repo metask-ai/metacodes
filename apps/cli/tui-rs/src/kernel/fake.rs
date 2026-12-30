@@ -423,7 +423,14 @@ pub struct FakeKernel {
     adopted: u64,
     pub history: Vec<super::event::SavedMessage>,
     pub calls: Vec<super::Call>,
+    pub cwd_override: Option<String>,
     pub sessions_json: Option<String>,
+    pub all_sessions_json: Option<String>,
+    pub defer_all_sessions: bool,
+    pub pending_all_sessions: Vec<(u64, super::SessionListQuery)>,
+    pub switch_folder_error: Option<String>,
+    pub switched_folders: Vec<(std::path::PathBuf, super::OpenTarget)>,
+    pub renamed_in_folders: Vec<(Option<String>, String, String)>,
     pub saved_sessions: std::collections::HashMap<String, Vec<super::event::SavedMessage>>,
     pub saved_goals: std::collections::HashMap<String, Option<serde_json::Value>>,
     pub saved_messages: Vec<super::event::SavedMessage>,
@@ -551,7 +558,14 @@ impl FakeKernel {
             adopted: 0,
             history: Vec::new(),
             calls: Vec::new(),
+            cwd_override: None,
             sessions_json,
+            all_sessions_json: None,
+            defer_all_sessions: false,
+            pending_all_sessions: Vec::new(),
+            switch_folder_error: None,
+            switched_folders: Vec::new(),
+            renamed_in_folders: Vec::new(),
             saved_sessions,
             saved_goals: std::collections::HashMap::new(),
             saved_messages: Vec::new(),
@@ -595,6 +609,19 @@ impl FakeKernel {
 
     pub fn pace(&self) -> Pace {
         self.pace
+    }
+
+    pub fn deliver_all_sessions(&mut self) {
+        let pending = std::mem::take(&mut self.pending_all_sessions);
+        for (seq, query) in pending {
+            if let Some(json) = &self.all_sessions_json {
+                let filtered = filter_fake_sessions(json, &query);
+                self.send(KernelMsg::AllSessionsListed {
+                    seq,
+                    listed: Ok(filtered),
+                });
+            }
+        }
     }
 
     pub(super) fn send(&self, msg: KernelMsg) {
@@ -1067,9 +1094,11 @@ impl Kernel for FakeKernel {
             version: env!("METACODES_VERSION").to_string(),
             model: "fake-model".into(),
             model_line: "fake-model · scripted kernel".into(),
-            cwd: std::env::current_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
+            cwd: self.cwd_override.clone().unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            }),
             permission_mode: "default".into(),
             bypass_disabled: false,
             auto_disabled: false,
@@ -1203,6 +1232,76 @@ impl Kernel for FakeKernel {
         self.feedback_replies
             .pop_front()
             .unwrap_or_else(|| Err("Unsupported".to_string()))
+    }
+
+    fn start_all_sessions_list(&mut self, seq: u64, query: &super::SessionListQuery) {
+        let Some(json) = &self.all_sessions_json else {
+            return;
+        };
+        if self.defer_all_sessions {
+            self.pending_all_sessions.push((seq, query.clone()));
+            return;
+        }
+        let filtered = filter_fake_sessions(json, query);
+        self.send(KernelMsg::AllSessionsListed {
+            seq,
+            listed: Ok(filtered),
+        });
+    }
+
+    fn switch_folder(
+        &mut self,
+        folder: &std::path::Path,
+        target: &super::OpenTarget,
+    ) -> Result<super::SwitchOutcome, String> {
+        if let Some(err) = &self.switch_folder_error {
+            return Err(err.clone());
+        }
+        self.switched_folders
+            .push((folder.to_path_buf(), target.clone()));
+        self.cwd_override = Some(folder.display().to_string());
+        self.resume_id = Some(target.id.clone());
+        let messages = self
+            .saved_sessions
+            .get(&target.id)
+            .cloned()
+            .unwrap_or_default();
+        self.history = messages.clone();
+        Ok(super::SwitchOutcome {
+            messages,
+            deferred_target: None,
+        })
+    }
+
+    fn rename_session_in(
+        &mut self,
+        cwd: Option<&str>,
+        session_id: &str,
+        custom_title: &str,
+    ) -> Result<String, String> {
+        self.renamed_in_folders.push((
+            cwd.map(str::to_string),
+            session_id.to_string(),
+            custom_title.to_string(),
+        ));
+        if cwd.is_none() {
+            return self
+                .call(&super::Call::RenameSession {
+                    session_id: session_id.to_string(),
+                    custom_title: custom_title.to_string(),
+                })
+                .map(|reply| match reply {
+                    super::Reply::Json(json) => json,
+                    _ => String::new(),
+                });
+        }
+        if let Some(err) = &self.rename_error {
+            return Err(err.clone());
+        }
+        let (updated, response) =
+            rename_fake_session(self.all_sessions_json.as_deref(), session_id, custom_title)?;
+        self.all_sessions_json = Some(updated);
+        Ok(response)
     }
 
     fn call(&mut self, call: &super::Call) -> Result<super::Reply, String> {

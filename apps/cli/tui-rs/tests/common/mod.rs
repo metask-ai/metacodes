@@ -1074,6 +1074,26 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::ListAllSessions { seq, query } => {
+                    self.kernel.start_all_sessions_list(seq, &query);
+                    self.drain();
+                }
+                Effect::SwitchFolder {
+                    folder,
+                    folder_label,
+                    target,
+                } => {
+                    let event = metacodes_tui::app::calls::perform_switch_folder(
+                        &self.state,
+                        &mut self.kernel,
+                        &folder,
+                        folder_label,
+                        target,
+                    );
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(&mut self.state, event, now);
+                    self.apply(fx);
+                }
                 Effect::PollEvents => {
                     let _ = self.kernel.poll_events();
                 }

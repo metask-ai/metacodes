@@ -2700,6 +2700,7 @@ fn list_ids(state: &UiState) -> Vec<String> {
         .iter()
         .skip(picker.top)
         .take(visible)
+        .filter(|entry| entry.in_current_folder)
         .map(|entry| entry.session_id.clone())
         .collect()
 }
@@ -3273,6 +3274,8 @@ pub fn needs_session(effect: &Effect) -> bool {
         | Effect::LoadOffers
         | Effect::Answer(_)
         | Effect::NewSession
+        | Effect::ListAllSessions { .. }
+        | Effect::SwitchFolder { .. }
         | Effect::KernelAdvance
         | Effect::WriteStderr(_)
         | Effect::Panic

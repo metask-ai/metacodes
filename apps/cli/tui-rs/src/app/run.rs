@@ -265,6 +265,9 @@ where
         apply_all(&mut state, fx, &mut kernel, &mut ignored);
     }
     let mut pending = Pending::default();
+    if let Some(picker) = &state.resume_picker {
+        kernel.start_all_sessions_list(picker.list_seq, &picker.request());
+    }
     if state.share.on
         && let Some(target) = kernel.startup_target()
     {
@@ -403,6 +406,11 @@ where
             persist_history(history_path.as_deref(), &state, &mut history_sync, false);
             follow_size(&mut state, &mut kernel, &mut pending);
             if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
+                let next_dir = dir_label_for_run(&state.info.cwd, home.as_deref());
+                if titles.dir != next_dir {
+                    titles.dir = next_dir;
+                    titles.forget();
+                }
                 titles.update(&mut terminal, &state)?;
                 state.hold_activity();
                 draw(&mut terminal, &state, pending.clear, &mut marks, &kernel)?;
@@ -665,6 +673,7 @@ pub fn prepare_state<K: Kernel>(
     )
     .with_cli(options.cli_permissions.clone());
     state.additional_dirs = options.add_dirs.clone();
+    state.cli_additional_dirs = options.add_dirs.clone();
     state.offer_in_use = kernel.current_offer();
     state.failure_route = kernel.failure_route();
     if let Some(route) = kernel.route_summary() {
@@ -1547,6 +1556,22 @@ fn apply<K: Kernel>(
         Effect::Abort => kernel.abort(),
         Effect::Answer(response) => kernel.answer(response),
         Effect::NewSession => return Some(Event::SessionCleared(kernel.new_session())),
+        Effect::ListAllSessions { seq, query } => {
+            kernel.start_all_sessions_list(seq, &query);
+        }
+        Effect::SwitchFolder {
+            folder,
+            folder_label,
+            target,
+        } => {
+            return Some(super::calls::perform_switch_folder(
+                state,
+                kernel,
+                &folder,
+                folder_label,
+                target,
+            ));
+        }
         Effect::PollEvents => {
             let _ = kernel.poll_events();
         }

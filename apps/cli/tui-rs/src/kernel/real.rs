@@ -344,6 +344,14 @@ impl ShellPolicy {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LaunchBlueprint {
+    pub cli_permission_mode: Option<String>,
+    pub cli_permissions: crate::app::settings::CliPermissions,
+    pub cli_flags: crate::route::start::Flags,
+    pub cli_add_dirs: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RealConfig {
     pub state_dir: PathBuf,
@@ -385,6 +393,7 @@ pub struct RealConfig {
     pub kg_service: Option<PathBuf>,
     pub install_layout: bool,
     pub workspace_home: Option<PathBuf>,
+    pub launch: LaunchBlueprint,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -443,6 +452,7 @@ impl RealConfig {
             kg_service: None,
             install_layout: false,
             workspace_home: super::home_dir(),
+            launch: LaunchBlueprint::default(),
         }
     }
 
@@ -1029,6 +1039,7 @@ pub struct RealKernel {
     refresher: Option<(super::OffersAsk, JoinHandle<()>)>,
     offers_asked: u64,
     listing: Option<JoinHandle<()>>,
+    all_sessions_workers: Vec<JoinHandle<()>>,
     binding: Option<Binding>,
     hooks: Option<Result<String, String>>,
     mcp_connected: bool,
@@ -1107,6 +1118,7 @@ impl RealKernel {
             refresher: None,
             offers_asked: 0,
             listing: None,
+            all_sessions_workers: Vec::new(),
             binding: None,
             hooks: None,
             mcp_connected: false,
@@ -1129,18 +1141,30 @@ impl RealKernel {
                 .map_err(explain_query)
             {
                 Ok(entry) => Some(entry),
-                Err(err) if kernel.config.pick_when_refused => {
-                    kernel.failed_start = Some(FailedStart::Unresolved {
-                        query,
-                        detail: if err.detail.is_empty() {
-                            err.to_string()
-                        } else {
-                            err.detail
-                        },
-                    });
-                    None
+                Err(mut err) => {
+                    let missing_here = !err.detail.contains("multiple sessions")
+                        && !err.detail.contains("ambiguous")
+                        && (err.detail.contains("no session")
+                            || err.detail.contains("no saved sessions")
+                            || err.detail.contains("no_matching_session")
+                            || err.detail.contains("no_sessions"));
+                    if missing_here && let Some(hint) = kernel.hint_other_folder_matches(&query) {
+                        err.detail = hint;
+                    }
+                    if kernel.config.pick_when_refused {
+                        kernel.failed_start = Some(FailedStart::Unresolved {
+                            query,
+                            detail: if err.detail.is_empty() {
+                                err.to_string()
+                            } else {
+                                err.detail
+                            },
+                        });
+                        None
+                    } else {
+                        return Err(err);
+                    }
                 }
-                Err(err) => return Err(err),
             }
         } else {
             None
@@ -1208,6 +1232,9 @@ impl RealKernel {
         kernel.persisted = resume.is_some();
         let fresh = kernel.config.new_session_id.clone();
         kernel.connect_mcp();
+        if kernel.config.resume_session_id.is_none() {
+            kernel.backfill_folder_record();
+        }
         if kernel.deferred().is_some() {
             kernel.config.resume_session_id = None;
             *kernel.bridge.session_id.lock().unwrap() = resume;
@@ -1258,10 +1285,89 @@ impl RealKernel {
             *kernel.bridge.session_id.lock().unwrap() = Some(id);
         }
         kernel.prepare_session()?;
+        kernel.backfill_folder_record();
         kernel.note_abandoned();
         kernel.startup_alerts();
         kernel.note_failure_route();
         Ok(kernel)
+    }
+
+    fn backfill_folder_record(&self) {
+        if self.failed_start.is_some() {
+            return;
+        }
+        let Some(project_dir) = self.library().project_directory() else {
+            return;
+        };
+        if !project_dir.is_dir() || project_dir.join("folder.json").exists() {
+            return;
+        }
+        let raw = self.config.workspace_root.display().to_string();
+        let Some(canonical) = super::lean_wait::canonical_session_cwd(&raw) else {
+            return;
+        };
+        let expected_hash = super::lean_wait::cwd_hash_hex(&canonical);
+        let matches_dir = project_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name == expected_hash);
+        if !matches_dir {
+            return;
+        }
+        let payload = serde_json::json!({
+            "schema_version": "metacodes.project_folder.v1",
+            "path": canonical,
+        })
+        .to_string();
+        let mut bytes = payload.into_bytes();
+        bytes.push(b'\n');
+        let _ = write_private_file(&project_dir.join("folder.json"), &bytes);
+    }
+
+    fn hint_other_folder_matches(&self, query: &str) -> Option<String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let call = self.api.transcript().list_sessions()?;
+        let cwd = self.config.workspace_root.display().to_string();
+        let request = serde_json::json!({
+            "cwd": cwd,
+            "scope": "all",
+            "query": trimmed,
+            "match_mode": "exact_or_substring",
+            "source": "all",
+            "sort": "updated_desc",
+            "include_archived": false,
+            "limit": 1000,
+        })
+        .to_string();
+        let json = self.runtime_json(call, &request).ok()?;
+        let entries = crate::app::sessions::parse(&json).ok()?;
+        let mut folders: Vec<String> = Vec::new();
+        for entry in entries.iter().filter(|e| !e.in_current_folder) {
+            let label = if crate::app::sessions::is_metawork_automatic(entry) {
+                "MetaWork (no folder)".to_string()
+            } else if let Some(path) = entry.folder.as_deref().filter(|p| !p.is_empty()) {
+                crate::term::title::sanitize(path)
+            } else {
+                "unknown folder".to_string()
+            };
+            if !folders.contains(&label) {
+                folders.push(label);
+                if folders.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if folders.is_empty() {
+            return None;
+        }
+        let clean_query = crate::term::title::sanitize(trimmed);
+        Some(format!(
+            "error: --resume: no session matching '{clean_query}' in this directory. Found in another folder: {}. Run `metacodes --resume` to pick and switch folders.",
+            folders.join(", ")
+        ))
     }
 
     fn startup_alerts(&mut self) {
@@ -2787,6 +2893,184 @@ impl Kernel for RealKernel {
         self.dispatch_call(call).map_err(|e| e.to_string())
     }
 
+    fn start_all_sessions_list(&mut self, seq: u64, query: &super::SessionListQuery) {
+        let mut active = Vec::new();
+        for handle in self.all_sessions_workers.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                active.push(handle);
+            }
+        }
+        self.all_sessions_workers = active;
+        let Some(call) = self.api.transcript().list_sessions() else {
+            return;
+        };
+        let cwd = self.config.workspace_root.display().to_string();
+        let request = serde_json::json!({
+            "cwd": cwd,
+            "scope": "all",
+            "query": query.query,
+            "match_mode": "picker",
+            "source": query.source,
+            "sort": query.sort,
+            "include_archived": query.include_archived,
+            "limit": 1000,
+        })
+        .to_string();
+        let api = Shared(self.api);
+        let runtime = Shared(self.runtime.raw);
+        let sink = self.bridge.sink.clone();
+        if let Ok(handle) = std::thread::Builder::new()
+            .name(format!("agentcore-list-all-{seq}"))
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let api = api;
+                let runtime = runtime;
+                let mut out = api.0.owned_buffer();
+                let mut error = api.0.owned_buffer();
+                let status = unsafe {
+                    call(
+                        runtime.0,
+                        view(&request),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                let listed = check(status, &error)
+                    .map(|()| buffer_text(&out))
+                    .map_err(|err| err.to_string());
+                sink(KernelMsg::AllSessionsListed { seq, listed });
+            })
+        {
+            self.all_sessions_workers.push(handle);
+        }
+    }
+
+    fn switch_folder(
+        &mut self,
+        folder: &Path,
+        target: &super::OpenTarget,
+    ) -> Result<super::SwitchOutcome, String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        if !folder.is_dir() {
+            return Err(format!("folder no longer exists ({})", folder.display()));
+        }
+        let new_workspace = crate::kernel::real_path(folder)
+            .map_err(|e| format!("cannot resolve {}: {e}", folder.display()))?;
+        let places = crate::app::settings::PermissionPlaces::discover(
+            &new_workspace,
+            self.config.workspace_home.clone(),
+        )
+        .with_cli(self.config.launch.cli_permissions.clone());
+        let permission_rules = places.load_checked()?;
+        let startup = places.startup(self.config.launch.cli_permission_mode.as_deref());
+
+        let mut next_config = self.config.clone();
+        next_config.workspace_root = new_workspace.clone();
+        next_config.permission_mode = startup.mode.to_string();
+        next_config.bypass_disabled = places.bypass_disabled();
+        next_config.auto_disabled = places.auto_disabled();
+        next_config.startup_notices = startup.notices;
+        next_config.permission_rules = permission_rules;
+        next_config.additional_dirs = self.config.launch.cli_add_dirs.clone();
+        next_config.resume_session_id = Some(target.id.clone());
+        next_config.resume_latest = false;
+        next_config.announce_resume = false;
+        next_config.open_resume_picker = false;
+        next_config.new_session_id = None;
+        next_config.view_when_held = self.shares();
+        next_config.pick_when_refused = false;
+        if self.start_input.is_some() {
+            next_config.route = None;
+            next_config.startup = Some(crate::route::start::StartInput {
+                state_root: self.config.state_dir.clone(),
+                cwd: new_workspace.clone(),
+                flags: self.config.launch.cli_flags.clone(),
+                env: crate::route::credentials::Env::process(),
+                now: crate::route::start::now_seconds(),
+            });
+        } else {
+            next_config.startup = None;
+        }
+
+        self.join_session_job();
+        self.join_interview();
+        self.stop_compaction();
+        self.stop_shell();
+        self.save_goal_before_leaving();
+
+        let mut next = RealKernel::start(next_config, self.bridge.sink.clone()).map_err(|e| {
+            if e.detail.is_empty() {
+                e.to_string()
+            } else {
+                e.detail
+            }
+        })?;
+        if self.shares() {
+            next.begin();
+        }
+        let (messages, deferred_target) = if let Some(deferred) = next.deferred() {
+            let held = next
+                .probe(std::slice::from_ref(&deferred.id))
+                .ok()
+                .and_then(|mut probes| probes.pop())
+                .and_then(|p| p.found.there())
+                .is_some_and(|p| matches!(p.occupant, super::share::Occupant::Held(_)));
+            if held {
+                (Vec::new(), Some(deferred))
+            } else {
+                next.open_deferred()?;
+                let msgs = next.read_session(&target.id);
+                (msgs, None)
+            }
+        } else {
+            let msgs = next.read_session(&target.id);
+            (msgs, None)
+        };
+
+        std::env::set_current_dir(&new_workspace)
+            .map_err(|e| format!("cannot enter {}: {e}", new_workspace.display()))?;
+        for worker in self.all_sessions_workers.drain(..) {
+            let _ = worker.join();
+        }
+        *self = next;
+        Ok(super::SwitchOutcome {
+            messages,
+            deferred_target,
+        })
+    }
+
+    fn rename_session_in(
+        &mut self,
+        cwd: Option<&str>,
+        session_id: &str,
+        custom_title: &str,
+    ) -> Result<String, String> {
+        let Some(other_cwd) = cwd else {
+            return self
+                .call(&super::Call::RenameSession {
+                    session_id: session_id.to_string(),
+                    custom_title: custom_title.to_string(),
+                })
+                .map(|reply| match reply {
+                    super::Reply::Json(json) => json,
+                    _ => String::new(),
+                });
+        };
+        let call = sys::transcript_rename(self.api.transcript())
+            .ok_or_else(|| Self::unsupported("renaming a saved session").to_string())?;
+        let request = serde_json::json!({
+            "cwd": other_cwd,
+            "session_id": session_id,
+            "custom_title": custom_title,
+        });
+        self.runtime_json(call, &request.to_string())
+            .map_err(|e| e.to_string())
+    }
+
     fn state_root(&self) -> Option<PathBuf> {
         Some(self.config.state_dir.clone())
     }
@@ -3405,6 +3689,14 @@ impl Drop for RealKernel {
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
+        for handle in self.all_sessions_workers.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                std::mem::forget(handle);
+                self.runtime.leak = true;
+            }
+        }
         if let Some((_, handle)) = self.refresher.take() {
             if handle.is_finished() {
                 let _ = handle.join();

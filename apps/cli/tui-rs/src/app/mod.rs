@@ -362,10 +362,29 @@ pub enum Event {
         active_match: bool,
         result: Result<String, String>,
     },
+    FolderSwitched {
+        folder_label: String,
+        target: crate::kernel::OpenTarget,
+        result: Result<Box<SwitchedFolder>, String>,
+    },
     KernelReply {
         ask: calls::Ask,
         result: Result<crate::kernel::Reply, String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchedFolder {
+    pub info: SessionInfo,
+    pub messages: Vec<SavedMessage>,
+    pub deferred_target: Option<crate::kernel::OpenTarget>,
+    pub permission_places: settings::PermissionPlaces,
+    pub route: Option<crate::route::RouteSummary>,
+    pub offer_in_use: Option<String>,
+    pub failure_route: Option<next_step::Route>,
+    pub offers_json: Option<String>,
+    pub skills_bound: Option<Result<String, String>>,
+    pub goal_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,6 +435,15 @@ pub enum Effect {
     Abort,
     Answer(UiResponse),
     NewSession,
+    ListAllSessions {
+        seq: u64,
+        query: crate::kernel::SessionListQuery,
+    },
+    SwitchFolder {
+        folder: String,
+        folder_label: String,
+        target: crate::kernel::OpenTarget,
+    },
     PollEvents,
     KernelAdvance,
     RefreshTasks,
@@ -544,6 +572,7 @@ pub struct UiState {
     pub auto_title_polled_at: Option<Instant>,
     pub auto_title_ever_armed: bool,
     pub pending_resume: Option<(u64, crate::kernel::OpenTarget)>,
+    pub pending_folder_switch: Option<(u64, String, String, crate::kernel::OpenTarget)>,
     pub session_epoch: u64,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
@@ -568,6 +597,7 @@ pub struct UiState {
     pub kitty: bool,
     pub ctrl_enter_works: bool,
     pub additional_dirs: Vec<String>,
+    pub cli_additional_dirs: Vec<String>,
     pub theme: crate::view::theme::Theme,
     pub mouse: bool,
     pub right_click_pastes: bool,
@@ -675,6 +705,7 @@ impl UiState {
             auto_title_polled_at: None,
             auto_title_ever_armed: false,
             pending_resume: None,
+            pending_folder_switch: None,
             session_epoch: 0,
             effort: None,
             effort_levels: None,
@@ -699,6 +730,7 @@ impl UiState {
             kitty: false,
             ctrl_enter_works: true,
             additional_dirs: Vec::new(),
+            cli_additional_dirs: Vec::new(),
             theme: crate::view::theme::Theme::default(),
             mouse: false,
             right_click_pastes: false,
@@ -1098,6 +1130,7 @@ impl UiState {
                 sort: picker.sort,
                 show_archived: picker.show_archived,
                 renaming: picker.renaming.clone(),
+                confirm_folder: picker.confirm_folder.clone(),
                 notice: picker.notice.clone(),
                 unlisted: picker.unlisted.clone(),
                 start: self.start.clone(),
@@ -1191,6 +1224,7 @@ enum OverlaySignature {
         sort: sessions::SortOrder,
         show_archived: bool,
         renaming: Option<sessions::RenameDraft>,
+        confirm_folder: Option<sessions::FolderSwitchConfirm>,
         notice: Option<String>,
         unlisted: Option<String>,
         start: load_failure::Start,
@@ -1719,6 +1753,85 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             active_match,
             result,
         } => sessions::renamed(state, active_match, result),
+        Event::FolderSwitched {
+            folder_label,
+            target,
+            result,
+        } => match result {
+            Ok(switched) => {
+                let switched = *switched;
+                let notices = switched.info.notices.clone();
+                state.info = switched.info;
+                state.permission_places = switched.permission_places;
+                state.session_rules = crate::kernel::PermissionRules::default();
+                state.rules_dirty = false;
+                state.additional_dirs = state.cli_additional_dirs.clone();
+                state.offer_in_use = switched.offer_in_use;
+                state.failure_route = switched.failure_route;
+                state.share.list = Default::default();
+                if let Some(route) = switched.route {
+                    state.route_provider = Some(route.provider_name);
+                    state.route_endpoint = Some(route.endpoint);
+                    state.credential_label = Some(route.origin.label().to_string());
+                    state.metask_sign_in =
+                        route.origin == crate::route::credentials::Origin::MetaskSignIn;
+                    state.effort = route.effort.clone();
+                    let key = model_picker::ModelKey::new(route.provider, route.model);
+                    if let Some(effort) = &route.effort {
+                        state.remembered_efforts.insert(key.clone(), effort.clone());
+                    }
+                    state.route_model = Some(key);
+                } else {
+                    state.route_provider = None;
+                    state.route_endpoint = None;
+                    state.credential_label = None;
+                    state.metask_sign_in = false;
+                    state.effort = None;
+                    state.route_model = None;
+                }
+                if let Some(json) = switched.offers_json {
+                    reports::adopt_offers(state, &json);
+                }
+                let mut fx = Vec::new();
+                if let Some(bound) = switched.skills_bound {
+                    fx.extend(skills::bound(state, bound));
+                }
+                if let Some(deferred) = switched.deferred_target {
+                    fx.extend(attach::start_up(state, deferred));
+                    return fx;
+                }
+                fx.extend(sessions::resumed(
+                    state,
+                    &target.line,
+                    &switched.messages,
+                    target.untitled,
+                ));
+                for notice in notices {
+                    state.transcript.push(CellKind::ResultWarn, &notice);
+                }
+                if let Some(json) = switched.goal_json {
+                    state.goal_status = goal::decode(&json).map(|g| g.status);
+                }
+                if target.title.is_some() {
+                    state.session_title = target.title;
+                } else {
+                    fx.push(Effect::Kernel(calls::Ask::SessionTitle {
+                        epoch: state.session_epoch,
+                        id: Some(target.id),
+                    }));
+                }
+                fx
+            }
+            Err(err) => {
+                state.transcript.push(
+                    CellKind::ResultDanger,
+                    &crate::l10n::resume_switch_failed(&folder_label, &err),
+                );
+                give_back_queued(state);
+                state.transcript.scroll_to_bottom();
+                vec![Effect::Redraw]
+            }
+        },
         Event::AllowRulePersisted(result) => {
             if let Ok(path) = result {
                 state
@@ -1904,6 +2017,7 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             }
             offers_refreshed(state, listed)
         }
+        KernelMsg::AllSessionsListed { seq, listed } => sessions::all_listed(state, seq, listed),
         KernelMsg::OpenRouterListed(result) => openrouter::listed(state, result),
         KernelMsg::McpWait(on) => {
             let Some(g) = state.generating_mut() else {
@@ -2728,6 +2842,33 @@ pub fn hold_confirmed_resume(
         input_id: None,
     });
     state.pending_resume = Some((local, resume));
+    state.pending_folder_switch = None;
+    state.transcript.push(CellKind::Notice, &note);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
+}
+
+pub fn hold_confirmed_folder_switch(
+    state: &mut UiState,
+    folder: String,
+    folder_label: String,
+    target: crate::kernel::OpenTarget,
+) -> Vec<Effect> {
+    let local = state.next_local;
+    state.next_local += 1;
+    let note = format!(
+        "{} {}",
+        command_label(&target.line),
+        crate::l10n::hint_held_command()
+    );
+    state.queued.push(Queued {
+        local,
+        text: target.line.clone(),
+        sent: false,
+        input_id: None,
+    });
+    state.pending_resume = None;
+    state.pending_folder_switch = Some((local, folder, folder_label, target));
     state.transcript.push(CellKind::Notice, &note);
     state.transcript.scroll_to_bottom();
     vec![Effect::Redraw]
@@ -2744,6 +2885,11 @@ fn cancel_held_commands(state: &mut UiState) {
     {
         state.pending_resume = None;
     }
+    if let Some((local, _, _, _)) = &state.pending_folder_switch
+        && held.iter().any(|q| q.local == *local)
+    {
+        state.pending_folder_switch = None;
+    }
     for q in held {
         state
             .transcript
@@ -2759,6 +2905,7 @@ pub fn give_back_queued(state: &mut UiState) {
     let queued = std::mem::take(&mut state.queued);
     if !queued.is_empty() {
         state.pending_resume = None;
+        state.pending_folder_switch = None;
         give_back(state, queued);
     }
 }
@@ -2808,6 +2955,23 @@ fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
         state.queued.remove(0);
         if let Some((_, resume)) = state.pending_resume.take() {
             return sessions::resume(state, resume);
+        }
+    }
+    if state
+        .pending_folder_switch
+        .as_ref()
+        .is_some_and(|(local, _, _, _)| *local == first_local)
+    {
+        state.queued.remove(0);
+        if let Some((_, folder, folder_label, target)) = state.pending_folder_switch.take() {
+            return vec![
+                Effect::SwitchFolder {
+                    folder,
+                    folder_label,
+                    target,
+                },
+                Effect::Redraw,
+            ];
         }
     }
     let Some(first) = state.queued.first() else {
