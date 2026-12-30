@@ -1,1 +1,0 @@
-- Report accurate causes and actionable next steps for file tool errors across Read, Write, Edit, NotebookEdit, and ApplyPatch (disk full/quota, directories, overlong names/paths before permission checks, unpaired UTF-16 surrogates, Read offset/limit bounds, sandbox errno allowlist, and expectSameFile verification errors).

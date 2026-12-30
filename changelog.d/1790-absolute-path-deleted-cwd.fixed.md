@@ -1,1 +1,0 @@
-- Resolve absolute paths in `Read`, `Write`, and `Edit` without querying the process working directory when `cwd_abs` is unset and the current working directory has been deleted.

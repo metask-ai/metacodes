@@ -1,1 +1,0 @@
-- Preserve the original permission error code (`EPERM`) when the sandbox helper refuses to open a file instead of reporting it as `EACCES`.

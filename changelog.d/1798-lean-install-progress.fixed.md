@@ -1,1 +1,0 @@
-- Stream Lean component download progress lines to stderr during `metacodes lean install`, including while waiting for initial response bytes on slow or stalled connections, while keeping `install` failure warnings focused on the `error:` line.
