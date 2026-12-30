@@ -3116,6 +3116,101 @@ fn runCounted(
 
 const IMAGE_REQUEST_HEADROOM_BYTES: usize = 128 * 1024;
 
+fn wireImageBytes(api_messages: []const types.ApiMessage) usize {
+    var total: usize = 0;
+    for (api_messages) |m| {
+        if (m.role != .user) continue;
+        for (m.content) |part| switch (part) {
+            .tool_result => |tr| if (json_mod.extractImageResult(tr.content) != null) {
+                total +|= tr.content.len;
+            },
+            .image => |img| total +|= img.data.len,
+            else => {},
+        };
+    }
+    return total;
+}
+
+fn replaceToolImageOnWire(allocator: std.mem.Allocator, api_messages: []types.ApiMessage, tool_use_id: []const u8, content: []const u8) !bool {
+    for (api_messages) |*m| {
+        if (m.role != .user) continue;
+        for (m.content, 0..) |part, i| {
+            if (part != .tool_result) continue;
+            if (part.tool_result.content.ptr == content.ptr and std.mem.eql(u8, part.tool_result.tool_use_id, tool_use_id)) {
+                const mutable = try allocator.dupe(types.ApiContent, m.content);
+                mutable[i].tool_result.content = conversation_mod.TOOL_RESULT_CLEARED_STUB;
+                allocator.free(m.content);
+                m.content = mutable;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn replaceUserImageOnWire(allocator: std.mem.Allocator, api_messages: []types.ApiMessage, data: []const u8) !bool {
+    for (api_messages) |*m| {
+        if (m.role != .user) continue;
+        for (m.content, 0..) |part, i| {
+            if (part != .image) continue;
+            if (part.image.data.ptr == data.ptr) {
+                const mutable = try allocator.dupe(types.ApiContent, m.content);
+                mutable[i] = .{ .text = conversation_mod.USER_IMAGE_CLEARED_STUB };
+                allocator.free(m.content);
+                m.content = mutable;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn projectDeliveredImages(
+    allocator: std.mem.Allocator,
+    conversation: *const Conversation,
+    api_messages: []types.ApiMessage,
+    cap: usize,
+) !Conversation.ImageTrim {
+    var out = Conversation.ImageTrim{};
+    var total = wireImageBytes(api_messages);
+    if (total <= cap) return out;
+    const active_start = conversation.activeStart();
+    var mi = active_start;
+    while (mi < conversation.messages.items.len and total > cap) : (mi += 1) {
+        const m = conversation.messages.items[mi];
+        if (m.role != .user) continue;
+        for (m.blocks) |b| {
+            if (total <= cap) break;
+            switch (b) {
+                .tool_result => |tr| {
+                    if (!tr.delivered or json_mod.extractImageResult(tr.content) == null) continue;
+                    if (result_projection.hasRecoverableArtifact(tr.content)) continue;
+                    if (try replaceToolImageOnWire(allocator, api_messages, tr.tool_use_id, tr.content)) {
+                        const before = tr.content.len;
+                        out.reduction.cleared += 1;
+                        out.reduction.bytes_before += before;
+                        out.reduction.bytes_after += conversation_mod.TOOL_RESULT_CLEARED_STUB.len;
+                        total -|= before;
+                    }
+                },
+                .image => |img| {
+                    if (!m.delivered) continue;
+                    if (try replaceUserImageOnWire(allocator, api_messages, img.data)) {
+                        const before = img.data.len;
+                        out.reduction.cleared += 1;
+                        out.reduction.bytes_before += before;
+                        out.reduction.bytes_after += conversation_mod.USER_IMAGE_CLEARED_STUB.len;
+                        total -|= before;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    out.remaining_over_cap = total -| cap;
+    return out;
+}
+
 fn imageAllowance(image_cap: usize, request_cap: usize, non_image_bytes: usize) usize {
     const effective_request_cap = @min(request_cap, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
     return @min(image_cap, effective_request_cap -| non_image_bytes -| IMAGE_REQUEST_HEADROOM_BYTES);
@@ -4065,17 +4160,17 @@ const TurnDriver = struct {
                 driver.last_request_non_image_bytes = est.body.len;
                 break :image_cap if (history_images == .native) imageAllowance(opts.image_request_bytes_cap, opts.provider_request_bytes_cap, est.body.len) else opts.image_request_bytes_cap;
             };
-            const request_image_cap = if (history_images == .native and explicit_small_request_cap)
+            const request_image_cap = if (history_images == .native)
                 imageAllowance(types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, opts.provider_request_bytes_cap, pre_non_image_bytes)
             else
                 types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST;
-            const image_trim = result_projection.trimDeliveredImageBytes(conversation, image_cap);
+            var image_trim = try projectDeliveredImages(allocator, conversation, api_messages.items, image_cap);
             if (image_trim.reduction.changed()) {
-                log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, image_cap });
+                log.info("agent", "image wire cap: projected out {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, image_cap });
             }
-            var fallback = if (history_images == .native and explicit_small_request_cap and result_projection.activeImageBytes(conversation) > request_image_cap)
+            var fallback = if (history_images == .native and wireImageBytes(api_messages.items) > request_image_cap)
                 try result_projection.trimUndeliveredImageBytes(conversation, .{
-                    .image_cap = request_image_cap,
+                    .image_cap = request_image_cap +| image_trim.reduction.bytes_before,
                     .request_cap = effective_request_cap,
                     .max_extra_placeholder_bytes = (effective_request_cap -| pre_non_image_bytes) / 2,
                 })
@@ -4090,25 +4185,24 @@ const TurnDriver = struct {
                     request_image_cap,
                     effective_request_cap,
                 });
-            }
-            if (image_trim.reduction.changed() or fallback.degraded > 0) {
                 const rebuilt = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
                     .harnessmm = harnessmm_enabled,
                     .rsi = opts.rsi,
                 }, history_images);
                 freeApiMessages(&api_messages, allocator);
                 api_messages = rebuilt;
+                image_trim = try projectDeliveredImages(allocator, conversation, api_messages.items, image_cap);
             }
             var final_est_bytes = pre_non_image_bytes;
-            if (history_images == .native and explicit_small_request_cap and (image_trim.reduction.changed() or fallback.degraded > 0)) {
+            if (history_images == .native and (explicit_small_request_cap or fallback.degraded > 0) and (image_trim.reduction.changed() or fallback.degraded > 0)) {
                 const post_est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
                 defer allocator.free(post_est.body);
                 final_est_bytes = post_est.body.len;
                 driver.last_request_non_image_bytes = final_est_bytes;
                 const remaining_for_images = effective_request_cap -| final_est_bytes;
-                if (result_projection.activeImageBytes(conversation) > remaining_for_images) {
+                if (wireImageBytes(api_messages.items) > remaining_for_images) {
                     const tightened = try result_projection.trimUndeliveredImageBytes(conversation, .{
-                        .image_cap = remaining_for_images,
+                        .image_cap = remaining_for_images +| image_trim.reduction.bytes_before,
                         .request_cap = effective_request_cap,
                         .max_extra_placeholder_bytes = 0,
                         .max_descriptive_placeholders = 0,
@@ -4120,6 +4214,7 @@ const TurnDriver = struct {
                         }, history_images);
                         freeApiMessages(&api_messages, allocator);
                         api_messages = rebuilt;
+                        image_trim = try projectDeliveredImages(allocator, conversation, api_messages.items, image_cap);
                         const final_est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
                         defer allocator.free(final_est.body);
                         final_est_bytes = final_est.body.len;
@@ -4146,7 +4241,7 @@ const TurnDriver = struct {
                 backend.emitEvent(sess, .{ .notification = .{ .message = notice } });
             }
             if (history_images == .native and explicit_small_request_cap and (image_trim.reduction.changed() or fallback.degraded > 0)) {
-                const total_after = final_est_bytes +| result_projection.activeImageBytes(conversation);
+                const total_after = final_est_bytes +| wireImageBytes(api_messages.items);
                 if (total_after > effective_request_cap) {
                     log.err("agent", "request still exceeds cap after image clearing: est_bytes={d} cap={d}", .{ total_after, effective_request_cap });
                     var cap_buf: [256]u8 = undefined;
@@ -4164,10 +4259,8 @@ const TurnDriver = struct {
                 const cleared_notice = formatClearedDeliveredImagesNotice(&cleared_buf, image_trim.reduction, image_cap);
                 backend.emitEvent(sess, .{ .notification = .{ .message = cleared_notice } });
             }
-            if (explicit_small_request_cap) {
-                if (fallback.remaining_over_cap > 0) {
-                    log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ fallback.remaining_over_cap, request_image_cap });
-                }
+            if (fallback.remaining_over_cap > 0) {
+                log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ fallback.remaining_over_cap, request_image_cap });
             } else if (image_trim.remaining_over_cap > 0) {
                 log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, image_cap });
             }
@@ -5054,6 +5147,9 @@ const TurnDriver = struct {
                 const partial_bytes = assistant_text.items.len;
                 draft.clear();
                 visible_model_text_bytes = 0;
+                if (turn_stop_reason == .refusal) {
+                    _ = try conversation.markLastTurnRefused();
+                }
                 model_error.ensureAbnormalStop(
                     if (turn_stop_reason == .context_window_exceeded) .context_window else .unknown,
                     if (turn_stop_reason == .context_window_exceeded) "model_context_window_exceeded" else @tagName(turn_stop_reason),
@@ -5989,7 +6085,52 @@ const TurnDriver = struct {
             } });
         }
         if (deferred_recovery > 0) log.info("agent", "recovery allowance: charged={d} allowance={d} deferred={d}", .{ recovery_plan.charged_bytes, recovery_plan.allowance_bytes, deferred_recovery });
-        const exec_outcome = tool_exec.executeSlots(slots.items, &base_ctx, allocator, rid);
+        const early_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else null;
+        const emitted_results = try allocator.alloc(bool, slots.items.len);
+        defer allocator.free(emitted_results);
+        @memset(emitted_results, false);
+        const EarlyResultObserver = struct {
+            backend: ?*const UiBackend,
+            session: @import("metacodes-kernel").session_id.SessionId,
+            dispatcher: ?tools_mod.ToolDispatcher,
+            emitted: []bool,
+
+            fn onComplete(raw: *anyopaque, slot_index: usize, slot: *const tool_exec.Slot, failed: bool) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                if (failed or slot.decision != .run or slot.pending or !slot.sealed.isEmpty()) return;
+                const content = slot.content orelse return;
+                const result_be = self.backend orelse return;
+                const dispatcher = self.dispatcher orelse return;
+                if (!dispatcher.isHostSync(slot.name)) return;
+                if (slot_index >= self.emitted.len or self.emitted[slot_index]) return;
+                self.emitted[slot_index] = true;
+                result_be.emitEvent(self.session, .{ .tool_result = .{
+                    .id = slot.id,
+                    .name = slot.name,
+                    .input = slot.input,
+                    .content = content,
+                    .is_error = slot.is_error,
+                    .elapsed_ms = slot.elapsed_ms,
+                    .file_refs = slot.file_refs,
+                } });
+            }
+        };
+        var early_observer = EarlyResultObserver{
+            .backend = early_result_be,
+            .session = sess,
+            .dispatcher = base_ctx.tool_dispatcher,
+            .emitted = emitted_results,
+        };
+        const exec_outcome = tool_exec.executeSlotsObserved(
+            slots.items,
+            &base_ctx,
+            allocator,
+            rid,
+            if (early_result_be != null and base_ctx.tool_dispatcher != null)
+                .{ .ctx = &early_observer, .onCompleteFn = EarlyResultObserver.onComplete }
+            else
+                null,
+        );
         // Merge borrowed evidence only. Inner tool bytes never enter Conversation.
         const combined_slots = if (code_bridge.slots.items.len == 0) null else allocator.alloc(tool_exec.Slot, slots.items.len + code_bridge.slots.items.len) catch {
             // Allocation failure cannot erase evidence of tools already run.
@@ -6027,7 +6168,7 @@ const TurnDriver = struct {
         // so a re-read of a cleared result counts as news.
         if (!in_learning_pass) if (stall_state) |state| {
             state.forgetInvisible(conversation.messages.items, conversation.activeStart());
-            _ = state.observeSlotsWithDispatcher(observed_slots, opts.tool_dispatcher);
+            _ = state.observeSlotsWithContext(observed_slots, opts.tool_dispatcher, opts.dyn_registry);
         };
         // 文件修改证据先于一切分支落地:fatal 同样可能发生在盘已改之后,先投再上抛。
         drainFileChanges(slots.items, &base_ctx, backend, sess, opts.file_change_journal, allocator);
@@ -6235,7 +6376,7 @@ const TurnDriver = struct {
         var post_ctx: std.ArrayList(u8) = .empty;
         defer post_ctx.deinit(allocator);
         try post_ctx.appendSlice(allocator, code_bridge.post_context.items);
-        for (slots.items) |*s| {
+        for (slots.items, 0..) |*s, slot_index| {
             // takeContent:ownership 转移给 result_blocks 并置空 slot 字段——
             // 顶部 defer 的 Slot.deinit 不会再碰它(双释放防线)。
             const content = s.takeContent() orelse try tool_error.errorToJson("InternalError", "tool {s} produced no result", .{s.name}, allocator);
@@ -6267,17 +6408,19 @@ const TurnDriver = struct {
             // 实时工具卡渲染(REPL):把结果经 backend 渲染到屏幕——Edit/Write diff 着色、
             // Grep/Glob 摘要、Read 摘要。headless/单测 tool_render_theme=null → 跳过(emit 仍发,
             // 但那些场景用 WriterBackend,tool_result no-op)。渲染移入 backend(renderResult)。
-            const tool_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else span_sink;
-            if (tool_result_be) |result_be| {
-                result_be.emitEvent(sess, .{ .tool_result = .{
-                    .id = s.id,
-                    .name = s.name,
-                    .input = s.input,
-                    .content = content,
-                    .is_error = s.is_error,
-                    .elapsed_ms = s.elapsed_ms,
-                    .file_refs = s.file_refs,
-                } });
+            if (!emitted_results[slot_index]) {
+                const tool_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else span_sink;
+                if (tool_result_be) |result_be| {
+                    result_be.emitEvent(sess, .{ .tool_result = .{
+                        .id = s.id,
+                        .name = s.name,
+                        .input = s.input,
+                        .content = content,
+                        .is_error = s.is_error,
+                        .elapsed_ms = s.elapsed_ms,
+                        .file_refs = s.file_refs,
+                    } });
+                }
             }
 
             // 环境故障:出现即告知(事件),累计到阈值本轮结束后停(见下方对话提交处)。
@@ -6647,6 +6790,7 @@ fn latestUserText(conversation: *const @import("metacodes-kernel").conversation.
     var i: usize = conversation.messages.items.len;
     while (i > 0) {
         i -= 1;
+        if (conversation.isRefused(i)) continue;
         const m = conversation.messages.items[i];
         if (m.role != .user) continue;
         for (m.blocks) |b| {
@@ -6722,6 +6866,7 @@ fn buildApiMessagesWithFeatures(
         }
     }
 
+    const active_start = conversation.activeStart();
     const active = conversation.activeMessages();
     if (out.items.len == 0 and conversation.compact_boundary > 0 and active.len > 0 and active[0].role == .assistant) {
         compacted = COMPACTED_HISTORY_NOTE;
@@ -6732,8 +6877,9 @@ fn buildApiMessagesWithFeatures(
     }
     const restored_summary = compacted == null and leadsWithRestoredSummary(allocator, active);
     if (restored_summary) compacted = active[0].blocks[0].text;
-    const current_prompt = latestUserPromptIndex(active);
+    const current_prompt = latestUserPromptIndex(conversation, active_start, active);
     for (active, 0..) |m, index| {
+        if (conversation.isRefused(active_start + index)) continue;
         // A restored host instruction cannot reactivate a disabled feature.
         // Keep message positions, native calls/results and transcript bytes;
         // only omit our standalone guidance from this provider projection.
@@ -6794,10 +6940,11 @@ fn separateCompactedHistory(allocator: std.mem.Allocator, messages: []types.ApiM
     }
 }
 
-fn latestUserPromptIndex(messages: []const msg.Message) usize {
+fn latestUserPromptIndex(conversation: *const Conversation, active_start: usize, messages: []const msg.Message) usize {
     var index = messages.len;
     while (index > 0) {
         index -= 1;
+        if (conversation.isRefused(active_start + index)) continue;
         if (conversation_mod.isUserPrompt(messages[index])) return index;
     }
     return 0;
@@ -6837,7 +6984,8 @@ fn estimateNextRequestTokens(
     // turns==0 发,锚点在则它已被计入或不再发,同样不补。
     if (conversation.usageAnchor()) |anchor| {
         var total: usize = anchor.context_tokens;
-        for (conversation.messages.items[anchor.msg_count..]) |m| {
+        for (conversation.messages.items[anchor.msg_count..], anchor.msg_count..) |m, index| {
+            if (conversation.isRefused(index)) continue;
             total += estimateMessageTokens(m);
         }
         return total;

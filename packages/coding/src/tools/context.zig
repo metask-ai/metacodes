@@ -259,6 +259,7 @@ pub const ToolMeta = struct {
     /// Static candidate only. Missing metadata is always conservative.
     replay: ReplayDeclaration,
     prefetch_safe: bool,
+    read_only_hint: bool = false,
 };
 
 /// Session-scoped tool directory used by embedders. The directory owns the

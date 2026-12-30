@@ -1508,13 +1508,15 @@ pub fn trimUndeliveredImageBytes(
     defer conversation.unlockSnapshot();
     var out = UndeliveredImageFallback{};
     const active_start = conversation.activeStart();
-    if (conversation.activeImageBytesLocked(active_start, false) <= options.image_cap) return out;
+    var visible_image_bytes: usize = 0;
     var delivered_bytes: usize = 0;
     var total_undelivered: usize = 0;
-    for (conversation.messages.items[active_start..]) |m| {
+    for (conversation.messages.items[active_start..], active_start..) |m, mi| {
+        if (conversation.isRefused(mi)) continue;
         if (m.role != .user) continue;
         for (m.blocks) |b| switch (b) {
             .tool_result => |tr| if (isImageResult(tr.content)) {
+                visible_image_bytes +|= tr.content.len;
                 if (tr.delivered) {
                     delivered_bytes +|= tr.content.len;
                 } else {
@@ -1522,6 +1524,7 @@ pub fn trimUndeliveredImageBytes(
                 }
             },
             .image => |img| {
+                visible_image_bytes +|= img.data.len;
                 if (m.delivered) {
                     delivered_bytes +|= img.data.len;
                 } else {
@@ -1531,11 +1534,13 @@ pub fn trimUndeliveredImageBytes(
             else => {},
         };
     }
+    if (visible_image_bytes <= options.image_cap) return out;
     out.total_undelivered = total_undelivered;
     var kept_bytes: usize = delivered_bytes;
     var extra_placeholder_bytes: usize = 0;
     var ordinal: usize = 0;
     for (conversation.messages.items[active_start..], active_start..) |m, mi| {
+        if (conversation.isRefused(mi)) continue;
         if (m.role != .user) continue;
         for (m.blocks, 0..) |b, bi| switch (b) {
             .tool_result => |tr| {
@@ -1624,6 +1629,7 @@ pub fn dropUndeliveredImages(conversation: *Conversation) usize {
     defer conversation.unlockSnapshot();
     var dropped: usize = 0;
     for (conversation.messages.items[conversation.activeStart()..], conversation.activeStart()..) |m, mi| {
+        if (conversation.isRefused(mi)) continue;
         if (m.role != .user) continue;
         for (m.blocks, 0..) |b, bi| switch (b) {
             .tool_result => |tr| {

@@ -286,3 +286,181 @@ test "L2 并发: executeSlots 对 Read/ReadArtifact 都不提前投影" {
         try std.testing.expectEqual(@as(u8, 'R'), slot.content.?[0]);
     }
 }
+
+test "L2 parallel host tool observer reports fast completion and failure before slow sibling finishes" {
+    const State = struct {
+        mutex: @import("platform").sync.Mutex = .{},
+        cond: @import("platform").sync.Condition = .{},
+        fast_ok_observed: bool = false,
+        fast_err_observed: bool = false,
+        slow_saw_both_early: bool = false,
+        order: [3]usize = .{ 99, 99, 99 },
+        order_len: usize = 0,
+        is_err: [3]bool = .{ false, false, false },
+
+        fn dispatch(raw: *const anyopaque, tool_ctx: *const tools.ToolContext, name: []const u8, _: []const u8) anyerror!tools.ToolDispatchOutcome {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (std.mem.eql(u8, name, "SlowHost")) {
+                self.mutex.lock();
+                const deadline_ms = cc.util_time.nowMs() + 5_000;
+                while (!(self.fast_ok_observed and self.fast_err_observed)) {
+                    const now_ms = cc.util_time.nowMs();
+                    if (now_ms >= deadline_ms) break;
+                    const rem_ns: u64 = @intCast((deadline_ms - now_ms) * 1_000_000);
+                    _ = self.cond.timedWait(&self.mutex, rem_ns);
+                }
+                self.slow_saw_both_early = self.fast_ok_observed and self.fast_err_observed;
+                self.mutex.unlock();
+                return .{ .ok = tools.ToolResultBody.initInline(try tool_ctx.allocator.dupe(u8, "slow-ok")) };
+            }
+            if (std.mem.eql(u8, name, "FastErrHost")) {
+                return .{ .host_failed = try tool_ctx.allocator.dupe(u8, "fast-boom") };
+            }
+            return .{ .ok = tools.ToolResultBody.initInline(try tool_ctx.allocator.dupe(u8, "fast-ok")) };
+        }
+
+        fn metadata(_: *const anyopaque, _: []const u8) ?tools.ToolMeta {
+            return .{ .kind = .host, .category = .execute, .replay = .never, .prefetch_safe = false };
+        }
+
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+
+        fn dispatcher(self: *@This()) tools.ToolDispatcher {
+            return .{ .ctx = @ptrCast(self), .dispatchFn = dispatch, .metadataFn = metadata, .nameAtFn = nameAt };
+        }
+
+        fn onComplete(raw: *anyopaque, slot_index: usize, slot: *const tool_exec.Slot, failed: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (failed or slot.content == null) return;
+            self.mutex.lock();
+            if (self.order_len < self.order.len) {
+                self.order[self.order_len] = slot_index;
+                self.order_len += 1;
+            }
+            self.is_err[slot_index] = slot.is_error;
+            if (slot_index == 1) self.fast_ok_observed = true;
+            if (slot_index == 2) self.fast_err_observed = true;
+            self.cond.broadcast();
+            self.mutex.unlock();
+        }
+    };
+
+    const a = std.testing.allocator;
+    var state = State{};
+    var slots = [_]tool_exec.Slot{
+        .{ .decision = .run, .name = "SlowHost", .id = "t0", .input = "{}" },
+        .{ .decision = .run, .name = "FastOkHost", .id = "t1", .input = "{}" },
+        .{ .decision = .run, .name = "FastErrHost", .id = "t2", .input = "{}" },
+    };
+    defer for (&slots) |*s| s.deinit(a);
+    const ctx = tools.ToolContext{ .allocator = a, .tool_dispatcher = state.dispatcher() };
+
+    try tool_exec.executeSlotsObserved(
+        &slots,
+        &ctx,
+        a,
+        cc.util_log.RequestId{ .bytes = [_]u8{0} ** 12 },
+        .{ .ctx = &state, .onCompleteFn = State.onComplete },
+    );
+
+    try std.testing.expect(state.slow_saw_both_early);
+    try std.testing.expectEqual(@as(usize, 3), state.order_len);
+    try std.testing.expectEqual(@as(usize, 0), state.order[2]);
+    try std.testing.expect(!state.is_err[0]);
+    try std.testing.expect(!state.is_err[1]);
+    try std.testing.expect(state.is_err[2]);
+    try std.testing.expectEqualStrings("slow-ok", slots[0].content.?);
+    try std.testing.expectEqualStrings("fast-ok", slots[1].content.?);
+    try std.testing.expect(slots[2].is_error);
+}
+
+test "L2 parallel host tool observer streams across multiple execution windows" {
+    const State = struct {
+        mutex: @import("platform").sync.Mutex = .{},
+        cond: @import("platform").sync.Condition = .{},
+        w1_fast_observed: bool = false,
+        w2_fast_observed: bool = false,
+        w1_slow_saw_early: bool = false,
+        w2_slow_saw_early: bool = false,
+        observed_count: usize = 0,
+        observed_mask: u16 = 0,
+
+        fn dispatch(raw: *const anyopaque, tool_ctx: *const tools.ToolContext, name: []const u8, _: []const u8) anyerror!tools.ToolDispatchOutcome {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (std.mem.eql(u8, name, "SlowW1") or std.mem.eql(u8, name, "SlowW2")) {
+                const is_w1 = std.mem.eql(u8, name, "SlowW1");
+                self.mutex.lock();
+                const deadline_ms = cc.util_time.nowMs() + 5_000;
+                while (if (is_w1) !self.w1_fast_observed else !self.w2_fast_observed) {
+                    const now_ms = cc.util_time.nowMs();
+                    if (now_ms >= deadline_ms) break;
+                    const rem_ns: u64 = @intCast((deadline_ms - now_ms) * 1_000_000);
+                    _ = self.cond.timedWait(&self.mutex, rem_ns);
+                }
+                if (is_w1) {
+                    self.w1_slow_saw_early = self.w1_fast_observed;
+                } else {
+                    self.w2_slow_saw_early = self.w2_fast_observed;
+                }
+                self.mutex.unlock();
+            }
+            return .{ .ok = tools.ToolResultBody.initInline(try tool_ctx.allocator.dupe(u8, name)) };
+        }
+
+        fn metadata(_: *const anyopaque, _: []const u8) ?tools.ToolMeta {
+            return .{ .kind = .host, .category = .execute, .replay = .never, .prefetch_safe = false };
+        }
+
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+
+        fn dispatcher(self: *@This()) tools.ToolDispatcher {
+            return .{ .ctx = @ptrCast(self), .dispatchFn = dispatch, .metadataFn = metadata, .nameAtFn = nameAt };
+        }
+
+        fn onComplete(raw: *anyopaque, slot_index: usize, slot: *const tool_exec.Slot, failed: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (failed or slot.content == null) return;
+            self.mutex.lock();
+            self.observed_count += 1;
+            self.observed_mask |= @as(u16, 1) << @intCast(slot_index);
+            if (slot_index == 1) self.w1_fast_observed = true;
+            if (slot_index == 9) self.w2_fast_observed = true;
+            self.cond.broadcast();
+            self.mutex.unlock();
+        }
+    };
+
+    const a = std.testing.allocator;
+    var state = State{};
+    var slots = [_]tool_exec.Slot{
+        .{ .decision = .run, .name = "SlowW1", .id = "t0", .input = "{}" },
+        .{ .decision = .run, .name = "FastW1", .id = "t1", .input = "{}" },
+        .{ .decision = .run, .name = "FastW1", .id = "t2", .input = "{}" },
+        .{ .decision = .run, .name = "FastW1", .id = "t3", .input = "{}" },
+        .{ .decision = .run, .name = "FastW1", .id = "t4", .input = "{}" },
+        .{ .decision = .run, .name = "FastW1", .id = "t5", .input = "{}" },
+        .{ .decision = .run, .name = "FastW1", .id = "t6", .input = "{}" },
+        .{ .decision = .run, .name = "FastW1", .id = "t7", .input = "{}" },
+        .{ .decision = .run, .name = "SlowW2", .id = "t8", .input = "{}" },
+        .{ .decision = .run, .name = "FastW2", .id = "t9", .input = "{}" },
+    };
+    defer for (&slots) |*s| s.deinit(a);
+    const ctx = tools.ToolContext{ .allocator = a, .tool_dispatcher = state.dispatcher() };
+
+    try tool_exec.executeSlotsObserved(
+        &slots,
+        &ctx,
+        a,
+        cc.util_log.RequestId{ .bytes = [_]u8{0} ** 12 },
+        .{ .ctx = &state, .onCompleteFn = State.onComplete },
+    );
+
+    try std.testing.expect(state.w1_slow_saw_early);
+    try std.testing.expect(state.w2_slow_saw_early);
+    try std.testing.expectEqual(@as(usize, 10), state.observed_count);
+    try std.testing.expectEqual(@as(u16, (1 << 10) - 1), state.observed_mask);
+}

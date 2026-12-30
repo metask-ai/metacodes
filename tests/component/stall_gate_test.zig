@@ -510,3 +510,232 @@ test "L2 stall gate: distinct read-only host tool lookups returning identical re
         try std.testing.expectEqual(stall.Cause.repeating, result.stall.?.cause);
     }
 }
+
+test "L2 stall gate #1738: distinct read-only MCP lookups returning identical AVAILABLE complete, while repeats, cosmetic JSON churn, and non-read-only MCP tools still stall" {
+    const a = std.testing.allocator;
+    const McpDispatcher = struct {
+        fn dispatch(_: *const anyopaque, tool_ctx: *const cc.tools.ToolContext, name: []const u8, _: []const u8) anyerror!cc.tools.ToolDispatchOutcome {
+            if (!std.mem.eql(u8, name, "mcp__plc__qa_audit") and !std.mem.eql(u8, name, "mcp__plc__mutate")) return error.UnknownTool;
+            return .{ .ok = cc.tools.ToolResultBody.initInline(try tool_ctx.allocator.dupe(u8, "AVAILABLE")) };
+        }
+
+        fn metadata(_: *const anyopaque, name: []const u8) ?cc.tools.ToolMeta {
+            if (std.mem.eql(u8, name, "mcp__plc__qa_audit")) {
+                return .{
+                    .kind = .external,
+                    .category = .execute,
+                    .replay = .never,
+                    .prefetch_safe = false,
+                    .read_only_hint = true,
+                };
+            }
+            if (std.mem.eql(u8, name, "mcp__plc__mutate")) {
+                return .{
+                    .kind = .external,
+                    .category = .execute,
+                    .replay = .never,
+                    .prefetch_safe = false,
+                    .read_only_hint = false,
+                };
+            }
+            return null;
+        }
+
+        fn nameAt(_: *const anyopaque, index: usize) ?[]const u8 {
+            return switch (index) {
+                0 => "mcp__plc__qa_audit",
+                1 => "mcp__plc__mutate",
+                else => null,
+            };
+        }
+    };
+
+    var sentinel: u8 = 0;
+    const dispatcher = cc.tools.ToolDispatcher{
+        .ctx = @ptrCast(&sentinel),
+        .dispatchFn = McpDispatcher.dispatch,
+        .metadataFn = McpDispatcher.metadata,
+        .nameAtFn = McpDispatcher.nameAt,
+    };
+    const defs = [_]cc.json_mod.ToolDefinition{
+        .{ .name = "mcp__plc__qa_audit", .description = "Check warehouse slot availability", .input_schema = .{ .type = "object" } },
+        .{ .name = "mcp__plc__mutate", .description = "Mutate warehouse slot", .input_schema = .{ .type = "object" } },
+    };
+
+    var distinct_trace = Responses{};
+    defer distinct_trace.deinit(a);
+    for (1..11) |slot| {
+        var input_buf: [32]u8 = undefined;
+        const input = try std.fmt.bufPrint(&input_buf, "{{\"ref\":\"slot{d}\"}}", .{slot});
+        try distinct_trace.round(a, &.{.{ .name = "mcp__plc__qa_audit", .input = input }});
+    }
+    try distinct_trace.final(a);
+
+    {
+        var server = try harness.MockServer.startCassette(distinct_trace.items.items, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var io_runtime = @import("platform").signal.threadedIo(a, .{});
+        defer io_runtime.deinit();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "key", "model", url);
+        defer client.deinit();
+        var conversation = cc.conversation.Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "audit slots 1 to 10");
+        var permission = cc.permission.createContext(.bypass_permissions, a);
+        permission.no_interactive_prompt = true;
+        var null_backend = NullBackend{};
+        const backend = null_backend.backend();
+        var record = RecordSink{};
+        const result = try cc.agent_loop.run(
+            &conversation,
+            client.provider(),
+            &defs,
+            &permission,
+            .{
+                .max_turns = 40,
+                .system_prompt = "STABLE-PREFIX",
+                .stall_gate = .enforce,
+                .tool_dispatcher = dispatcher,
+                .tool_observer = record.sink(),
+                .auto_compact_threshold = std.math.maxInt(usize),
+            },
+            &backend,
+            a,
+        );
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+        try std.testing.expectEqual(@as(usize, 11), server.requestCount());
+        try std.testing.expect(result.stall == null);
+    }
+
+    var repeat_trace = Responses{};
+    defer repeat_trace.deinit(a);
+    for (0..7) |_| try repeat_trace.round(a, &.{.{ .name = "mcp__plc__qa_audit", .input = "{\"ref\":\"slot1\"}" }});
+    try repeat_trace.final(a);
+
+    {
+        var server = try harness.MockServer.startCassette(repeat_trace.items.items, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var io_runtime = @import("platform").signal.threadedIo(a, .{});
+        defer io_runtime.deinit();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "key", "model", url);
+        defer client.deinit();
+        var conversation = cc.conversation.Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "audit slot1 repeatedly");
+        var permission = cc.permission.createContext(.bypass_permissions, a);
+        permission.no_interactive_prompt = true;
+        var null_backend = NullBackend{};
+        const backend = null_backend.backend();
+        const result = try cc.agent_loop.run(
+            &conversation,
+            client.provider(),
+            &defs,
+            &permission,
+            .{
+                .max_turns = 40,
+                .system_prompt = "STABLE-PREFIX",
+                .stall_gate = .enforce,
+                .tool_dispatcher = dispatcher,
+                .auto_compact_threshold = std.math.maxInt(usize),
+            },
+            &backend,
+            a,
+        );
+        try std.testing.expectEqual(cc.agent_loop.StopReason.stalled, result.stop_reason);
+        try std.testing.expectEqual(@as(usize, 5), server.requestCount());
+        try std.testing.expectEqual(stall.Cause.repeating, result.stall.?.cause);
+    }
+
+    var churn_trace = Responses{};
+    defer churn_trace.deinit(a);
+    for (0..10) |i| {
+        const input = if (i % 2 == 0) "{\"a\":1,\"ref\":\"slot1\"}" else "{ \"ref\" : \"slot1\" , \"a\" : 1 }";
+        try churn_trace.round(a, &.{.{ .name = "mcp__plc__qa_audit", .input = input }});
+    }
+    try churn_trace.final(a);
+
+    {
+        var server = try harness.MockServer.startCassette(churn_trace.items.items, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var io_runtime = @import("platform").signal.threadedIo(a, .{});
+        defer io_runtime.deinit();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "key", "model", url);
+        defer client.deinit();
+        var conversation = cc.conversation.Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "audit slot1 with cosmetic churn");
+        var permission = cc.permission.createContext(.bypass_permissions, a);
+        permission.no_interactive_prompt = true;
+        var null_backend = NullBackend{};
+        const backend = null_backend.backend();
+        const result = try cc.agent_loop.run(
+            &conversation,
+            client.provider(),
+            &defs,
+            &permission,
+            .{
+                .max_turns = 40,
+                .system_prompt = "STABLE-PREFIX",
+                .stall_gate = .enforce,
+                .tool_dispatcher = dispatcher,
+                .auto_compact_threshold = std.math.maxInt(usize),
+            },
+            &backend,
+            a,
+        );
+        try std.testing.expectEqual(cc.agent_loop.StopReason.stalled, result.stop_reason);
+        try std.testing.expectEqual(@as(usize, 8), server.requestCount());
+        try std.testing.expectEqual(stall.Cause.repeating, result.stall.?.cause);
+    }
+
+    var mutate_trace = Responses{};
+    defer mutate_trace.deinit(a);
+    for (1..11) |slot| {
+        var input_buf: [32]u8 = undefined;
+        const input = try std.fmt.bufPrint(&input_buf, "{{\"ref\":\"slot{d}\"}}", .{slot});
+        try mutate_trace.round(a, &.{.{ .name = "mcp__plc__mutate", .input = input }});
+    }
+    try mutate_trace.final(a);
+
+    {
+        var server = try harness.MockServer.startCassette(mutate_trace.items.items, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var io_runtime = @import("platform").signal.threadedIo(a, .{});
+        defer io_runtime.deinit();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "key", "model", url);
+        defer client.deinit();
+        var conversation = cc.conversation.Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "mutate slots 1 to 10");
+        var permission = cc.permission.createContext(.bypass_permissions, a);
+        permission.no_interactive_prompt = true;
+        var null_backend = NullBackend{};
+        const backend = null_backend.backend();
+        const result = try cc.agent_loop.run(
+            &conversation,
+            client.provider(),
+            &defs,
+            &permission,
+            .{
+                .max_turns = 40,
+                .system_prompt = "STABLE-PREFIX",
+                .stall_gate = .enforce,
+                .tool_dispatcher = dispatcher,
+                .auto_compact_threshold = std.math.maxInt(usize),
+            },
+            &backend,
+            a,
+        );
+        try std.testing.expectEqual(cc.agent_loop.StopReason.stalled, result.stop_reason);
+        try std.testing.expectEqual(@as(usize, 9), server.requestCount());
+        try std.testing.expectEqual(stall.Cause.stale, result.stall.?.cause);
+    }
+}

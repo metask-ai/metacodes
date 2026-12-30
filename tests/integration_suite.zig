@@ -179,6 +179,7 @@ test {
     _ = @import("component/openai_responses_test.zig");
     _ = @import("component/openrouter_login_test.zig");
     _ = @import("component/output_semantics_test.zig");
+    _ = @import("component/refused_turn_test.zig");
     _ = @import("component/plugin_process_test.zig");
     _ = @import("component/plugin_runtime_test.zig");
     _ = @import("component/prompt_tool_coupling_test.zig");

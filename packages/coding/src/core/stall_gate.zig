@@ -189,9 +189,101 @@ pub fn observationKey(name: []const u8, content: []const u8) Key {
     return h.final();
 }
 
+fn hashCanonicalLen(h: *std.hash.Wyhash, len: usize) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, @intCast(len), .little);
+    h.update(&buf);
+}
+
+fn hashCanonicalJson(h: *std.hash.Wyhash, value: std.json.Value, depth: u8) bool {
+    if (depth > 32) return false;
+    switch (value) {
+        .null => h.update("n"),
+        .bool => |flag| h.update(if (flag) "T" else "F"),
+        .integer => |n| {
+            h.update("i");
+            var buf: [32]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return false;
+            hashCanonicalLen(h, text.len);
+            h.update(text);
+        },
+        .float => |f| {
+            h.update("f");
+            var buf: [64]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d}", .{f}) catch return false;
+            hashCanonicalLen(h, text.len);
+            h.update(text);
+        },
+        .number_string => |s| {
+            h.update("d");
+            hashCanonicalLen(h, s.len);
+            h.update(s);
+        },
+        .string => |s| {
+            h.update("s");
+            hashCanonicalLen(h, s.len);
+            h.update(s);
+        },
+        .array => |arr| {
+            h.update("[");
+            hashCanonicalLen(h, arr.items.len);
+            for (arr.items) |item| {
+                if (!hashCanonicalJson(h, item, depth + 1)) return false;
+            }
+            h.update("]");
+        },
+        .object => |obj| {
+            var order: [128]usize = undefined;
+            const count = obj.count();
+            if (count > order.len) return false;
+            const keys = obj.keys();
+            const vals = obj.values();
+            for (0..count) |i| order[i] = i;
+            var i: usize = 1;
+            while (i < count) : (i += 1) {
+                const cur = order[i];
+                var j = i;
+                while (j > 0 and std.mem.order(u8, keys[order[j - 1]], keys[cur]) == .gt) : (j -= 1) {
+                    order[j] = order[j - 1];
+                }
+                order[j] = cur;
+            }
+            h.update("{");
+            hashCanonicalLen(h, count);
+            for (order[0..count]) |idx| {
+                h.update("k");
+                hashCanonicalLen(h, keys[idx].len);
+                h.update(keys[idx]);
+                if (!hashCanonicalJson(h, vals[idx], depth + 1)) return false;
+            }
+            h.update("}");
+        },
+    }
+    return true;
+}
+
+fn updateNormalizedInput(h: *std.hash.Wyhash, input: []const u8) void {
+    var buf: [8192]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), input, .{}) catch {
+        h.update("?");
+        return;
+    };
+    defer parsed.deinit();
+    var sub = std.hash.Wyhash.init(0);
+    if (hashCanonicalJson(&sub, parsed.value, 0)) {
+        var digest: [8]u8 = undefined;
+        std.mem.writeInt(u64, &digest, sub.final(), .little);
+        h.update("J");
+        h.update(&digest);
+    } else {
+        h.update("?");
+    }
+}
+
 pub fn queryObservationKey(name: []const u8, input: []const u8, content: []const u8) Key {
     var h = keyed(QUERY_OBSERVATION_DOMAIN, name);
-    h.update(input);
+    updateNormalizedInput(&h, input);
     h.update(&.{0});
     updateNormalizedObservation(&h, content);
     return h.final();
@@ -224,16 +316,26 @@ fn isBuiltinReadOnlyQueryTool(name: []const u8) bool {
     return false;
 }
 
-pub fn isReadOnlyQueryTool(name: []const u8, dispatcher: ?tools_mod.ToolDispatcher) bool {
+pub fn isReadOnlyQueryToolWithContext(
+    name: []const u8,
+    dispatcher: ?tools_mod.ToolDispatcher,
+    dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry,
+) bool {
     if (dispatcher) |d| {
         const meta = d.metadata(name) orelse return false;
         return switch (meta.kind) {
             .builtin => isBuiltinReadOnlyQueryTool(name),
             .host => meta.category == .read and meta.replay == .read_only,
-            .external => false,
+            .external => meta.read_only_hint,
         };
     }
-    return isBuiltinReadOnlyQueryTool(name);
+    if (isBuiltinReadOnlyQueryTool(name)) return true;
+    if (dyn_registry) |dyn| return dyn.isMcpReadOnlyHint(name);
+    return false;
+}
+
+pub fn isReadOnlyQueryTool(name: []const u8, dispatcher: ?tools_mod.ToolDispatcher) bool {
+    return isReadOnlyQueryToolWithContext(name, dispatcher, null);
 }
 
 pub const Reading = struct {
@@ -242,7 +344,11 @@ pub const Reading = struct {
     name: []const u8,
 };
 
-pub fn readSlotWithDispatcher(slot: *const tool_exec.Slot, dispatcher: ?tools_mod.ToolDispatcher) ?Reading {
+pub fn readSlotWithContext(
+    slot: *const tool_exec.Slot,
+    dispatcher: ?tools_mod.ToolDispatcher,
+    dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry,
+) ?Reading {
     if (slot.decision != .run or slot.pending) return null;
     const realized = verification_progress.isRealizedMutation(slot.effect, slot.effect_valid) or
         delivery_cadence.State.fileChangesRealized(slot.*);
@@ -250,11 +356,15 @@ pub fn readSlotWithDispatcher(slot: *const tool_exec.Slot, dispatcher: ?tools_mo
     if (realized) return .{ .call = call, .evidence = actionKey(slot.name, slot.input), .name = slot.name };
     const content = slot.content orelse return null;
     if (slot.is_error) return .{ .call = call, .evidence = null, .name = slot.name };
-    const evidence = if (isReadOnlyQueryTool(slot.name, dispatcher))
+    const evidence = if (isReadOnlyQueryToolWithContext(slot.name, dispatcher, dyn_registry))
         queryObservationKey(slot.name, slot.input, content)
     else
         observationKey(slot.name, content);
     return .{ .call = call, .evidence = evidence, .name = slot.name };
+}
+
+pub fn readSlotWithDispatcher(slot: *const tool_exec.Slot, dispatcher: ?tools_mod.ToolDispatcher) ?Reading {
+    return readSlotWithContext(slot, dispatcher, null);
 }
 
 pub fn readSlot(slot: *const tool_exec.Slot) ?Reading {
@@ -481,12 +591,21 @@ pub const State = struct {
         return self.observeSlotsWithDispatcher(slots, null);
     }
 
-    pub fn observeSlotsWithDispatcher(self: *State, slots: []const tool_exec.Slot, dispatcher: ?tools_mod.ToolDispatcher) Tag {
+    pub fn observeSlotsWithContext(
+        self: *State,
+        slots: []const tool_exec.Slot,
+        dispatcher: ?tools_mod.ToolDispatcher,
+        dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry,
+    ) Tag {
         var scan = RoundScan{};
         for (slots, 0..) |*slot, index| {
-            if (readSlotWithDispatcher(slot, dispatcher)) |reading| self.scanOne(&scan, reading, index);
+            if (readSlotWithContext(slot, dispatcher, dyn_registry)) |reading| self.scanOne(&scan, reading, index);
         }
         return self.closeRound(scan);
+    }
+
+    pub fn observeSlotsWithDispatcher(self: *State, slots: []const tool_exec.Slot, dispatcher: ?tools_mod.ToolDispatcher) Tag {
+        return self.observeSlotsWithContext(slots, dispatcher, null);
     }
 
     /// Same, over readings already taken: reading `i` is slot `i`.
@@ -1116,4 +1235,113 @@ test "stall_gate: varied inputs with identical results still stall for non-query
             try testing.expectEqual(@as(?Cause, .stale), s_host.decide(.{}));
         }
     }
+}
+
+test "queryObservationKey normalizes JSON whitespace and key order" {
+    try testing.expectEqual(
+        queryObservationKey("mcp__s__q", "{\"a\":1,\"ref\":\"slot1\"}", "AVAILABLE"),
+        queryObservationKey("mcp__s__q", "{ \"ref\" : \"slot1\" , \"a\" : 1 }", "AVAILABLE"),
+    );
+    try testing.expect(
+        queryObservationKey("mcp__s__q", "{\"ref\":\"slot1\"}", "AVAILABLE") !=
+            queryObservationKey("mcp__s__q", "{\"ref\":\"slot2\"}", "AVAILABLE"),
+    );
+}
+
+test "readSlotWithContext keys read-only external MCP tools by normalized input and keeps non-read-only external tools result-only" {
+    const ExtDispatcher = struct {
+        fn dispatch(_: *const anyopaque, _: *const tools_mod.ToolContext, _: []const u8, _: []const u8) anyerror!tools_mod.ToolDispatchOutcome {
+            return error.UnknownTool;
+        }
+        fn metadata(_: *const anyopaque, name: []const u8) ?tools_mod.ToolMeta {
+            if (std.mem.eql(u8, name, "mcp__plc__qa_audit")) {
+                return .{ .kind = .external, .category = .execute, .replay = .never, .prefetch_safe = false, .read_only_hint = true };
+            }
+            if (std.mem.eql(u8, name, "mcp__plc__mutate")) {
+                return .{ .kind = .external, .category = .execute, .replay = .never, .prefetch_safe = false, .read_only_hint = false };
+            }
+            return null;
+        }
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+    };
+    var sentinel: u8 = 0;
+    const dispatcher = tools_mod.ToolDispatcher{
+        .ctx = @ptrCast(&sentinel),
+        .dispatchFn = ExtDispatcher.dispatch,
+        .metadataFn = ExtDispatcher.metadata,
+        .nameAtFn = ExtDispatcher.nameAt,
+    };
+    var content = "AVAILABLE".*;
+    const ro_1 = tool_exec.Slot{ .decision = .run, .name = "mcp__plc__qa_audit", .id = "1", .input = "{\"ref\":\"slot1\"}", .content = &content };
+    const ro_2 = tool_exec.Slot{ .decision = .run, .name = "mcp__plc__qa_audit", .id = "2", .input = "{\"ref\":\"slot2\"}", .content = &content };
+    const ro_1_ws = tool_exec.Slot{ .decision = .run, .name = "mcp__plc__qa_audit", .id = "3", .input = "{ \"ref\" : \"slot1\" }", .content = &content };
+    try testing.expect(readSlotWithContext(&ro_1, dispatcher, null).?.evidence.? != readSlotWithContext(&ro_2, dispatcher, null).?.evidence.?);
+    try testing.expectEqual(readSlotWithContext(&ro_1, dispatcher, null).?.evidence.?, readSlotWithContext(&ro_1_ws, dispatcher, null).?.evidence.?);
+
+    const rw_1 = tool_exec.Slot{ .decision = .run, .name = "mcp__plc__mutate", .id = "4", .input = "{\"ref\":\"slot1\"}", .content = &content };
+    const rw_2 = tool_exec.Slot{ .decision = .run, .name = "mcp__plc__mutate", .id = "5", .input = "{\"ref\":\"slot2\"}", .content = &content };
+    try testing.expectEqual(readSlotWithContext(&rw_1, dispatcher, null).?.evidence.?, readSlotWithContext(&rw_2, dispatcher, null).?.evidence.?);
+
+    const DynFixture = struct {
+        fn exec(_: *const tools_mod.ToolContext, _: []const u8, _: ?*anyopaque) anyerror!tools_mod.ToolResultBody {
+            return tools_mod.ToolResultBody.initInline(try testing.allocator.dupe(u8, "AVAILABLE"));
+        }
+    };
+    var dyn = @import("../tools/dynamic.zig").DynRegistry.init(testing.allocator);
+    defer dyn.deinit();
+    try dyn.registerMcpDefinitionBodyWithReadOnlyHint(.{
+        .name = "mcp__plc__qa_audit",
+        .description = "audit",
+        .input_schema = .{ .type = "object" },
+    }, DynFixture.exec, null, "plc", true);
+    try dyn.registerMcpDefinitionBody(.{
+        .name = "mcp__plc__mutate",
+        .description = "mutate",
+        .input_schema = .{ .type = "object" },
+    }, DynFixture.exec, null, "plc");
+    try testing.expect(readSlotWithContext(&ro_1, null, &dyn).?.evidence.? != readSlotWithContext(&ro_2, null, &dyn).?.evidence.?);
+    try testing.expectEqual(readSlotWithContext(&rw_1, null, &dyn).?.evidence.?, readSlotWithContext(&rw_2, null, &dyn).?.evidence.?);
+}
+
+test "queryObservationKey falls back to result-only evidence when JSON canonicalization exceeds limits" {
+    const a = testing.allocator;
+    var big_a: std.ArrayList(u8) = .empty;
+    defer big_a.deinit(a);
+    var big_b: std.ArrayList(u8) = .empty;
+    defer big_b.deinit(a);
+
+    try big_a.appendSlice(a, "{");
+    try big_b.appendSlice(a, "{ ");
+    for (0..140) |i| {
+        if (i > 0) {
+            try big_a.appendSlice(a, ",");
+            try big_b.appendSlice(a, ", ");
+        }
+        try big_a.print(a, "\"k{d}\":{d}", .{ i, i });
+        try big_b.print(a, "\"k{d}\" : {d}", .{ 139 - i, 139 - i });
+    }
+    try big_a.appendSlice(a, "}");
+    try big_b.appendSlice(a, " }");
+    try testing.expectEqual(
+        queryObservationKey("mcp__s__q", big_a.items, "AVAILABLE"),
+        queryObservationKey("mcp__s__q", big_b.items, "AVAILABLE"),
+    );
+    try testing.expect(
+        queryObservationKey("mcp__s__q", big_a.items, "AVAILABLE") !=
+            queryObservationKey("mcp__s__q", big_a.items, "BUSY"),
+    );
+
+    const pad = try a.alloc(u8, 9000);
+    defer a.free(pad);
+    @memset(pad, 'x');
+    const huge_a = try std.fmt.allocPrint(a, "{{\"p\":\"{s}\"}}", .{pad});
+    defer a.free(huge_a);
+    const huge_b = try std.fmt.allocPrint(a, "{{ \"p\" : \"{s}\" }}", .{pad});
+    defer a.free(huge_b);
+    try testing.expectEqual(
+        queryObservationKey("mcp__s__q", huge_a, "AVAILABLE"),
+        queryObservationKey("mcp__s__q", huge_b, "AVAILABLE"),
+    );
 }
