@@ -33778,6 +33778,8 @@ test "L2 #1232 delete_session refuses a saved session whose Run another Runtime 
     var project = try std.Io.Dir.cwd().openDir(std.testing.io, std.fs.path.dirname(dir).?, .{ .iterate = true });
     defer project.close(std.testing.io);
     var entries = project.iterate();
+    const remaining = (try entries.next(std.testing.io)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("folder.json", remaining.name);
     try std.testing.expect((try entries.next(std.testing.io)) == null);
 }
 
