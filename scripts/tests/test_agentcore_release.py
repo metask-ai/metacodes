@@ -2252,6 +2252,49 @@ class WorkflowTest(unittest.TestCase):
         self.assertLess(door, self.text.index("gh release create"))
         self.assertLess(door, self.text.index("gh release upload"))
 
+    def test_rehearsals_share_a_cancellable_concurrency_group_while_releases_never_cancel(self) -> None:
+        import yaml
+        workflow = yaml.safe_load(self.text)
+        triggers = workflow.get(True, workflow.get("on"))
+        self.assertEqual(triggers["workflow_dispatch"]["inputs"]["dry_run"]["type"], "boolean")
+        concurrency = workflow["concurrency"]
+        group_expr = concurrency["group"]
+        cancel_expr = concurrency["cancel-in-progress"]
+        self.assertTrue(group_expr.startswith("${{") and group_expr.endswith("}}"))
+        self.assertTrue(cancel_expr.startswith("${{") and cancel_expr.endswith("}}"))
+
+        def eval_expr(raw: str, event_name: str, dry_run: bool | None, tag: str, ref_name: str):
+            body = raw.strip()[3:-2].strip()
+            py = (
+                body.replace("&&", " and ")
+                .replace("||", " or ")
+                .replace("github.event_name", "event_name")
+                .replace("inputs.dry_run", "dry_run")
+                .replace("inputs.tag", "tag")
+                .replace("github.ref_name", "ref_name")
+            )
+            return eval(
+                py,
+                {"__builtins__": {}, "format": lambda tmpl, *args: tmpl.format(*args)},
+                {"event_name": event_name, "dry_run": dry_run, "tag": tag, "ref_name": ref_name},
+            )
+
+        for event_name, dry_run, tag, ref_name, expect_group, expect_cancel in (
+            ("push", None, "", "0.19.3", "release-0.19.3", False),
+            ("push", None, "", "agentcore-v0.25.0", "release-agentcore-v0.25.0", False),
+            ("workflow_dispatch", False, "0.19.3", "0.19.3", "release-0.19.3", False),
+            ("workflow_dispatch", False, "0.19.3", "main", "release-0.19.3", False),
+            ("workflow_dispatch", False, "agentcore-v0.25.0", "main", "release-agentcore-v0.25.0", False),
+            ("workflow_dispatch", True, "0.19.3", "main", "release-rehearsal", True),
+            ("workflow_dispatch", True, "agentcore-v0.25.0", "main", "release-rehearsal", True),
+            ("workflow_dispatch", True, "main", "main", "release-rehearsal", True),
+            ("workflow_dispatch", True, "a" * 40, "main", "release-rehearsal", True),
+            ("schedule", None, "", "main", "release-rehearsal", True),
+        ):
+            with self.subTest(event=event_name, dry_run=dry_run, tag=tag, ref=ref_name):
+                self.assertEqual(eval_expr(group_expr, event_name, dry_run, tag, ref_name), expect_group)
+                self.assertIs(bool(eval_expr(cancel_expr, event_name, dry_run, tag, ref_name)), expect_cancel)
+
     def node_removal(self) -> tuple[list[dict], dict]:
         import yaml
         steps = yaml.safe_load(self.text)["jobs"]["publish"]["steps"]
