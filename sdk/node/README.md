@@ -272,6 +272,141 @@ with its own `tools`. When the shell is disabled, the default selection omits
 `Monitor` along with `Bash`, `BashOutput` and `KillShell`. The cron tools
 schedule prompts. Node has no binding for `jobs->take_due` yet.
 
+## Host MCP servers
+
+Pass `mcpServers` to register servers without opening connections. The host
+supplies all five connector functions, synchronous or async. AgentCore
+negotiates the protocol and builds the catalog. The host implements the
+transport. In this example `dial` opens a fresh stdio connection and
+`streamResponse` yields the raw JSON-RPC reply in byte chunks.
+
+```js
+const connector = {
+  async open({ purpose, requestedEra, timeoutMs }) {
+    const connection = await dial({ purpose, requestedEra, timeoutMs });
+    return { status: 'ok', connection };
+  },
+  async request({ connection, requestJson, timeoutMs, signal }) {
+    const body = await connection.exchange(requestJson, { timeoutMs, signal });
+    return { status: 'response', httpStatus: 0, body };
+  },
+  async requestToolStream({ connection, requestJson, timeoutMs, signal, sink }) {
+    for await (const chunk of connection.streamResponse(requestJson, { timeoutMs, signal })) {
+      const status = sink.write(chunk);
+      if (status !== 'ok') return status === 'aborted' ? 'cancelled' : 'fatal';
+    }
+    return 'response';
+  },
+  async notify({ connection, notificationJson, timeoutMs, signal }) {
+    await connection.send(notificationJson, { timeoutMs, signal });
+    return 'ok';
+  },
+  close(connection) { return connection.close(); },
+};
+
+const server = {
+  namespace: 'weather', transport: 'stdio', negotiationPolicy: 'auto',
+  clientName: 'example', clientVersion: '1', timeoutMs: 5000, connector,
+  serverBindingIdentity: new Uint8Array(32).fill(1),
+  configurationFingerprint: new Uint8Array(32).fill(2),
+};
+const runtime = new metacodes.Runtime({
+  mcpServers: [server],
+  mcpCatalogLimits: { maxServers: 8n, maxNamespaceBytes: 24n, maxIssues: 64n },
+});
+try {
+  const generation = await runtime.refreshMcp();
+  const { tools, issues } = runtime.describeMcp();
+  const tool = tools.find((entry) => entry.canonical_name === 'forecast');
+  if (!tool) throw new Error(JSON.stringify(issues));
+  const selector = {
+    serverBindingIdentity: Uint8Array.from(Buffer.from(tool.server_binding_identity, 'hex')),
+    toolName: tool.canonical_name,
+  };
+  const session = runtime.session('my-model', { mcpSelection: { selectors: [selector] } });
+  await session.run('Check the forecast for Paris');
+  session.updateMcpSelection({ selectors: [] });
+  const report = await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [] });
+  console.log(generation, report.disposition, report.activeRevision, report.catalogGeneration);
+} finally {
+  runtime.close();
+}
+```
+
+Use a stable 32-byte `Uint8Array` for each identity. Give each server its own
+`serverBindingIdentity`. The nonzero `configurationFingerprint` identifies the
+endpoint, transport target and authenticated principal. Change it when any
+of these change. Keep it when rotating credentials for the same principal.
+Keep secrets out of both values. The optional runtime `mcpCatalogLimits` and
+per-server `protocolLimits` take complete sets of `bigint` fields (see
+[`index.d.ts`](index.d.ts)). Omit either object for AgentCore defaults.
+
+- `refreshMcp()` reconnects and returns the catalog generation as a `bigint`.
+  A failed server adds an entry to `issues`. Healthy servers remain available.
+  `describeMcp()` preserves the catalog
+  JSON, including snake_case keys, hex identities and `number` values.
+- `applyMcpConfiguration({ desiredRevision, servers })` replaces the whole
+  set, including removal with `servers: []`. Supply a nonzero `bigint`
+  revision. The report has `desiredRevision`, `activeRevision` and
+  `catalogGeneration` as `bigint`. Its `disposition` is `applied` on
+  publication, `superseded` for an outdated revision or `rejected` if a
+  replacement cannot connect. The latter two leave the active catalog
+  intact. A rejected revision can be retried. AgentCore can reuse a fresh
+  listing for an unchanged server when applying a configuration.
+- Both methods run on worker threads. Await their promises before
+  `runtime.close()` or it throws `BUSY`. Selecting tools before a catalog is
+  published fails with `MCP_NOT_REFRESHED`.
+- Pass `mcpSelection` to `session()` or `restoreSession()`. With no
+  selection a new session offers no host MCP tools. Each selector names
+  a server binding and a canonical tool. The model alias appears in
+  `session.describe().mcp.tools`. An admitted Run keeps its tools and
+  connections. `updateMcpSelection({ selectors })` replaces the selection
+  synchronously between Runs and fails with `BUSY` during a Run.
+- This path is independent of `connectConfigured()` and the
+  `configured_mcp` Run policy for configuration-file servers.
+
+### Connector lifetime and results
+
+`negotiationPolicy` accepts `auto`, `modern_only`, `legacy_only` and
+`legacy_2025_06_only`. Bind each successful open to the requested purpose
+(`disposable_probe` or `actual`) and exact era (`2026-07-28`, `2025-11-25`
+or `2025-06-18`). Keep mutable state separate across connections. For
+`streamable_http`, the host manages credentials and cookies, sends
+`MCP-Protocol-Version` after initialization and retains and resends the
+server's `MCP-Session-Id` on that connection.
+
+`requestJson` and `notificationJson` are JSON-RPC strings. For bounded
+control responses return the complete `Uint8Array` body and `httpStatus`
+(0 for stdio, the final 200–599 status for HTTP, including errors).
+For `tools/call`, start with byte zero of the complete JSON-RPC envelope.
+Write each `Uint8Array` chunk synchronously as it arrives. The borrowed
+sink exposes `maxBytes` (129 MiB, a `bigint`) and returns `ok`, `aborted`,
+`too_large`, `failed` or `closed` from `write`. Stop at the first failure.
+Return `response` only after the last byte. AgentCore validates the frame
+and publishes only its successful `result`. The model can recover large
+results with `ReadArtifact`. Partial failures discard the capture.
+
+| Callback | Success | Explicit failure | Deadline | Run cancelled | Throw, rejection or malformed return |
+| --- | --- | --- | --- | --- | --- |
+| `open` | `{ status: 'ok', connection }` | `{ status }` | `timeout` | no cancellation query | `fatal` |
+| `request` | `{ status: 'response', httpStatus, body }` | `{ status }` | `timeout` | `cancelled` | `fatal` |
+| `requestToolStream` | `'response'` | status string | `timeout` | `cancelled` | `fatal` |
+| `notify` | `'ok'` | `'failed'` | `failed` | `failed` | `failed` |
+
+Open failures are `timeout`, `network_error`, `auth_error`, `server_error`,
+`child_exit` and `fatal`. Exchanges also accept `cancelled` and
+`indeterminate`. Use an explicit status for a transport failure. A fatal
+exchange retires the connection. The addon enforces each `timeoutMs` on
+the native thread and polls the borrowed cancellation query there. The
+`AbortSignal` on requests and notifications fires on expiry or cancellation.
+Let JavaScript yield to the event loop so it can receive that signal.
+Late completions are ignored and late writes return `closed`.
+
+Each successful open gets one `close(connection)`, including a connection
+that arrives after its deadline. Release may follow replacement when the
+last session drops its old view. The addon queues close without waiting
+for its promise and ignores close errors. The host owns transport cleanup.
+
 ## Tools written in JavaScript
 
 ```js
@@ -630,7 +765,7 @@ Experimental, like the AgentCore ABI it wraps. The addon builds on macOS,
 Linux and Windows, where an x64 host also builds it for an ARM64 bundle.
 On Windows, Node does not ship its headers, so point
 `NODE_INCLUDE_DIR` at the `include` directory of the `node-api-headers`
-package. Contributions are welcome for the remaining MCP and Team operations
-and incremental checkpoint export.
+package. MCP configuration-file inspection, edits, login and logout, the
+remaining Team operations and incremental checkpoint export are still unwrapped.
 
 `session.abortTeamworkInterview(runId)` targets an active interview on the same Session. `session.listJobs().teamwork` reports the pending proposal ID and the liveness of workers started by this Session.

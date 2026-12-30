@@ -139,6 +139,28 @@ Run options include `timeContext` (`system`, `utc_offset` or `off`) and
 count limits. See the [Node examples](../sdk/node/README.md#manual-compaction)
 and [built-in tool selection](../sdk/node/README.md#built-in-tools).
 
+Node hosts can register MCP servers with
+`new Runtime({ mcpServers, mcpCatalogLimits })`. Each server supplies
+`open`, `request`, `requestToolStream`, `notify` and `close` on its
+`connector`. The host owns stdio or Streamable HTTP and streams the full
+`tools/call` JSON-RPC response into the borrowed sink from byte zero.
+`await runtime.refreshMcp()` connects and returns the catalog generation
+as a `bigint`. Check `runtime.describeMcp().issues` for individual server
+failures. To replace all servers, inspect the `disposition` of
+`await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers })`.
+Only `applied` publishes a replacement. `superseded` and `rejected` keep
+the previous catalog. Both operations run on worker threads and
+`runtime.close()` returns `BUSY` while they run.
+
+Pass `mcpSelection: { selectors: [{ serverBindingIdentity, toolName }] }`
+to `runtime.session()` or `runtime.restoreSession()`. A new session selects
+none by default. Selecting before publication fails with `MCP_NOT_REFRESHED`.
+Between Runs, `session.updateMcpSelection({ selectors })` replaces the
+selection synchronously. An active Run retains its own view and rejects
+the update with `BUSY`. For 32-byte identities, callback status codes,
+timeouts and cancellation, see [Node host MCP servers](../sdk/node/README.md#host-mcp-servers)
+and the [MCP ABI](AGENTCORE_BINARY_ABI.md#mcp-runtime-catalog-and-session-view).
+
 In Node, `await runtime.resolveWorkspaceSkillCatalog({ workspaceRoot, workspaceHome })`
 returns `{ catalog, descriptor }`. Pass `skillCatalog: catalog` and
 `skillPolicy: { grantedSkillIds: [skillId], grantedSkillStates: ['on'] }` to
