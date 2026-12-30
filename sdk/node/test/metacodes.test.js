@@ -1521,6 +1521,369 @@ function toolResults(request) {
     .filter((block) => block.type === 'tool_result');
 }
 
+function mcpFixture(namespace = 'local', binding = 1, overrides = {}) {
+  const opened = [], closed = [], notified = [], calls = [];
+  let onClose;
+  const firstClose = new Promise((resolve) => { onClose = resolve; });
+  const connector = {
+    async open(options) {
+      const connection = { ...options };
+      opened.push(connection);
+      return { status: 'ok', connection };
+    },
+    async request({ requestJson, connection }) {
+      const { id, method } = JSON.parse(requestJson);
+      const tools = ['echo', 'other'].map((name) => ({ name, inputSchema: { type: 'object' } }));
+      const result = method === 'initialize'
+        ? { protocolVersion: connection.requestedEra, capabilities: { tools: {} }, serverInfo: { name: namespace, version: '1' } }
+        : { tools };
+      const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result }));
+      return { status: 'response', httpStatus: server.transport === 'stdio' ? 0 : 200, body };
+    },
+    async notify({ connection, notificationJson }) {
+      notified.push([connection, JSON.parse(notificationJson).method]);
+      return 'ok';
+    },
+    async requestToolStream({ connection, requestJson, sink }) {
+      const { id, method, params } = JSON.parse(requestJson);
+      calls.push({ connection, method, params, sink });
+      const result = { content: [{ type: 'text', text: namespace + '/' + params.name }] };
+      const frame = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result }));
+      if (sink.write(frame.subarray(0, 1)) !== 'ok') return 'fatal';
+      await new Promise((resolve) => setImmediate(resolve));
+      return sink.write(frame.subarray(1)) === 'ok' ? 'response' : 'fatal';
+    },
+    async close(connection) { closed.push(connection); onClose(connection); },
+    ...overrides,
+  };
+  const server = {
+    namespace, serverBindingIdentity: new Uint8Array(32).fill(binding),
+    configurationFingerprint: new Uint8Array(32).fill(binding + 1),
+    clientName: 'test', clientVersion: '1', timeoutMs: 5000,
+    transport: 'stdio', negotiationPolicy: 'legacy_only', connector,
+  };
+  const select = (...names) => ({ selectors: names.map((toolName) => ({ toolName, serverBindingIdentity: server.serverBindingIdentity })) });
+  return { server, select, opened, closed, firstClose, notified, calls };
+}
+
+function mcpOptions(provider, root, mcpSelection) {
+  return { workspace: root, workspaceHome: root, apiKey: 'test-key', baseUrl: provider.baseUrl, permissionMode: 'full_access', mcpSelection };
+}
+
+test('host MCP refresh publishes healthy tools and each Session selects its own subset', { skip, timeout: TIMEOUT }, async (t) => {
+  const echo = ['tool', '', {}];
+  const provider = await withProvider(t, [['text', 'empty'], echo, ['echo'], ['text', 'updated']]);
+  const root = workspace(t);
+  const peer = mcpFixture();
+  const down = mcpFixture('down', 3, { async open() { throw new Error('offline'); } });
+  const runtime = new metacodes.Runtime({
+    tools: [], mcpServers: [peer.server, down.server],
+    mcpCatalogLimits: { maxServers: 2n, maxNamespaceBytes: 20n, maxIssues: 16n },
+  });
+  t.after(() => runtime.close());
+  const options = mcpOptions(provider, root, peer.select('echo'));
+  assert.deepEqual(peer.opened, []);
+  assert.throws(() => runtime.session('mock-model', options), coreError('MCP_NOT_REFRESHED'));
+  const empty = runtime.session('mock-model', mcpOptions(provider, root));
+  assert.throws(() => empty.updateMcpSelection(peer.select('echo')), coreError('MCP_NOT_REFRESHED'));
+  const refreshing = runtime.refreshMcp();
+  assert.throws(() => runtime.close(), coreError('BUSY'));
+  assert.equal(await refreshing, 1n);
+  const catalog = runtime.describeMcp();
+  assert.equal(catalog.catalog_generation, 1);
+  assert.equal(catalog.servers[0].server_binding_identity, Buffer.from(peer.server.serverBindingIdentity).toString('hex'));
+  assert.equal(catalog.tools.length, 2);
+  assert.equal(catalog.issues.length, 1);
+  assert.deepEqual(peer.opened, [{ purpose: 'actual', requestedEra: '2025-11-25', timeoutMs: 5000 }]);
+  assert.deepEqual(peer.notified, [[peer.opened[0], 'notifications/initialized']]);
+  await empty.run('no MCP tools');
+  const session = runtime.session('mock-model', options);
+  echo[1] = session.describe().mcp.tools[0].model_name;
+  const answer = await session.run('echo');
+  assert.match(answer.text, /local\/echo/);
+  assert.equal(peer.calls[0].connection, peer.opened[0]);
+  assert.equal(peer.calls[0].method, 'tools/call');
+  assert.equal(peer.calls[0].sink.maxBytes, 135266304n);
+  assert.equal(peer.calls[0].sink.write(Buffer.from('late')), 'closed');
+  assert.throws(() => session.updateMcpSelection(peer.select('missing')), coreError('INVALID_MCP_SELECTION'));
+  session.updateMcpSelection(peer.select('other'));
+  await session.run('updated');
+  const names = (index) => provider.requests[index].tools.map((tool) => tool.name).filter((name) => name.startsWith('mcp__'));
+  assert.deepEqual(names(0), []);
+  assert.deepEqual(names(1), [echo[1]]);
+  assert.deepEqual(names(3), [session.describe().mcp.tools[0].model_name]);
+  assert.notDeepEqual(names(3), names(1));
+  runtime.close();
+  await peer.firstClose;
+  assert.deepEqual(peer.closed, peer.opened);
+  await assert.rejects(runtime.refreshMcp(), coreError('INVALID_STATE'));
+});
+
+test('host MCP streams the response from byte zero and ReadArtifact recovers the entire result', { skip, timeout: TIMEOUT }, async (t) => {
+  const text = 'abcd'.repeat(15000);
+  const writes = [];
+  const peer = mcpFixture('chunks', 2, {
+    async requestToolStream({ requestJson, sink }) {
+      const { id } = JSON.parse(requestJson);
+      writes.push(sink.write(Buffer.from(`{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":{"content":[{"type":"text","text":"`)));
+      for (let i = 0; i < text.length; i += 4096) {
+        await new Promise((resolve) => setImmediate(resolve));
+        writes.push(sink.write(Buffer.from(text.slice(i, i + 4096))));
+      }
+      writes.push(sink.write(Buffer.from('"}]}}')));
+      return 'response';
+    },
+  });
+  const call = ['tool', '', {}];
+  const reads = [];
+  const provider = await withProvider(t, [call, ['echo'], ['tools', reads], ['text', 'done']]);
+  const runtime = new metacodes.Runtime({ tools: [], mcpServers: [peer.server] });
+  t.after(() => runtime.close());
+  await runtime.refreshMcp();
+  const session = runtime.session('mock-model', mcpOptions(provider, workspace(t), peer.select('echo')));
+  call[1] = session.describe().mcp.tools[0].model_name;
+  const answer = await session.run('large');
+  assert.deepEqual(new Set(writes), new Set(['ok']));
+  const projection = JSON.parse(answer.text.slice('saw: '.length));
+  assert.equal(projection.projection, 'artifact');
+  const expected = JSON.stringify({ content: [{ type: 'text', text }] });
+  assert.equal(projection.original_bytes, expected.length);
+  for (let offset = 0; offset < expected.length; offset += 16000) {
+    reads.push(['ReadArtifact', { artifact_id: projection.artifact_id, offset, limit: 16000 }]);
+  }
+  await session.run('read back');
+  const chunks = toolResults(provider.requests[3]).slice(-reads.length).map(({ content }) => JSON.parse(content));
+  assert.equal(chunks.at(-1).next_offset, null);
+  assert.equal(chunks.map(({ data }) => data).join(''), expected);
+});
+
+test('host MCP applies atomically while an admitted Run keeps the previous connection', { skip, timeout: TIMEOUT }, async (t) => {
+  const first = ['tool', '', {}], second = ['tool', '', {}];
+  const provider = await withProvider(t, [first, ['echo'], second, ['echo']]);
+  const root = workspace(t);
+  const old = mcpFixture('old', 1);
+  const next = mcpFixture('next', 2);
+  next.server.transport = 'streamable_http';
+  const down = mcpFixture('down', 3, { open: () => ({ status: 'network_error' }) });
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const desiredRevision = 9007199254740993n;
+  const applying = runtime.applyMcpConfiguration({ desiredRevision, servers: [old.server] });
+  assert.throws(() => runtime.close(), { code: 'BUSY' });
+  assert.deepEqual(await applying, { disposition: 'applied', desiredRevision, activeRevision: desiredRevision, catalogGeneration: 1n });
+  const session = runtime.session('mock-model', mcpOptions(provider, root, old.select('echo')));
+  first[1] = session.describe().mcp.tools[0].model_name;
+  const stale = await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [] });
+  assert.equal(stale.disposition, 'superseded');
+  assert.equal(stale.activeRevision, desiredRevision);
+  const retry = desiredRevision + 1n;
+  const rejected = await runtime.applyMcpConfiguration({ desiredRevision: retry, servers: [down.server] });
+  assert.equal(rejected.disposition, 'rejected');
+  assert.equal(rejected.activeRevision, desiredRevision);
+  assert.equal(runtime.describeMcp().servers[0].namespace, 'old');
+  let started, resume;
+  const entered = new Promise((resolve) => { started = resolve; });
+  const gate = new Promise((resolve) => { resume = resolve; });
+  const stream = old.server.connector.requestToolStream;
+  old.server.connector.requestToolStream = async (request) => {
+    started();
+    await gate;
+    return stream(request);
+  };
+  const running = session.run('use old');
+  await entered;
+  try {
+    assert.throws(() => session.updateMcpSelection(next.select('other')), coreError('BUSY'));
+    const applied = await runtime.applyMcpConfiguration({ desiredRevision: retry, servers: [next.server] });
+    assert.equal(applied.disposition, 'applied');
+    assert.equal(applied.activeRevision, retry);
+    assert.equal(applied.catalogGeneration, 2n);
+    assert.deepEqual(old.closed, []);
+  } finally {
+    resume();
+  }
+  assert.match((await running).text, /old\/echo/);
+  session.updateMcpSelection(next.select('other'));
+  assert.equal(await old.firstClose, old.opened[0]);
+  second[1] = session.describe().mcp.tools[0].model_name;
+  assert.match((await session.run('use new')).text, /next\/other/);
+  assert.equal(next.calls[0].connection, next.opened[0]);
+  await runtime.applyMcpConfiguration({ desiredRevision: retry + 1n, servers: [] });
+  session.close();
+  assert.equal(await next.firstClose, next.opened[0]);
+  runtime.close();
+  assert.deepEqual(old.closed, old.opened);
+  assert.deepEqual(next.closed, next.opened);
+});
+
+test('host MCP times out stalled callbacks, discards late replies and never waits for close', { skip, timeout: TIMEOUT }, async (t) => {
+  let resolveOpen, resolveRequest, signal;
+  const late = mcpFixture('late', 1, {
+    open: () => new Promise((resolve) => { resolveOpen = resolve; }),
+  });
+  const down = mcpFixture('down', 2, {
+    request: (request) => new Promise((resolve) => { signal = request.signal; resolveRequest = resolve; }),
+  });
+  late.server.timeoutMs = down.server.timeoutMs = 150;
+  const runtime = new metacodes.Runtime({ tools: [], mcpServers: [late.server] });
+  t.after(() => runtime.close());
+  const refreshing = runtime.refreshMcp();
+  assert.throws(() => runtime.close(), { code: 'BUSY' });
+  await refreshing;
+  assert.equal(runtime.describeMcp().issues.length, 1);
+  const applied = await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [down.server] });
+  assert.equal(applied.disposition, 'rejected');
+  assert.equal(await down.firstClose, down.opened[0]);
+  assert.equal(signal.aborted, true);
+  let closed;
+  const closing = new Promise((resolve) => { closed = resolve; });
+  late.server.connector.close = (connection) => { closed(connection); return new Promise(() => {}); };
+  runtime.close();
+  const connection = {};
+  resolveOpen({ status: 'ok', connection });
+  resolveRequest({ status: 'response', httpStatus: 0, body: Buffer.from('{}') });
+  assert.equal(await closing, connection);
+});
+
+test('host MCP abort interrupts a hung tool and revokes its sink', { skip, timeout: TIMEOUT }, async (t) => {
+  let enter;
+  const entered = new Promise((resolve) => { enter = resolve; });
+  const peer = mcpFixture('hung', 4, {
+    requestToolStream(request) {
+      request.sink.write(Buffer.from('{'));
+      enter(request);
+      return new Promise(() => {});
+    },
+  });
+  peer.server.timeoutMs = 60000;
+  const call = ['tool', '', {}];
+  const provider = await withProvider(t, [call]);
+  const runtime = new metacodes.Runtime({ tools: [], mcpServers: [peer.server] });
+  t.after(() => runtime.close());
+  await runtime.refreshMcp();
+  const session = runtime.session('mock-model', mcpOptions(provider, workspace(t), peer.select('echo')));
+  call[1] = session.describe().mcp.tools[0].model_name;
+  const run = session.run('hang');
+  const { signal, sink } = await entered;
+  const aborted = new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+  await abortedWithoutHandler(session, run);
+  await aborted;
+  assert.equal(sink.write(Buffer.from('late')), 'closed');
+  runtime.close();
+  assert.equal(await peer.firstClose, peer.opened[0]);
+});
+
+test('host MCP delivers close exactly once even when Runtime.close is the final operation', { skip }, (t) => {
+  runtimeChild(t, `
+    ${mcpFixture}
+    let closes = 0;
+    const peer = mcpFixture('exit', 1, {
+      close(connection) {
+        if (connection === peer.opened[0]) closes++;
+        return new Promise(() => {});
+      },
+    });
+    const runtime = new Runtime({ tools: [], mcpServers: [peer.server] });
+    process.on('exit', () => assert.equal(closes, 1));
+    runtime.refreshMcp().then(() => runtime.close());
+  `);
+});
+
+test('host MCP checks JS types and preserves library errors and limits', { skip }, async (t) => {
+  const { server, select } = mcpFixture();
+  const create = (change) => new metacodes.Runtime({ tools: [], mcpServers: [{ ...server, ...change }] });
+  for (const change of [
+    { timeoutMs: 10n }, { serverBindingIdentity: new Uint8Array(31) }, { configurationFingerprint: '00'.repeat(32) },
+    { connector: { ...server.connector, notify: undefined } }, { protocolLimits: { maxFrameBytes: 1 } },
+  ]) assert.throws(() => create(change), TypeError);
+  assert.throws(() => create({ configurationFingerprint: new Uint8Array(32) }), coreError('INVALID_ARGUMENT'));
+  assert.throws(() => create({ timeoutMs: 0 }), coreError('INVALID_ARGUMENT'));
+  const protocolLimits = {
+    maxFrameBytes: 8192n, maxTools: 2n, maxToolNameBytes: 64n, maxTextBytes: 4096n,
+    maxSchemaBytes: 4096n, maxJsonDepth: 32n, maxJsonNodes: 4096n, maxCursorBytes: 256n, maxVersions: 4n,
+  };
+  const runtime = new metacodes.Runtime({
+    tools: [], mcpServers: [{ ...server, protocolLimits }],
+    mcpCatalogLimits: { maxServers: 1n, maxNamespaceBytes: 24n, maxIssues: 16n },
+  });
+  t.after(() => runtime.close());
+  assert.throws(() => runtime.describeMcp(), coreError('MCP_NOT_REFRESHED'));
+  await assert.rejects(runtime.applyMcpConfiguration({ desiredRevision: 1, servers: [] }), TypeError);
+  await assert.rejects(runtime.applyMcpConfiguration({ desiredRevision: 0n, servers: [] }), coreError('INVALID_ARGUMENT'));
+  await assert.rejects(runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [server, server] }), coreError('RESOURCE_LIMIT'));
+  const bad = { ...server, protocolLimits: { ...protocolLimits, maxTools: 0n } };
+  await assert.rejects(runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [bad] }), coreError('RESOURCE_LIMIT'));
+  await runtime.refreshMcp();
+  const options = { workspace: workspace(t), mcpSelection: select('echo'), apiKey: 'test-key' };
+  const session = runtime.session('mock-model', options);
+  assert.throws(() => session.updateMcpSelection([]), TypeError);
+  assert.throws(() => session.updateMcpSelection({ selectors: [{ toolName: 'echo', serverBindingIdentity: new Int32Array(8) }] }), TypeError);
+  const { data } = session.exportCheckpoint();
+  session.close();
+  const restored = runtime.restoreSession({ ...options, checkpoint: data });
+  assert.equal(restored.describe().mcp.tools[0].canonical_name, 'echo');
+  restored.updateMcpSelection({ selectors: [] });
+  assert.deepEqual(restored.describe().mcp.tools, []);
+});
+
+test('host MCP rejects malformed and throwing callbacks without publishing a replacement', { skip, timeout: TIMEOUT }, async (t) => {
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const live = mcpFixture('live', 1);
+  await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [live.server] });
+  for (const overrides of [
+    { open() { return { status: 'ok' }; } },
+    { request() { throw new Error('request'); } },
+    { request() { return { status: 'response', httpStatus: 0, body: 'bad' }; } },
+    { notify: async () => 'invalid' },
+    { notify: async () => { throw new Error('notify'); } },
+  ]) {
+    const candidate = mcpFixture('bad', 2, overrides);
+    const report = await runtime.applyMcpConfiguration({ desiredRevision: 2n, servers: [candidate.server] });
+    assert.equal(report.disposition, 'rejected');
+    assert.equal(report.activeRevision, 1n);
+    if (candidate.opened.length) assert.equal(await candidate.firstClose, candidate.opened[0]);
+    assert.deepEqual(candidate.closed, candidate.opened);
+  }
+  assert.equal(runtime.describeMcp().servers[0].namespace, 'live');
+});
+
+test('host MCP keeps a disposable HTTP probe separate and discards a failed partial stream', { skip, timeout: TIMEOUT }, async (t) => {
+  const call = ['tool', '', {}];
+  const provider = await withProvider(t, [call, ['echo']]);
+  let stream;
+  const peer = mcpFixture('probe', 7, {
+    async requestToolStream(request) {
+      stream = request;
+      request.sink.write(Buffer.from('{"partial":"private capture'));
+      throw new Error('connection lost');
+    },
+  });
+  const { server, opened } = peer;
+  server.transport = 'streamable_http';
+  server.negotiationPolicy = 'auto';
+  const request = server.connector.request;
+  server.connector.request = (options) => options.connection.purpose === 'disposable_probe'
+    ? { status: 'response', httpStatus: 400, body: new Uint8Array() } : request(options);
+  const runtime = new metacodes.Runtime({ tools: [], mcpServers: [server] });
+  t.after(() => runtime.close());
+  await runtime.refreshMcp();
+  assert.deepEqual(opened.map(({ purpose, requestedEra }) => [purpose, requestedEra]), [
+    ['disposable_probe', '2026-07-28'], ['actual', '2025-11-25'],
+  ]);
+  assert.equal(await peer.firstClose, opened[0]);
+  const actualClosed = new Promise((resolve) => { server.connector.close = resolve; });
+  const session = runtime.session('mock-model', mcpOptions(provider, workspace(t), peer.select('echo')));
+  call[1] = session.describe().mcp.tools[0].model_name;
+  const result = await session.run('stream');
+  assert.equal(stream.connection, opened[1]);
+  assert.equal(stream.sink.write(Buffer.from('late')), 'closed');
+  assert.ok(JSON.parse(result.text.slice('saw: '.length)).error);
+  assert.doesNotMatch(result.text, /private capture|artifact_id/);
+  runtime.close();
+  assert.equal(await actualClosed, opened[1]);
+});
+
 test('abort ends a Run whose tool never answers, and the Session stays usable', { skip, timeout: TIMEOUT }, async (t) => {
   const provider = await withProvider(t, [['tool', 'hold', {}], ['text', 'second']]);
   const { hold, called } = holdingTool();
