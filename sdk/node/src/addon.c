@@ -778,7 +778,7 @@ static bool mcp_identity(napi_env env, napi_value object, const char *name, uint
     return true;
 }
 
-static bool mcp_text(napi_env env, napi_value object, const char *name, metask_agentcore_bytes_view_v1 *view) {
+static bool get_owned_view(napi_env env, napi_value object, const char *name, metask_agentcore_bytes_view_v1 *view) {
     owned_t text;
     if (!get_property_string(env, object, name, &text)) return false;
     *view = view_of(&text);
@@ -859,9 +859,9 @@ static bool get_mcp_servers(napi_env env, napi_value config, metask_agentcore_mc
             !get_property_u32(env, spec, "timeoutMs", &server->timeout_ms) ||
             !mcp_identity(env, spec, "serverBindingIdentity", server->server_binding_identity) ||
             !mcp_identity(env, spec, "configurationFingerprint", server->configuration_fingerprint) ||
-            !mcp_text(env, spec, "namespace", &server->namespace_) ||
-            !mcp_text(env, spec, "clientName", &server->client_name) ||
-            !mcp_text(env, spec, "clientVersion", &server->client_version) ||
+            !get_owned_view(env, spec, "namespace", &server->namespace_) ||
+            !get_owned_view(env, spec, "clientName", &server->client_name) ||
+            !get_owned_view(env, spec, "clientVersion", &server->client_version) ||
             !mcp_protocol_limits(env, spec, server) ||
             napi_get_named_property(env, spec, "dispatch", &callback) != napi_ok) return false;
         napi_threadsafe_function dispatch;
@@ -905,7 +905,7 @@ static bool get_mcp_selection(napi_env env, napi_value array, metask_agentcore_m
         selectors[i].struct_size = sizeof(*selectors);
         if (napi_get_element(env, array, i, &selector) != napi_ok ||
             !mcp_identity(env, selector, "serverBindingIdentity", selectors[i].server_binding_identity) ||
-            !mcp_text(env, selector, "toolName", &selectors[i].tool_name)) return false;
+            !get_owned_view(env, selector, "toolName", &selectors[i].tool_name)) return false;
         out->selector_count++;
     }
     return true;
@@ -1094,38 +1094,67 @@ static runtime_t *get_runtime(napi_env env, napi_value value) {
     return runtime;
 }
 
-typedef struct {
-    metask_agentcore_runtime_settings_v1 value;
-    owned_t state_dir;
-    owned_t sessions_dir;
-    owned_t log_modules;
-    owned_t log_file;
-} runtime_settings_t;
-
-static void free_runtime_settings(runtime_settings_t *settings) {
-    free(settings->state_dir.ptr);
-    free(settings->sessions_dir.ptr);
-    free(settings->log_modules.ptr);
-    free(settings->log_file.ptr);
-    memset(settings, 0, sizeof(*settings));
+static void free_runtime_settings(metask_agentcore_runtime_settings_v1 *settings) {
+    for (uint64_t i = 0; i < settings->model_price_count; i++)
+        free((void *)settings->model_prices[i].model.ptr);
+    free((void *)settings->model_prices);
+    free((void *)settings->kg_service_executable.ptr);
+    free((void *)settings->writer_product.ptr);
+    free((void *)settings->state_dir.ptr);
+    free((void *)settings->sessions_dir.ptr);
+    free((void *)settings->log_modules.ptr);
+    free((void *)settings->log_file.ptr);
 }
 
-static int get_runtime_settings(napi_env env, napi_value object, runtime_settings_t *out) {
-    if (!get_property_string(env, object, "stateDir", &out->state_dir) ||
-        !get_property_string(env, object, "sessionsDir", &out->sessions_dir) ||
-        !get_property_string(env, object, "logModules", &out->log_modules) ||
-        !get_property_string(env, object, "logFile", &out->log_file) ||
-        !get_property_u32(env, object, "logLevelCode", &out->value.log_level_code) ||
-        !get_property_u32(env, object, "logStderrCode", &out->value.log_stderr_code)) {
-        free_runtime_settings(out);
-        return 0;
+static bool get_price(napi_env env, napi_value object, const char *name, double *out) {
+    napi_value value;
+    if (napi_get_named_property(env, object, name, &value) != napi_ok) return false;
+    if (napi_get_value_double(env, value, out) == napi_ok) return true;
+    napi_throw_type_error(env, NULL, "model prices must be numbers");
+    return false;
+}
+
+static bool get_model_prices(napi_env env, napi_value object, metask_agentcore_runtime_settings_v1 *settings) {
+    napi_value array;
+    uint32_t count;
+    if (napi_get_named_property(env, object, "modelPrices", &array) != napi_ok ||
+        napi_get_array_length(env, array, &count) != napi_ok) return false;
+    if (!count) return true;
+    metask_agentcore_model_price_v1 *prices = calloc(count, sizeof(*prices));
+    if (!prices) {
+        napi_throw_error(env, NULL, "out of memory");
+        return false;
     }
-    out->value.struct_size = (uint32_t)sizeof(out->value);
-    out->value.state_dir = view_of(&out->state_dir);
-    out->value.sessions_dir = view_of(&out->sessions_dir);
-    out->value.log_modules = view_of(&out->log_modules);
-    out->value.log_file = view_of(&out->log_file);
-    return 1;
+    settings->model_prices = prices;
+    settings->model_price_count = count;
+    for (uint32_t i = 0; i < count; i++) {
+        napi_value entry;
+        metask_agentcore_model_price_v1 *price = &prices[i];
+        price->struct_size = sizeof(*price);
+        if (napi_get_element(env, array, i, &entry) != napi_ok ||
+            !get_owned_view(env, entry, "model", &price->model) ||
+            !get_price(env, entry, "inputPerMtok", &price->input_per_mtok) ||
+            !get_price(env, entry, "outputPerMtok", &price->output_per_mtok) ||
+            !get_price(env, entry, "cacheReadPerMtok", &price->cache_read_per_mtok) ||
+            !get_price(env, entry, "cacheWritePerMtok", &price->cache_write_per_mtok)) return false;
+    }
+    return true;
+}
+
+static bool get_runtime_settings(napi_env env, napi_value object, metask_agentcore_runtime_settings_v1 *out) {
+    out->struct_size = sizeof(*out);
+    return get_owned_view(env, object, "stateDir", &out->state_dir) &&
+           get_owned_view(env, object, "sessionsDir", &out->sessions_dir) &&
+           get_owned_view(env, object, "logModules", &out->log_modules) &&
+           get_owned_view(env, object, "logFile", &out->log_file) &&
+           get_property_u32(env, object, "logLevelCode", &out->log_level_code) &&
+           get_property_u32(env, object, "logStderrCode", &out->log_stderr_code) &&
+           get_model_prices(env, object, out) &&
+           get_property_u32(env, object, "installLayoutCode", &out->install_layout_code) &&
+           get_property_u32(env, object, "signalPolicyCode", &out->signal_policy_code) &&
+           get_property_u32(env, object, "telemetryCode", &out->telemetry_code) &&
+           get_owned_view(env, object, "kgServiceExecutable", &out->kg_service_executable) &&
+           get_owned_view(env, object, "writerProduct", &out->writer_product);
 }
 
 static napi_value runtime_create(napi_env env, napi_callback_info info) {
@@ -1137,11 +1166,14 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
         napi_throw_type_error(env, NULL, "preview must be a boolean");
         return NULL;
     }
-    runtime_settings_t settings = {0};
+    metask_agentcore_runtime_settings_v1 settings = {0};
     if (argc >= 5) {
         napi_valuetype settings_type;
         if (napi_typeof(env, argv[4], &settings_type) != napi_ok) return NULL;
-        if (settings_type == napi_object && !get_runtime_settings(env, argv[4], &settings)) return NULL;
+        if (settings_type == napi_object && !get_runtime_settings(env, argv[4], &settings)) {
+            free_runtime_settings(&settings);
+            return NULL;
+        }
     }
     if (g_api == NULL) {
         free_runtime_settings(&settings);
@@ -1170,7 +1202,10 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
         napi_throw_error(env, NULL, "out of memory");
         return NULL;
     }
-    if (argc >= 6 && (!mcp_catalog_limits(env, argv[5], &limits) || !get_mcp_servers(env, argv[5], &mcp))) goto fail;
+    metask_agentcore_runtime_config_v1 config = {0};
+    if (argc >= 6 && (!mcp_catalog_limits(env, argv[5], &limits) || !get_mcp_servers(env, argv[5], &mcp) ||
+                      !get_required_u64(env, argv[5], "enableTeams", &config.enable_teams) ||
+                      !get_required_u64(env, argv[5], "progressUpdates", &config.progress_updates))) goto fail;
     if (host_count > 0) {
         runtime->tool_contexts = (tool_ctx_t *)calloc(host_count, sizeof(tool_ctx_t));
         runtime->tool_strings = (owned_t *)calloc((size_t)host_count * 3, sizeof(owned_t));
@@ -1208,8 +1243,6 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     }
     napi_unref_threadsafe_function(env, runtime->tsfn);
 
-    metask_agentcore_runtime_config_v1 config;
-    memset(&config, 0, sizeof(config));
     config.struct_size = (uint32_t)sizeof(config);
     config.builtin_tools = builtin.views;
     config.builtin_tool_count = builtin.count;
@@ -1219,7 +1252,7 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     config.mcp_server_count = mcp.server_count;
     if (limits.struct_size) config.mcp_catalog_limits = &limits;
     config.preview = preview ? METASK_AGENTCORE_PREVIEW_ALL : 0;
-    if (settings.value.struct_size != 0) config.settings = &settings.value;
+    if (settings.struct_size) config.settings = &settings;
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->runtime->create(&config, NULL, &runtime->handle, &diagnostic);
     free_mcp_servers(&mcp);
@@ -2181,7 +2214,19 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     session_t *session = NULL;
     napi_value external = NULL;
     checkpoint_input_t checkpoint = {0};
+    metask_agentcore_team_config_v1 team = {0};
     metask_agentcore_mcp_selection_v1 selection = {0};
+    napi_value membership;
+    if (!get_optional_object(env, cfg, "team", &membership)) goto done;
+    if (membership) {
+        team.struct_size = sizeof(team);
+        if (!get_property_u32(env, membership, "roleCode", &team.role_code) ||
+            !get_owned_view(env, membership, "teamName", &team.team_name) ||
+            !get_owned_view(env, membership, "memberName", &team.member_name) ||
+            !get_owned_view(env, membership, "leadSessionId", &team.lead_session_id) ||
+            !get_owned_view(env, membership, "memberLease", &team.member_lease)) goto done;
+        host.team = &team;
+    }
     napi_value selectors;
     if (napi_get_named_property(env, cfg, "mcpSelection", &selectors) != napi_ok ||
         !get_mcp_selection(env, selectors, &selection)) goto done;
@@ -2324,6 +2369,10 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     g_api->buffer_release(&report);
 
 done:
+    free((void *)team.team_name.ptr);
+    free((void *)team.member_name.ptr);
+    free((void *)team.lead_session_id.ptr);
+    free((void *)team.member_lease.ptr);
     free_mcp_selection(&selection);
     free(api_key.ptr);
     free(base_url.ptr);
@@ -3097,15 +3146,56 @@ static napi_value session_set_route(napi_env env, napi_callback_info info) {
     return json_output(env, "session.set_route", status, &output, &diagnostic);
 }
 
-static napi_value goal_get(napi_env env, napi_callback_info info) {
+static napi_value session_query(napi_env env, napi_callback_info info, const char *operation,
+                                metask_agentcore_session_describe_fn_v1 fn) {
     size_t argc = 1;
     napi_value argv[1];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     session_t *session = get_session(env, argv[0]);
     if (!session) return NULL;
     metask_agentcore_owned_bytes_v1 output = {0}, diagnostic = {0};
-    uint32_t status = g_api->goal->get(session->handle, &output, &diagnostic);
-    return json_output(env, "goal.get", status, &output, &diagnostic);
+    uint32_t status = fn(session->handle, &output, &diagnostic);
+    return json_output(env, operation, status, &output, &diagnostic);
+}
+
+static napi_value session_json_request(napi_env env, napi_callback_info info, const char *operation,
+                                       metask_agentcore_session_json_request_fn_v1 fn) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "session and request are required"); return NULL; }
+    session_t *session = get_session(env, argv[0]);
+    if (!session) return NULL;
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {0}, diagnostic = {0};
+    uint32_t status = fn(session->handle, view_of(&request), &output, &diagnostic);
+    free(request.ptr);
+    return json_output(env, operation, status, &output, &diagnostic);
+}
+
+static napi_value team_describe(napi_env env, napi_callback_info info) {
+    return session_query(env, info, "team.describe", g_api->team->describe);
+}
+
+static napi_value team_poll(napi_env env, napi_callback_info info) {
+    return session_query(env, info, "team.poll", g_api->team->poll);
+}
+
+static napi_value team_deliver_message(napi_env env, napi_callback_info info) {
+    return session_json_request(env, info, "team.deliver_message", g_api->team->deliver_message);
+}
+
+static napi_value team_read_inbox(napi_env env, napi_callback_info info) {
+    return session_json_request(env, info, "team.read_inbox", g_api->team->read_inbox);
+}
+
+static napi_value team_take_spawn(napi_env env, napi_callback_info info) {
+    return session_json_request(env, info, "team.take_spawn", g_api->team->take_spawn);
+}
+
+static napi_value goal_get(napi_env env, napi_callback_info info) {
+    return session_query(env, info, "goal.get", g_api->goal->get);
 }
 
 static napi_value goal_set(napi_env env, napi_callback_info info) {
@@ -3599,6 +3689,10 @@ static const char *missing_operation(const metask_agentcore_api_v1 *api) {
     const metask_agentcore_skill_api_v1 *skill = api->skill;
     const metask_agentcore_goal_api_v1 *goal = api->goal;
     const metask_agentcore_mcp_api_v1 *mcp = api->mcp;
+    const metask_agentcore_team_api_v1 *team = api->team;
+    if ((uintptr_t)team % sizeof(void *)) return NULL;
+    if (!team || team->struct_size < sizeof(*team) || !team->describe || !team->poll || !team->deliver_message ||
+        !team->read_inbox || !team->take_spawn) return "the library lacks a required Team operation";
     if ((uintptr_t)mcp % sizeof(void *)) return NULL;
     if (!mcp || mcp->struct_size < sizeof(*mcp) || !mcp->refresh || !mcp->apply_configuration ||
         !mcp->update_selection || !mcp->describe) return "the library lacks a required MCP operation";
@@ -3681,6 +3775,11 @@ NAPI_MODULE_INIT() {
     EXPORT("goalSet", goal_set);
     EXPORT("goalUpdate", goal_update);
     EXPORT("goalClear", goal_clear);
+    EXPORT("teamDescribe", team_describe);
+    EXPORT("teamPoll", team_poll);
+    EXPORT("teamDeliverMessage", team_deliver_message);
+    EXPORT("teamReadInbox", team_read_inbox);
+    EXPORT("teamTakeSpawn", team_take_spawn);
     EXPORT("runtimeConnectConfigured", runtime_connect_configured);
     EXPORT("runtimeDescribeMcp", runtime_describe_mcp);
     EXPORT("runtimeRefreshMcp", runtime_refresh_mcp);

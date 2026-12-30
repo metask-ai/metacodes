@@ -49,6 +49,10 @@ function permissionModeCode(name) {
 }
 const LOG_LEVELS = { from_environment: 0, debug: 1, info: 2, warn: 3, error: 4 };
 const LOG_STDERR = { allowed: 0, suppressed: 1 };
+const INSTALL_LAYOUTS = { development: 0, release: 1 };
+const SIGNAL_POLICIES = { default: 0, sigpipe_ignored: 1 };
+const TELEMETRY = { off: 0, on: 1 };
+const TEAM_ROLES = { lead: 1, member: 2 };
 const PROMPT_OPS = { add: 1, replace: 2, remove: 3 };
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const RUN_JOURNAL_MODES = { ephemeral: 0, durable_workspace: 1 };
@@ -59,7 +63,7 @@ const GOAL_ACTIONS = { pause: 1, activate: 2, complete: 3, block: 4 };
 const COMPACT_OUTCOMES = { 1: 'compacted', 2: 'no_change', 3: 'degraded', 4: 'aborted' };
 const OPENAI_PROTOCOL_RESPONSES = 1;
 const RESTORE_OPTIONS = [
-  'durableBudget', 'runJournalMode', 'limits', 'skillCatalog', 'skillPolicy', 'mcpSelection',
+  'durableBudget', 'runJournalMode', 'limits', 'skillCatalog', 'skillPolicy', 'mcpSelection', 'team',
   'provider', 'apiKey', 'baseUrl', 'workspace', 'workspaceHome',
   'diagnosticEvents', 'extendedEvents', 'backgroundHostTools', 'hasPendingInput', 'tools', 'permissionMode',
   'shell', 'openaiProtocol', 'allow', 'ask', 'deny', 'modelCapabilities', 'webSearch', 'onEvent', 'onUiRequest',
@@ -189,18 +193,21 @@ function copyCapabilities(entries) {
 
 function runtimeSettings(settings, runtimeSessionsDir) {
   if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) throw new TypeError('settings must be an object');
-  const { stateDir, sessionsDir = runtimeSessionsDir, logLevel, logModules, logFile, logStderr, ...rest } = settings;
+  const { stateDir, sessionsDir = runtimeSessionsDir, logLevel, logModules, logFile, logStderr,
+    modelPrices, installLayout, signalPolicy, telemetry, kgServiceExecutable, writerProduct, ...rest } = settings;
   const [unknown] = Object.keys(rest);
   if (unknown !== undefined) throw new TypeError(`settings has no field ${unknown}`);
   if (runtimeSessionsDir !== undefined && runtimeSessionsDir !== sessionsDir) throw new TypeError('sessionsDir and settings.sessionsDir differ');
-  const strings = { stateDir, sessionsDir, logModules, logFile };
+  const strings = { stateDir, sessionsDir, logModules, logFile, kgServiceExecutable, writerProduct };
   for (const [name, value] of Object.entries(strings)) {
     if (value !== undefined && typeof value !== 'string') throw new TypeError(`${name} must be a string`);
   }
   for (const [name, value, codes] of [['logLevel', logLevel, LOG_LEVELS], ['logStderr', logStderr, LOG_STDERR]]) {
     if (value !== undefined && !Object.hasOwn(codes, value)) throw new Error(`${name} must be one of ${Object.keys(codes).join(', ')}`);
   }
-  if (!Object.values(strings).some(Boolean) && logLevel === undefined && logStderr === undefined) return null;
+  if (!Object.values(strings).some(Boolean) &&
+      [logLevel, logStderr, modelPrices, installLayout, signalPolicy, telemetry].every((value) => value === undefined)) return null;
+  if (modelPrices !== undefined && !Array.isArray(modelPrices)) throw new TypeError('modelPrices must be an array');
   const resolved = (value) => (value ? path.resolve(value) : '');
   return {
     stateDir: resolved(stateDir),
@@ -209,6 +216,28 @@ function runtimeSettings(settings, runtimeSessionsDir) {
     logFile: resolved(logFile),
     logLevelCode: logLevel === undefined ? 0 : LOG_LEVELS[logLevel],
     logStderrCode: logStderr === undefined ? 0 : LOG_STDERR[logStderr],
+    modelPrices: Array.from(modelPrices ?? [], (entry) => {
+      requireObject('model price', entry);
+      const { model, inputPerMtok, outputPerMtok, cacheReadPerMtok, cacheWritePerMtok } = entry;
+      return { model: requireString('model', model), inputPerMtok, outputPerMtok, cacheReadPerMtok, cacheWritePerMtok };
+    }),
+    installLayoutCode: installLayout === undefined ? 0 : enumCode(INSTALL_LAYOUTS, 'installLayout', installLayout),
+    signalPolicyCode: signalPolicy === undefined ? 0 : enumCode(SIGNAL_POLICIES, 'signalPolicy', signalPolicy),
+    telemetryCode: telemetry === undefined ? 0 : enumCode(TELEMETRY, 'telemetry', telemetry),
+    kgServiceExecutable,
+    writerProduct,
+  };
+}
+
+function teamConfig(team) {
+  requireObject('team', team);
+  const { role, teamName = '', memberName = '', leadSessionId = '', memberLease = '' } = team;
+  return {
+    roleCode: enumCode(TEAM_ROLES, 'team.role', role),
+    teamName: requireString('teamName', teamName),
+    memberName: requireString('memberName', memberName),
+    leadSessionId: requireString('leadSessionId', leadSessionId),
+    memberLease: requireString('memberLease', memberLease),
   };
 }
 
@@ -641,7 +670,7 @@ function transcriptStatus({ transcriptOutcomeCode, transcriptErrorCode }) {
 
 class Runtime {
   constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, settings = {}, sessionsDir,
-    mcpServers: servers = [], mcpCatalogLimits } = {}) {
+    mcpServers: servers = [], mcpCatalogLimits, enableTeams = 0n, progressUpdates = 0n } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
     const processSettings = runtimeSettings(settings, sessionsDir);
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
@@ -658,7 +687,7 @@ class Runtime {
     }));
     this._handle = coreCall('runtime.create', this._native.runtimeCreate, this.tools, specs, (kind, handle, index, args, sessionId, runId, jobId) => {
       this._dispatchTool(handle, index, args, { sessionId, runId, jobId: jobId === '' ? null : jobId });
-    }, preview, processSettings, { servers: mcpServers(servers), mcpCatalogLimits });
+    }, preview, processSettings, { servers: mcpServers(servers), mcpCatalogLimits, enableTeams, progressUpdates });
   }
 
   _dispatchTool(handle, index, args, context) {
@@ -820,6 +849,7 @@ class Session {
       skillCatalog,
       skillPolicy,
       mcpSelection,
+      team,
       newSessionId = '',
       savedSessionId,
       initialGoalJson = '',
@@ -926,6 +956,7 @@ class Session {
         skillCatalog,
         skillPolicy: skillPolicy === undefined ? undefined : copySkillPolicy(skillPolicy),
         mcpSelection: mcpSelection === undefined ? undefined : mcpSelectors(mcpSelection),
+        team: team === undefined ? undefined : teamConfig(team),
         newSessionId,
         savedSessionId,
         initialGoalJson,
@@ -1391,6 +1422,29 @@ class Session {
 
   describe() {
     return JSON.parse(this._native.sessionDescribe(this._handle));
+  }
+
+  describeTeam() {
+    return JSON.parse(this._idleCall('team.describe', this._native.teamDescribe));
+  }
+
+  pollTeam() {
+    return JSON.parse(this._idleCall('team.poll', this._native.teamPoll));
+  }
+
+  deliverMessage(request) {
+    requireObject('deliverMessage request', request);
+    return JSON.parse(this._idleCall('team.deliver_message', this._native.teamDeliverMessage, toJson(request, 'deliverMessage request')));
+  }
+
+  readInbox(request = {}) {
+    requireObject('readInbox request', request);
+    return JSON.parse(this._idleCall('team.read_inbox', this._native.teamReadInbox, toJson(request, 'readInbox request')));
+  }
+
+  takeSpawn(request = {}) {
+    requireObject('takeSpawn request', request);
+    return JSON.parse(this._idleCall('team.take_spawn', this._native.teamTakeSpawn, toJson(request, 'takeSpawn request')));
   }
 
   renameSession(customTitle) {
