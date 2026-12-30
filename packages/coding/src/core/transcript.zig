@@ -57,6 +57,7 @@ pub const KERNEL_VERSION: []const u8 = version.semver;
 pub const FOLDER_META_NAME: []const u8 = "folder.json";
 pub const FOLDER_META_SCHEMA: []const u8 = "metacodes.project_folder.v1";
 pub const MAX_FOLDER_META_BYTES: usize = 16 * 1024;
+pub const MAX_METAWORK_WORKSPACE_SCAN: usize = 2000;
 
 var folder_meta_tmp_seq: std.atomic.Value(u64) = .init(0);
 
@@ -3203,6 +3204,7 @@ pub fn listSessionsMerged(
 
 pub const AllFoldersOptions = struct {
     modified_after_ms: ?i64 = null,
+    max_metawork_workspace_scan: usize = MAX_METAWORK_WORKSPACE_SCAN,
 };
 
 pub const AllFoldersResult = struct {
@@ -3211,6 +3213,116 @@ pub const AllFoldersResult = struct {
 
     pub fn deinit(self: AllFoldersResult, allocator: std.mem.Allocator) void {
         freeSessionList(self.sessions, allocator);
+    }
+};
+
+fn collectMetaWorkWorkspaceRoots(scratch: std.mem.Allocator) error{OutOfMemory}![]const []const u8 {
+    var roots: std.ArrayList([]const u8) = .empty;
+    const os_tag = @import("builtin").os.tag;
+    if (os_tag == .macos) {
+        if (ppaths.homeDir()) |home| {
+            const trimmed = std.mem.trimEnd(u8, home, "/");
+            if (trimmed.len > 0) {
+                try roots.append(scratch, try std.fmt.allocPrint(scratch, "{s}/Library/Application Support/MetaWork/Data/workspaces", .{trimmed}));
+            }
+        }
+    } else if (os_tag == .windows) {
+        if (try ppaths.envOwned(scratch, "APPDATA")) |appdata| {
+            const trimmed = std.mem.trimEnd(u8, appdata, "/\\");
+            if (trimmed.len > 0) {
+                try roots.append(scratch, try std.fmt.allocPrint(scratch, "{s}\\MetaWork\\Data\\workspaces", .{trimmed}));
+            }
+        } else if (ppaths.homeDir()) |home| {
+            const trimmed = std.mem.trimEnd(u8, home, "/\\");
+            if (trimmed.len > 0) {
+                try roots.append(scratch, try std.fmt.allocPrint(scratch, "{s}\\AppData\\Roaming\\MetaWork\\Data\\workspaces", .{trimmed}));
+            }
+        }
+    } else {
+        if (try ppaths.envOwned(scratch, "XDG_CONFIG_HOME")) |xdg_cfg| {
+            const trimmed = std.mem.trimEnd(u8, xdg_cfg, "/");
+            if (trimmed.len > 0) {
+                try roots.append(scratch, try std.fmt.allocPrint(scratch, "{s}/MetaWork/Data/workspaces", .{trimmed}));
+            }
+        } else if (ppaths.homeDir()) |home| {
+            const trimmed = std.mem.trimEnd(u8, home, "/");
+            if (trimmed.len > 0) {
+                try roots.append(scratch, try std.fmt.allocPrint(scratch, "{s}/.config/MetaWork/Data/workspaces", .{trimmed}));
+            }
+        }
+        if (try ppaths.envOwned(scratch, "XDG_DATA_HOME")) |xdg_data| {
+            const trimmed = std.mem.trimEnd(u8, xdg_data, "/");
+            if (trimmed.len > 0) {
+                try roots.append(scratch, try std.fmt.allocPrint(scratch, "{s}/MetaWork/Data/workspaces", .{trimmed}));
+            }
+        } else if (ppaths.homeDir()) |home| {
+            const trimmed = std.mem.trimEnd(u8, home, "/");
+            if (trimmed.len > 0) {
+                try roots.append(scratch, try std.fmt.allocPrint(scratch, "{s}/.local/share/MetaWork/Data/workspaces", .{trimmed}));
+            }
+        }
+    }
+    return roots.toOwnedSlice(scratch);
+}
+
+const MetaWorkWorkspaceIndex = struct {
+    loaded: bool = false,
+    scan_limit: usize = MAX_METAWORK_WORKSPACE_SCAN,
+    by_hash: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    fn lookup(
+        self: *MetaWorkWorkspaceIndex,
+        scratch: std.mem.Allocator,
+        dir_hash: []const u8,
+    ) error{OutOfMemory}!?[]const u8 {
+        if (!self.loaded) {
+            self.loaded = true;
+            try self.populate(scratch);
+        }
+        return self.by_hash.get(dir_hash);
+    }
+
+    fn populate(self: *MetaWorkWorkspaceIndex, scratch: std.mem.Allocator) error{OutOfMemory}!void {
+        if (self.scan_limit == 0) return;
+        const roots = try collectMetaWorkWorkspaceRoots(scratch);
+        const windows_style = @import("builtin").os.tag == .windows;
+        const sep: []const u8 = if (windows_style) "\\" else "/";
+        var scanned: usize = 0;
+
+        for (roots) |raw_root| {
+            if (scanned >= self.scan_limit) break;
+            const raw_z = try scratch.dupeZ(u8, raw_root);
+            var it = pdir.open(raw_z.ptr) orelse continue;
+            defer pdir.close(&it);
+
+            const canon_root = canonicalSessionCwd(scratch, raw_root) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidCwd => raw_root,
+            };
+            const raw_trimmed = std.mem.trimEnd(u8, raw_root, "/\\");
+            const canon_trimmed = std.mem.trimEnd(u8, canon_root, "/\\");
+
+            while (pdir.next(&it)) |ent| {
+                const name = ent.name;
+                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+                if (std.mem.indexOfAny(u8, name, "/\\\x00") != null) continue;
+                if (scanned >= self.scan_limit) break;
+                scanned += 1;
+
+                const canon_child = try std.fmt.allocPrint(scratch, "{s}/{s}", .{ canon_trimmed, name });
+                const raw_child = try std.fmt.allocPrint(scratch, "{s}{s}{s}", .{ raw_trimmed, sep, name });
+                const hashes = try sessionCwdHashesForStyle(scratch, raw_child, canon_child, windows_style);
+
+                const canon_key = try scratch.dupe(u8, hashes.canonical[0..]);
+                const gop = try self.by_hash.getOrPut(scratch, canon_key);
+                if (!gop.found_existing) gop.value_ptr.* = canon_child;
+                for (hashes.legacySlice()) |legacy_hash| {
+                    const legacy_key = try scratch.dupe(u8, legacy_hash[0..]);
+                    const leg_gop = try self.by_hash.getOrPut(scratch, legacy_key);
+                    if (!leg_gop.found_existing) leg_gop.value_ptr.* = canon_child;
+                }
+            }
+        }
     }
 };
 
@@ -3252,6 +3364,7 @@ fn resolveProjectFolderInfo(
     primary_proj_dir: []const u8,
     fallback_proj_dir: ?[]const u8,
     dir_hash: []const u8,
+    metawork_index: *MetaWorkWorkspaceIndex,
 ) error{OutOfMemory}!ResolvedProjectFolder {
     if (try readVerifiedFolderPath(scratch, primary_proj_dir, dir_hash)) |recorded| {
         return .{ .folder = recorded, .source = .recorded };
@@ -3260,6 +3373,9 @@ fn resolveProjectFolderInfo(
         if (try readVerifiedFolderPath(scratch, fb, dir_hash)) |recorded| {
             return .{ .folder = recorded, .source = .recorded };
         }
+    }
+    if (try metawork_index.lookup(scratch, dir_hash)) |auto_path| {
+        return .{ .folder = auto_path, .source = .metawork_automatic };
     }
     return .{};
 }
@@ -3305,6 +3421,7 @@ pub fn listSessionsAllFolders(
     var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
     defer seen_ids.deinit(allocator);
     var visited_shared: std.StringHashMapUnmanaged(void) = .empty;
+    var metawork_index: MetaWorkWorkspaceIndex = .{ .scan_limit = options.max_metawork_workspace_scan };
     var unreadable_folders: usize = 0;
 
     const shared_projects = try std.fmt.allocPrintSentinel(scratch, "{s}/projects", .{sessions_root.path}, 0);
@@ -3333,7 +3450,14 @@ pub fn listSessionsAllFolders(
             };
             if (st.kind != .directory) continue;
             try visited_shared.put(scratch, try scratch.dupe(u8, dir_hash), {});
-            const resolved = try resolveProjectFolderInfo(scratch, proj_dir, null, dir_hash);
+            const legacy_proj_opt: ?[]const u8 = if (legacy_root) |lr|
+                if (lr.path.len > 0 and !std.mem.eql(u8, lr.path, sessions_root.path))
+                    try projectDirForHash(scratch, lr, dir_hash)
+                else
+                    null
+            else
+                null;
+            const resolved = try resolveProjectFolderInfo(scratch, proj_dir, legacy_proj_opt, dir_hash, &metawork_index);
             const markers_root: ?[]const u8 = if (idx == 0) null else sessions_root.path;
             appendProjectDirSessionsWith(allocator, &list, &seen_ids, proj_dir, markers_root, .{
                 .folder = resolved.folder,
@@ -3361,7 +3485,14 @@ pub fn listSessionsAllFolders(
                 },
             };
             if (st.kind != .directory) continue;
-            const resolved = try resolveProjectFolderInfo(scratch, proj_dir, null, dir_hash);
+            const legacy_proj_opt: ?[]const u8 = if (legacy_root) |lr|
+                if (lr.path.len > 0 and !std.mem.eql(u8, lr.path, sessions_root.path))
+                    try projectDirForHash(scratch, lr, dir_hash)
+                else
+                    null
+            else
+                null;
+            const resolved = try resolveProjectFolderInfo(scratch, proj_dir, legacy_proj_opt, dir_hash, &metawork_index);
             const is_legacy = try isLegacyHashForRecordedFolder(scratch, dir_hash, resolved.folder);
             const markers_root: ?[]const u8 = if (is_legacy) sessions_root.path else null;
             appendProjectDirSessionsWith(allocator, &list, &seen_ids, proj_dir, markers_root, .{
@@ -3399,7 +3530,7 @@ pub fn listSessionsAllFolders(
                     };
                     if (st.kind != .directory) continue;
                     const shared_proj_dir = try projectDirForHash(scratch, sessions_root, dir_hash);
-                    const resolved = try resolveProjectFolderInfo(scratch, shared_proj_dir, legacy_proj_dir, dir_hash);
+                    const resolved = try resolveProjectFolderInfo(scratch, shared_proj_dir, legacy_proj_dir, dir_hash, &metawork_index);
                     appendProjectDirSessionsWith(allocator, &list, &seen_ids, legacy_proj_dir, sessions_root.path, .{
                         .folder = resolved.folder,
                         .folder_source = resolved.source,
@@ -8860,4 +8991,83 @@ test "listSessionsAllFolders lists across folders with deleted, archived, dual-r
         defer _ = pfs.chmod(projects_dir.ptr, 0o700);
         try std.testing.expectError(error.RootUnreadable, listSessionsAllFolders(work_a, shared_root, legacy_root, .{}, a));
     }
+}
+
+test "listSessionsAllFolders recognizes MetaWork 0.3.12 automatic folders without folder.json and bounds workspace scan" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const fake_home = try std.fmt.allocPrint(a, "{s}/home", .{base});
+    defer a.free(fake_home);
+    const sessions_path = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_path);
+    const current_work = try std.fmt.allocPrint(a, "{s}/my-project", .{base});
+    defer a.free(current_work);
+    try util_fs.mkdirParents(fake_home);
+    try util_fs.mkdirParents(sessions_path);
+    try util_fs.mkdirParents(current_work);
+
+    const saved_home = try ppaths.envOwned(a, "HOME");
+    defer {
+        defer if (saved_home) |v| a.free(v);
+        ppaths.setEnvUtf8("HOME", saved_home) catch {};
+    }
+    const saved_appdata = if (@import("builtin").os.tag == .windows) try ppaths.envOwned(a, "APPDATA") else null;
+    defer {
+        defer if (saved_appdata) |v| a.free(v);
+        if (@import("builtin").os.tag == .windows) ppaths.setEnvUtf8("APPDATA", saved_appdata) catch {};
+    }
+    const saved_xdg = if (@import("builtin").os.tag == .linux) try ppaths.envOwned(a, "XDG_CONFIG_HOME") else null;
+    defer {
+        defer if (saved_xdg) |v| a.free(v);
+        if (@import("builtin").os.tag == .linux) ppaths.setEnvUtf8("XDG_CONFIG_HOME", saved_xdg) catch {};
+    }
+
+    try ppaths.setEnvUtf8("HOME", fake_home);
+    const ws_root = switch (@import("builtin").os.tag) {
+        .macos => try std.fmt.allocPrint(a, "{s}/Library/Application Support/MetaWork/Data/workspaces", .{fake_home}),
+        .windows => blk: {
+            const appdata = try std.fmt.allocPrint(a, "{s}\\AppData\\Roaming", .{fake_home});
+            defer a.free(appdata);
+            try ppaths.setEnvUtf8("APPDATA", appdata);
+            break :blk try std.fmt.allocPrint(a, "{s}\\MetaWork\\Data\\workspaces", .{appdata});
+        },
+        else => blk: {
+            try ppaths.setEnvUtf8("XDG_CONFIG_HOME", null);
+            break :blk try std.fmt.allocPrint(a, "{s}/.config/MetaWork/Data/workspaces", .{fake_home});
+        },
+    };
+    defer a.free(ws_root);
+
+    const mw_auto_dir = try std.fmt.allocPrint(a, "{s}/task-uuid-0312", .{ws_root});
+    defer a.free(mw_auto_dir);
+    try util_fs.mkdirParents(mw_auto_dir);
+
+    const canon_mw = try canonicalSessionCwd(a, mw_auto_dir);
+    defer a.free(canon_mw);
+    const mw_hash = try sessionCwdHash(a, mw_auto_dir);
+    const sid_mw = genSessionId();
+    const mw_session_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/{s}", .{ sessions_path, mw_hash[0..], sid_mw.asSlice() });
+    defer a.free(mw_session_dir);
+    try util_fs.mkdirParents(mw_session_dir);
+    try writeTestFile(a, mw_session_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metawork\",\"creator_product\":\"metawork\",\"model\":\"m\",\"last_modified_ns\":5000,\"message_count\":2,\"title_guess\":\"metawork task without folder\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try writeTestFile(a, mw_session_dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"metawork task without folder\"}]}\n");
+
+    const res = try listSessionsAllFolders(current_work, .{ .path = sessions_path }, null, .{}, a);
+    defer res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res.sessions.len);
+    try std.testing.expectEqualStrings(sid_mw.asSlice(), res.sessions[0].id);
+    try std.testing.expect(!res.sessions[0].in_current_folder);
+    try std.testing.expectEqual(FolderSource.metawork_automatic, res.sessions[0].folder_source);
+    try std.testing.expectEqualStrings(canon_mw, res.sessions[0].folder.?);
+
+    const capped = try listSessionsAllFolders(current_work, .{ .path = sessions_path }, null, .{ .max_metawork_workspace_scan = 0 }, a);
+    defer capped.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), capped.sessions.len);
+    try std.testing.expectEqual(FolderSource.unknown, capped.sessions[0].folder_source);
+    try std.testing.expect(capped.sessions[0].folder == null);
 }

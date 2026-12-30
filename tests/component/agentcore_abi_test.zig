@@ -44786,3 +44786,74 @@ test "L2 transcript: list_sessions scope all lists across folders, verifies fold
     }, .{});
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.listSessions(), bad_limit), wire.STATUS_INVALID_ARGUMENT, "invalid_limit");
 }
+
+test "L2 transcript: list_sessions scope all identifies MetaWork 0.3.12 automatic workspace without folder.json" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd_a = try transcriptWorkspace(&fixture);
+    const transcript = fixture.api.transcript();
+
+    const fake_home = try std.fmt.allocPrint(arena, "{s}/mw-home", .{fixture.settings.root});
+    try core.util_fs.mkdirParents(fake_home);
+    const os_tag = @import("builtin").os.tag;
+    const saved_home = try ppaths.envOwned(std.testing.allocator, "HOME");
+    defer {
+        defer if (saved_home) |v| std.testing.allocator.free(v);
+        ppaths.setEnvUtf8("HOME", saved_home) catch {};
+    }
+    const saved_appdata = if (os_tag == .windows) try ppaths.envOwned(std.testing.allocator, "APPDATA") else null;
+    defer {
+        defer if (saved_appdata) |v| std.testing.allocator.free(v);
+        if (os_tag == .windows) ppaths.setEnvUtf8("APPDATA", saved_appdata) catch {};
+    }
+    const saved_xdg = if (os_tag == .linux) try ppaths.envOwned(std.testing.allocator, "XDG_CONFIG_HOME") else null;
+    defer {
+        defer if (saved_xdg) |v| std.testing.allocator.free(v);
+        if (os_tag == .linux) ppaths.setEnvUtf8("XDG_CONFIG_HOME", saved_xdg) catch {};
+    }
+    try ppaths.setEnvUtf8("HOME", fake_home);
+    const ws_root = switch (os_tag) {
+        .macos => try std.fmt.allocPrint(arena, "{s}/Library/Application Support/MetaWork/Data/workspaces", .{fake_home}),
+        .windows => blk: {
+            const appdata = try std.fmt.allocPrint(arena, "{s}\\AppData\\Roaming", .{fake_home});
+            try ppaths.setEnvUtf8("APPDATA", appdata);
+            break :blk try std.fmt.allocPrint(arena, "{s}\\MetaWork\\Data\\workspaces", .{appdata});
+        },
+        else => blk: {
+            try ppaths.setEnvUtf8("XDG_CONFIG_HOME", null);
+            break :blk try std.fmt.allocPrint(arena, "{s}/.config/MetaWork/Data/workspaces", .{fake_home});
+        },
+    };
+    const auto_ws = try std.fmt.allocPrint(arena, "{s}/mw-0312-auto-id", .{ws_root});
+    try core.util_fs.mkdirParents(auto_ws);
+    const canon_ws = try core.transcript.canonicalSessionCwd(arena, auto_ws);
+    const ws_hash = try core.transcript.sessionCwdHash(arena, auto_ws);
+    const sid = core.session_id.gen();
+    const sess_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/{s}", .{ fixture.settings.root, ws_hash[0..], sid.asSlice() });
+    try core.util_fs.mkdirParents(sess_dir);
+    {
+        const mp = try std.fmt.allocPrintSentinel(arena, "{s}/meta.json", .{sess_dir}, 0);
+        const fd = pfs.open(mp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"format_version\":1,\"writer_product\":\"metawork\",\"creator_product\":\"metawork\",\"model\":\"test-model\",\"last_modified_ns\":9000,\"message_count\":1,\"title_guess\":\"metawork auto task\",\"compact_boundary\":0,\"compact_summary\":null}\n"));
+    }
+    {
+        const tp = try std.fmt.allocPrintSentinel(arena, "{s}/transcript.jsonl", .{sess_dir}, 0);
+        const fd = pfs.open(tp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"metawork auto task\"}]}\n"));
+    }
+
+    const all_req = try std.json.Stringify.valueAlloc(arena, .{ .cwd = cwd_a, .scope = "all" }, .{});
+    const all_res = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), all_req));
+    const sessions = all_res.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sessions.len);
+    try std.testing.expectEqualStrings(sid.asSlice(), sessions[0].object.get("session_id").?.string);
+    try std.testing.expectEqualStrings("metawork_automatic", sessions[0].object.get("folder_source").?.string);
+    try std.testing.expectEqualStrings(canon_ws, sessions[0].object.get("folder").?.string);
+    try std.testing.expectEqual(false, sessions[0].object.get("in_current_folder").?.bool);
+}
