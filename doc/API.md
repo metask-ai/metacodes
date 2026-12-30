@@ -116,8 +116,8 @@ Runtime can repeat or omit them. Different settings fail with
 `INVALID_ARGUMENT` and leave the applied values intact. `sessionsDir` is
 also taken beside `settings`. See the [Node settings example](../sdk/node/README.md#state-directory-and-logging).
 
-`new Runtime({ progressUpdates: 1n })` enables the progress reminder
-after silent tool rounds. The default is `0n`. This changes model requests
+`new Runtime({ progressUpdates: true })` enables the progress reminder
+after silent tool rounds. The default is `false`. This changes model requests
 and the model's progress notes appear as commentary.
 
 Node's `runtime.session()` takes `savedSessionId`
@@ -163,11 +163,15 @@ from `acme.review`. On Windows, a nonempty list fails at creation.
 See [Node process plugins](../sdk/node/README.md#process-plugins).
 
 For [host-scheduled teams](../sdk/node/README.md#host-scheduled-teams), use
-`new Runtime({ enableTeams: 1n })`. Select `TeamCreate`, `TeamDelete`,
-`SpawnTeammate` and `SendMessage` only in the Session's `tools`. Pass
+`new Runtime({ enableTeams: true })`. The default is `false`.
+Select `TeamCreate`, `TeamDelete`, `SpawnTeammate` and `SendMessage` only in
+the Session's `tools`. Pass
 `team: { role: 'lead' }` or the member identity to `runtime.session()`
-and supply it again to `runtime.restoreSession()`. While idle,
-`session.describeTeam()` lists members and requests, `takeSpawn()`
+and supply it again to `runtime.restoreSession()`. A member can rejoin
+the team. A restored lead must call `TeamCreate` again, even with the same
+`teamName`. Reusing the name overwrites the team file and clears the roster.
+
+While idle, `session.describeTeam()` lists members and requests, `takeSpawn()`
 consumes one pending request, `deliverMessage({ to, text })` sends mail,
 `readInbox()` previews it and `pollTeam()` consumes the next model input.
 All five return the ABI's JSON and throw `BUSY` during a Run.

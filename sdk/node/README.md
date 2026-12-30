@@ -499,14 +499,14 @@ hash and framing requirements.
 
 ## Host-scheduled teams
 
-Set `enableTeams: 1n` on the Runtime and list the desired tools on each
-Session. The four team tools (`TeamCreate`, `TeamDelete`, `SpawnTeammate`
-and `SendMessage`) cannot appear in the Runtime's `tools`. The host starts
-each requested member and drives its Runs.
+Set `enableTeams: true` on the Runtime and list the desired tools on each
+Session. This boolean defaults to `false`. The four team tools (`TeamCreate`,
+`TeamDelete`, `SpawnTeammate` and `SendMessage`) cannot appear in the Runtime's
+`tools`. The host starts each requested member and drives its Runs.
 
 ```js
 const { randomBytes } = require('node:crypto');
-const runtime = new metacodes.Runtime({ enableTeams: 1n });
+const runtime = new metacodes.Runtime({ enableTeams: true });
 const common = { workspace, workspaceHome, apiKey };
 const lead = runtime.session(model, {
   ...common, team: { role: 'lead' }, tools: ['TeamCreate', 'SpawnTeammate', 'SendMessage'],
@@ -535,9 +535,16 @@ if (team) {
 
 Use the same workspace home for all members. The lead may supply a
 `teamName` or let `TeamCreate` name it. Generate a fresh 24-character
-lowercase hex lease for each spawn. Checkpoints omit membership. To rejoin
-the same team on restore, pass the original `team` again together with
-`workspaceHome` and the selected `tools` to `runtime.restoreSession()`.
+lowercase hex lease for each spawn.
+
+Checkpoints omit team membership. To rejoin an existing team as a member,
+pass the original `team` (including `memberLease`), `workspaceHome` and
+selected `tools` to `runtime.restoreSession()`.
+
+A restored lead starts without an active team, even if you supply
+`teamName`. Its `describeTeam()` returns `{ team: null }` and `readInbox()`
+fails with `no_team`. The lead must call `TeamCreate` again to create a team.
+Reusing the same name overwrites the team file and clears the member list.
 
 All five methods are synchronous and throw `BUSY` during a Run.
 `describeTeam()` returns `{ team: null }` without an active team.
@@ -550,10 +557,10 @@ and `lease_id` retain their ABI spelling.
 
 ## Events and streaming
 
-Set `progressUpdates: 1n` on the Runtime when displaying commentary. After
+Set `progressUpdates: true` on the Runtime when displaying commentary. After
 at least three silent tool rounds and ten seconds, AgentCore can add a
 `[progress update]` reminder to the next model request, up to twice per Run.
-It consumes tokens. The default is `0n`.
+It consumes tokens. This boolean defaults to `false`.
 
 ```js
 const stream = session.stream('Fix the failing test');
