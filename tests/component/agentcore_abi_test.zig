@@ -9696,13 +9696,16 @@ const ByteStreamTool = struct {
     bytes: []const u8,
     profile: ?*const wire.ModelProfileV1 = null,
 
+    const nul_args = "{\"nul\":true}";
+    const nul_payload = "\x00" ** 4096;
+
     fn open(self: *@This(), fixture: *AuthFixture, server: *harness.MockServer) !SessionHost {
         var tool = std.mem.zeroes(wire.HostStreamToolV1);
         tool.struct_size = @sizeOf(wire.HostStreamToolV1);
         tool.ctx = self;
         tool.name = sdk.bytesView("HostStream");
         tool.description = sdk.bytesView("Stream bytes");
-        tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{}}");
+        tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"nul\":{\"type\":\"boolean\"}}}");
         tool.execute_stream = execute;
         tool.release_detail = release;
         var plugins = std.mem.zeroes(wire.RuntimePluginConfigV1);
@@ -9712,12 +9715,13 @@ const ByteStreamTool = struct {
         return resultPluginHost(fixture, server, &plugins, "HostStream", self.profile);
     }
 
-    fn execute(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1, sink_ptr: ?*const wire.HostResultSinkV1, media: ?*u32, detail: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    fn execute(raw: ?*anyopaque, _: ?*const wire.RunContextV1, args: wire.BytesViewV1, sink_ptr: ?*const wire.HostResultSinkV1, media: ?*u32, detail: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
         const sink = sink_ptr.?;
         detail.?.* = .{ .ptr = null, .len = 0 };
         media.?.* = wire.HOST_STREAM_MEDIA_TEXT_UTF8;
-        if (sink.write.?(sink.ctx, sdk.bytesView(self.bytes)) != wire.HOST_SINK_OK) return wire.HOST_FAILED;
+        const bytes = if (std.mem.eql(u8, sdk.borrowedBytes(args) catch return wire.HOST_FAILED, nul_args)) nul_payload else self.bytes;
+        if (sink.write.?(sink.ctx, sdk.bytesView(bytes)) != wire.HOST_SINK_OK) return wire.HOST_FAILED;
         return wire.HOST_OK;
     }
 
@@ -9753,22 +9757,31 @@ test "L2 UTF-8 tool results: Grep preserves matching lines in a file and a mixed
 }
 
 test "L2 UTF-8 tool results: ReadArtifact recovers invalid streams including a partial final character" {
-    try expectRecoverableStream("\xff\x80\x00", 1);
-    try expectRecoverableStream("text\xe4\xb8", 1);
+    try expectRecoverableStream("\xff\x80\x00", 1, 0);
+    try expectRecoverableStream("text\xe4\xb8", 1, 0);
 }
 
 test "L2 UTF-8 tool results: parallel binary streams share the turn budget and remain readable" {
-    try expectRecoverableStream("\xff" ** 4096, 16);
+    try expectRecoverableStream("\xff" ** 4096, 16, 0);
 }
 
-fn expectRecoverableStream(payload: []const u8, comptime count: usize) !void {
+test "L2 UTF-8 tool results: mixed previews preserve valid NUL streams and recover omitted invalid bytes" {
+    try expectRecoverableStream("a" ** 2048 ++ "\xff" ++ "a" ** 2047, 4, 12);
+}
+
+fn expectRecoverableStream(payload: []const u8, comptime binary_count: usize, comptime nul_count: usize) !void {
+    const count = binary_count + nul_count;
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const a = fixture.arena();
     var calls: [count]Issue494Call = undefined;
     for (&calls, 0..) |*call, i| {
-        call.* = .{ .id = try std.fmt.allocPrint(a, "stream_{d}", .{i}), .name = "HostStream", .args = "{}" };
+        call.* = .{
+            .id = try std.fmt.allocPrint(a, "stream_{d}", .{i}),
+            .name = "HostStream",
+            .args = if (i < nul_count) ByteStreamTool.nul_args else "{}",
+        };
     }
     var bodies = [_][]const u8{ try issue494ToolTurnSse(a, &calls), FINAL_SSE, FINAL_SSE, FINAL_SSE };
     var server = try harness.MockServer.startCassette(&bodies, 0);
@@ -9782,18 +9795,26 @@ fn expectRecoverableStream(payload: []const u8, comptime count: usize) !void {
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
     try std.testing.expectEqual(count, result.tool_calls);
     const request = try requestBody(server, 1);
-    var total: usize = 0;
+    var binary_bytes: usize = 0;
     var id: []const u8 = "";
+    var valid_bytes: usize = 0;
     for (&calls, 0..) |call, i| {
         const text = try issue494ToolResult(a, request, call.id);
         const envelope = try fixture.object(text);
-        try std.testing.expectEqual(@as(i64, @intCast(payload.len)), envelope.get("original_bytes").?.integer);
         const artifact_id = envelope.get("artifact_id").?.string;
-        if (i == 0) id = artifact_id;
-        try std.testing.expectEqualStrings(id, artifact_id);
-        total += text.len;
+        if (i < nul_count) {
+            try std.testing.expectEqual(2594, text.len);
+            const digest = core.tool_result_artifact.sha256Hex(ByteStreamTool.nul_payload);
+            try std.testing.expectEqualStrings(&digest, envelope.get("sha256").?.string);
+            valid_bytes += text.len;
+        } else {
+            try std.testing.expectEqual(@as(i64, @intCast(payload.len)), envelope.get("original_bytes").?.integer);
+            if (i == nul_count) id = artifact_id;
+            try std.testing.expectEqualStrings(id, artifact_id);
+            binary_bytes += text.len;
+        }
     }
-    try std.testing.expect(total <= 38_400);
+    try std.testing.expect(binary_bytes <= 38_400 - valid_bytes);
     const args = try std.json.Stringify.valueAlloc(a, .{ .artifact_id = id }, .{});
     bodies[2] = try issue494ToolTurnSse(a, &.{.{ .id = "recover", .name = "ReadArtifact", .args = args }});
     try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("recover")).stop_reason_code);

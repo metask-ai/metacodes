@@ -353,6 +353,17 @@ pub fn project(allocator: std.mem.Allocator, items: []Item, config: Config) !Sta
     // item in a loop, which could render the same result twice and could not
     // shrink anything it had already turned into an envelope.
     for (items, 0..) |item, index| lengths[index] = item.content.*.len;
+    const over_budget = turnCost(lengths, plan, fixed_cost, uncapped) > config.budget.per_turn_bytes;
+    for (items, plan, lengths) |item, *entry, len| {
+        if (!entry.exempt or len <= ENVELOPE_OVERHEAD_BYTES.raw()) continue;
+        if (!over_budget and len <= uncapped.per_result_bytes) continue;
+        const content = item.content.*;
+        if (!isRecoverableEnvelope(content) or item.is_error or std.mem.eql(u8, item.tool_name, "ReadArtifact")) continue;
+        const valid = artifactIsUtf8(allocator, config.session_root, content) catch continue;
+        if (valid) continue;
+        entry.exempt = false;
+        fixed_cost -= len;
+    }
     const allowance = uncapped.at(
         resolveTurnCeiling(lengths, plan, fixed_cost, config.budget.per_turn_bytes, uncapped),
     );
@@ -522,7 +533,11 @@ fn validArtifactId(id: []const u8) bool {
 
 const Regrow = enum { unchanged, rewritten, invalid_utf8 };
 
-fn artifactIsUtf8(allocator: std.mem.Allocator, root: []const u8, identity: EnvelopeIdentity) !bool {
+fn artifactIsUtf8(allocator: std.mem.Allocator, root: []const u8, content: []const u8) !bool {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidEnvelope;
+    const identity = parseEnvelopeIdentity(parsed.value.object) orelse return error.InvalidEnvelope;
     if (identity.original_bytes <= artifact.MAX_READ_BYTES) {
         var chunk = try artifact.readChunk(allocator, root, identity.artifact_id, 0, artifact.MAX_READ_BYTES);
         defer chunk.deinit();
@@ -600,9 +615,6 @@ fn regrowCommittedEnvelope(
             item.content.* = whole;
             return .rewritten;
         } else |_| {}
-    } else if (current.len > allowance.ceiling) {
-        const valid = artifactIsUtf8(allocator, config.session_root, identity) catch return .unchanged;
-        if (!valid) return .invalid_utf8;
     }
 
     const target = allowance.previewBytes();
@@ -2132,6 +2144,44 @@ test "UTF-8 tool results: over-budget previews distinguish control bytes from ma
         try std.testing.expect(content.len < invalid.len);
         try std.testing.expect(isRecoverableEnvelope(content));
     }
+}
+
+test "UTF-8 tool results: mixed previews share the remaining budget after valid envelopes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const budget = result_budget.Budget.fromModel(32_000);
+    const valid = try captureTimeEnvelope(a, root, "\x00" ** 4096);
+    defer a.free(valid);
+    const payload = "a" ** 2048 ++ "\xff" ++ "a" ** 2047;
+    const invalid = try captureTimeEnvelope(a, root, payload);
+    defer a.free(invalid);
+    var contents = [_][]const u8{""} ** 16;
+    defer for (contents) |content| a.free(content);
+    var items: [contents.len]Item = undefined;
+    for (&items, &contents, 0..) |*item, *content, i| {
+        content.* = try a.dupe(u8, if (i < 12) valid else invalid);
+        item.* = .{ .tool_name = "HostStream", .content = content, .is_error = false };
+    }
+    const stats = try project(a, &items, .{ .session_root = root, .budget = budget });
+    for (contents[0..12]) |content| try std.testing.expectEqualStrings(valid, content);
+    var binary_bytes: usize = 0;
+    for (contents[12..]) |content| {
+        try std.testing.expect(isRecoverableEnvelope(content));
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, content, .{});
+        defer parsed.deinit();
+        const id = parsed.value.object.get("artifact_id").?.string;
+        var chunk = try artifact.readChunk(a, root, id, 0, payload.len);
+        defer chunk.deinit();
+        try std.testing.expectEqualSlices(u8, payload, chunk.bytes);
+        binary_bytes += content.len;
+    }
+    try std.testing.expectEqual(12 * valid.len + binary_bytes, stats.projected_bytes);
+    try std.testing.expect(binary_bytes <= budget.per_turn_bytes - 12 * valid.len);
+    try std.testing.expect(!stats.budget_exhausted);
 }
 
 test "a capture-time envelope small enough for the budget is re-inlined" {
