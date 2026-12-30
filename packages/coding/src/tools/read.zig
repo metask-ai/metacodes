@@ -8,6 +8,7 @@ const read_state = @import("../core/read_state.zig");
 const code_map = @import("code_map.zig");
 const utf8 = @import("metacodes-base").util.utf8;
 const util_json = @import("metacodes-base").util.json;
+const json_depth = @import("metacodes-base").util.json_depth;
 const symbol_provider = @import("symbol_provider.zig");
 const ToolContext = @import("context.zig").ToolContext;
 const tt = @import("metacodes-base").tools.test_tmp; // 测试 fixture 唯一路径(并发隔离)
@@ -107,13 +108,35 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         } else |_| {}
     }
 
-    // 在读之前 fstat 一次拿 mtime/size，供 ReadState 记录用（must-read-first/staleness 校验）
     const st = read_state.statFd(fd) catch null;
+
+    var preloaded_full: ?[]u8 = null;
+    defer if (preloaded_full) |bytes| allocator.free(bytes);
+    var sanitized_notebook: ?NotebookSanitizeResult = null;
+    defer if (sanitized_notebook) |nb| nb.deinit(allocator);
+
+    if (!want_outline and isNotebookPath(path)) {
+        if (st) |s| {
+            if (s.size < STREAM_PATH_MIN_SIZE) {
+                const raw = try common.readAllFromFd(fd, allocator);
+                preloaded_full = raw;
+                if (std.unicode.utf8ValidateSlice(raw)) {
+                    if (try sanitizeNotebookJson(allocator, raw)) |nb| {
+                        if (nb.elided_count > 0) {
+                            sanitized_notebook = nb;
+                        } else {
+                            nb.deinit(allocator);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 大文件守卫:整读(未显式传 offset/limit)且 > MAX_FILE_BYTES → 不再死胡同报错;
     // 若该语言的 LSP server 可用,返回符号大纲 + 提示(用 offset/limit 读具体范围);
     // 否则维持原"too large"错误串(无 server 无法出大纲)。显式 offset/limit 放行。
-    if (!has_offset and !has_limit) {
+    if (!has_offset and !has_limit and sanitized_notebook == null) {
         if (st) |s| {
             if (s.size > MAX_FILE_BYTES) {
                 if (!filesystem.enabled(ctx) and symbol_provider.hasSymbolsFor(ctx, path)) {
@@ -145,17 +168,23 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         }
     }
 
-    // 大文件(≥10MB)走流式区间读(O(区间) 内存,对齐 cc readFileInRange 流式路径)。只有显式
-    // offset/limit 能到这——默认无参路径已被 256KB 守卫拦。
-    if (st) |s| {
-        if (s.size >= STREAM_PATH_MIN_SIZE) {
-            return try readRangeStreaming(allocator, ctx, path, fd, s, offset_1based, limit, !has_limit);
+    if (sanitized_notebook == null) {
+        if (st) |s| {
+            if (s.size >= STREAM_PATH_MIN_SIZE) {
+                return try readRangeStreaming(allocator, ctx, path, fd, s, offset_1based, limit, !has_limit);
+            }
         }
     }
 
-    // fast path(< 10MB):整读 + 内存切片(快)。
-    const full = try common.readAllFromFd(fd, allocator);
-    defer allocator.free(full);
+    const full = preloaded_full orelse blk: {
+        const loaded = try common.readAllFromFd(fd, allocator);
+        preloaded_full = loaded;
+        break :blk loaded;
+    };
+
+    if (sanitized_notebook) |nb| {
+        return try renderSanitizedNotebook(allocator, ctx, path, st, full, nb, offset_1based, limit, has_limit, outline_gap);
+    }
 
     var line_start: usize = 0;
     var line_idx: usize = 1;
@@ -175,7 +204,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         return try outOfRangeOrOutlineNote(allocator, outline_gap, offset_1based, wholeLines(full, true));
     }
 
-    // 取 limit 行
     var end: usize = line_start;
     var count: usize = 0;
     while (count < limit and end < full.len) : (count += 1) {
@@ -186,8 +214,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         end = nl + 1;
     }
 
-    // 输出封顶(对齐 cc maxBytes):区间内容超 MAX_READ_OUTPUT_BYTES → 截到最后完整行 + 提示。
-    // 覆盖显式 limit=huge 在 <10MB 文件上绕过守卫返回过多的情形。
     var selected = full[line_start..end];
     var repaired_selected: ?[]u8 = null;
     const not_utf8 = !std.unicode.utf8ValidateSlice(selected);
@@ -199,7 +225,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const capd = capToLastLine(selected, MAX_READ_OUTPUT_BYTES);
     const lines_shown = wholeLines(capd.slice, !capd.truncated);
     const file_lines = wholeLines(full, true);
-    // 成功读取（不管有没有内容）都记录 ReadState，后续 Write/Edit 才能放行
     if (ctx.read_state) |rs| {
         if (st) |s| rs.recordLines(path, s.mtime_ns, s.size, std.hash.Wyhash.hash(0, full), .{ .first = offset_1based, .end = offset_1based + lines_shown }, file_lines) catch {};
     }
@@ -210,7 +235,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         rendered = noted;
     }
     if (capd.truncated) {
-        // 有完整行 → 给精确续读行号(offset 分页);无完整行(单行超 cap)→ 长行提示(offset 会死循环)。
         const noted = if (lines_shown > 0)
             try appendTruncNote(allocator, rendered, offset_1based + lines_shown)
         else
@@ -451,16 +475,8 @@ fn renderWithLineNumbers(slice: []const u8, start_line: usize, allocator: std.me
         var buf: [16]u8 = undefined;
         const prefix = try std.fmt.bufPrint(&buf, "{d: >6}\t", .{line_no});
         try out.appendSlice(allocator, prefix);
-        // 单行超长 → 截断到 MAX_LINE_BYTES(UTF-8 边界安全)+ 标记,防 minified 一行几 MB 撑爆。
         const raw_line = slice[pos..line_end];
-        if (raw_line.len > MAX_LINE_BYTES) {
-            var cut = utf8.prefixEnd(raw_line, MAX_LINE_BYTES);
-            if (cut == 0) cut = utf8.nextBoundary(raw_line, 0);
-            try out.appendSlice(allocator, raw_line[0..cut]);
-            try out.appendSlice(allocator, " … [line truncated]");
-        } else {
-            try out.appendSlice(allocator, raw_line);
-        }
+        try writeMaybeTruncatedLine(&out, allocator, raw_line);
         if (nl) |i| {
             try out.append(allocator, '\n');
             pos = i + 1;
@@ -470,6 +486,17 @@ fn renderWithLineNumbers(slice: []const u8, start_line: usize, allocator: std.me
         line_no += 1;
     }
     return try out.toOwnedSlice(allocator);
+}
+
+fn writeMaybeTruncatedLine(out: *std.ArrayList(u8), allocator: std.mem.Allocator, raw_line: []const u8) !void {
+    if (raw_line.len > MAX_LINE_BYTES) {
+        var cut = utf8.prefixEnd(raw_line, MAX_LINE_BYTES);
+        if (cut == 0) cut = utf8.nextBoundary(raw_line, 0);
+        try out.appendSlice(allocator, raw_line[0..cut]);
+        try out.appendSlice(allocator, " … [line truncated]");
+    } else {
+        try out.appendSlice(allocator, raw_line);
+    }
 }
 
 fn testCtx() ToolContext {
@@ -592,6 +619,681 @@ fn readImage(allocator: std.mem.Allocator, ctx: *const ToolContext, path: []cons
     try util_json.writeJsonString(&out.writer, b64);
     try out.writer.writeByte('}');
     return try out.toOwnedSlice();
+}
+
+const NOTEBOOK_IMAGE_ELIDE_BYTES: usize = 1024;
+const UTF8_BOM = "\xEF\xBB\xBF";
+
+const LineJump = struct {
+    sanitized_line: usize,
+    skipped_raw_lines: usize,
+};
+
+const NotebookSanitizeResult = struct {
+    bytes: []u8,
+    line_jumps: []LineJump,
+    elided_count: usize,
+
+    fn deinit(self: NotebookSanitizeResult, allocator: std.mem.Allocator) void {
+        if (self.bytes.len > 0) allocator.free(self.bytes);
+        if (self.line_jumps.len > 0) allocator.free(self.line_jumps);
+    }
+};
+
+fn renderSanitizedNotebook(
+    allocator: std.mem.Allocator,
+    ctx: *const ToolContext,
+    path: []const u8,
+    st: ?read_state.StatInfo,
+    full: []const u8,
+    nb: NotebookSanitizeResult,
+    offset_1based: usize,
+    limit: usize,
+    has_limit: bool,
+    outline_gap: ?symbol_provider.Unavailable,
+) ![]u8 {
+    const raw_total = wholeLines(full, true);
+    const raw_limit_end = offset_1based +| limit;
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+
+    var pos: usize = 0;
+    var s_line: usize = 1;
+    var raw_line: usize = 1;
+    var jump_idx: usize = 0;
+    var shown_lines: usize = 0;
+    var raw_bytes_used: usize = 0;
+    var first_raw: usize = 0;
+    var end_raw: usize = 0;
+    var truncated = false;
+    var single_long_line = false;
+
+    while (pos < nb.bytes.len) {
+        const nl = std.mem.indexOfScalarPos(u8, nb.bytes, pos, '\n');
+        const line_end = nl orelse nb.bytes.len;
+        const has_nl = nl != null;
+        var skipped: usize = 0;
+        if (jump_idx < nb.line_jumps.len and nb.line_jumps[jump_idx].sanitized_line == s_line) {
+            skipped = nb.line_jumps[jump_idx].skipped_raw_lines;
+            jump_idx += 1;
+        }
+        const raw_first = raw_line;
+        const raw_end = raw_line + 1 + skipped;
+        const next_pos = if (has_nl) line_end + 1 else nb.bytes.len;
+
+        if (raw_end > offset_1based) {
+            const at_limit = if (has_limit) raw_first >= raw_limit_end else shown_lines >= limit;
+            if (at_limit) break;
+
+            const raw_line_bytes = (line_end - pos) + @intFromBool(has_nl);
+            if (raw_bytes_used + raw_line_bytes > MAX_READ_OUTPUT_BYTES) {
+                truncated = true;
+                if (shown_lines == 0) {
+                    var buf: [16]u8 = undefined;
+                    const prefix = try std.fmt.bufPrint(&buf, "{d: >6}\t", .{raw_first});
+                    try out.appendSlice(allocator, prefix);
+                    try writeMaybeTruncatedLine(&out, allocator, nb.bytes[pos..line_end]);
+                    first_raw = raw_first;
+                    end_raw = raw_first;
+                    single_long_line = true;
+                }
+                break;
+            }
+
+            var buf: [16]u8 = undefined;
+            const prefix = try std.fmt.bufPrint(&buf, "{d: >6}\t", .{raw_first});
+            try out.appendSlice(allocator, prefix);
+            try writeMaybeTruncatedLine(&out, allocator, nb.bytes[pos..line_end]);
+            if (has_nl) try out.append(allocator, '\n');
+            if (shown_lines == 0) first_raw = raw_first;
+            end_raw = raw_end;
+            shown_lines += 1;
+            raw_bytes_used += raw_line_bytes;
+        }
+
+        pos = next_pos;
+        s_line += 1;
+        raw_line = raw_end;
+    }
+
+    if (shown_lines == 0 and !single_long_line) {
+        out.deinit(allocator);
+        return try outOfRangeOrOutlineNote(allocator, outline_gap, offset_1based, raw_total);
+    }
+
+    if (ctx.read_state) |rs| {
+        if (st) |s| {
+            rs.recordLines(path, s.mtime_ns, s.size, std.hash.Wyhash.hash(0, full), .{ .first = first_raw, .end = if (single_long_line) first_raw else end_raw }, raw_total) catch {};
+        }
+    }
+
+    var rendered = try out.toOwnedSlice(allocator);
+    if (!truncated and !has_limit and end_raw - 1 < raw_total) {
+        const noted = try std.fmt.allocPrint(allocator, "{s}… [Showing lines {d}-{d} of {d}. To read the rest, call Read with offset={d}.]", .{ rendered, first_raw, end_raw - 1, raw_total, end_raw });
+        allocator.free(rendered);
+        rendered = noted;
+    }
+    if (truncated) {
+        const noted = if (shown_lines > 0)
+            try appendTruncNote(allocator, rendered, end_raw)
+        else
+            try appendLongLineNote(allocator, rendered);
+        allocator.free(rendered);
+        rendered = noted;
+    }
+    const noted = try std.fmt.allocPrint(allocator, "{s}\n\n<system-reminder>{d} inline image payload(s) were omitted from this .ipynb output to keep it readable. The file on disk is unchanged; use NotebookEdit to modify cells while preserving outputs.</system-reminder>", .{ rendered, nb.elided_count });
+    allocator.free(rendered);
+    return noted;
+}
+
+fn isNotebookPath(path: []const u8) bool {
+    return endsWithIgnoreCase(path, ".ipynb");
+}
+
+fn isJsonWs(b: u8) bool {
+    return b == ' ' or b == '\t' or b == '\r' or b == '\n';
+}
+
+fn skipJsonWs(bytes: []const u8, start: usize) usize {
+    var i = start;
+    while (i < bytes.len and isJsonWs(bytes[i])) : (i += 1) {}
+    return i;
+}
+
+fn scanJsonStringEnd(bytes: []const u8, start: usize) ?usize {
+    if (start >= bytes.len or bytes[start] != '"') return null;
+    var i = start + 1;
+    while (i < bytes.len) : (i += 1) {
+        const c = bytes[i];
+        if (c == '\\') {
+            i += 1;
+            if (i >= bytes.len) return null;
+            switch (bytes[i]) {
+                '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {},
+                'u' => {
+                    if (i + 4 >= bytes.len) return null;
+                    for (bytes[i + 1 .. i + 5]) |h| {
+                        if (!std.ascii.isHex(h)) return null;
+                    }
+                    i += 4;
+                },
+                else => return null,
+            }
+            continue;
+        }
+        if (c == '"') return i + 1;
+        if (c < 0x20) return null;
+    }
+    return null;
+}
+
+fn scanJsonNumberEnd(bytes: []const u8, start: usize) ?usize {
+    var i = start;
+    if (i < bytes.len and bytes[i] == '-') i += 1;
+    if (i >= bytes.len) return null;
+    if (bytes[i] == '0') {
+        i += 1;
+    } else if (bytes[i] >= '1' and bytes[i] <= '9') {
+        while (i < bytes.len and bytes[i] >= '0' and bytes[i] <= '9') : (i += 1) {}
+    } else return null;
+    if (i < bytes.len and bytes[i] == '.') {
+        i += 1;
+        if (i >= bytes.len or bytes[i] < '0' or bytes[i] > '9') return null;
+        while (i < bytes.len and bytes[i] >= '0' and bytes[i] <= '9') : (i += 1) {}
+    }
+    if (i < bytes.len and (bytes[i] == 'e' or bytes[i] == 'E')) {
+        i += 1;
+        if (i < bytes.len and (bytes[i] == '+' or bytes[i] == '-')) i += 1;
+        if (i >= bytes.len or bytes[i] < '0' or bytes[i] > '9') return null;
+        while (i < bytes.len and bytes[i] >= '0' and bytes[i] <= '9') : (i += 1) {}
+    }
+    return i;
+}
+
+fn scanJsonLiteral(bytes: []const u8, start: usize, lit: []const u8) ?usize {
+    if (start + lit.len > bytes.len) return null;
+    if (!std.mem.eql(u8, bytes[start .. start + lit.len], lit)) return null;
+    return start + lit.len;
+}
+
+fn isBase64DataChar(c: u8) bool {
+    return (c >= 'A' and c <= 'Z') or
+        (c >= 'a' and c <= 'z') or
+        (c >= '0' and c <= '9') or
+        c == '+' or
+        c == '/';
+}
+
+fn isMimeSubtypeChar(c: u8) bool {
+    return (c >= 'A' and c <= 'Z') or
+        (c >= 'a' and c <= 'z') or
+        (c >= '0' and c <= '9') or
+        c == '.' or
+        c == '+' or
+        c == '-';
+}
+
+const ImagePayloadStats = struct {
+    raw_bytes: usize = 0,
+    b64_chars: usize = 0,
+    eq_count: usize = 0,
+    seen_eq: bool = false,
+    all_base64: bool = true,
+
+    fn feedJsonInner(self: *ImagePayloadStats, inner: []const u8) void {
+        var i: usize = 0;
+        while (i < inner.len) {
+            const c = inner[i];
+            if (c == '\\' and i + 1 < inner.len) {
+                const esc = inner[i + 1];
+                i += 2;
+                self.raw_bytes += 1;
+                switch (esc) {
+                    'n', 'r', 't' => {},
+                    '/' => {
+                        if (self.seen_eq) {
+                            self.all_base64 = false;
+                        } else {
+                            self.b64_chars += 1;
+                        }
+                    },
+                    'u' => {
+                        i = @min(i + 4, inner.len);
+                        self.all_base64 = false;
+                    },
+                    else => self.all_base64 = false,
+                }
+                continue;
+            }
+            i += 1;
+            self.raw_bytes += 1;
+            if (isJsonWs(c)) continue;
+            if (c == '=') {
+                self.b64_chars += 1;
+                self.eq_count += 1;
+                self.seen_eq = true;
+                if (self.eq_count > 2) self.all_base64 = false;
+            } else if (isBase64DataChar(c)) {
+                self.b64_chars += 1;
+                if (self.seen_eq) self.all_base64 = false;
+            } else {
+                self.all_base64 = false;
+            }
+        }
+    }
+
+    fn decodedBytes(self: ImagePayloadStats) usize {
+        return ((self.b64_chars * 3) / 4) -| self.eq_count;
+    }
+
+    fn writePlaceholderJson(self: ImagePayloadStats, writer: *std.Io.Writer, arena: std.mem.Allocator, mime: []const u8) !void {
+        const msg = if (self.all_base64 and self.b64_chars >= 4)
+            try std.fmt.allocPrint(arena, "[omitted {s}: {d} bytes decoded ({d} base64 chars)]", .{ mime, self.decodedBytes(), self.b64_chars })
+        else
+            try std.fmt.allocPrint(arena, "[omitted {s}: {d} bytes]", .{ mime, self.raw_bytes });
+        try util_json.writeJsonString(writer, msg);
+    }
+
+    fn writePlaceholderJsonRange(self: ImagePayloadStats, writer: *std.Io.Writer, arena: std.mem.Allocator, mime: []const u8, first_line: usize, last_line: usize) !void {
+        const msg = if (self.all_base64 and self.b64_chars >= 4)
+            try std.fmt.allocPrint(arena, "[omitted {s}: {d} bytes decoded ({d} base64 chars), lines {d}-{d}]", .{ mime, self.decodedBytes(), self.b64_chars, first_line, last_line })
+        else
+            try std.fmt.allocPrint(arena, "[omitted {s}: {d} bytes, lines {d}-{d}]", .{ mime, self.raw_bytes, first_line, last_line });
+        try util_json.writeJsonString(writer, msg);
+    }
+};
+
+fn scanJsonStringArrayStats(bytes: []const u8, start: usize) ?struct { end: usize, stats: ImagePayloadStats } {
+    if (start >= bytes.len or bytes[start] != '[') return null;
+    var i = skipJsonWs(bytes, start + 1);
+    var stats: ImagePayloadStats = .{};
+    var count: usize = 0;
+    while (i < bytes.len) {
+        if (bytes[i] == ']') return .{ .end = i + 1, .stats = stats };
+        if (bytes[i] != '"') return null;
+        const s_end = scanJsonStringEnd(bytes, i) orelse return null;
+        stats.feedJsonInner(bytes[i + 1 .. s_end - 1]);
+        count += 1;
+        i = skipJsonWs(bytes, s_end);
+        if (i >= bytes.len) return null;
+        if (bytes[i] == ',') {
+            i = skipJsonWs(bytes, i + 1);
+            continue;
+        }
+        if (bytes[i] == ']') return .{ .end = i + 1, .stats = stats };
+        return null;
+    }
+    return null;
+}
+
+fn matchDataImagePrefix(inner: []const u8, start: usize) ?usize {
+    const prefix = "data:image";
+    if (!std.mem.startsWith(u8, inner[start..], prefix)) return null;
+    var i = start + prefix.len;
+    if (i < inner.len and inner[i] == '/') {
+        i += 1;
+    } else if (i + 1 < inner.len and inner[i] == '\\' and inner[i + 1] == '/') {
+        i += 2;
+    } else return null;
+    const sub_start = i;
+    while (i < inner.len and isMimeSubtypeChar(inner[i])) : (i += 1) {}
+    if (i == sub_start) return null;
+    const b64_marker = ";base64,";
+    if (i + b64_marker.len > inner.len) return null;
+    if (!std.ascii.eqlIgnoreCase(inner[i .. i + b64_marker.len], b64_marker)) return null;
+    return i + b64_marker.len;
+}
+
+fn scanAndElideDataUrls(
+    out: *std.Io.Writer.Allocating,
+    inner: []const u8,
+) !usize {
+    var pos: usize = 0;
+    var elided: usize = 0;
+    var emitted: usize = 0;
+    while (std.mem.indexOfPos(u8, inner, pos, "data:image")) |hit| {
+        const payload_start = matchDataImagePrefix(inner, hit) orelse {
+            pos = hit + 1;
+            continue;
+        };
+        var i = payload_start;
+        var b64_chars: usize = 0;
+        var eq_count: usize = 0;
+        var seen_eq = false;
+        while (i < inner.len) {
+            const c = inner[i];
+            if (c == '\\') {
+                if (i + 1 >= inner.len) break;
+                const esc = inner[i + 1];
+                if (esc == '/') {
+                    if (seen_eq) break;
+                    b64_chars += 1;
+                    i += 2;
+                    continue;
+                }
+                if (esc == 'n' or esc == 'r' or esc == 't') {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if (isJsonWs(c)) {
+                i += 1;
+                continue;
+            }
+            if (c == '=') {
+                if (eq_count >= 2) break;
+                eq_count += 1;
+                b64_chars += 1;
+                seen_eq = true;
+                i += 1;
+                continue;
+            }
+            if (isBase64DataChar(c)) {
+                if (seen_eq) break;
+                b64_chars += 1;
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if (b64_chars > NOTEBOOK_IMAGE_ELIDE_BYTES) {
+            const decoded = ((b64_chars * 3) / 4) -| eq_count;
+            try out.writer.writeAll(inner[emitted..payload_start]);
+            try out.writer.print("[omitted: {d} bytes decoded ({d} base64 chars)]", .{ decoded, b64_chars });
+            emitted = i;
+            elided += 1;
+        }
+        pos = @max(i, hit + 1);
+    }
+    if (elided > 0) {
+        try out.writer.writeAll(inner[emitted..]);
+    }
+    return elided;
+}
+
+fn sanitizeNotebookJson(allocator: std.mem.Allocator, full: []const u8) !?NotebookSanitizeResult {
+    const has_bom = std.mem.startsWith(u8, full, UTF8_BOM);
+    const body = if (has_bom) full[UTF8_BOM.len..] else full;
+    json_depth.check(body) catch return null;
+
+    var arena_inst = std.heap.ArenaAllocator.init(allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    const ObjectRole = enum {
+        other,
+        root,
+        cell,
+        output,
+        data,
+        attachments,
+        attachment_entry,
+    };
+    const ArrayRole = enum {
+        other,
+        cells,
+        outputs,
+    };
+    const PendingRole = enum {
+        none,
+        cells,
+        outputs,
+        data,
+        attachments,
+        attachment_entry,
+        image_value,
+    };
+    const Frame = struct {
+        kind: enum { object, array },
+        obj_role: ObjectRole = .other,
+        arr_role: ArrayRole = .other,
+        expect: enum { key_or_end, key, colon, value, comma_or_end },
+        pending: PendingRole = .none,
+        pending_mime: []const u8 = "",
+    };
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var jumps: std.ArrayList(LineJump) = .empty;
+    defer jumps.deinit(allocator);
+    if (has_bom) try out.writer.writeAll(UTF8_BOM);
+
+    var stack: std.ArrayList(Frame) = .empty;
+    var i = skipJsonWs(body, 0);
+    if (i >= body.len or body[i] != '{') return null;
+
+    var emitted: usize = 0;
+    var elided_count: usize = 0;
+    var raw_counted_pos: usize = 0;
+    var cur_raw_line: usize = 1;
+    var san_counted_len: usize = 0;
+    var cur_san_line: usize = 1;
+    try stack.append(arena, .{ .kind = .object, .obj_role = .root, .expect = .key_or_end });
+    i += 1;
+
+    while (stack.items.len > 0) {
+        i = skipJsonWs(body, i);
+        if (i >= body.len) return null;
+        const top = &stack.items[stack.items.len - 1];
+        switch (top.kind) {
+            .object => switch (top.expect) {
+                .key_or_end => {
+                    if (body[i] == '}') {
+                        _ = stack.pop();
+                        i += 1;
+                        if (stack.items.len > 0) stack.items[stack.items.len - 1].expect = .comma_or_end;
+                        continue;
+                    }
+                    top.expect = .key;
+                    continue;
+                },
+                .key => {
+                    if (body[i] != '"') return null;
+                    const k_end = scanJsonStringEnd(body, i) orelse return null;
+                    const raw_key = body[i + 1 .. k_end - 1];
+                    const key = if (std.mem.indexOfScalar(u8, raw_key, '\\') != null)
+                        util_json.unescapeString(raw_key, arena) catch return null
+                    else
+                        raw_key;
+                    top.pending = .none;
+                    top.pending_mime = "";
+                    switch (top.obj_role) {
+                        .root => if (std.mem.eql(u8, key, "cells")) {
+                            top.pending = .cells;
+                        },
+                        .cell => {
+                            if (std.mem.eql(u8, key, "outputs")) {
+                                top.pending = .outputs;
+                            } else if (std.mem.eql(u8, key, "attachments")) {
+                                top.pending = .attachments;
+                            }
+                        },
+                        .output => if (std.mem.eql(u8, key, "data")) {
+                            top.pending = .data;
+                        },
+                        .attachments => top.pending = .attachment_entry,
+                        .data, .attachment_entry => if (std.mem.startsWith(u8, key, "image/")) {
+                            top.pending = .image_value;
+                            top.pending_mime = key;
+                        },
+                        .other => {},
+                    }
+                    i = k_end;
+                    top.expect = .colon;
+                    continue;
+                },
+                .colon => {
+                    if (body[i] != ':') return null;
+                    i += 1;
+                    top.expect = .value;
+                    continue;
+                },
+                .comma_or_end => {
+                    if (body[i] == '}') {
+                        _ = stack.pop();
+                        i += 1;
+                        if (stack.items.len > 0) stack.items[stack.items.len - 1].expect = .comma_or_end;
+                        continue;
+                    }
+                    if (body[i] != ',') return null;
+                    i += 1;
+                    top.expect = .key;
+                    continue;
+                },
+                .value => {},
+            },
+            .array => switch (top.expect) {
+                .key_or_end => {
+                    if (body[i] == ']') {
+                        _ = stack.pop();
+                        i += 1;
+                        if (stack.items.len > 0) stack.items[stack.items.len - 1].expect = .comma_or_end;
+                        continue;
+                    }
+                    top.expect = .value;
+                },
+                .comma_or_end => {
+                    if (body[i] == ']') {
+                        _ = stack.pop();
+                        i += 1;
+                        if (stack.items.len > 0) stack.items[stack.items.len - 1].expect = .comma_or_end;
+                        continue;
+                    }
+                    if (body[i] != ',') return null;
+                    i += 1;
+                    top.expect = .value;
+                    continue;
+                },
+                .value => {},
+                .key, .colon => unreachable,
+            },
+        }
+
+        const pending = if (top.kind == .object) top.pending else .none;
+        const pending_mime = if (top.kind == .object) top.pending_mime else "";
+        if (top.kind == .object) {
+            top.pending = .none;
+            top.pending_mime = "";
+        }
+
+        if (pending == .image_value) {
+            if (body[i] == '"') {
+                const s_end = scanJsonStringEnd(body, i) orelse return null;
+                var stats: ImagePayloadStats = .{};
+                stats.feedJsonInner(body[i + 1 .. s_end - 1]);
+                if (stats.raw_bytes > NOTEBOOK_IMAGE_ELIDE_BYTES) {
+                    try out.writer.writeAll(body[emitted..i]);
+                    try stats.writePlaceholderJson(&out.writer, arena, pending_mime);
+                    emitted = s_end;
+                    elided_count += 1;
+                }
+                i = s_end;
+                top.expect = .comma_or_end;
+                continue;
+            } else if (body[i] == '[') {
+                if (scanJsonStringArrayStats(body, i)) |arr| {
+                    if (arr.stats.raw_bytes > NOTEBOOK_IMAGE_ELIDE_BYTES) {
+                        const arr_nl_count = std.mem.count(u8, body[i..arr.end], "\n");
+                        try out.writer.writeAll(body[emitted..i]);
+                        cur_raw_line += countLines(body[raw_counted_pos..i]);
+                        raw_counted_pos = i;
+                        cur_san_line += countLines(out.written()[san_counted_len..]);
+                        san_counted_len = out.written().len;
+                        if (arr_nl_count > 0) {
+                            try arr.stats.writePlaceholderJsonRange(&out.writer, arena, pending_mime, cur_raw_line, cur_raw_line + arr_nl_count);
+                            if (jumps.items.len > 0 and jumps.items[jumps.items.len - 1].sanitized_line == cur_san_line) {
+                                jumps.items[jumps.items.len - 1].skipped_raw_lines += arr_nl_count;
+                            } else {
+                                try jumps.append(allocator, .{ .sanitized_line = cur_san_line, .skipped_raw_lines = arr_nl_count });
+                            }
+                        } else {
+                            try arr.stats.writePlaceholderJson(&out.writer, arena, pending_mime);
+                        }
+                        emitted = arr.end;
+                        cur_raw_line += arr_nl_count;
+                        raw_counted_pos = arr.end;
+                        elided_count += 1;
+                    }
+                    i = arr.end;
+                    top.expect = .comma_or_end;
+                    continue;
+                }
+            }
+        }
+
+        switch (body[i]) {
+            '"' => {
+                const s_end = scanJsonStringEnd(body, i) orelse return null;
+                const inner = body[i + 1 .. s_end - 1];
+                if (inner.len > NOTEBOOK_IMAGE_ELIDE_BYTES and std.mem.indexOf(u8, inner, "data:image") != null) {
+                    var str_out: std.Io.Writer.Allocating = .init(arena);
+                    const n = try scanAndElideDataUrls(&str_out, inner);
+                    if (n > 0) {
+                        try out.writer.writeAll(body[emitted .. i + 1]);
+                        try out.writer.writeAll(str_out.written());
+                        emitted = s_end - 1;
+                        elided_count += n;
+                    }
+                }
+                i = s_end;
+                top.expect = .comma_or_end;
+            },
+            't' => {
+                i = scanJsonLiteral(body, i, "true") orelse return null;
+                top.expect = .comma_or_end;
+            },
+            'f' => {
+                i = scanJsonLiteral(body, i, "false") orelse return null;
+                top.expect = .comma_or_end;
+            },
+            'n' => {
+                i = scanJsonLiteral(body, i, "null") orelse return null;
+                top.expect = .comma_or_end;
+            },
+            '-', '0'...'9' => {
+                i = scanJsonNumberEnd(body, i) orelse return null;
+                top.expect = .comma_or_end;
+            },
+            '{' => {
+                const next_role: ObjectRole = if (top.kind == .object) switch (pending) {
+                    .data => .data,
+                    .attachments => .attachments,
+                    .attachment_entry => .attachment_entry,
+                    else => .other,
+                } else switch (top.arr_role) {
+                    .cells => .cell,
+                    .outputs => .output,
+                    else => .other,
+                };
+                try stack.append(arena, .{ .kind = .object, .obj_role = next_role, .expect = .key_or_end });
+                i += 1;
+            },
+            '[' => {
+                const next_role: ArrayRole = switch (pending) {
+                    .cells => .cells,
+                    .outputs => .outputs,
+                    else => .other,
+                };
+                try stack.append(arena, .{ .kind = .array, .arr_role = next_role, .expect = .key_or_end });
+                i += 1;
+            },
+            else => return null,
+        }
+    }
+
+    i = skipJsonWs(body, i);
+    if (i != body.len) return null;
+
+    if (elided_count == 0) {
+        return .{ .bytes = &.{}, .line_jumps = &.{}, .elided_count = 0 };
+    }
+    try out.writer.writeAll(body[emitted..]);
+    return .{
+        .bytes = try out.toOwnedSlice(),
+        .line_jumps = try jumps.toOwnedSlice(allocator),
+        .elided_count = elided_count,
+    };
 }
 
 /// 非 vision 活动模型读图:返回 error.ImageInputUnsupported(tool_error 映射为
@@ -1741,4 +2443,402 @@ test "Read reports NameTooLong for an overlong filename component" {
     defer a.free(args);
     try std.testing.expectError(error.NameTooLong, execute(&ctx, args));
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "ENAMETOOLONG") != null);
+}
+
+test "Read large .ipynb elides inline image/png base64 output, records full ReadState, and allows NotebookEdit" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const raw_len = 210 * 1024;
+    const raw_img = try a.alloc(u8, raw_len);
+    defer a.free(raw_img);
+    @memset(raw_img, 'X');
+    const enc = std.base64.standard.Encoder;
+    const b64 = try a.alloc(u8, enc.calcSize(raw_img.len));
+    defer a.free(b64);
+    _ = enc.encode(b64, raw_img);
+
+    const nb = try std.fmt.allocPrint(
+        a,
+        "{{\n" ++
+            "  \"cells\": [\n" ++
+            "    {{\n" ++
+            "      \"cell_type\": \"markdown\",\n" ++
+            "      \"id\": \"m1\",\n" ++
+            "      \"metadata\": {{\"tags\": [\"intro\"]}},\n" ++
+            "      \"source\": [\"# Report\\n\"]\n" ++
+            "    }},\n" ++
+            "    {{\n" ++
+            "      \"cell_type\": \"code\",\n" ++
+            "      \"id\": \"c1\",\n" ++
+            "      \"execution_count\": 1,\n" ++
+            "      \"metadata\": {{\"scrolled\": false}},\n" ++
+            "      \"outputs\": [\n" ++
+            "        {{\n" ++
+            "          \"output_type\": \"display_data\",\n" ++
+            "          \"metadata\": {{}},\n" ++
+            "          \"data\": {{\n" ++
+            "            \"image/png\": \"{s}\",\n" ++
+            "            \"text/plain\": [\"<Figure size 640x480>\"]\n" ++
+            "          }}\n" ++
+            "        }}\n" ++
+            "      ],\n" ++
+            "      \"source\": [\"x = 1\\n\"]\n" ++
+            "    }}\n" ++
+            "  ],\n" ++
+            "  \"metadata\": {{\"kernelspec\": {{\"name\": \"python3\"}}}},\n" ++
+            "  \"nbformat\": 4,\n" ++
+            "  \"nbformat_minor\": 5\n" ++
+            "}}\n",
+        .{b64},
+    );
+    defer a.free(nb);
+    try std.testing.expect(nb.len > MAX_FILE_BYTES);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "plot.ipynb", .data = nb });
+    const path = try tmpFilePath(a, tmp.dir, "plot.ipynb");
+    defer a.free(path);
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+
+    const args = try readArgs(a, path, null, null);
+    defer a.free(args);
+    const out = try execute(&ctx, args);
+    defer a.free(out);
+
+    try std.testing.expect(out.len < MAX_READ_OUTPUT_BYTES);
+    try std.testing.expect(std.mem.indexOf(u8, out, "image/png") != null);
+    const expected_bytes = try std.fmt.allocPrint(a, "{d} bytes decoded", .{raw_len});
+    defer a.free(expected_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, out, expected_bytes) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"id\": \"m1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"id\": \"c1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"# Report\\n\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"x = 1\\n\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<Figure size 640x480>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"scrolled\": false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "1 inline image payload(s) were omitted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, b64[0..128]) == null);
+
+    const entry = rs.get(path) orelse return error.TestExpectedEqual;
+    try std.testing.expect(entry.seen == .whole);
+    try std.testing.expectEqual(@as(u64, nb.len), entry.byte_size);
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, nb), entry.content_hash);
+
+    const nb_edit_args = try std.json.Stringify.valueAlloc(a, .{
+        .notebook_path = path,
+        .cell_id = "c1",
+        .new_source = "x = 2\n",
+    }, .{});
+    defer a.free(nb_edit_args);
+    const edit_out = try @import("notebook_edit.zig").execute(&ctx, nb_edit_args);
+    defer a.free(edit_out);
+
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "plot.ipynb", a, .limited(2 * 1024 * 1024));
+    defer a.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "x = 2\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after, b64) != null);
+}
+
+test "Read large .ipynb elides string-array image/png, wrapped escapes, attachments, and data URLs" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const chunk = "QUFB" ** 32;
+    const chunks = try a.alloc(u8, (chunk.len + 2) * 1000);
+    defer a.free(chunks);
+    var w: std.Io.Writer = .fixed(chunks);
+    for (0..1000) |_| {
+        try w.writeAll(chunk);
+        try w.writeAll("\\n");
+    }
+    const wrapped_b64 = w.buffered();
+    const arr_b64 = "QUFB" ** 700;
+
+    const nb = try std.fmt.allocPrint(
+        a,
+        "{{\n" ++
+            "  \"cells\": [\n" ++
+            "    {{\n" ++
+            "      \"cell_type\": \"code\",\n" ++
+            "      \"id\": \"c1\",\n" ++
+            "      \"metadata\": {{}},\n" ++
+            "      \"source\": [\"plot()\"],\n" ++
+            "      \"outputs\": [\n" ++
+            "        {{\"output_type\": \"display_data\", \"metadata\": {{}}, \"data\": {{\"image/png\": [\"{s}\", \"{s}\"]}}}},\n" ++
+            "        {{\"output_type\": \"display_data\", \"metadata\": {{}}, \"data\": {{\"text/html\": [\"<img src=\\\"data:image/jpeg;base64,{s}\\\" alt=\\\"ok\\\"/>\"]}}}}\n" ++
+            "      ]\n" ++
+            "    }},\n" ++
+            "    {{\n" ++
+            "      \"cell_type\": \"markdown\",\n" ++
+            "      \"id\": \"m1\",\n" ++
+            "      \"metadata\": {{}},\n" ++
+            "      \"source\": [\"![fig](attachment:a.png)\"],\n" ++
+            "      \"attachments\": {{\"a.png\": {{\"image/webp\": \"{s}\"}}}}\n" ++
+            "    }}\n" ++
+            "  ],\n" ++
+            "  \"metadata\": {{}},\n" ++
+            "  \"nbformat\": 4,\n" ++
+            "  \"nbformat_minor\": 5\n" ++
+            "}}\n",
+        .{ arr_b64, arr_b64, arr_b64, wrapped_b64 },
+    );
+    defer a.free(nb);
+    try std.testing.expect(nb.len < MAX_FILE_BYTES);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "multi.ipynb", .data = nb });
+    const path = try tmpFilePath(a, tmp.dir, "multi.ipynb");
+    defer a.free(path);
+
+    const ctx = testCtx();
+    const args = try readArgs(a, path, null, null);
+    defer a.free(args);
+    const out = try execute(&ctx, args);
+    defer a.free(out);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "[omitted image/png:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "data:image/jpeg;base64,[omitted:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "alt=\\\"ok\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[omitted image/webp:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "3 inline image payload(s) were omitted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, arr_b64[0..64]) == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "line truncated") == null);
+}
+
+test "Read large .ipynb without images stays rejected and small .ipynb without images stays verbatim" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const big_src = "a" ** (MAX_FILE_BYTES + 1024);
+    const big_nb = try std.fmt.allocPrint(
+        a,
+        "{{\"cells\":[{{\"cell_type\":\"code\",\"id\":\"c1\",\"metadata\":{{}},\"outputs\":[],\"source\":[\"{s}\"]}}],\"metadata\":{{}},\"nbformat\":4,\"nbformat_minor\":5}}\n",
+        .{big_src},
+    );
+    defer a.free(big_nb);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big-noimg.ipynb", .data = big_nb });
+    const big_path = try tmpFilePath(a, tmp.dir, "big-noimg.ipynb");
+    defer a.free(big_path);
+
+    const ctx = testCtx();
+    const big_args = try readArgs(a, big_path, null, null);
+    defer a.free(big_args);
+    const big_out = try execute(&ctx, big_args);
+    defer a.free(big_out);
+    try std.testing.expect(std.mem.indexOf(u8, big_out, "\"error\":\"file too large") != null);
+
+    const small_nb = "{\"cells\":[{\"cell_type\":\"code\",\"id\":\"c1\",\"metadata\":{},\"outputs\":[],\"source\":[\"x=1\"]}],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "small.ipynb", .data = small_nb });
+    const small_path = try tmpFilePath(a, tmp.dir, "small.ipynb");
+    defer a.free(small_path);
+    const small_args = try readArgs(a, small_path, null, null);
+    defer a.free(small_args);
+    const small_out = try execute(&ctx, small_args);
+    defer a.free(small_out);
+    try std.testing.expect(std.mem.indexOf(u8, small_out, "inline image payload") == null);
+    try std.testing.expect(std.mem.indexOf(u8, small_out, small_nb[0 .. small_nb.len - 1]) != null);
+}
+
+test "Read large .ipynb still paginates at MAX_READ_OUTPUT_BYTES after image elision" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const b64 = "QUFB" ** 70000;
+    var buf: std.Io.Writer.Allocating = .init(a);
+    defer buf.deinit();
+    try buf.writer.writeAll("{\n  \"cells\": [\n    {\"cell_type\": \"code\", \"id\": \"c0\", \"metadata\": {}, \"source\": [");
+    for (0..2600) |idx| {
+        if (idx > 0) try buf.writer.writeAll(",\n      ");
+        try buf.writer.print("\"line_{d:0>4}_padding_text_to_grow_notebook_past_max_read_output_bytes_123456\\n\"", .{idx});
+    }
+    try buf.writer.print("], \"outputs\": [{{\"output_type\": \"display_data\", \"metadata\": {{}}, \"data\": {{\"image/png\": \"{s}\"}}}}]}}\n  ],\n  \"metadata\": {{}},\n  \"nbformat\": 4,\n  \"nbformat_minor\": 5\n}}\n", .{b64});
+    const nb = try buf.toOwnedSlice();
+    defer a.free(nb);
+    try std.testing.expect(nb.len > MAX_FILE_BYTES);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "paged.ipynb", .data = nb });
+    const path = try tmpFilePath(a, tmp.dir, "paged.ipynb");
+    defer a.free(path);
+
+    const ctx = testCtx();
+    const args = try readArgs(a, path, null, null);
+    defer a.free(args);
+    const out = try execute(&ctx, args);
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "output truncated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "1 inline image payload(s) were omitted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, b64[0..64]) == null);
+
+    const marker = "offset=";
+    const pos = std.mem.indexOf(u8, out, marker) orelse return error.TestExpectedEqual;
+    const num_start = pos + marker.len;
+    var num_end = num_start;
+    while (num_end < out.len and std.ascii.isDigit(out[num_end])) : (num_end += 1) {}
+    const next_offset = try std.fmt.parseInt(usize, out[num_start..num_end], 10);
+    try std.testing.expect(next_offset > 1);
+    const page2_args = try readArgs(a, path, next_offset, 20);
+    defer a.free(page2_args);
+    const page2_out = try execute(&ctx, page2_args);
+    defer a.free(page2_out);
+    const expected_line = try std.fmt.allocPrint(a, "line_{d:0>4}_padding_text", .{next_offset - 3});
+    defer a.free(expected_line);
+    try std.testing.expect(std.mem.indexOf(u8, page2_out, expected_line) != null);
+    try std.testing.expect(std.mem.indexOf(u8, page2_out, b64[0..64]) == null);
+}
+
+test "Read malformed and deeply nested large .ipynb falls back to file-too-large guard" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const bad = "{" ++ ("x" ** (MAX_FILE_BYTES + 10));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad.ipynb", .data = bad });
+    const bad_path = try tmpFilePath(a, tmp.dir, "bad.ipynb");
+    defer a.free(bad_path);
+
+    const deep = try json_depth.nested(a, "{\"cells\":[", 200, "]}" ++ (" " ** (MAX_FILE_BYTES + 10)));
+    defer a.free(deep);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "deep.ipynb", .data = deep });
+    const deep_path = try tmpFilePath(a, tmp.dir, "deep.ipynb");
+    defer a.free(deep_path);
+
+    const ctx = testCtx();
+    const bad_args = try readArgs(a, bad_path, null, null);
+    defer a.free(bad_args);
+    const bad_out = try execute(&ctx, bad_args);
+    defer a.free(bad_out);
+    try std.testing.expect(std.mem.indexOf(u8, bad_out, "\"error\":\"file too large") != null);
+
+    const deep_args = try readArgs(a, deep_path, null, null);
+    defer a.free(deep_args);
+    const deep_out = try execute(&ctx, deep_args);
+    defer a.free(deep_out);
+    try std.testing.expect(std.mem.indexOf(u8, deep_out, "\"error\":\"file too large") != null);
+}
+
+test "Read large .ipynb multiline image array preserves raw line numbers for offset, ReadState, and NotebookEdit" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const chunk = "QUFB" ** 32;
+    const arr_lines: usize = 2200;
+    var buf: std.Io.Writer.Allocating = .init(a);
+    defer buf.deinit();
+    try buf.writer.writeAll(
+        "{\n" ++
+            "  \"cells\": [\n" ++
+            "    {\n" ++
+            "      \"cell_type\": \"code\",\n" ++
+            "      \"id\": \"c1\",\n" ++
+            "      \"metadata\": {},\n" ++
+            "      \"source\": [\"plot()\\n\"],\n" ++
+            "      \"outputs\": [\n" ++
+            "        {\n" ++
+            "          \"output_type\": \"display_data\",\n" ++
+            "          \"metadata\": {},\n" ++
+            "          \"data\": {\n" ++
+            "            \"image/png\": [\n",
+    );
+    for (0..arr_lines) |idx| {
+        try buf.writer.print("              \"{s}\"{s}\n", .{ chunk, if (idx + 1 < arr_lines) "," else "" });
+    }
+    try buf.writer.writeAll(
+        "            ],\n" ++
+            "            \"text/plain\": [\"AFTER_IMAGE_LINE\"]\n" ++
+            "          }\n" ++
+            "        }\n" ++
+            "      ]\n" ++
+            "    }\n" ++
+            "  ],\n" ++
+            "  \"metadata\": {},\n" ++
+            "  \"nbformat\": 4,\n" ++
+            "  \"nbformat_minor\": 5\n" ++
+            "}\n",
+    );
+    const nb = try buf.toOwnedSlice();
+    defer a.free(nb);
+    try std.testing.expect(nb.len > MAX_FILE_BYTES);
+
+    const raw_total = wholeLines(nb, true);
+    const arr_first: usize = 13;
+    const arr_last: usize = arr_first + arr_lines + 1;
+    const after_line: usize = arr_last + 1;
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "multiline.ipynb", .data = nb });
+    const path = try tmpFilePath(a, tmp.dir, "multiline.ipynb");
+    defer a.free(path);
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+
+    const after_args = try readArgs(a, path, after_line, 2);
+    defer a.free(after_args);
+    const after_out = try execute(&ctx, after_args);
+    defer a.free(after_out);
+    const expected_after = try std.fmt.allocPrint(a, "{d: >6}\t            \"text/plain\": [\"AFTER_IMAGE_LINE\"]\n{d: >6}\t          }}", .{ after_line, after_line + 1 });
+    defer a.free(expected_after);
+    try std.testing.expect(std.mem.indexOf(u8, after_out, expected_after) != null);
+    try std.testing.expect(std.mem.indexOf(u8, after_out, "[omitted image/png:") == null);
+    const partial_entry = rs.get(path) orelse return error.TestExpectedEqual;
+    switch (partial_entry.seen) {
+        .lines => |set| {
+            try std.testing.expectEqual(@as(?u64, raw_total), set.total);
+            try std.testing.expectEqual(@as(usize, 1), set.items().len);
+            try std.testing.expectEqual(@as(u64, after_line), set.items()[0].first);
+            try std.testing.expectEqual(@as(u64, after_line + 2), set.items()[0].end);
+        },
+        .whole => return error.TestUnexpectedResult,
+    }
+
+    const inside_args = try readArgs(a, path, arr_first + 100, 1);
+    defer a.free(inside_args);
+    const inside_out = try execute(&ctx, inside_args);
+    defer a.free(inside_out);
+    const expected_range = try std.fmt.allocPrint(a, "lines {d}-{d}", .{ arr_first, arr_last });
+    defer a.free(expected_range);
+    const expected_arr_prefix = try std.fmt.allocPrint(a, "{d: >6}\t            \"image/png\": \"[omitted image/png:", .{arr_first});
+    defer a.free(expected_arr_prefix);
+    try std.testing.expect(std.mem.indexOf(u8, inside_out, expected_arr_prefix) != null);
+    try std.testing.expect(std.mem.indexOf(u8, inside_out, expected_range) != null);
+    try std.testing.expect(std.mem.indexOf(u8, inside_out, "AFTER_IMAGE_LINE") == null);
+
+    const oob_args = try readArgs(a, path, raw_total + 1, 1);
+    defer a.free(oob_args);
+    const oob_out = try execute(&ctx, oob_args);
+    defer a.free(oob_out);
+    const expected_oob = try std.fmt.allocPrint(a, "file has {d} lines", .{raw_total});
+    defer a.free(expected_oob);
+    try std.testing.expect(std.mem.indexOf(u8, oob_out, expected_oob) != null);
+
+    const full_args = try readArgs(a, path, null, null);
+    defer a.free(full_args);
+    const full_out = try execute(&ctx, full_args);
+    defer a.free(full_out);
+    try std.testing.expect(std.mem.indexOf(u8, full_out, expected_range) != null);
+    try std.testing.expect(std.mem.indexOf(u8, full_out, expected_after) != null);
+    try std.testing.expect(std.mem.indexOf(u8, full_out, chunk) == null);
+    const whole_entry = rs.get(path) orelse return error.TestExpectedEqual;
+    try std.testing.expect(whole_entry.seen == .whole);
+    try std.testing.expectEqual(@as(u64, nb.len), whole_entry.byte_size);
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, nb), whole_entry.content_hash);
+
+    const edit_args = try std.json.Stringify.valueAlloc(a, .{
+        .notebook_path = path,
+        .cell_id = "c1",
+        .new_source = "plot(2)\n",
+    }, .{});
+    defer a.free(edit_args);
+    a.free(try @import("notebook_edit.zig").execute(&ctx, edit_args));
+    const after_disk = try tmp.dir.readFileAlloc(std.testing.io, "multiline.ipynb", a, .limited(2 * 1024 * 1024));
+    defer a.free(after_disk);
+    try std.testing.expect(std.mem.indexOf(u8, after_disk, "plot(2)\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after_disk, chunk) != null);
 }
