@@ -16,6 +16,7 @@ const ToolResultReduction = Conversation.ToolResultReduction;
 const result_budget = @import("metacodes-kernel").result_budget;
 const json_mod = @import("metacodes-ai").json;
 const util_json = @import("metacodes-base").util.json;
+const repairInvalidUtf8 = @import("metacodes-base").util.utf8.repairInvalidUtf8;
 
 pub const SCHEMA = tool_result.PROJECTION_SCHEMA;
 pub const ENVELOPE_PREFIX = tool_result.ENVELOPE_PREFIX;
@@ -246,6 +247,16 @@ pub fn project(allocator: std.mem.Allocator, items: []Item, config: Config) !Sta
     const lengths = try allocator.alloc(usize, items.len);
     defer allocator.free(lengths);
 
+    var repair_growth: usize = 0;
+    for (items) |item| {
+        const original = item.content.*;
+        if (std.unicode.utf8ValidateSlice(original)) continue;
+        const repaired = try repairInvalidUtf8(allocator, original);
+        repair_growth += repaired.len - original.len;
+        allocator.free(original);
+        item.content.* = repaired;
+    }
+
     // Correct capture-time previews before anything is planned: an envelope
     // may be re-inlined outright here, which changes both what it costs and
     // whether it is exempt at all.
@@ -265,18 +276,17 @@ pub fn project(allocator: std.mem.Allocator, items: []Item, config: Config) !Sta
     // whatever it already is, so nothing downstream can restrain how far this
     // pass grows it. Restraining it here is the whole point.
     const regrow_allowance = uncapped.at(regrowCeiling(items, plan, lengths, config, uncapped));
-    for (items) |item| {
-        if (item.is_error) continue;
-        if (std.mem.eql(u8, item.tool_name, "ReadArtifact")) continue;
-        if (!isRecoverableEnvelope(item.content.*)) continue;
-        if (try regrowCommittedEnvelope(allocator, item, config, regrow_allowance)) {
+    var fixed_cost: usize = 0;
+    for (items, 0..) |item, index| {
+        const recovery = std.mem.eql(u8, item.tool_name, "ReadArtifact");
+        const regrow = if (!item.is_error and !recovery and isRecoverableEnvelope(item.content.*))
+            try regrowCommittedEnvelope(allocator, item, config, regrow_allowance)
+        else
+            Regrow.unchanged;
+        if (regrow == .rewritten) {
             stats.envelope_regrown_count += 1;
             if (!isProjectionEnvelope(item.content.*)) stats.envelope_reinlined_count += 1;
         }
-    }
-
-    var fixed_cost: usize = 0;
-    for (items, 0..) |item, index| {
         const content = item.content.*;
         if (recoverableEnvelopeOriginalBytes(content)) |original_bytes| {
             stats.raw_bytes +|= original_bytes;
@@ -295,13 +305,12 @@ pub fn project(allocator: std.mem.Allocator, items: []Item, config: Config) !Sta
         const structured = toolEmittedStructured(content);
         if (structured) stats.structured_result_count += 1;
         const image = isImageResult(content);
-        const exempt = image or
-            item.is_error or
-            isProjectionEnvelope(content) or
-            std.mem.eql(u8, item.tool_name, "ReadArtifact");
+        const exempt = image or item.is_error or recovery or
+            (isProjectionEnvelope(content) and regrow != .invalid_utf8);
         if (exempt) fixed_cost +|= accountedBytes(content);
         plan[index] = .{ .exempt = exempt, .structured = structured };
     }
+    stats.raw_bytes -|= repair_growth;
 
     // Wire-size cap for the turn's native images (the agent loop passes what
     // `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` leaves after the request's
@@ -352,6 +361,13 @@ pub fn project(allocator: std.mem.Allocator, items: []Item, config: Config) !Sta
         if (entry.exempt) continue;
         const len = item.content.*.len;
         if (allowance.cost(len) >= len) continue;
+        if (isRecoverableEnvelope(item.content.*)) {
+            if (shrinkRecoverableEnvelope(allocator, item.content.*, allowance.ceiling)) |shrunk| {
+                allocator.free(item.content.*);
+                item.content.* = shrunk;
+            }
+            continue;
+        }
         try spillOne(
             allocator,
             item,
@@ -504,6 +520,8 @@ fn validArtifactId(id: []const u8) bool {
     return true;
 }
 
+const Regrow = enum { unchanged, rewritten, invalid_utf8 };
+
 /// Re-render a committed artifact envelope against the current allowance.
 ///
 /// The capture path fills `artifact.Preview` from a **compile-time** array
@@ -516,38 +534,38 @@ fn validArtifactId(id: []const u8) bool {
 /// This layer holds the budget *and* `session_root`, so it is the one place
 /// that can correct it: re-read the artifact and re-render at the allowance
 /// the model can actually afford, or drop the envelope entirely when the
-/// original now fits inline. Returns true when the item was rewritten.
+/// original now fits inline.
 fn regrowCommittedEnvelope(
     allocator: std.mem.Allocator,
     item: Item,
     config: Config,
     allowance: Allowance,
-) !bool {
-    if (config.session_root.len == 0) return false;
+) !Regrow {
+    if (config.session_root.len == 0) return .unchanged;
     const current = item.content.*;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, current, .{}) catch return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, current, .{}) catch return .unchanged;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
+    if (parsed.value != .object) return .unchanged;
     const object = parsed.value.object;
 
-    const identity = parseEnvelopeIdentity(object) orelse return false;
+    const identity = parseEnvelopeIdentity(object) orelse return .unchanged;
     const original_bytes = identity.original_bytes;
     const capture_complete = identity.capture_complete;
     const shown = previewShownBytes(object);
 
-    // Re-inline whenever the whole original now fits. This is the case the
-    // constant got most wrong: a result a few kilobytes long, spilled at
-    // capture time, then kept as a 1.5KB preview under a budget with room for
-    // all of it.
     // `original_bytes` is a Source count and `ceiling` an Encoded budget; the
     // crossing is sound because an encoded byte never costs less than the
     // source byte it came from, and re-inlining makes the content its own
     // envelope so the two are directly comparable there.
     if (capture_complete and original_bytes <= allowance.ceiling) {
         if (readWholeArtifact(allocator, config.session_root, identity.artifact_id, original_bytes)) |whole| {
+            if (!std.unicode.utf8ValidateSlice(whole)) {
+                allocator.free(whole);
+                return .invalid_utf8;
+            }
             allocator.free(@constCast(current));
             item.content.* = whole;
-            return true;
+            return .rewritten;
         } else |_| {}
     }
 
@@ -558,7 +576,7 @@ fn regrowCommittedEnvelope(
     // pre-filter, and is precisely the reasoning that used to be implicit here
     // while `target` was silently reused as a source length below.
     const target_as_source_bound = result_budget.Source.of(target.raw());
-    if (result_budget.Source.of(shown).lte(target_as_source_bound) == false) return false;
+    if (result_budget.Source.of(shown).lte(target_as_source_bound) == false) return .unchanged;
 
     // Read a *superset* of what can fit, for the same reason, then cut it to
     // the encoded budget in `renderEnvelopeWithPreview`. Handing the raw chunks
@@ -574,12 +592,12 @@ fn regrowCommittedEnvelope(
     const source_bound = @min(target_as_source_bound.raw(), artifact.MAX_READ_BYTES * 2);
     const head_read: usize = @min(source_bound / 4 * 3, artifact.MAX_READ_BYTES);
     const tail_read: usize = @min(source_bound -| head_read, artifact.MAX_READ_BYTES);
-    if (head_read == 0) return false;
-    var head = artifact.readChunk(allocator, config.session_root, identity.artifact_id, 0, head_read) catch return false;
+    if (head_read == 0) return .unchanged;
+    var head = artifact.readChunk(allocator, config.session_root, identity.artifact_id, 0, head_read) catch return .unchanged;
     defer head.deinit();
     const tail_offset = original_bytes -| tail_read;
     var tail = if (tail_read > 0 and tail_offset >= head.bytes.len)
-        artifact.readChunk(allocator, config.session_root, identity.artifact_id, tail_offset, tail_read) catch return false
+        artifact.readChunk(allocator, config.session_root, identity.artifact_id, tail_offset, tail_read) catch return .unchanged
     else
         null;
     defer if (tail) |*chunk| chunk.deinit();
@@ -591,11 +609,11 @@ fn regrowCommittedEnvelope(
     // burns the prompt-cache tail of this result for nothing.
     if (rendered.shown_source_bytes <= shown) {
         allocator.free(rendered.bytes);
-        return false;
+        return .unchanged;
     }
     allocator.free(@constCast(current));
     item.content.* = rendered.bytes;
-    return true;
+    return .rewritten;
 }
 
 /// Everything a committed artifact envelope's recovery contract depends on,
@@ -1997,6 +2015,56 @@ fn captureTimeEnvelope(allocator: std.mem.Allocator, root: []const u8, payload: 
     var rendered = try body.render(allocator);
     defer rendered.deinit(allocator);
     return allocator.dupe(u8, rendered.bytes);
+}
+
+test "UTF-8 tool results: price replacement bytes against the item and turn budgets" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const budget = result_budget.Budget.floor;
+    for ([_]usize{ 1, 4 }) |count| {
+        const input_len: usize = if (count == 1) 4096 else 2048;
+        var contents = [_][]const u8{""} ** 4;
+        defer for (contents) |content| a.free(content);
+        var items: [4]Item = undefined;
+        for (items[0..count], 0..) |*item, i| {
+            contents[i] = try a.dupe(u8, ("\xff" ** 4096)[0..input_len]);
+            item.* = .{ .tool_name = "Grep", .content = &contents[i], .is_error = false };
+        }
+        const stats = try project(a, items[0..count], .{ .session_root = root_buffer[0..root_len], .budget = budget });
+        try std.testing.expectEqual(count * input_len, stats.raw_bytes);
+        try std.testing.expect(!stats.budget_exhausted);
+        try std.testing.expect(stats.projected_bytes <= budget.per_turn_bytes);
+        for (contents[0..count]) |content| {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(content));
+            try std.testing.expect(content.len <= budget.per_result_bytes);
+            try std.testing.expect(isRecoverableEnvelope(content));
+        }
+    }
+}
+
+test "UTF-8 tool results: retained binary envelopes share the turn budget" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const budget = result_budget.Budget.floor;
+    var contents = [_][]const u8{""} ** 8;
+    defer for (contents) |content| a.free(content);
+    var items: [contents.len]Item = undefined;
+    for (&items, &contents) |*item, *content| {
+        content.* = try captureTimeEnvelope(a, root, "\xff" ** 1536);
+        item.* = .{ .tool_name = "HostStream", .content = content, .is_error = false };
+    }
+    const stats = try project(a, &items, .{ .session_root = root, .budget = budget });
+    try std.testing.expectEqual(0, stats.envelope_reinlined_count);
+    try std.testing.expect(!stats.budget_exhausted);
+    try std.testing.expect(stats.projected_bytes <= budget.per_turn_bytes);
+    for (contents) |content| try std.testing.expect(isRecoverableEnvelope(content));
 }
 
 test "a capture-time envelope small enough for the budget is re-inlined" {
