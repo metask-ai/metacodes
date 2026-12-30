@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Install metacodes on Windows from a release archive (or an unpacked release
 unit): the TUI, TinyKG (CLI + daemon) and both Lean kernels. The standard

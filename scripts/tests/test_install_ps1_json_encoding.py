@@ -26,6 +26,7 @@ class InstallPs1JsonEncoding(unittest.TestCase):
         self.assertEqual([], missing, "Get-Content -Raw without -Encoding UTF8 (Windows PowerShell 5.1 reads ANSI)")
 
     def test_install_ps1_no_path_and_registry_preservation(self) -> None:
+        self.assertFalse(INSTALL_PS1.read_bytes().startswith(b"\xef\xbb\xbf"), "install.ps1 must not start with a UTF-8 BOM")
         text = INSTALL_PS1.read_text(encoding="utf-8")
         self.assertIn("--no-path", text)
         self.assertIn("--ensure-path", text)
