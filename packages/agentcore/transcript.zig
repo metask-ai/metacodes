@@ -369,13 +369,13 @@ pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
     else
         return provider.invalid(failure, "invalid_sort", &.{.{ .key = "sort", .value = request.sort }});
 
-    const root = try stateRoot(failure);
     if (!all_scope) {
         if (request.modified_after_ms != null or request.modified_before_ms != null or request.only_archived != null or request.limit != null) {
             return provider.invalid(failure, "invalid_filter_for_scope", &.{.{ .key = "scope", .value = request.scope }});
         }
         const raw_cwd = request.cwd orelse return provider.invalid(failure, "invalid_cwd", &.{});
         const cwd = try canonicalCwd(arena, raw_cwd, failure);
+        const root = try stateRoot(failure);
         const project_dir = transcript.projectDir(arena, root, cwd.canonical) catch return auth.outOfMemory(failure);
         const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
         const listed = session_query.list(arena, sessions, .{
@@ -402,13 +402,17 @@ pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
         return provider.invalid(failure, "invalid_limit", &.{});
     }
 
-    var cwd_raw: ?[]const u8 = null;
-    var project_dir: []const u8 = "";
+    var cwd_pair: ?CwdPair = null;
     if (request.cwd) |raw_cwd| {
-        const cwd = try canonicalCwd(arena, raw_cwd, failure);
-        cwd_raw = cwd.raw;
-        project_dir = transcript.projectDir(arena, root, cwd.canonical) catch return auth.outOfMemory(failure);
+        cwd_pair = try canonicalCwd(arena, raw_cwd, failure);
     }
+
+    const root = try stateRoot(failure);
+    const cwd_raw: ?[]const u8 = if (cwd_pair) |pair| pair.raw else null;
+    const project_dir: []const u8 = if (cwd_pair) |pair|
+        transcript.projectDir(arena, root, pair.canonical) catch return auth.outOfMemory(failure)
+    else
+        "";
 
     const all = transcript.listSessionsAllFolders(cwd_raw, root, legacyRoot(), .{
         .modified_after_ms = request.modified_after_ms,
