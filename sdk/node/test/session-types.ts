@@ -1,6 +1,6 @@
 import {
   AgentCoreError, CheckpointLimits, CompactResult, DurableBudgetProfile, Goal, ImportProgress, RunResult, Runtime, Session,
-  SkillInput, SkillPolicy,
+  McpApplyReport, McpConnector, McpSelection, McpServer, SkillInput, SkillPolicy,
 } from '../index';
 
 export function submit(session: Session, input: string): number {
@@ -9,6 +9,45 @@ export function submit(session: Session, input: string): number {
 
 export function cancel(session: Session): void {
   session.abortCompact(7n);
+}
+
+export async function hostMcp(workspace: string, bytes: Uint8Array) {
+  type Connection = { era: string };
+  const connector: McpConnector<Connection> = {
+    async open({ requestedEra }) {
+      return { status: 'ok', connection: { era: requestedEra } };
+    },
+    async request({ signal, connection, requestJson }) {
+      if (signal.aborted) return { status: 'cancelled' };
+      if (!requestJson || !connection.era) return { status: 'fatal' };
+      return { status: 'response', httpStatus: 0, body: bytes };
+    },
+    async requestToolStream({ sink }) {
+      if (BigInt(bytes.length) > sink.maxBytes) return 'server_error';
+      return sink.write(bytes) === 'ok' ? 'response' : 'fatal';
+    },
+    notify({ notificationJson }) { return notificationJson ? 'ok' : 'failed'; },
+    async close(connection) { connection.era = ''; },
+  };
+  const server: McpServer<Connection> = {
+    namespace: 'demo', transport: 'stdio', negotiationPolicy: 'auto',
+    serverBindingIdentity: new Uint8Array(32).fill(1), configurationFingerprint: new Uint8Array(32).fill(2),
+    clientName: 'demo', clientVersion: '1', timeoutMs: 1000, connector,
+  };
+  const runtime = new Runtime({
+    mcpServers: [server], mcpCatalogLimits: { maxServers: 1n, maxNamespaceBytes: 24n, maxIssues: 16n },
+  });
+  const generation: bigint = await runtime.refreshMcp();
+  const tool = runtime.describeMcp().tools[0];
+  const mcpSelection: McpSelection = { selectors: [{ serverBindingIdentity: server.serverBindingIdentity, toolName: tool.canonical_name }] };
+  const session = runtime.session('mock-model', { workspace, mcpSelection });
+  const report: McpApplyReport = await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [server] });
+  if (report.disposition === 'applied') session.updateMcpSelection({ selectors: [] });
+  const { data } = session.exportCheckpoint();
+  session.close();
+  runtime.restoreSession({ workspace, checkpoint: data, mcpSelection });
+  runtime.close();
+  return report.catalogGeneration - generation;
 }
 
 export async function skillsAndGoals(runtime: Runtime, workspace: string) {
