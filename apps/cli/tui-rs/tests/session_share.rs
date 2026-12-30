@@ -4128,7 +4128,23 @@ fn release_failed_hides_raw_engine_error_names_while_preserving_readable_words()
         "Not released: could not hand over this session; try again in a moment."
     );
     assert_eq!(
+        share_text::release_failed("CoreError: core error: ReleaseFailed"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
         share_text::release_failed("InvalidState: SessionOpen"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("InvalidState: invalid state: SessionOpen"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("InternalError: FooBar"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("CoreError: core error: OutOfMemory"),
         "Not released: could not hand over this session; try again in a moment."
     );
     assert_eq!(

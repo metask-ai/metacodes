@@ -1719,3 +1719,196 @@ fn checkpoint_resource_limit_shows_readable_guidance() {
         "should not leak raw stop name: {shown}"
     );
 }
+
+#[test]
+fn unlisted_line_hides_list_sessions_and_internal_engine_error_names() {
+    use metacodes_tui::app::sessions::unlisted_line;
+
+    assert_eq!(
+        unlisted_line("listSessions failed: CoreError: core error: ReadFailed"),
+        "Could not list saved sessions: its saved files could not be opened; check that you may read and write them."
+    );
+    assert_eq!(
+        unlisted_line("listSessions failed: AccessDenied"),
+        "Could not list saved sessions: no permission to read or write its saved files."
+    );
+    assert_eq!(
+        unlisted_line("list_sessions slot missing"),
+        "Could not list saved sessions: please try again."
+    );
+    assert_eq!(
+        unlisted_line("CoreError: core error: OutOfMemory"),
+        "Could not list saved sessions: please try again."
+    );
+    assert_eq!(
+        unlisted_line("Unsupported"),
+        "Could not list saved sessions: Unsupported."
+    );
+    assert_eq!(
+        unlisted_line("no session list"),
+        "Could not list saved sessions: no session list."
+    );
+    let bidi = unlisted_line("listSessions failed: bad \u{202E}error");
+    assert!(!bidi.contains('\u{202E}'), "{bidi:?}");
+    assert!(!bidi.contains("listSessions"), "{bidi:?}");
+    assert_eq!(bidi, "Could not list saved sessions: bad error.");
+    assert_eq!(
+        unlisted_line("listSessions failed: \u{202E}CoreError: core error: OutOfMemory"),
+        "Could not list saved sessions: please try again."
+    );
+}
+
+#[test]
+fn resume_clears_queued_messages_and_pending_skill_changes() {
+    use metacodes_tui::app::Queued;
+    use metacodes_tui::app::skills::SkillState;
+
+    let mut d = with_two_sessions("");
+    d.state.queued.push(Queued {
+        local: 1,
+        text: "stale queued message".into(),
+        sent: false,
+        input_id: None,
+    });
+    d.state
+        .pending_skill_changes
+        .push(("old-skill".into(), SkillState::Off));
+    send(&mut d, "/resume");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(resumed(&d), vec![FIRST.to_string()]);
+    assert!(d.state.queued.is_empty());
+    assert!(d.state.pending_skill_changes.is_empty());
+    assert!(
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.text.contains("stale queued message")),
+        "{}",
+        screen(&d)
+    );
+}
+
+#[test]
+fn picker_supports_paging_home_end_ctrl_np_and_keeps_jk_for_filtering() {
+    let mut d = driver("");
+    let sessions: Vec<serde_json::Value> = (0..25)
+        .map(|i| {
+            serde_json::json!({
+                "session_id": format!("cccc{i:020}"),
+                "title": if i == 5 { "jira ticket".to_string() } else { format!("session number {i:02}") },
+                "model": "m",
+                "last_modified_ns": ns_ago(60 * (i + 1)),
+                "message_count": 2,
+            })
+        })
+        .collect();
+    d.kernel.sessions_json =
+        Some(serde_json::json!({"project_dir": "/p", "sessions": sessions}).to_string());
+    send(&mut d, "/resume");
+    let sel = |d: &Driver| d.state.resume_picker.as_ref().expect("picker").sel;
+    assert_eq!(sel(&d), 0);
+    d.event(key(KeyCode::PageDown));
+    assert_eq!(sel(&d), 10);
+    d.event(key(KeyCode::PageUp));
+    assert_eq!(sel(&d), 0);
+    d.event(key(KeyCode::End));
+    assert_eq!(sel(&d), 24);
+    d.event(key(KeyCode::Home));
+    assert_eq!(sel(&d), 0);
+    d.event(ctrl('n'));
+    assert_eq!(sel(&d), 1);
+    d.event(ctrl('p'));
+    assert_eq!(sel(&d), 0);
+    d.event(key(KeyCode::Char('j')));
+    d.event(key(KeyCode::Char('k')));
+    assert_eq!(
+        d.state.resume_picker.as_ref().map(|p| p.query.as_str()),
+        Some("jk")
+    );
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.resume_picker.is_some());
+    assert_eq!(
+        d.state.resume_picker.as_ref().map(|p| p.query.as_str()),
+        Some("")
+    );
+}
+
+#[test]
+fn route_refresh_updates_footer_model_on_resume_and_respects_epoch_and_unbound() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::calls;
+    use metacodes_tui::app::sessions;
+    use metacodes_tui::kernel::Reply;
+
+    let mut d = with_two_sessions("");
+    let fx = sessions::resumed(&mut d.state, "/resume fix the build", &[], false);
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::Kernel(calls::Ask::RouteRefresh { epoch }) if *epoch == d.state.session_epoch)),
+        "{fx:?}"
+    );
+    let epoch = d.state.session_epoch;
+    let route_json = serde_json::json!({
+        "model": "gpt-5",
+        "model_line": "gpt-5 · openai",
+        "offer": "offer-gpt-5",
+        "provider": "OpenAI",
+        "provider_id": "openai",
+        "model_id": "gpt-5",
+        "endpoint": "https://api.openai.com/v1/responses",
+        "credential": "api key",
+        "metask_sign_in": false,
+        "effort": "high",
+        "preset": null,
+        "failure_route": null,
+    })
+    .to_string();
+    let stale_fx = calls::reply(
+        &mut d.state,
+        calls::Ask::RouteRefresh {
+            epoch: epoch.wrapping_sub(1),
+        },
+        Ok(Reply::Json(route_json.clone())),
+    );
+    assert!(stale_fx.is_empty());
+    assert_ne!(d.state.info.model, "gpt-5");
+
+    let live_fx = calls::reply(
+        &mut d.state,
+        calls::Ask::RouteRefresh { epoch },
+        Ok(Reply::Json(route_json)),
+    );
+    assert!(
+        live_fx.iter().any(|e| matches!(e, Effect::Redraw)),
+        "{live_fx:?}"
+    );
+    assert_eq!(d.state.info.model, "gpt-5");
+    assert_eq!(d.state.info.model_line, "gpt-5 · openai");
+    assert_eq!(d.state.route_provider.as_deref(), Some("OpenAI"));
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("offer-gpt-5"));
+
+    d.state.set_unbound(Some("no model".into()));
+    let empty_route = serde_json::json!({
+        "model": "",
+        "model_line": "no model set",
+        "offer": null,
+        "provider": null,
+        "provider_id": null,
+        "model_id": null,
+        "endpoint": null,
+        "credential": null,
+        "metask_sign_in": false,
+        "effort": null,
+        "preset": null,
+        "failure_route": null,
+    })
+    .to_string();
+    let unbound_fx = calls::reply(
+        &mut d.state,
+        calls::Ask::RouteRefresh { epoch },
+        Ok(Reply::Json(empty_route)),
+    );
+    assert!(unbound_fx.is_empty());
+    assert_eq!(d.state.info.unbound.as_deref(), Some("no model"));
+}
