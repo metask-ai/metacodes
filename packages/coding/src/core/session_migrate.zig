@@ -4925,7 +4925,11 @@ const CopyRig = struct {
     fn sessions(self: *CopyRig) !usize {
         const names = try listEntryNames(a, std.fs.path.dirname(self.dir).?);
         defer freeStringSlice(a, names);
-        return names.len;
+        var count: usize = 0;
+        for (names) |name| {
+            if (!std.mem.eql(u8, name, transcript.FOLDER_META_NAME)) count += 1;
+        }
+        return count;
     }
 
     fn fingerprint(self: *CopyRig) !u64 {

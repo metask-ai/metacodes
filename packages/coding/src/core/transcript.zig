@@ -7181,7 +7181,7 @@ test "deleteSession refuses a session whose Run lease another holder has, keeps 
     var it = pdir.open(project_z.ptr) orelse return error.TestUnexpectedResult;
     defer pdir.close(&it);
     while (pdir.next(&it)) |ent| {
-        if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..")) continue;
+        if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..") or std.mem.eql(u8, ent.name, FOLDER_META_NAME)) continue;
         std.debug.print("left behind: {s}\n", .{ent.name});
         return error.TestUnexpectedResult;
     }
@@ -7276,7 +7276,7 @@ test "deleteSession leaves a writer blocked on the transcript lock no session to
     thread.join();
     try deleted;
     try std.testing.expectEqual(FlushOutcome{ .failed = .path_not_found }, Flusher.outcome);
-    try testExpectDirEntries(a, std.fs.path.dirname(writer.dir).?, &.{});
+    try testExpectDirEntries(a, std.fs.path.dirname(writer.dir).?, &.{FOLDER_META_NAME});
 }
 
 test "deleteSession that cannot move the session aside leaves it whole and listed, with no lease, lock or tombstone behind" {
@@ -7320,14 +7320,14 @@ test "deleteSession that cannot move the session aside leaves it whole and liste
     defer a.free(after);
     for (before.items, after) |name, *slot| slot.* = name;
     try testExpectDirEntries(a, dir, after);
-    try testExpectDirEntries(a, std.fs.path.dirname(dir).?, &.{sid.asSlice()});
+    try testExpectDirEntries(a, std.fs.path.dirname(dir).?, &.{ sid.asSlice(), FOLDER_META_NAME });
     const listed = try listSessions("/dummy/cwd", root, a);
     defer freeSessionList(listed, a);
     try std.testing.expectEqual(@as(usize, 1), listed.len);
     try std.testing.expectEqualStrings(sid.asSlice(), listed[0].id);
 
     try deleteSession(a, root, "/dummy/cwd", sid);
-    try testExpectDirEntries(a, std.fs.path.dirname(dir).?, &.{});
+    try testExpectDirEntries(a, std.fs.path.dirname(dir).?, &.{FOLDER_META_NAME});
 }
 
 test "a delete by content id keeps the session lock to the end; where the lock has to go first, a session opened in the gap stays whole" {
@@ -7378,12 +7378,12 @@ test "a delete by content id keeps the session lock to the end; where the lock h
         try std.testing.expectEqual(@as(?session_lock.AcquireError, error.SessionAlreadyOpen), Opener.refused);
         var deleted = try outcome;
         deleted.deinit(a);
-        return testExpectDirEntries(a, project, &.{});
+        return testExpectDirEntries(a, project, &.{FOLDER_META_NAME});
     }
     var opened = Opener.taken orelse return error.TestUnexpectedResult;
     defer opened.release();
     try std.testing.expectError(error.DeleteFailed, outcome);
-    try testExpectDirEntries(a, project, &.{sid.asSlice()});
+    try testExpectDirEntries(a, project, &.{ sid.asSlice(), FOLDER_META_NAME });
     const after = try snapshotDirectory(a, dir);
     defer freeSnapshot(a, after);
     try std.testing.expectEqual(before.len, after.len);
@@ -7394,7 +7394,7 @@ test "a delete by content id keeps the session lock to the end; where the lock h
     opened.release();
     var deleted = try deleteSessionIfUnchanged(a, root, null, "/dummy/cwd", sid, .{ .id = saved, .found = &found });
     deleted.deinit(a);
-    try testExpectDirEntries(a, project, &.{});
+    try testExpectDirEntries(a, project, &.{FOLDER_META_NAME});
     std.debug.print("ran on Windows: a session opened in the delete gap stays whole\n", .{});
 }
 
@@ -7860,7 +7860,7 @@ test "deleteSession removes a deeply nested session whole and leaves no tombston
     pfs.close(fd);
 
     try deleteSession(a, root, "/dummy/cwd", sid);
-    try testExpectDirEntries(a, std.fs.path.dirname(dir).?, &.{});
+    try testExpectDirEntries(a, std.fs.path.dirname(dir).?, &.{FOLDER_META_NAME});
 }
 
 test "deleteSession whose removal fails reports the session deleted, never lists it again, and the next delete removes what it left" {
@@ -7897,8 +7897,9 @@ test "deleteSession whose removal fails reports the session deleted, never lists
 
     var left = try testDirEntries(a, project);
     defer testFreeDirEntries(a, &left);
-    try std.testing.expectEqual(@as(usize, 1), left.items.len);
+    try std.testing.expectEqual(@as(usize, 2), left.items.len);
     try std.testing.expect(isTombstoneName(left.items[0]));
+    try std.testing.expectEqualStrings(FOLDER_META_NAME, left.items[1]);
     const left_pinned = try std.fmt.allocPrintSentinel(a, "{s}/{s}/pinned", .{ project, left.items[0] }, 0);
     defer a.free(left_pinned);
     try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(left_pinned.ptr, 0o700));
@@ -7907,7 +7908,7 @@ test "deleteSession whose removal fails reports the session deleted, never lists
     const next_dir = try testSavedSession(a, root, next);
     defer a.free(next_dir);
     try deleteSession(a, root, "/dummy/cwd", next);
-    try testExpectDirEntries(a, project, &.{});
+    try testExpectDirEntries(a, project, &.{FOLDER_META_NAME});
 }
 
 test "deleteSession removes saved session and refuses missing or symlink" {
