@@ -481,15 +481,11 @@ pub const Writer = struct {
         errdefer allocator.free(dir);
 
         try checkWritableFormat(dir, allocator);
-        var deletion: ForgottenDeletion = .{ .sessions_root = state_root.path, .id = sid };
-        errdefer deletion.remember(allocator);
-        if (!hasTranscriptFile(dir)) try deletion.forget();
         try util_fs.mkdirParents(dir);
 
         var held_lock = try session_lock.SessionLock.acquireWith(dir, lock_options);
         errdefer held_lock.release();
         const is_new = !hasTranscriptFile(dir);
-        if (is_new) try deletion.forget();
 
         log.info("transcript", "session dir={s}", .{dir});
         return .{
@@ -677,16 +673,30 @@ pub const Writer = struct {
             if (!self.needs_repair) taken_back.* = true;
             return err;
         };
+        const may_clear_deletion = self.flushed_count == 0 and conversation.messages.items.len > 0;
+        var deletion: ?ForgottenDeletion = if (may_clear_deletion) deletionFromDir(self.dir) else null;
+        var persisted = false;
+        errdefer if (!persisted) if (deletion) |*forgotten| forgotten.remember(self.allocator);
         if (self.needs_repair) {
+            if (deletion) |*forgotten| forgotten.forget() catch |err| {
+                taken_back.* = true;
+                return err;
+            };
             try self.rewriteAll(conversation);
+            persisted = true;
             self.needs_repair = false;
             self.seen_shrink_epoch = conversation.shrink_epoch;
         }
         if (self.seen_shrink_epoch != conversation.shrink_epoch) {
+            if (deletion) |*forgotten| forgotten.forget() catch |err| {
+                taken_back.* = true;
+                return err;
+            };
             self.rewriteAll(conversation) catch |err| {
                 taken_back.* = true;
                 return err;
             };
+            persisted = true;
             self.seen_shrink_epoch = conversation.shrink_epoch;
         }
         const meta_only = !replaces and self.flushed_count == conversation.messages.items.len and self.flushed_count > 0;
@@ -707,7 +717,14 @@ pub const Writer = struct {
             self.content = if (self.digest) |*digest| digest.with(conversation.compact_boundary, conversation.compact_summary) else null;
             return null;
         }
-        if (!replaces and !meta_only) try self.appendNew(conversation, taken_back);
+        if (!replaces and !meta_only) {
+            if (deletion) |*forgotten| forgotten.forget() catch |err| {
+                taken_back.* = true;
+                return err;
+            };
+            try self.appendNew(conversation, taken_back);
+            persisted = true;
+        }
 
         const meta_error: ?anyerror = stage_error orelse failureOf(installStagedMeta(self.dir));
         if (meta_error) |err| {
@@ -3822,6 +3839,16 @@ pub const ForgottenDeletion = struct {
     }
 };
 
+fn deletionFromDir(dir: []const u8) ?ForgottenDeletion {
+    const id_slice = std.fs.path.basename(dir);
+    const id = SessionId.fromSlice(id_slice) orelse return null;
+    const project_dir = std.fs.path.dirname(dir) orelse return null;
+    const projects_dir = std.fs.path.dirname(project_dir) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(projects_dir), "projects")) return null;
+    const sessions_root = std.fs.path.dirname(projects_dir) orelse return null;
+    return .{ .sessions_root = sessions_root, .id = id };
+}
+
 fn recordedDeletion(sessions_root: []const u8, sid: []const u8) enum { none, named, unreadable } {
     if (sessions_root.len == 0 or SessionId.fromSlice(sid) == null) return .none;
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -6924,9 +6951,74 @@ test "a deleted session that could not be started over stays deleted" {
     defer freeSessionList(listed, a);
     try std.testing.expectEqual(@as(usize, 0), listed.len);
     try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(in_the_way.ptr));
+    {
+        var writer = try Writer.init(a, T.cwd, shared, "m", rig.sid);
+        defer writer.deinit();
+        try std.testing.expect(isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+    }
+    try std.testing.expect(isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+    const still_listed = try listSessionsMerged(T.cwd, shared, .{ .path = rig.legacy_root }, a);
+    defer freeSessionList(still_listed, a);
+    try std.testing.expectEqual(@as(usize, 0), still_listed.len);
+
     var writer = try Writer.init(a, T.cwd, shared, "m", rig.sid);
     defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    try std.testing.expect(isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+    try conv.appendText(.user, "started over");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
     try std.testing.expect(!isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+}
+
+test "a deleted session whose first flush fails stays deleted until a flush writes" {
+    const a = std.testing.allocator;
+    const T = TwoCopies;
+    var rig: T = undefined;
+    try rig.init(.{ T.first, T.plain }, .{ T.first, T.plain });
+    defer rig.deinit();
+    const shared: StateRoot = .{ .path = rig.shared_root };
+    var outcome = try deleteSessionEverywhere(a, shared, null, T.cwd, rig.sid);
+    defer outcome.deinit(a);
+    var writer = try Writer.init(a, T.cwd, shared, "m", rig.sid);
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "new conversation");
+
+    const blocking_transcript = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{rig.shared}, 0);
+    defer a.free(blocking_transcript);
+    try util_fs.mkdirParents(blocking_transcript);
+    try std.testing.expect(writer.flushWithOutcome(&conv) != .written);
+    try std.testing.expect(isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(blocking_transcript.ptr));
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    try std.testing.expect(!isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+}
+
+test "a deleted session whose marker cannot be removed refuses its first flush without writing a transcript" {
+    if (@import("builtin").os.tag == .windows or std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const T = TwoCopies;
+    var rig: T = undefined;
+    try rig.init(.{ T.first, T.plain }, .{ T.first, T.plain });
+    defer rig.deinit();
+    const shared: StateRoot = .{ .path = rig.shared_root };
+    var outcome = try deleteSessionEverywhere(a, shared, null, T.cwd, rig.sid);
+    defer outcome.deinit(a);
+    const markers = try std.fmt.allocPrintSentinel(a, "{s}/" ++ DELETED_MARKERS_DIR, .{rig.shared_root}, 0);
+    defer a.free(markers);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(markers.ptr, 0o500));
+    defer _ = pfs.chmod(markers.ptr, 0o700);
+    var writer = try Writer.init(a, T.cwd, shared, "m", rig.sid);
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "blocked");
+    try std.testing.expectEqual(FlushOutcome{ .failed = .io_error }, writer.flushWithOutcome(&conv));
+    try std.testing.expect(isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+    try std.testing.expect(!hasTranscriptFile(rig.shared));
 }
 
 test "a full disk does not keep a session from being deleted: an empty marker says the same, and hides the original in another place" {
