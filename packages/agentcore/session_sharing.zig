@@ -150,28 +150,19 @@ pub fn occupancy(core_runtime: *AgentRuntime, outbox: *Outbox, request_json: []c
     const arena = arena_state.allocator();
     const request = try provider.parse(OccupancyRequest, arena, request_json, failure);
     if (request.session_ids.len > MAX_SESSIONS) return provider.invalid(failure, "too_many_sessions", &.{});
-    const raw_cwd = try saved.lexicalCwd(arena, request.cwd, failure);
     const root = try saved.stateRoot(failure);
-    const lex_hashes = transcript.lexicalSessionCwdHashes(arena, raw_cwd) catch return auth.outOfMemory(failure);
-    var all_lexical_hits = request.session_ids.len > 0;
+    var valid_ids: std.ArrayList(SessionId) = .empty;
+    var all_valid = request.session_ids.len > 0;
     for (request.session_ids) |text| {
-        const id = publicId(text) orelse {
-            all_lexical_hits = false;
+        if (publicId(text)) |id| {
+            valid_ids.append(arena, id) catch return auth.outOfMemory(failure);
+        } else {
+            all_valid = false;
             break;
-        };
-        const found = transcript.resolveExistingSessionDirForHashes(arena, root, saved.legacyRoot(), lex_hashes, id) catch return auth.outOfMemory(failure);
-        if (found == null) {
-            const deleted = transcript.isDeletionCompleteForHashes(arena, root, lex_hashes, id) catch return auth.outOfMemory(failure);
-            if (!deleted) {
-                all_lexical_hits = false;
-                break;
-            }
         }
     }
-    const hashes = if (all_lexical_hits) lex_hashes else blk: {
-        const cwd = try saved.canonicalCwd(arena, request.cwd, failure);
-        break :blk transcript.sessionCwdHashes(arena, cwd.raw) catch return auth.outOfMemory(failure);
-    };
+    const lookup_ids: []const SessionId = if (all_valid) valid_ids.items else &.{};
+    const hashes = try saved.resolveLookupHashes(arena, root, request.cwd, lookup_ids, .existing_or_deleted, failure);
     const own_requests = outbox.snapshot();
     var out = Writer.init();
     defer out.deinit();

@@ -426,6 +426,63 @@ pub fn readVerifiedFolderPath(
     return try allocator.dupe(u8, path_val.string);
 }
 
+pub fn hasVerifiedCanonicalFolderRecord(
+    allocator: std.mem.Allocator,
+    sessions_root: StateRoot,
+    dir_hash: []const u8,
+) error{OutOfMemory}!bool {
+    const proj_dir = try projectDirForHash(allocator, sessions_root, dir_hash);
+    defer allocator.free(proj_dir);
+    const recorded = (try readVerifiedFolderPath(allocator, proj_dir, dir_hash)) orelse return false;
+    defer allocator.free(recorded);
+    const windows_style = @import("builtin").os.tag == .windows or isWindowsStylePath(recorded);
+    const hashes = try sessionCwdHashesForStyle(allocator, recorded, null, windows_style);
+    return std.mem.eql(u8, &hashes.canonical, dir_hash);
+}
+
+pub fn hasAnySessionInOtherProjectDir(
+    allocator: std.mem.Allocator,
+    sessions_root: StateRoot,
+    legacy_root: ?StateRoot,
+    excluded_hashes: CwdHashes,
+    ids: []const SessionId,
+) error{OutOfMemory}!bool {
+    if (ids.len == 0) return false;
+    var roots_buf: [2]StateRoot = undefined;
+    var roots_len: usize = 0;
+    roots_buf[roots_len] = sessions_root;
+    roots_len += 1;
+    if (legacy_root) |lr| {
+        if (lr.path.len > 0 and !std.mem.eql(u8, lr.path, sessions_root.path)) {
+            roots_buf[roots_len] = lr;
+            roots_len += 1;
+        }
+    }
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    for (roots_buf[0..roots_len]) |root| {
+        const projects_z = try std.fmt.allocPrintSentinel(allocator, "{s}/projects", .{root.path}, 0);
+        defer allocator.free(projects_z);
+        var it = pdir.open(projects_z.ptr) orelse {
+            if (isNotFoundErrno()) continue;
+            return true;
+        };
+        defer pdir.close(&it);
+        while (pdir.next(&it)) |ent| {
+            if (!isSafeProjectDirName(ent.name)) continue;
+            if (isCurrentFolderHash(excluded_hashes, ent.name)) continue;
+            for (ids) |id| {
+                const session_z = std.fmt.bufPrintZ(&path_buf, "{s}/projects/{s}/{s}", .{ root.path, ent.name, id.asSlice() }) catch return true;
+                const st = pfs.statNoFollow(session_z.ptr) catch |err| switch (err) {
+                    error.NotFound => continue,
+                    error.Unavailable => return true,
+                };
+                if (st.kind == .directory) return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn canonicalFolderPathForRecord(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}!?[]u8 {
     if (canonicalSessionCwd(allocator, raw_cwd)) |canon| {
         return canon;
