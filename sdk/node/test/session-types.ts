@@ -1,5 +1,6 @@
 import {
-  AgentCoreError, CheckpointLimits, CompactResult, DurableBudgetProfile, ImportProgress, Runtime, Session,
+  AgentCoreError, CheckpointLimits, CompactResult, DurableBudgetProfile, Goal, ImportProgress, RunResult, Runtime, Session,
+  SkillInput, SkillPolicy,
 } from '../index';
 
 export function submit(session: Session, input: string): number {
@@ -8,6 +9,35 @@ export function submit(session: Session, input: string): number {
 
 export function cancel(session: Session): void {
   session.abortCompact(7n);
+}
+
+export async function skillsAndGoals(runtime: Runtime, workspace: string) {
+  const { catalog, descriptor } = await runtime.resolveWorkspaceSkillCatalog({
+    workspaceRoot: workspace, workspaceHome: workspace, workspaceEpoch: 'v1',
+    additionalSources: [{ scope: 'workspace', root: workspace + '/extra', sourceInstanceId: 'extra', priority: -1 }],
+  });
+  const skillId = descriptor.skills[0].skill_id;
+  const skillPolicy: SkillPolicy = { grantedSkillIds: [skillId], grantedSkillStates: ['user_invocable_only'] };
+  const options = { workspace, workspaceHome: workspace, skillCatalog: catalog, skillPolicy };
+  const session = runtime.session('mock-model', options);
+  session.bindSkillPolicy(skillPolicy);
+  const input: SkillInput = { skillId, catalogRevision: descriptor.catalog_revision, argumentsJson: '{"values":["src"]}' };
+  const result: RunResult = await session.runSkill(input, { runId: 1n });
+  session.setGoal({ objective: 'review', tokenBudget: 9007199254740993n });
+  const { data } = session.exportCheckpoint();
+  session.close();
+  const restored = runtime.restoreSession({ ...options, checkpoint: data });
+  const enabled: number | undefined = restored.restoreReport?.skill.restored_enabled;
+  restored.bindSkillPolicy(skillPolicy, catalog);
+  runtime.releaseSkillCatalog(catalog);
+  await restored.continueGoal({ contextBlocks: [{ label: 'target', text: 'main' }] });
+  const goal: Goal | null = restored.getGoal().goal;
+  const used: number | undefined = goal?.tokens_used;
+  restored.updateGoal({ objective: 'report', tokenBudget: 0n, action: 'pause' });
+  restored.clearGoal();
+  restored.close();
+  const { states } = runtime.setSkillOverrides({ workspace_root: workspace, changes: [{ name: 'review', state: 'name-only' }] });
+  return { result, used, enabled, visible: states[0].model_invocable };
 }
 
 export async function sessionControls(runtime: Runtime, session: Session, durableBudget: DurableBudgetProfile) {

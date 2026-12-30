@@ -139,6 +139,27 @@ Run options include `timeContext` (`system`, `utc_offset` or `off`) and
 count limits. See the [Node examples](../sdk/node/README.md#manual-compaction)
 and [built-in tool selection](../sdk/node/README.md#built-in-tools).
 
+In Node, `await runtime.resolveWorkspaceSkillCatalog({ workspaceRoot, workspaceHome })`
+returns `{ catalog, descriptor }`. Pass `skillCatalog: catalog` and
+`skillPolicy: { grantedSkillIds: [skillId], grantedSkillStates: ['on'] }` to
+`runtime.session()` or `runtime.restoreSession()`. While idle, use
+`session.bindSkillPolicy(policy, catalog)` to replace both or omit the
+catalog to change grants only. After binding, `runtime.releaseSkillCatalog(catalog)`
+releases the host's reference. Garbage collection and runtime close also
+release outstanding handles. Use a `skill_id` from `descriptor.skills` with
+`await session.runSkill({ skillId, catalogRevision: descriptor.catalog_revision })`.
+`runtime.setSkillOverrides({ workspace_root, changes })` writes the project's
+local settings and returns the effective `states`. See [Node Skills](../sdk/node/README.md#skills).
+
+`session.setGoal({ objective, tokenBudget: 200000n })` starts a fresh goal.
+`await session.continueGoal()` runs one step toward the active objective.
+Between Runs, `session.getGoal()` reads the goal and its usage,
+`session.updateGoal({ action: 'pause' })` pauses it and
+`session.clearGoal()` removes it. Checkpoints preserve the goal. Budgets
+are `bigint` on input. The returned JSON uses `number` for `token_budget`
+and other numeric fields, which may lose precision above 2^53.
+See [Node Goals](../sdk/node/README.md#goals).
+
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
 underscore and hyphenated spellings, historical aliases and `full_access`.

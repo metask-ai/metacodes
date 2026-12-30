@@ -134,6 +134,250 @@ test('state initialization preserves Goal usage and a rejected import leaves the
   assert.equal(provider.requests.length, 1);
 });
 
+function writeSkill(root, name, content, source = '.agents') {
+  const directory = path.join(root, source, 'skills', name);
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, 'SKILL.md'),
+    `---\nname: ${name}\ndescription: Test ${name}\narguments: [target]\n---\n${content} $target\n`);
+}
+
+function coreError(code) {
+  return (error) => error instanceof metacodes.AgentCoreError && error.code === code;
+}
+
+test('a Skill Run uses the granted snapshot until an idle rebind replaces it', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'reviewed'], ['text', 'updated'], ['text', 'restored']]);
+  const root = workspace(t);
+  writeSkill(root, 'review', 'FIRST_REVIEW');
+  writeSkill(root, 'deploy', 'NEVER_DEPLOY');
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const query = { workspaceRoot: root, workspaceHome: root };
+  const { catalog, descriptor } = await runtime.resolveWorkspaceSkillCatalog(query);
+  assert.equal(descriptor.schema, 'metask.skill-catalog/v1');
+  assert.equal(descriptor.health, 'healthy');
+  assert.equal(descriptor.skills.length, 2);
+  const invocation = (menu, name) => ({
+    skillId: menu.skills.find((skill) => skill.invocation_name === name).skill_id,
+    catalogRevision: menu.catalog_revision,
+    argumentsJson: JSON.stringify({ values: ['main.zig'] }),
+  });
+  const review = invocation(descriptor, 'review');
+  const deploy = invocation(descriptor, 'deploy');
+  const policy = { grantedSkillIds: [review.skillId], grantedSkillStates: ['user_invocable_only'] };
+  const options = { apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root, workspaceHome: root };
+  assert.throws(() => runtime.session('mock-model', { ...options, skillCatalog: catalog }), coreError('INVALID_ARGUMENT'));
+  assert.throws(() => runtime.session('mock-model', { ...options, skillPolicy: policy }), coreError('INVALID_ARGUMENT'));
+  const session = runtime.session('mock-model', { ...options, skillCatalog: catalog, skillPolicy: policy });
+  runtime.releaseSkillCatalog(catalog);
+  assert.throws(() => runtime.releaseSkillCatalog(catalog), coreError('INVALID_STATE'));
+  assert.throws(() => session.bindSkillPolicy(policy, catalog), coreError('INVALID_STATE'));
+  await assert.rejects(session.runSkill(deploy, { runId: 7n }), coreError('SKILL_POLICY_VIOLATION'));
+  await assert.rejects(session.runSkill({ ...review, argumentsJson: '{' }, { runId: 7n }), coreError('INVALID_SKILL_ARGUMENTS'));
+  assert.equal(provider.requests.length, 0);
+  const first = await session.runSkill(review, {
+    runId: 7n, contextBlocks: [{ label: 'branch', text: 'feature-17' }], requestGate: () => true,
+  });
+  assert.equal(first.runId, 7n);
+  assert.equal(first.text, 'reviewed');
+  const request = JSON.stringify(provider.requests[0].messages);
+  assert.match(request, /FIRST_REVIEW main\.zig/);
+  assert.match(request, /feature-17/);
+  assert.doesNotMatch(request, /NEVER_DEPLOY/);
+  assert.ok(!provider.requests[0].tools?.some((tool) => tool.name === 'Skill'));
+  session.bindSkillPolicy({ ...policy, grantedSkillStates: ['off'] });
+  await assert.rejects(session.runSkill(review, { runId: 8n }), coreError('SKILL_POLICY_VIOLATION'));
+  session.bindSkillPolicy({ grantedSkillIds: [review.skillId] });
+  writeSkill(root, 'review', 'SECOND_REVIEW');
+  const next = await runtime.resolveWorkspaceSkillCatalog(query);
+  const updated = invocation(next.descriptor, 'review');
+  assert.notEqual(review.catalogRevision, updated.catalogRevision);
+  assert.notEqual(review.skillId, updated.skillId);
+  assert.throws(() => session.bindSkillPolicy(policy, next.catalog), coreError('INVALID_ARGUMENT'));
+  await assert.rejects(session.runSkill(updated, { runId: 8n }), coreError('STALE_CATALOG'));
+  assert.equal(provider.requests.length, 1);
+  const skillPolicy = { grantedSkillIds: [updated.skillId], grantedSkillStates: ['name_only'] };
+  session.bindSkillPolicy(skillPolicy, next.catalog);
+  runtime.releaseSkillCatalog(next.catalog);
+  assert.equal((await session.runSkill(updated, { runId: 8n })).text, 'updated');
+  assert.match(JSON.stringify(provider.requests[1].messages.at(-1)), /SECOND_REVIEW main\.zig/);
+  const listing = provider.requests[1].tools.find((tool) => tool.name === 'Skill').description;
+  assert.match(listing, /review/);
+  assert.doesNotMatch(listing, /Test review/);
+  const checkpoint = session.exportCheckpoint().data;
+  session.close();
+  const restoredCatalog = await runtime.resolveWorkspaceSkillCatalog(query);
+  const restored = runtime.restoreSession({
+    ...options, checkpoint, skillCatalog: restoredCatalog.catalog, skillPolicy: { ...skillPolicy, grantedSkillStates: ['off'] },
+  });
+  runtime.releaseSkillCatalog(restoredCatalog.catalog);
+  assert.equal(restored.restoreReport.skill.disposition, 'narrowed');
+  await assert.rejects(restored.runSkill(updated), coreError('SKILL_POLICY_VIOLATION'));
+  restored.bindSkillPolicy({ ...skillPolicy, grantedSkillStates: ['on'] });
+  assert.equal((await restored.runSkill(updated)).text, 'restored');
+  assert.match(JSON.stringify(provider.requests[2].messages.at(-1)), /SECOND_REVIEW main\.zig/);
+  assert.match(provider.requests[2].tools.find((tool) => tool.name === 'Skill').description, /Test review/);
+});
+
+test('catalog queries carry source priorities, namespace and epoch and keep the Runtime busy', { skip }, async (t) => {
+  const root = workspace(t);
+  const home = workspace(t);
+  writeSkill(root, 'review', 'WORKSPACE');
+  writeSkill(home, 'notes', 'HOME');
+  writeSkill(root, 'review', 'EXTRA', '.extra');
+  writeSkill(home, 'notes', 'LOWER_PRIORITY', '.extra');
+  writeSkill(home, 'notes', 'NAMESPACED', '.more');
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const source = { scope: 'workspace', root: path.join(root, '.extra', 'skills'), sourceInstanceId: 'extra', priority: -1 };
+  const query = {
+    workspaceRoot: root, workspaceHome: home, workspaceEpoch: 'one',
+    defaultUserSourcePriority: 2147483647, defaultWorkspaceSourcePriority: -2147483648,
+    additionalSources: [source, {
+      scope: 'user', root: path.join(home, '.extra', 'skills'), sourceInstanceId: 'extra.home', priority: 1,
+    }, {
+      scope: 'user', root: path.join(home, '.more', 'skills'), sourceInstanceId: 'more', skillNamespace: 'plugin',
+    }],
+  };
+  const pending = runtime.resolveWorkspaceSkillCatalog(query);
+  assert.throws(() => runtime.close(), { code: 'BUSY' });
+  const { catalog, descriptor } = await pending;
+  const entry = (name) => descriptor.skills.find((skill) => skill.invocation_name === name);
+  assert.equal(entry('review').source.source_instance_id, 'extra');
+  assert.equal(entry('plugin:notes').source.source_scope, 'user');
+  assert.equal(entry('notes').source.source_instance_id, 'agents.user.default');
+  const second = await runtime.resolveWorkspaceSkillCatalog({ ...query, workspaceEpoch: 'two' });
+  assert.notEqual(second.descriptor.catalog_revision, descriptor.catalog_revision);
+  await assert.rejects(runtime.resolveWorkspaceSkillCatalog({
+    ...query, additionalSources: [{ ...source, skillNamespace: 'bad:name' }],
+  }), coreError('INVALID_ARGUMENT'));
+  await assert.rejects(runtime.resolveWorkspaceSkillCatalog({ ...query, workspaceRoot: 42 }), TypeError);
+  await assert.rejects(runtime.resolveWorkspaceSkillCatalog({ ...query, defaultUserSourcePriority: 2147483648 }), RangeError);
+  assert.throws(() => runtime.releaseSkillCatalog({}), TypeError);
+  const other = new metacodes.Runtime({ tools: [] });
+  t.after(() => other.close());
+  assert.throws(() => other.releaseSkillCatalog(catalog), TypeError);
+  runtime.close();
+  assert.throws(() => other.releaseSkillCatalog(catalog), coreError('INVALID_STATE'));
+  assert.throws(() => other.releaseSkillCatalog(second.catalog), coreError('INVALID_STATE'));
+});
+
+test('a Skill policy needs one state per grant and can deny all Skills', { skip }, async (t) => {
+  const root = workspace(t);
+  const provider = await withProvider(t, [['text', 'allowed']]);
+  writeSkill(root, 'notes', 'NOTES');
+  const { runtime, session } = open(t, { tools: [] }, provider, root, { workspaceHome: root });
+  const { catalog, descriptor } = await runtime.resolveWorkspaceSkillCatalog({ workspaceRoot: root, workspaceHome: root });
+  const input = { skillId: descriptor.skills[0].skill_id, catalogRevision: descriptor.catalog_revision };
+  const policy = { grantedSkillIds: [input.skillId] };
+  assert.throws(() => session.bindSkillPolicy(policy), coreError('INVALID_STATE'));
+  assert.throws(() => session.bindSkillPolicy({ ...policy, grantedSkillStates: [] }, catalog), TypeError);
+  assert.throws(() => session.bindSkillPolicy({ grantedSkillIds: [null] }, catalog), TypeError);
+  assert.throws(() => session.bindSkillPolicy({ ...policy, grantedSkillStates: [0] }, catalog), TypeError);
+  assert.throws(() => session.bindSkillPolicy(policy, {}), TypeError);
+  await assert.rejects(session.runSkill({ ...input, argumentsJson: [] }), TypeError);
+  await assert.rejects(session.runSkill(input, null), TypeError);
+  session.bindSkillPolicy({ grantedSkillIds: [] }, catalog);
+  runtime.releaseSkillCatalog(catalog);
+  await assert.rejects(session.runSkill(input), coreError('SKILL_POLICY_VIOLATION'));
+  session.bindSkillPolicy(policy);
+  assert.equal((await session.runSkill(input)).text, 'allowed');
+  assert.equal(provider.requests.length, 1);
+});
+
+test('Goal continuations charge usage, preserve exact budgets and resume after a checkpoint', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'first step'], ['text', 'second step']]);
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools: [] }, provider, root);
+  assert.deepEqual(session.getGoal(), { goal: null });
+  await assert.rejects(session.continueGoal('continue'), TypeError);
+  await assert.rejects(session.continueGoal({ runId: 41n }), coreError('GOAL_CONFLICT'));
+  assert.throws(() => session.updateGoal({ objective: 'missing' }), coreError('GOAL_CONFLICT'));
+  const budget = 9007199254740993n;
+  session.setGoal({ objective: '  Ship <v1>  ', tokenBudget: budget });
+  const initial = session.getGoal().goal;
+  assert.equal(initial.status, 'active');
+  assert.equal(initial.objective, 'Ship <v1>');
+  assert.equal(initial.token_budget, Number(budget));
+  assert.equal(initial.tokens_used, 0);
+  const events = [];
+  const running = session.continueGoal({
+    runId: 41n, contextBlocks: [{ label: 'plan', text: 'PLAN_MARKER' }], onEvent: (event) => events.push(event),
+  });
+  assert.throws(() => session.getGoal(), coreError('BUSY'));
+  assert.throws(() => session.setGoal({ objective: 'replace' }), coreError('BUSY'));
+  assert.throws(() => session.updateGoal({ action: 'pause' }), coreError('BUSY'));
+  assert.throws(() => session.clearGoal(), coreError('BUSY'));
+  assert.throws(() => session.bindSkillPolicy({ grantedSkillIds: [] }), coreError('BUSY'));
+  const result = await running;
+  assert.equal(result.text, 'first step');
+  assert.equal(result.runId, 41n);
+  const request = JSON.stringify(provider.requests[0].messages);
+  assert.match(request, /Ship &lt;v1&gt;/);
+  assert.match(request, /PLAN_MARKER/);
+  assert.ok(request.includes(String(budget)));
+  const charged = session.getGoal().goal;
+  assert.equal(charged.id, initial.id);
+  assert.equal(charged.tokens_used, result.usage.input_tokens + result.usage.output_tokens);
+  assert.ok(charged.tokens_used > 0);
+  assert.deepEqual(events.filter((event) => event.goal_updated).at(-1).goal_updated, charged);
+  session.updateGoal({ objective: 'Ship v2', tokenBudget: 500n, action: 'pause' });
+  const paused = session.getGoal().goal;
+  assert.equal(paused.objective, 'Ship v2');
+  assert.equal(paused.token_budget, 500);
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.tokens_used, charged.tokens_used);
+  await assert.rejects(session.continueGoal({ runId: 42n }), coreError('GOAL_CONFLICT'));
+  assert.equal(provider.requests.length, 1);
+  const checkpoint = session.exportCheckpoint().data;
+  session.close();
+  const restored = runtime.restoreSession({ checkpoint, apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root });
+  assert.deepEqual(restored.getGoal().goal, paused);
+  assert.throws(() => restored.updateGoal({ objective: 'discard', tokenBudget: 1n, action: 'activate' }),
+    coreError('GOAL_CONFLICT'));
+  assert.deepEqual(restored.getGoal().goal, paused);
+  restored.updateGoal({ tokenBudget: budget + 2n, action: 'activate' });
+  assert.equal(restored.getGoal().goal.status, 'active');
+  assert.equal((await restored.continueGoal({ runId: 42n, constraints: {} })).text, 'second step');
+  const next = JSON.stringify(provider.requests[1].messages.at(-1));
+  assert.match(next, /Ship v2/);
+  assert.ok(next.includes(String(budget + 2n)));
+  assert.ok(restored.getGoal().goal.tokens_used > charged.tokens_used);
+  restored.updateGoal({ tokenBudget: 0n, action: 'block' });
+  assert.equal(restored.getGoal().goal.token_budget, null);
+  assert.equal(restored.getGoal().goal.status, 'blocked');
+  restored.updateGoal({ action: 'complete' });
+  assert.equal(restored.getGoal().goal.status, 'complete');
+  restored.clearGoal();
+  assert.deepEqual(restored.getGoal(), { goal: null });
+  restored.clearGoal();
+  await assert.rejects(restored.continueGoal(), coreError('GOAL_CONFLICT'));
+  assert.equal(provider.requests.length, 2);
+});
+
+test('Goal input types and field presence preserve ownership of usage and status', { skip }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  assert.throws(() => session.setGoal({ objective: null }), TypeError);
+  assert.throws(() => session.setGoal({ objective: 'test', tokenBudget: 10 }), TypeError);
+  assert.throws(() => session.setGoal({ objective: 'test', tokenBudget: -1n }), RangeError);
+  assert.throws(() => session.setGoal({ objective: '   ' }), coreError('INVALID_ARGUMENT'));
+  session.setGoal({ objective: 'test' });
+  const original = session.getGoal();
+  assert.equal(original.goal.token_budget, null);
+  assert.throws(() => session.updateGoal({}), coreError('INVALID_ARGUMENT'));
+  assert.throws(() => session.updateGoal({ objective: '' }), coreError('INVALID_ARGUMENT'));
+  assert.throws(() => session.updateGoal({ tokenBudget: 2n ** 64n }), RangeError);
+  for (const request of [null, [], { tokenBudget: 0 }, { action: 1 }, { tokensUsed: 10n }, { status: 'paused' },
+    { objective: 'changed', tokens_used: 1 }, { timeUsedMs: 0n }]) {
+    assert.throws(() => session.updateGoal(request), TypeError);
+  }
+  assert.deepEqual(session.getGoal(), original);
+  session.setGoal({ objective: 'replacement', tokenBudget: 100n });
+  assert.notEqual(session.getGoal().goal.id, original.goal.id);
+  assert.equal(session.getGoal().goal.tokens_used, 0);
+});
+
 test('a text run returns the final answer, events and usage', { skip }, async (t) => {
   const provider = await withProvider(t, [['text', 'hello from the mock']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
@@ -2216,11 +2460,11 @@ test('sessionsDir option overrides METACODES_SESSIONS_DIR and persists transcrip
   assert.equal(fs.existsSync(path.join(stateDir, 'projects')), false);
 });
 
-function runtimeChild(t, script) {
+function runtimeChild(t, script, flags = []) {
   const home = workspace(t);
   const inherited = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => !/^(METACODES_(HOME|SESSIONS_DIR|LOG|LOG_FILE)|METASK_HOME|HOMEDRIVE|HOMEPATH)$/i.test(name)));
-  const result = spawnSync(process.execPath, ['-e', `const assert = require('node:assert/strict');
+  const result = spawnSync(process.execPath, [...flags, '-e', `const assert = require('node:assert/strict');
 const { Runtime } = require(process.env.TEST_SDK);
 ${script}`], {
     env: {
@@ -2232,6 +2476,58 @@ ${script}`], {
   assert.equal(result.status, 0, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
   return { home, stderr: result.stderr };
 }
+
+test('Skill overrides report the settings written in the workspace and preserve JSON refusals', { skip }, (t) => {
+  runtimeChild(t, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const runtime = new Runtime({ tools: [] });
+    const workspace_root = path.join(process.cwd(), 'project');
+    fs.mkdirSync(workspace_root);
+    const change = (state) => runtime.setSkillOverrides({ workspace_root, changes: [{ name: 'deploy', state }], names: ['notes'] });
+    const result = change('user-invocable-only');
+    assert.deepEqual(result.states, [
+      { name: 'deploy', state: 'user-invocable-only', model_invocable: false, user_invocable: true },
+      { name: 'notes', state: 'on', model_invocable: true, user_invocable: true },
+    ]);
+    const file = path.join(workspace_root, '.claude', 'settings.local.json');
+    assert.equal(path.resolve(result.settings_path), file);
+    const settings = () => JSON.parse(fs.readFileSync(file, 'utf8')).skillOverrides;
+    assert.equal(settings().deploy, 'user-invocable-only');
+    assert.throws(() => change('loud'), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT',
+      refusal: { error: 'invalid_state', name: 'deploy', state: 'loud' } });
+    assert.equal(settings().deploy, 'user-invocable-only');
+    assert.equal(change('off').states[0].state, 'off');
+    assert.equal(settings().deploy, 'off');
+    assert.throws(() => runtime.setSkillOverrides([]), TypeError);
+    runtime.close();
+  `);
+});
+
+test('Skill catalog handles can be collected before or after Runtime close', { skip }, (t) => {
+  runtimeChild(t, `
+    (async () => {
+      const runtime = new Runtime({ tools: [] });
+      const query = { workspaceRoot: process.cwd(), workspaceHome: process.cwd() };
+      const collect = async () => {
+        await new Promise(setImmediate);
+        global.gc();
+        await new Promise(setImmediate);
+      };
+      async function resolve() {
+        const { catalog } = await runtime.resolveWorkspaceSkillCatalog(query);
+        return new WeakRef(catalog);
+      }
+      const before = await resolve();
+      await collect();
+      assert.equal(before.deref(), undefined);
+      const after = await resolve();
+      runtime.close();
+      await collect();
+      assert.equal(after.deref(), undefined);
+    })().catch((error) => { console.error(error); process.exitCode = 1; });
+  `, ['--expose-gc']);
+});
 
 test('transcript transfers and progress pass through unknown JSON fields and numbers', { skip }, async (t) => {
   const runtime = new metacodes.Runtime({ tools: [] });

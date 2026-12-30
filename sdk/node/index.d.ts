@@ -14,6 +14,7 @@ export type AgentEvent = Record<string, unknown> & {
   teamwork_event?: { change: TeamworkChange; snapshot: TeamworkSnapshot };
   request_overrides_unsent?: RequestOverridesUnsent;
   session_title_updated?: SessionTitleUpdated;
+  goal_updated?: Goal;
 };
 export interface SessionTitleUpdated {
   session_id: string;
@@ -206,6 +207,107 @@ export type PromptProfileEntry =
 
 export type UiAnswer = object | typeof UI_CANCELLED | typeof UI_UNRENDERABLE | null | undefined;
 
+export type SkillScope = 'user' | 'workspace';
+export type SkillState = 'on' | 'name_only' | 'user_invocable_only' | 'off';
+export type SkillOverrideState = 'on' | 'name-only' | 'user-invocable-only' | 'off';
+
+export interface SkillSource {
+  scope: SkillScope;
+  root: string;
+  sourceInstanceId: string;
+  priority?: number;
+  skillNamespace?: string;
+}
+
+export interface SkillCatalogQuery {
+  workspaceRoot: string;
+  workspaceHome?: string;
+  workspaceEpoch?: string;
+  additionalSources?: readonly SkillSource[];
+  defaultUserSourcePriority?: number;
+  defaultWorkspaceSourcePriority?: number;
+}
+
+declare const catalogHandle: unique symbol;
+export interface SkillCatalog {
+  readonly [catalogHandle]: true;
+}
+
+export interface SkillDescriptor {
+  skill_id: string;
+  skill_policy_key: string;
+  invocation_name: string;
+  source: { provider_id: string; source_scope: SkillScope; source_instance_id: string; contribution_id: string };
+  content_revision: string;
+  display_name: string;
+  description: string;
+  argument_hint: string;
+  user_invocable: boolean;
+  argument_schema: { schema: 'metask.skill-arguments/v1'; max_values: number; names: string[] };
+}
+
+export interface SkillCatalogDescriptor {
+  schema: 'metask.skill-catalog/v1';
+  catalog_scope_id: string;
+  catalog_revision: string;
+  health: 'healthy' | 'degraded';
+  skills: SkillDescriptor[];
+  issues: Array<{
+    kind: 'invalid' | 'unavailable' | 'conflict';
+    code: 'invalid_definition' | 'source_conflict' | 'invalid_resource' | 'invalid_invocation_name';
+    reason: 'file_too_large' | 'skill_too_large' | 'too_many_files' | 'too_many_entries' | 'directory_too_deep'
+      | 'path_too_long' | 'unsupported_entry' | 'resource_unavailable' | 'resource_changed' | null;
+    skill_policy_key: string | null;
+    provider_id: string;
+    source_scope: SkillScope;
+    source_instance_id: string;
+  }>;
+}
+
+export interface SkillPolicy {
+  grantedSkillIds: readonly string[];
+  grantedSkillStates?: readonly SkillState[];
+}
+
+export interface SkillInput {
+  skillId: string;
+  catalogRevision: string;
+  argumentsJson?: string;
+}
+
+export interface SkillOverridesRequest extends Record<string, unknown> {
+  workspace_root: string;
+  changes?: readonly { name: string; state: SkillOverrideState }[];
+  names?: readonly string[];
+}
+
+export interface SkillOverridesResult extends Record<string, unknown> {
+  settings_path: string | null;
+  states: { name: string; state: SkillOverrideState; model_invocable: boolean; user_invocable: boolean }[];
+}
+
+export interface Goal {
+  id: string;
+  objective: string;
+  status: 'active' | 'paused' | 'blocked' | 'usage_limited' | 'budget_limited' | 'complete';
+  token_budget: number | null;
+  tokens_used: number;
+  time_used_ms: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface GoalSet {
+  objective: string;
+  tokenBudget?: bigint;
+}
+
+export interface GoalUpdate {
+  objective?: string;
+  tokenBudget?: bigint;
+  action?: 'pause' | 'activate' | 'complete' | 'block';
+}
+
 export interface SessionOptions {
   provider?: 'anthropic' | 'openai' | 'gemini' | 'bedrock';
   apiKey?: string;
@@ -213,6 +315,8 @@ export interface SessionOptions {
   baseUrl?: string;
   workspace?: string;
   workspaceHome?: string;
+  skillCatalog?: SkillCatalog;
+  skillPolicy?: SkillPolicy;
   newSessionId?: string;
   /** Opens this saved session of `workspace` instead of a fresh one; implies `persistTranscript`. */
   savedSessionId?: string;
@@ -253,13 +357,19 @@ export type RestoreOptions = Pick<SessionOptions,
   | 'provider' | 'apiKey' | 'baseUrl' | 'workspace' | 'workspaceHome'
   | 'diagnosticEvents' | 'extendedEvents' | 'backgroundHostTools' | 'hasPendingInput' | 'tools' | 'permissionMode'
   | 'shell' | 'openaiProtocol' | 'allow' | 'ask' | 'deny' | 'modelCapabilities' | 'webSearch' | 'onEvent' | 'onUiRequest'
-  | 'durableBudget' | 'runJournalMode'
+  | 'durableBudget' | 'runJournalMode' | 'skillCatalog' | 'skillPolicy'
 > & { checkpoint: Uint8Array; limits?: CheckpointLimits };
 
 export type RestoreReport = Record<string, unknown> & {
   health: 'complete' | 'degraded';
   session_id: string;
   checkpoint_generation: number;
+  skill: {
+    disposition: 'not_bound' | 'restored' | 'narrowed' | 'unavailable' | 'changed';
+    checkpoint_enabled: number;
+    restored_enabled: number;
+    invalidated: number;
+  };
 };
 
 export interface RunConstraints {
@@ -326,6 +436,13 @@ export class Session {
   pollEvents(): void;
   appendInput(input: string | readonly InputPart[]): void;
   continueHistory(options?: Omit<RunOptions, 'contextBlocks'>): Promise<RunResult>;
+  bindSkillPolicy(policy: SkillPolicy, catalog?: SkillCatalog): void;
+  runSkill(input: SkillInput, options?: RunOptions): Promise<RunResult>;
+  getGoal(): { goal: Goal | null };
+  setGoal(request: GoalSet): void;
+  updateGoal(request: GoalUpdate): void;
+  clearGoal(): void;
+  continueGoal(options?: RunOptions): Promise<RunResult>;
   exportCheckpoint(options?: { limits?: CheckpointLimits }): Checkpoint;
   exportState(options?: { limits?: CheckpointLimits }): Checkpoint;
   setModel(model: string): void;
@@ -404,6 +521,9 @@ export class Runtime {
   readonly hostTools: Tool<any>[];
   session(model: string, options?: SessionOptions): Session;
   restoreSession(options: RestoreOptions): Session;
+  resolveWorkspaceSkillCatalog(query: SkillCatalogQuery): Promise<{ catalog: SkillCatalog; descriptor: SkillCatalogDescriptor }>;
+  releaseSkillCatalog(catalog: SkillCatalog): void;
+  setSkillOverrides(request: SkillOverridesRequest): SkillOverridesResult;
   connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
   describeMcp(): Record<string, unknown>;
   listSessions(request: Record<string, unknown>): Record<string, unknown>;

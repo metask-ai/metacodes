@@ -38,7 +38,8 @@ Run ids and these two sizes are `bigint`, as they are `uint64_t` in the C ABI.
 JSON.stringify(result, (key, value) => (typeof value === 'bigint' ? String(value) : value));
 ```
 
-`run()`, `stream()` and `continueHistory()` accept a host-chosen `runId`. Use
+`run()`, `stream()`, `runSkill()`, `continueGoal()` and `continueHistory()`
+accept a host-chosen `runId`. Use
 increasing, nonzero ids. Omit it for automatic numbering, which continues
 after a host-chosen id and across checkpoint restore. During a Run,
 `session.submit('one more detail', 42n)` supplies an optional `inputId`,
@@ -141,6 +142,100 @@ await session.run('Shorten this paragraph.', {
   contextBlocks: [{ label: 'current page', text: 'Page 3 of 12, paragraph 2 selected' }],
 });
 ```
+
+## Skills
+
+Resolve a workspace catalog before creating a session. The scan runs on a
+worker thread. The result pairs an opaque handle with the library's JSON
+descriptor. For example, to let the user invoke a local `review` Skill:
+
+```js
+const workspace = process.cwd();
+const query = { workspaceRoot: workspace, workspaceHome: require('node:os').homedir() };
+const { catalog, descriptor } = await runtime.resolveWorkspaceSkillCatalog(query);
+const review = descriptor.skills.find((skill) => skill.invocation_name === 'review');
+let session;
+try {
+  if (!review) throw new Error('review is missing from the catalog');
+  session = runtime.session('my-model', {
+    workspace, workspaceHome: query.workspaceHome, skillCatalog: catalog,
+    skillPolicy: { grantedSkillIds: [review.skill_id], grantedSkillStates: ['user_invocable_only'] },
+  });
+} finally {
+  runtime.releaseSkillCatalog(catalog);
+}
+await session.runSkill({
+  skillId: review.skill_id, catalogRevision: descriptor.catalog_revision,
+  argumentsJson: JSON.stringify({ values: ['src/main.zig'] }),
+});
+```
+
+AgentCore reads `.agents/skills` under the workspace and home. The query
+also accepts `workspaceEpoch` (a string identifying the host's workspace
+generation) and `additionalSources`. Each source takes `scope` (`user` or
+`workspace`), `root`, `sourceInstanceId` and optional `priority` and
+`skillNamespace`. The two default sources take `defaultUserSourcePriority`
+and `defaultWorkspaceSourcePriority`. Priorities are signed 32-bit integers.
+Check `descriptor.issues` when `descriptor.health` is `degraded`.
+
+Pass `skillCatalog` and `skillPolicy` together to `session()` or
+`restoreSession()`. Grants name concrete Skill ids. An empty list denies
+all Skills. Omit `grantedSkillStates` for `on` or supply one state per id:
+`on`, `name_only`, `user_invocable_only` or `off`. Between Runs,
+`session.bindSkillPolicy({ grantedSkillIds: [review.skill_id] })` replaces
+the policy on the existing snapshot. A Skill edited on disk gets a new id
+and catalog revision. Resolve again and pass the new grants and handle to
+`session.bindSkillPolicy(newPolicy, newCatalog)` before using the new revision.
+The old binding rejects it with `STALE_CATALOG`. A denied Skill raises
+`SKILL_POLICY_VIOLATION` before any model request.
+
+Creation, restore and rebind retain their own reference on success.
+Release each host handle once. Garbage collection or `runtime.close()`
+releases outstanding handles. Wait for scans to settle before closing the
+runtime. A pending scan makes `close()` fail with `BUSY`.
+The Skill and Goal tables are required by this ABI revision. If the
+matching library lacks an operation in either table, loading it throws
+an `Error` with code `UNSUPPORTED`.
+
+`setSkillOverrides()` synchronously writes `.claude/settings.local.json`
+and returns the effective states. The request and result use the ABI's
+JSON spelling, including `name-only` and `user-invocable-only`. To apply
+new grants to a live session, call `bindSkillPolicy()` separately.
+
+```js
+const { settings_path, states } = runtime.setSkillOverrides({
+  workspace_root: process.cwd(), changes: [{ name: 'review', state: 'name-only' }], names: ['deploy'],
+});
+```
+
+## Goals
+
+Set a goal while idle, then ask AgentCore to write the input for one Run.
+Both `continueGoal()` and `runSkill()` accept the usual Run options, including
+`contextBlocks`, and return a Promise for the Run result.
+
+```js
+session.setGoal({ objective: 'Finish the importer', tokenBudget: 200000n });
+await session.continueGoal({ onEvent: (event) => {
+  if (event.goal_updated) console.log(event.goal_updated.tokens_used);
+} });
+const { goal } = session.getGoal();
+session.updateGoal({ action: 'pause' });
+session.updateGoal({ objective: 'Test the importer', tokenBudget: 300000n, action: 'activate' });
+session.clearGoal();
+```
+
+`getGoal()`, `setGoal()`, `updateGoal()` and `clearGoal()` are synchronous and
+require an idle session. Setting a goal replaces it and resets usage.
+Updates apply the supplied objective, budget and action together. Actions are
+`pause`, `activate`, `complete` and `block`. A budget of `0n` clears the limit.
+AgentCore accounts for usage and saves the goal in checkpoints. An absent
+or inactive goal makes `continueGoal()` reject with `GOAL_CONFLICT`.
+
+Budgets go to AgentCore as unsigned 64-bit `bigint` values. `getGoal()`
+returns the JSON document `{ goal: null }` or `{ goal: { ... } }`.
+Its numbers, including `token_budget` and `tokens_used`, are JavaScript
+`number` values and can lose precision above 2^53.
 
 ## The system prompt
 
@@ -367,6 +462,8 @@ those about saving (`persistTranscript`, `autoTitle` and `syncGate`): a restored
 session does not save its conversation. It keeps its session id, so close the
 original first, or the same runtime answers `LOGICAL_SESSION_CONFLICT`. Tools and
 permissions are those of the new call.
+`restored.restoreReport.skill` reports how many Skills remained enabled
+and how many grants the runtime invalidated.
 `restored.restoreReport` tells what became of the old session's grants: `health`
 is `'degraded'` when some no longer apply. Data that is not a whole checkpoint
 throws with a `CHECKPOINT_*` code.
@@ -533,7 +630,7 @@ Experimental, like the AgentCore ABI it wraps. The addon builds on macOS,
 Linux and Windows, where an x64 host also builds it for an ARM64 bundle.
 On Windows, Node does not ship its headers, so point
 `NODE_INCLUDE_DIR` at the `include` directory of the `node-api-headers`
-package. Contributions are welcome for the remaining Skill, MCP, Goal and
-Team operations and incremental checkpoint export.
+package. Contributions are welcome for the remaining MCP and Team operations
+and incremental checkpoint export.
 
 `session.abortTeamworkInterview(runId)` targets an active interview on the same Session. `session.listJobs().teamwork` reports the pending proposal ID and the liveness of workers started by this Session.

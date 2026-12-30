@@ -53,10 +53,13 @@ const PROMPT_OPS = { add: 1, replace: 2, remove: 3 };
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const RUN_JOURNAL_MODES = { ephemeral: 0, durable_workspace: 1 };
 const TIME_CONTEXTS = { system: 0, utc_offset: 1, off: 2 };
+const SKILL_SCOPES = { user: 1, workspace: 2 };
+const SKILL_STATES = { on: 0, name_only: 1, user_invocable_only: 2, off: 3 };
+const GOAL_ACTIONS = { pause: 1, activate: 2, complete: 3, block: 4 };
 const COMPACT_OUTCOMES = { 1: 'compacted', 2: 'no_change', 3: 'degraded', 4: 'aborted' };
 const OPENAI_PROTOCOL_RESPONSES = 1;
 const RESTORE_OPTIONS = [
-  'durableBudget', 'runJournalMode', 'limits',
+  'durableBudget', 'runJournalMode', 'limits', 'skillCatalog', 'skillPolicy',
   'provider', 'apiKey', 'baseUrl', 'workspace', 'workspaceHome',
   'diagnosticEvents', 'extendedEvents', 'backgroundHostTools', 'hasPendingInput', 'tools', 'permissionMode',
   'shell', 'openaiProtocol', 'allow', 'ask', 'deny', 'modelCapabilities', 'webSearch', 'onEvent', 'onUiRequest',
@@ -86,7 +89,9 @@ const API_KEY_ENV = {
   bedrock: ['AWS_BEARER_TOKEN_BEDROCK'],
 };
 const RUN_INPUT_TEXT = 1;
+const RUN_INPUT_SKILL = 2;
 const RUN_INPUT_MULTIMODAL = 3;
+const RUN_INPUT_GOAL_CONTINUATION = 4;
 const RUN_INPUT_CONTINUE_HISTORY = 5;
 const HOST_OK = 0;
 const HOST_FAILED = 1;
@@ -446,6 +451,73 @@ function uint64(name, value) {
   return value;
 }
 
+function int32(name, value) {
+  if (typeof value !== 'number') throw new TypeError(`${name} must be a number`);
+  if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647) {
+    throw new RangeError(`${name} must fit in an int32`);
+  }
+  return value;
+}
+
+function requireObject(name, value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError(`${name} must be an object`);
+}
+
+function requireString(name, value) {
+  if (typeof value !== 'string') throw new TypeError(`${name} must be a string`);
+  return value;
+}
+
+function catalogQuery(query) {
+  requireObject('query', query);
+  const {
+    workspaceRoot, workspaceHome = '', workspaceEpoch = '', additionalSources = [],
+    defaultUserSourcePriority = 0, defaultWorkspaceSourcePriority = 0,
+  } = query;
+  if (!Array.isArray(additionalSources)) throw new TypeError('additionalSources must be an array');
+  return {
+    workspaceRoot: requireString('workspaceRoot', workspaceRoot),
+    workspaceHome: requireString('workspaceHome', workspaceHome),
+    workspaceEpoch: requireString('workspaceEpoch', workspaceEpoch),
+    defaultUserSourcePriority: int32('defaultUserSourcePriority', defaultUserSourcePriority),
+    defaultWorkspaceSourcePriority: int32('defaultWorkspaceSourcePriority', defaultWorkspaceSourcePriority),
+    additionalSources: Array.from(additionalSources, (source) => {
+      requireObject('skill source', source);
+      const { scope, root, sourceInstanceId, priority = 0, skillNamespace = '' } = source;
+      return {
+        scopeCode: enumCode(SKILL_SCOPES, 'scope', scope),
+        root: requireString('root', root),
+        sourceInstanceId: requireString('sourceInstanceId', sourceInstanceId),
+        priority: int32('priority', priority),
+        skillNamespace: requireString('skillNamespace', skillNamespace),
+      };
+    }),
+  };
+}
+
+function copySkillPolicy(policy) {
+  requireObject('skillPolicy', policy);
+  const { grantedSkillIds, grantedSkillStates } = policy;
+  if (!Array.isArray(grantedSkillIds)) throw new TypeError('grantedSkillIds must be an array');
+  const ids = Array.from(grantedSkillIds, (id) => requireString('skill id', id));
+  if (grantedSkillStates === undefined) return { grantedSkillIds: ids };
+  if (!Array.isArray(grantedSkillStates)) throw new TypeError('grantedSkillStates must be an array');
+  return {
+    grantedSkillIds: ids,
+    grantedSkillStates: Uint32Array.from(grantedSkillStates, (state) => enumCode(SKILL_STATES, 'skill state', state)),
+  };
+}
+
+function skillInput(input) {
+  requireObject('skill input', input);
+  const { skillId, catalogRevision, argumentsJson = '' } = input;
+  return {
+    skillId: requireString('skillId', skillId),
+    catalogRevision: requireString('catalogRevision', catalogRevision),
+    argumentsJson: requireString('argumentsJson', argumentsJson),
+  };
+}
+
 function transcriptStatus({ transcriptOutcomeCode, transcriptErrorCode }) {
   return {
     transcriptOutcome: TRANSCRIPT_OUTCOMES[transcriptOutcomeCode] || String(transcriptOutcomeCode),
@@ -527,6 +599,28 @@ class Runtime {
     this._handle = null;
   }
 
+  async resolveWorkspaceSkillCatalog(query) {
+    const request = catalogQuery(query);
+    const { catalog, descriptor } = await coreCall('skill.resolve_catalog', this._native.skillResolveCatalog,
+      this._handle, request);
+    try {
+      return { catalog, descriptor: JSON.parse(descriptor) };
+    } catch (error) {
+      this.releaseSkillCatalog(catalog);
+      throw error;
+    }
+  }
+
+  releaseSkillCatalog(catalog) {
+    coreCall('skill.release_catalog', this._native.skillReleaseCatalog, this._handle, catalog);
+  }
+
+  setSkillOverrides(request) {
+    requireObject('skill overrides', request);
+    return JSON.parse(coreCall('skill.set_overrides', this._native.skillSetOverrides,
+      this._handle, toJson(request, 'setSkillOverrides request')));
+  }
+
   connectConfigured(request) {
     return JSON.parse(this._native.runtimeConnectConfigured(this._handle, toJson(request, 'configured MCP request')));
   }
@@ -599,6 +693,8 @@ class Session {
       baseUrl = '',
       workspace = '.',
       workspaceHome = '',
+      skillCatalog,
+      skillPolicy,
       newSessionId = '',
       savedSessionId,
       initialGoalJson = '',
@@ -702,6 +798,8 @@ class Session {
         baseUrl,
         workspaceRoot: path.resolve(workspace),
         workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
+        skillCatalog,
+        skillPolicy: skillPolicy === undefined ? undefined : copySkillPolicy(skillPolicy),
         newSessionId,
         savedSessionId,
         initialGoalJson,
@@ -895,6 +993,16 @@ class Session {
     return this._runInput('', RUN_INPUT_CONTINUE_HISTORY, options).result;
   }
 
+  async runSkill(input, options = {}) {
+    requireObject('Run options', options);
+    return this._runInput(input, RUN_INPUT_SKILL, options).result;
+  }
+
+  async continueGoal(options = {}) {
+    requireObject('Run options', options);
+    return this._runInput('', RUN_INPUT_GOAL_CONTINUATION, options).result;
+  }
+
   _runInput(prompt, kindCode, {
     runId, timeContext = 'system', utcOffsetMinutes = 0,
     maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate, contextBlocks = [],
@@ -906,11 +1014,9 @@ class Session {
     try {
       if (runId !== undefined) uint64('runId', runId);
       timeContextCode = enumCode(TIME_CONTEXTS, 'timeContext', timeContext);
-      if (typeof utcOffsetMinutes !== 'number') throw new TypeError('utcOffsetMinutes must be a number');
-      if (!Number.isInteger(utcOffsetMinutes) || utcOffsetMinutes < -2147483648 || utcOffsetMinutes > 2147483647) {
-        throw new RangeError('utcOffsetMinutes must fit in an int32');
-      }
-      input = Array.isArray(prompt) ? inputParts(prompt) : String(prompt);
+      int32('utcOffsetMinutes', utcOffsetMinutes);
+      if (kindCode === RUN_INPUT_SKILL) input = skillInput(prompt);
+      else input = Array.isArray(prompt) ? inputParts(prompt) : String(prompt);
       blocks = copyContextBlocks(contextBlocks);
     } catch (error) {
       return refuse(error);
@@ -1103,6 +1209,42 @@ class Session {
       throw new AgentCoreError('session_control.update_permission_rules', 3, 'BUSY');
     }
     coreCall('session_control.update_permission_rules', this._native.sessionUpdatePermissionRules, this._handle, rules);
+  }
+
+  _idleCall(operation, fn, ...args) {
+    if (this._active || this._compactId !== null) throw new AgentCoreError(operation, 3, 'BUSY');
+    return coreCall(operation, fn, this._handle, ...args);
+  }
+
+  bindSkillPolicy(policy, catalog) {
+    this._idleCall('skill.bind_policy', this._native.skillBindPolicy, catalog, copySkillPolicy(policy));
+  }
+
+  getGoal() {
+    return JSON.parse(this._idleCall('goal.get', this._native.goalGet));
+  }
+
+  setGoal(request) {
+    requireObject('goal', request);
+    const { objective, tokenBudget = 0n, ...rest } = request;
+    const [unknown] = Object.keys(rest);
+    if (unknown !== undefined) throw new TypeError(`setGoal has no field ${unknown}`);
+    this._idleCall('goal.set', this._native.goalSet, requireString('objective', objective), uint64('tokenBudget', tokenBudget));
+  }
+
+  updateGoal(request) {
+    requireObject('goal update', request);
+    const { objective, tokenBudget, action, ...rest } = request;
+    const [unknown] = Object.keys(rest);
+    if (unknown !== undefined) throw new TypeError(`updateGoal has no field ${unknown}`);
+    if (objective !== undefined) requireString('objective', objective);
+    if (tokenBudget !== undefined) uint64('tokenBudget', tokenBudget);
+    const actionCode = action === undefined ? undefined : enumCode(GOAL_ACTIONS, 'action', action);
+    this._idleCall('goal.update', this._native.goalUpdate, objective, tokenBudget, actionCode);
+  }
+
+  clearGoal() {
+    this._idleCall('goal.clear', this._native.goalClear);
   }
 
   /**
