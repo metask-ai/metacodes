@@ -1003,7 +1003,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_agentcore_release -v
       - name: Runner plan and VM pool unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
-        run: python3 -m unittest scripts.tests.test_ci_pool_plan scripts.tests.test_vm_pool scripts.tests.test_git_bash_anchor -v
+        run: python3 -m unittest scripts.tests.test_ci_pool_plan scripts.tests.test_vm_pool scripts.tests.test_git_bash_anchor scripts.tests.test_ci_cache_prune -v
       - name: Diff whitespace check
         if: matrix.checks && env.FAST_PATH != 'true'
         run: git diff --check
@@ -2328,3 +2328,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci_scope.py merged --since "24 hours ago" --repository "$GITHUB_REPOSITORY"
+
+  prune-warm-caches:
+    name: Prune superseded warm caches
+    needs: [gates-linux, gates-macos, windows-gates, cli-pty, cli-pty-windows, sdk-bindings, sdk-bindings-linux, sdk-bindings-macos]
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Prune superseded Zig warm caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_cache_prune.py --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --best-effort

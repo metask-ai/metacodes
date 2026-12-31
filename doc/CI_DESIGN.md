@@ -933,7 +933,11 @@ restores `main`'s cache, not its own first run's; it recompiles what its
 change reaches either way. The warm run starts each Zig line empty, so an
 entry holds only what the current tree builds and does not grow night after
 night (setup-zig's `cache-size-limit` guarded against that growth before);
-earlier nights' entries are no longer read and are evicted first.
+at the end of `main`'s warm run, `prune-warm-caches` (which scopes
+`actions: write` to that job alone and never runs on pull requests) deletes
+earlier nights' `zig-*-run-*` entries for every line that saved a fresh entry
+in the current run, keeping active cache usage well below GitHub's 10 GB
+eviction limit while leaving any line whose save failed intact.
 `rule-control.yml` (dispatch only) and `release.yml` (no Zig cache) keep
 their own settings.
 
