@@ -22232,3 +22232,7 @@ test "parseSchema synthesizes items for host array schemas recursively" {
     try std.testing.expect(props.get("trap").?.object.get("items") == null);
     try std.testing.expect(props.get("enum_trap").?.object.get("items") == null);
 }
+
+test {
+    std.testing.refAllDecls(offer_catalog);
+}

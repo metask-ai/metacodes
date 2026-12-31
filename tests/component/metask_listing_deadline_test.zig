@@ -173,6 +173,7 @@ test "L2 #1276 listing deadline: a page cut off mid-body ends the list at the pa
     const listed = try fetchPages(gateway);
     defer std.testing.allocator.free(listed.body);
     try expectWithinDeadline(watch);
+    try std.testing.expect(!listed.complete);
     try std.testing.expectEqualStrings(PAGE_ONE, listed.body);
     try std.testing.expectEqual(@as(u32, 2), gateway.requests.load(.acquire));
 }
@@ -197,6 +198,7 @@ test "L2 #1276 listing deadline: the deadline runs from the start of the list, s
     const listed = try fetchPages(gateway);
     defer std.testing.allocator.free(listed.body);
     try expectWithinDeadline(watch);
+    try std.testing.expect(!listed.complete);
     try std.testing.expectEqualStrings(PAGE_ONE, listed.body);
 }
 
@@ -228,5 +230,6 @@ test "L2 #1276 listing deadline: without a deadline every page still gets the wh
     var url_buf: [64]u8 = undefined;
     const listed = try catalog_fetch.fetchModelPages(std.testing.allocator, io_runtime.io(), .{ .url = gateway.url(&url_buf), .bearer = "sk-deadline" });
     defer std.testing.allocator.free(listed.body);
+    try std.testing.expect(listed.complete);
     for ([_][]const u8{ "glm-5\"", "glm-5-air", "glm-5-flash" }) |model| try std.testing.expect(std.mem.indexOf(u8, listed.body, model) != null);
 }

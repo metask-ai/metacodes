@@ -162,6 +162,23 @@ pub fn failStartupRoute(allocator: std.mem.Allocator, failure: provider_startup.
     platform_term.exitProcess(2);
 }
 
+pub const ModelSource = enum {
+    unset,
+    explicit,
+    preset,
+    stored_default,
+    stored_login,
+    listed_default,
+
+    pub fn isExplicit(self: ModelSource) bool {
+        return self == .explicit or self == .preset;
+    }
+
+    pub fn isStored(self: ModelSource) bool {
+        return self == .stored_default or self == .stored_login;
+    }
+};
+
 pub const MetaskSearch = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -171,6 +188,9 @@ pub const MetaskSearch = struct {
 pub const MetaskList = struct {
     gateway: []const u8,
     body: []const u8,
+    live: bool = false,
+    complete: bool = false,
+    previous_kept: ?[]const u8 = null,
 };
 
 pub const PinMissing = struct {
@@ -353,7 +373,14 @@ pub fn lookInMetask(allocator: std.mem.Allocator, host: *provider_host.Host, sta
         .body => |body| listed: {
             host.ingestMetask(gateway, body, .messages_and_chat) catch break :listed .{ .why = "its answer was not a model list" };
             if (unresolvedIn(allocator, host, selection)) return .{ .missing = .{ .why = "Metask's model list does not have it" } };
-            return .{ .found = .{ .gateway = gateway, .body = body } };
+            return .{ .found = .{ .gateway = gateway, .body = body, .live = true, .complete = true } };
+        },
+        .truncated => |body| listed: {
+            host.ingestMetask(gateway, body, .messages_and_chat) catch break :listed .{ .why = "its answer was not a model list" };
+            if (!unresolvedIn(allocator, host, selection)) {
+                return .{ .found = .{ .gateway = gateway, .body = body, .live = true, .complete = false } };
+            }
+            break :listed .{ .why = "Metask's model list was incomplete" };
         },
         .failed => |missing| missing,
     };
@@ -362,7 +389,7 @@ pub fn lookInMetask(allocator: std.mem.Allocator, host: *provider_host.Host, sta
         .sign_in_again = unfetched.sign_in_again,
     } };
     const kept_lacks = if (host.ingestMetask(gateway, kept, .messages_and_chat)) |_| unresolvedIn(allocator, host, selection) else |_| true;
-    if (!kept_lacks) return .{ .found = .{ .gateway = gateway, .body = kept } };
+    if (!kept_lacks) return .{ .found = .{ .gateway = gateway, .body = kept, .live = false, .complete = false } };
     return .{ .missing = .{
         .why = std.fmt.allocPrint(allocator, "Metask's model list could not be fetched ({s}), and the copy kept on this machine does not have it", .{unfetched.why}) catch unfetched.why,
         .sign_in_again = unfetched.sign_in_again,
@@ -371,6 +398,7 @@ pub fn lookInMetask(allocator: std.mem.Allocator, host: *provider_host.Host, sta
 
 pub const MetaskListFetch = union(enum) {
     body: []u8,
+    truncated: []u8,
     failed: PinMissing,
 };
 
@@ -389,6 +417,7 @@ pub fn fetchCurrentMetaskList(allocator: std.mem.Allocator, session: *provider_o
     }
     return switch (fetched) {
         .body => |body| .{ .body = body },
+        .truncated => |body| .{ .truncated = body },
         .refused => .{ .failed = .{ .why = "the Metask sign-in was refused", .sign_in_again = .metask } },
         .failed => |reason| .{ .failed = .{ .why = reason } },
     };
@@ -494,6 +523,7 @@ pub fn applyStoredSelection(config: *types.Config, allocator: std.mem.Allocator,
 
 const MetaskListingFetch = union(enum) {
     body: []u8,
+    truncated: []u8,
     refused,
     failed: []const u8,
 };
@@ -511,7 +541,7 @@ pub fn fetchMetaskListing(allocator: std.mem.Allocator, io: std.Io, url: []const
         error.TooLarge => .{ .failed = "the list is too large" },
         else => .{ .failed = "no connection" },
     };
-    return .{ .body = fetched.body };
+    return if (fetched.complete) .{ .body = fetched.body } else .{ .truncated = fetched.body };
 }
 
 pub fn sessionMiss(err: MetaskSessionError) PinMissing {
@@ -1361,16 +1391,22 @@ fn storedLoginRouteIsMetask(config: types.Config) bool {
 }
 
 pub fn applyStoredLoginSelection(allocator: std.mem.Allocator, config: *types.Config) !void {
-    if (!storedLoginRouteIsMetask(config.*)) return;
+    _ = try applyStoredLoginSelectionSource(allocator, config);
+}
+
+pub fn applyStoredLoginSelectionSource(allocator: std.mem.Allocator, config: *types.Config) !bool {
+    if (!storedLoginRouteIsMetask(config.*)) return false;
     var stored = auth.loadDefault(allocator, config.state_root) catch |err| switch (err) {
-        error.NotFound, error.NoHome => return,
+        error.NotFound, error.NoHome => return false,
         else => return err,
     };
     defer stored.deinit(allocator);
+    var applied_from_stored = false;
     if (!config.model_explicit) {
         if (stored.selected_model) |m| {
             config.model = try allocator.dupe(u8, m);
             config.model_explicit = true;
+            applied_from_stored = true;
         }
     }
     if (config.reasoning_effort == null and config.provider_offer == null) {
@@ -1380,6 +1416,7 @@ pub fn applyStoredLoginSelection(allocator: std.mem.Allocator, config: *types.Co
             }
         }
     }
+    return applied_from_stored;
 }
 
 pub const MetaskSessionError = provider_oauth_mod.OAuthError || error{NoSession};
@@ -1600,4 +1637,49 @@ test "applyStoredLoginSelection skips inferred non-Metask routes and requires by
     };
     try applyStoredLoginSelection(std.testing.allocator, &exact_case_cfg);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, .max), exact_case_cfg.reasoning_effort);
+}
+
+test "applyStoredLoginSelectionSource distinguishes stored auth selection from explicit model" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "auth.json",
+        .data = "{\"selected_model\":\"DeepSeek-V4.1-Flash-1017\",\"reasoning_effort\":\"high\"}",
+    });
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var stored_cfg = types.Config{
+        .state_root = root,
+        .model_explicit = false,
+        .reasoning_effort = null,
+    };
+    const from_stored = try applyStoredLoginSelectionSource(arena_state.allocator(), &stored_cfg);
+    try std.testing.expect(from_stored);
+    try std.testing.expect(stored_cfg.model_explicit);
+    try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1017", stored_cfg.model);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), stored_cfg.reasoning_effort);
+
+    var explicit_cfg = types.Config{
+        .state_root = root,
+        .model = "DeepSeek-V4.1-Flash-1017",
+        .model_explicit = true,
+        .reasoning_effort = null,
+    };
+    const from_explicit = try applyStoredLoginSelectionSource(arena_state.allocator(), &explicit_cfg);
+    try std.testing.expect(!from_explicit);
+    try std.testing.expect(explicit_cfg.model_explicit);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), explicit_cfg.reasoning_effort);
+
+    try std.testing.expect(ModelSource.explicit.isExplicit());
+    try std.testing.expect(ModelSource.preset.isExplicit());
+    try std.testing.expect(!ModelSource.stored_login.isExplicit());
+    try std.testing.expect(!ModelSource.stored_default.isExplicit());
+    try std.testing.expect(ModelSource.stored_login.isStored());
+    try std.testing.expect(ModelSource.stored_default.isStored());
+    try std.testing.expect(!ModelSource.explicit.isStored());
+    try std.testing.expect(!ModelSource.listed_default.isStored());
 }

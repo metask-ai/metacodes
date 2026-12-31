@@ -974,7 +974,7 @@ pub const App = struct {
     /// What a host settles before `App.init` instead of leaving it to init.
     pub const MetaskStartListing = union(enum) {
         not_needed,
-        live: struct { body: []const u8, at_ms: i64 },
+        live: struct { body: []const u8, at_ms: i64, complete: bool = true, previous_kept: ?[]const u8 = null },
         kept: []const u8,
         failed: []const u8,
     };
@@ -1344,8 +1344,13 @@ pub const App = struct {
                     .kept => |body| body,
                     .not_needed, .failed => null,
                 };
+                var fetched_complete = false;
                 const fetched: ?[]u8 = if (options.metask_start_listing != .not_needed) null else switch (metask_listing_mod.fetch(app.allocator, provider_io.io(), session_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
-                    .body => |body| body,
+                    .body => |body| blk: {
+                        fetched_complete = true;
+                        break :blk body;
+                    },
+                    .truncated => |body| body,
                     .refused => blk: {
                         @import("metacodes-internal").util.log.warn("catalog", "Metask /v1/models fetch failed: the sign-in was refused", .{});
                         break :blk null;
@@ -1356,24 +1361,49 @@ pub const App = struct {
                     },
                 };
                 defer if (fetched) |body| app.allocator.free(body);
-                const kept_list = if (fetched == null and handed == null and options.metask_start_listing == .not_needed) metask_listing_mod.kept(app.allocator, app.stateRoot(), session_route) else null;
+                const truncated_live = (fetched != null and !fetched_complete) or
+                    (options.metask_start_listing == .live and !options.metask_start_listing.live.complete);
+                const remembered_fallback = if (truncated_live) metask_listing_mod.rememberedCopy(app.allocator, app.stateRoot(), session_route) else null;
+                defer if (remembered_fallback) |body| app.allocator.free(body);
+                const kept_list = if ((fetched == null and handed == null and options.metask_start_listing == .not_needed) or
+                    (truncated_live and remembered_fallback == null))
+                    metask_listing_mod.kept(app.allocator, app.stateRoot(), session_route)
+                else
+                    null;
                 defer if (kept_list) |body| app.allocator.free(body);
                 const now_ms = @import("metacodes-internal").util.time.nowMs();
                 app.metask_session_list.missedAtStart(now_ms);
-                const listing = fetched orelse handed orelse kept_list orelse break :metask_catalog;
+                const fallback_complete: ?[]const u8 = if (truncated_live) (remembered_fallback orelse kept_list) else null;
+                const live_or_kept = fetched orelse handed orelse kept_list orelse break :metask_catalog;
                 const host = app.providerHost() catch |err| {
                     @import("metacodes-internal").util.log.warn("catalog", "Metask provider host unavailable: {s}", .{@errorName(err)});
                     break :metask_catalog;
                 };
-                if (host.ingestMetask(gateway, listing, .messages_and_chat)) |_| {
-                    if (fetched != null) {
-                        metask_listing_mod.keep(app.allocator, app.stateRoot(), session_route, listing);
+                var active_listing: []const u8 = live_or_kept;
+                if (truncated_live) {
+                    var adopted_fallback = false;
+                    if (fallback_complete) |prev| {
+                        if (host.ingestMetask(gateway, prev, .messages_and_chat)) |_| {
+                            active_listing = prev;
+                            metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, prev);
+                            @import("metacodes-internal").util.log.warn("catalog", "Metask's model list is the one kept from an earlier answer", .{});
+                            adopted_fallback = true;
+                        } else |_| {}
+                    }
+                    if (!adopted_fallback) {
+                        if (host.ingestMetask(gateway, live_or_kept, .messages_and_chat)) |_| {} else |err| {
+                            @import("metacodes-internal").util.log.warn("catalog", "Metask model ingestion failed: {s}", .{@errorName(err)});
+                        }
+                    }
+                } else if (host.ingestMetask(gateway, live_or_kept, .messages_and_chat)) |_| {
+                    if (fetched != null and fetched_complete) {
+                        metask_listing_mod.keep(app.allocator, app.stateRoot(), session_route, live_or_kept);
                         app.metask_session_list.listedAt(now_ms);
-                    } else if (options.metask_start_listing == .live) {
-                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, listing);
+                    } else if (options.metask_start_listing == .live and options.metask_start_listing.live.complete) {
+                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, live_or_kept);
                         app.metask_session_list.listedAt(options.metask_start_listing.live.at_ms);
                     } else {
-                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, listing);
+                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, live_or_kept);
                         @import("metacodes-internal").util.log.warn("catalog", "Metask's model list is the one kept from an earlier answer", .{});
                     }
                 } else |err| {
@@ -1384,7 +1414,7 @@ pub const App = struct {
                 // dynamic profile replacement so picker/turn-boundary
                 // state points at the new offer generation.
                 app.seedStartupSelection(host);
-                app.api_client.catalog.loadFromModelsListJson(listing) catch |err| {
+                app.api_client.catalog.loadFromModelsListJson(active_listing) catch |err| {
                     @import("metacodes-internal").util.log.debug("catalog", "Metask client catalog parse failed: {s}", .{@errorName(err)});
                 };
                 app.syncClientCatalogs();
@@ -3311,10 +3341,17 @@ pub const App = struct {
             .failed => return,
             .not_needed => null,
         };
+        const handed_complete = switch (start_listing) {
+            .live => |live| live.complete,
+            else => true,
+        };
         if (handed) |body| {
             app.adoptStartModels(body);
             if (messages_url) |url| if (api_key.len > 0) {
-                metask_listing_mod.rememberInMemory(app.stateRoot(), .{ .key = .{ .messages_url = url, .api_key = api_key } }, body);
+                const route: metask_listing_mod.Route = .{ .key = .{ .messages_url = url, .api_key = api_key } };
+                if (handed_complete) {
+                    metask_listing_mod.rememberInMemory(app.stateRoot(), route, body);
+                }
             };
             app.syncClientCatalogs();
             return;
@@ -3336,11 +3373,32 @@ pub const App = struct {
             }
         }
         const deadline_ms = if (use_cache) metask_listing_mod.LISTING_DEADLINE_MS else client_mod.STARTUP_PROBE_TIMEOUT_MS;
-        const body = switch (metask_listing_mod.fetch(app.allocator, io, key_route, deadline_ms)) {
-            .body => |b| b,
+        const body, const complete = switch (metask_listing_mod.fetch(app.allocator, io, key_route, deadline_ms)) {
+            .body => |b| .{ b, true },
+            .truncated => |b| .{ b, false },
             .refused, .failed => return,
         };
         defer app.allocator.free(body);
+        if (!complete) {
+            if (metask_listing_mod.rememberedCopy(app.allocator, app.stateRoot(), key_route)) |prev| {
+                defer app.allocator.free(prev);
+                if (app.api_client.catalog.loadFromModelsListJson(prev)) |_| {
+                    app.syncClientCatalogs();
+                    return;
+                } else |_| {}
+            }
+            if (metask_listing_mod.kept(app.allocator, app.stateRoot(), key_route)) |prev| {
+                defer app.allocator.free(prev);
+                if (app.api_client.catalog.loadFromModelsListJson(prev)) |_| {
+                    metask_listing_mod.rememberInMemory(app.stateRoot(), key_route, prev);
+                    app.syncClientCatalogs();
+                    return;
+                } else |_| {}
+            }
+            app.api_client.catalog.loadFromModelsListJson(body) catch return;
+            app.syncClientCatalogs();
+            return;
+        }
         app.api_client.catalog.loadFromModelsListJson(body) catch return;
         if (use_cache) {
             metask_listing_mod.keep(app.allocator, app.stateRoot(), key_route, body);

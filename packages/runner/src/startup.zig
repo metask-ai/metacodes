@@ -375,6 +375,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // METACODES_PROVIDER in level 1, above a stored default and a sign-in.
     const channel_named = config.provider_channel != null or config.provider_offer != null;
     const inputs = routing.prepareStartup(allocator, &config, &local_config, .run);
+    var model_source: routing.ModelSource = if (config.model_explicit) .explicit else .unset;
     const preset_facts = inputs.presets;
     const local_metask_key = inputs.local_metask_key;
     var startup_facts = startupFacts(allocator, config, &local_config, local_metask_key, &preset_facts);
@@ -430,6 +431,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 if (!config.model_explicit) if (local_config.get(state_env_mod.model_variable)) |model| {
                     config.model = model;
                     config.model_explicit = true;
+                    model_source = .explicit;
                 };
                 log.info("config", "provider {s} from {s}", .{ chosen.name, local_config.path });
             },
@@ -441,6 +443,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const preset_notice = presetNotice(allocator, config, &preset_facts, startup_order.unknownPresets(startup_facts, startup_decision), local_config.path);
     const preset_outcome = applyDecidedPreset(&config, allocator, &local_config, &preset_facts, startup_decision, metask_search);
     const preset_applied = preset_outcome == .applied;
+    if (preset_applied and model_source == .unset) model_source = .preset;
     const preset_unavailable: ?UnavailablePreset = switch (preset_outcome) {
         .unavailable => |unavailable| unavailable,
         else => null,
@@ -452,16 +455,15 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     }
     if (metask_session_sign_in) {
         config.provider_profile = "metask";
-        // The model and reasoning level the sign-in chose (`auth.json`): the
-        // route below is resolved for that model, and decides it from there.
-        applyStoredLoginSelection(allocator, &config) catch |err| {
+        if (routing.applyStoredLoginSelectionSource(allocator, &config) catch |err| blk: {
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
-        };
+            break :blk false;
+        }) model_source = .stored_login;
     }
     const headless_sign_in_unchosen = unchosen: {
         if (!(stops_unbound and !config.model_explicit and !preset_applied and !metask_legacy_requested and startup_facts.metask_session and
             std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask"))) break :unchosen false;
-        applyStoredLoginSelection(allocator, &config) catch {};
+        if (routing.applyStoredLoginSelectionSource(allocator, &config) catch false) model_source = .stored_login;
         break :unchosen !config.model_explicit;
     };
     const requested_base_url = config.base_url;
@@ -496,8 +498,10 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         // An offer id names its own provider; requiring `--provider` beside it
         // would make a copied offer id unusable on its own.
         applyProviderRoute(&config, allocator, null);
+        model_source = .explicit;
     } else if (stored_default.consulted() and applyStoredSelection(&config, allocator, stored_list)) {
         stored_default_applied = true;
+        model_source = .stored_default;
     } else {
         config.provider_kind = inferProviderKind(config.model);
     }
@@ -762,9 +766,10 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // applying it to another provider's route would silently replace the
     // selected model.
     if (metask_scope and !saved_selection and startup_decision != .directory_unchosen) {
-        applyStoredLoginSelection(allocator, &config) catch |err| {
+        if (routing.applyStoredLoginSelectionSource(allocator, &config) catch |err| blk: {
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
-        };
+            break :blk false;
+        }) model_source = .stored_login;
     }
     var metask_start_listing: app_mod.App.MetaskStartListing = .not_needed;
     if (pending_model) |provider| if (unbound == null and !introspection_only) {
@@ -774,7 +779,11 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             const start_deadline_ms = if (config.model_explicit) client_mod.STARTUP_PROBE_TIMEOUT_MS else metask_listing.LISTING_DEADLINE_MS;
             const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, start_secret.?, !config.model_explicit or !config.metask_oauth_selected, start_deadline_ms);
             metask_start_listing = listed.handed;
-            if (headless_sign_in_unchosen) chooseListedDefault(&config, allocator, listed);
+            if (headless_sign_in_unchosen) {
+                chooseListedDefault(&config, allocator, listed);
+                model_source = .listed_default;
+            }
+            log.debug("config", "startup model source={s}", .{@tagName(model_source)});
             switch (listed.handed) {
                 .live => |live| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }),
                 .kept => |body| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }),
@@ -1350,7 +1359,6 @@ pub const localSignInKey = routing.localSignInKey;
 pub const nonEmptyEnv = routing.nonEmptyEnv;
 pub const applyStartupOutcome = routing.applyStartupOutcome;
 pub const inferProviderKind = routing.inferProviderKind;
-const applyStoredLoginSelection = routing.applyStoredLoginSelection;
 const resolveMetaskBearer = routing.resolveMetaskBearer;
 pub const checkProviders = routing.checkProviders;
 
@@ -1870,8 +1878,14 @@ fn listMetaskAtStart(
     var why: []const u8 = listing_not_kept;
     if (!honors_no_probe or !platform_paths.envIsPresent("METACODES_NO_PROBE")) switch (metask_listing.fetch(allocator, io, route, deadline_ms)) {
         .body => |body| if (listingIngests(allocator, gateway, body, wires)) {
+            const previous_kept = metask_listing.kept(allocator, config.state_root, route);
             metask_listing.keep(allocator, config.state_root, route, body);
-            return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs() } }, .gateway = gateway, .wires = wires };
+            return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = true, .previous_kept = previous_kept } }, .gateway = gateway, .wires = wires };
+        } else {
+            why = "its answer was not a model list";
+        },
+        .truncated => |body| if (listingIngests(allocator, gateway, body, wires)) {
+            return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = false, .previous_kept = null } }, .gateway = gateway, .wires = wires };
         } else {
             why = "its answer was not a model list";
         },

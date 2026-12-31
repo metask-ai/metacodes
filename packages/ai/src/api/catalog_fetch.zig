@@ -83,6 +83,7 @@ pub const Credential = struct {
 pub const Response = struct {
     /// Owned by the caller.
     body: []u8,
+    complete: bool = true,
 };
 
 /// What a GET answered, whatever the status: a key check reads why a key was
@@ -255,13 +256,34 @@ pub fn fetchModelPages(
         allocator.free(first.body);
         return error.OutOfMemory;
     };
-    while (pages.items.len < models_pages.MAX_PAGES) {
-        const cursor = (try models_pages.nextCursor(allocator, pages.items[pages.items.len - 1])) orelse break;
+    var complete = true;
+    while (true) {
+        const cursor = switch (try models_pages.inspectPage(allocator, pages.items[pages.items.len - 1])) {
+            .done => break,
+            .next => |c| c,
+            .incomplete => {
+                complete = false;
+                if (pages.items.len > 1) {
+                    if (pages.pop()) |bytes| allocator.free(bytes);
+                }
+                break;
+            },
+        };
         defer allocator.free(cursor);
+        if (pages.items.len >= models_pages.MAX_PAGES) {
+            complete = false;
+            break;
+        }
         const url = try models_pages.continuationUrl(allocator, request.url, cursor);
         defer allocator.free(url);
-        const page = pageRequest(request, url, started_ms) orelse break;
-        const next = fetch(allocator, io, .{ .url = page.url, .bearer = page.bearer, .credential = page.credential, .extra_headers = page.extra_headers, .timeout_ms = page.timeout_ms }) catch break;
+        const page = pageRequest(request, url, started_ms) orelse {
+            complete = false;
+            break;
+        };
+        const next = fetch(allocator, io, .{ .url = page.url, .bearer = page.bearer, .credential = page.credential, .extra_headers = page.extra_headers, .timeout_ms = page.timeout_ms }) catch {
+            complete = false;
+            break;
+        };
         pages.append(allocator, next.body) catch {
             allocator.free(next.body);
             return error.OutOfMemory;
@@ -270,9 +292,9 @@ pub fn fetchModelPages(
     if (pages.items.len == 1) {
         const only = pages.items[0];
         pages.clearRetainingCapacity();
-        return .{ .body = only };
+        return .{ .body = only, .complete = complete };
     }
-    return .{ .body = try models_pages.merge(allocator, pages.items) };
+    return .{ .body = try models_pages.merge(allocator, pages.items), .complete = complete };
 }
 
 fn pageRequest(request: Request, url: []const u8, started_ms: i64) ?Request {
@@ -283,4 +305,106 @@ fn pageRequest(request: Request, url: []const u8, started_ms: i64) ?Request {
     if (elapsed >= budget) return null;
     page.timeout_ms = @intCast(@as(i64, budget) - elapsed);
     return page;
+}
+
+test "fetchModelPages marks response incomplete when a continuation page fails and complete when all pages succeed" {
+    const platform = @import("platform");
+    const net = platform.net;
+    const PageServer = struct {
+        listener: net.Socket,
+        port: u16,
+        answers: []const []const u8,
+
+        fn serve(self: *@This()) void {
+            for (self.answers) |reply| {
+                const conn = net.acceptConn(self.listener) orelse return;
+                defer net.closeSocket(conn);
+                var req_buf: [2048]u8 = undefined;
+                var total: usize = 0;
+                while (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") == null and total < req_buf.len) {
+                    const n = net.recv(conn, req_buf[total..]);
+                    if (n < 0 and net.lastSocketFailure() == .interrupted) continue;
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                }
+                var sent: usize = 0;
+                while (sent < reply.len) {
+                    const n = net.send(conn, reply[sent..]);
+                    if (n < 0 and net.lastSocketFailure() == .interrupted) continue;
+                    if (n <= 0) break;
+                    sent += @intCast(n);
+                }
+            }
+        }
+    };
+
+    const page_one = "{\"object\":\"list\",\"data\":[{\"id\":\"m1\"}],\"has_more\":true,\"last_id\":\"m1\"}";
+    const page_two = "{\"object\":\"list\",\"data\":[{\"id\":\"m2\"}],\"has_more\":false}";
+    const bad_json = "not json at all";
+    const missing_cursor = "{\"object\":\"list\",\"data\":[{\"id\":\"m2\"}],\"has_more\":true}";
+    const ok_one = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ page_one.len, page_one });
+    const ok_two = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ page_two.len, page_two });
+    const ok_bad_json = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ bad_json.len, bad_json });
+    const ok_missing_cursor = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ missing_cursor.len, missing_cursor });
+    const fail_two = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    var io_runtime = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_runtime.deinit();
+
+    {
+        const bound = try net.listenLoopback(0, 4);
+        defer net.closeSocket(bound.sock);
+        var server = PageServer{ .listener = bound.sock, .port = bound.port, .answers = &.{ ok_one, fail_two } };
+        const thread = try std.Thread.spawn(.{}, PageServer.serve, .{&server});
+        defer thread.join();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/models", .{bound.port});
+        const res = try fetchModelPages(std.testing.allocator, io_runtime.io(), .{ .url = url, .bearer = "sk-test", .timeout_ms = 5_000, .deadline_ms = 5_000 });
+        defer std.testing.allocator.free(res.body);
+        try std.testing.expect(!res.complete);
+        try std.testing.expectEqualStrings(page_one, res.body);
+    }
+
+    {
+        const bound = try net.listenLoopback(0, 4);
+        defer net.closeSocket(bound.sock);
+        var server = PageServer{ .listener = bound.sock, .port = bound.port, .answers = &.{ ok_one, ok_bad_json } };
+        const thread = try std.Thread.spawn(.{}, PageServer.serve, .{&server});
+        defer thread.join();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/models", .{bound.port});
+        const res = try fetchModelPages(std.testing.allocator, io_runtime.io(), .{ .url = url, .bearer = "sk-test", .timeout_ms = 5_000, .deadline_ms = 5_000 });
+        defer std.testing.allocator.free(res.body);
+        try std.testing.expect(!res.complete);
+        try std.testing.expectEqualStrings(page_one, res.body);
+    }
+
+    {
+        const bound = try net.listenLoopback(0, 4);
+        defer net.closeSocket(bound.sock);
+        var server = PageServer{ .listener = bound.sock, .port = bound.port, .answers = &.{ ok_one, ok_missing_cursor } };
+        const thread = try std.Thread.spawn(.{}, PageServer.serve, .{&server});
+        defer thread.join();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/models", .{bound.port});
+        const res = try fetchModelPages(std.testing.allocator, io_runtime.io(), .{ .url = url, .bearer = "sk-test", .timeout_ms = 5_000, .deadline_ms = 5_000 });
+        defer std.testing.allocator.free(res.body);
+        try std.testing.expect(!res.complete);
+        try std.testing.expectEqualStrings(page_one, res.body);
+    }
+
+    {
+        const bound = try net.listenLoopback(0, 4);
+        defer net.closeSocket(bound.sock);
+        var server = PageServer{ .listener = bound.sock, .port = bound.port, .answers = &.{ ok_one, ok_two } };
+        const thread = try std.Thread.spawn(.{}, PageServer.serve, .{&server});
+        defer thread.join();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/models", .{bound.port});
+        const res = try fetchModelPages(std.testing.allocator, io_runtime.io(), .{ .url = url, .bearer = "sk-test", .timeout_ms = 5_000, .deadline_ms = 5_000 });
+        defer std.testing.allocator.free(res.body);
+        try std.testing.expect(res.complete);
+        try std.testing.expect(std.mem.indexOf(u8, res.body, "\"m1\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.body, "\"m2\"") != null);
+    }
 }
