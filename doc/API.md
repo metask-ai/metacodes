@@ -2118,7 +2118,13 @@ with placeholder text (an image *tool result* that cannot be sent becomes an
 explicit placeholder; see below). The same declaration can carry the model's
 input window and output limit (`Declaration.max_input_tokens` and
 `max_tokens`, or `ModelProfileV1` over the ABI); they outrank
-`models.toml`, the catalog (read on the Messages route only) and the defaults.
+`models.toml`, the catalog (read on the Messages route only), the built-in
+profile limits and the defaults. The built-in profile limits (window and output
+limit) apply only at that provider's official endpoint; at any other endpoint
+(a `base_url` override, a gateway, a local model, a custom route) they are not
+used, the window falls back to the route's default, and no built-in output limit
+is sent. The output limit a built-in profile declares is sent only when its
+provenance is known.
 On the Messages and Bedrock routes the run policy's
 `request_overrides.max_tokens` outranks the declared output limit. On an
 OpenAI-compatible or Gemini route a declared output limit is only the local

@@ -71,6 +71,7 @@ pub fn builtinProfileLimits(
 ) KnownLimits {
     if (request_profile) |route| if (!route.acceptsOutputLimit()) return .{};
     const declared_vendor = vendor orelse return .{};
+    if (!isOfficialEndpoint(declared_vendor, endpoint)) return .{};
     const profile = profileFor(declared_vendor) orelse return .{};
     for (profile.models) |entry| {
         if (!model_name.eqlIgnoreCase(entry.request_model_id, model)) continue;
@@ -84,11 +85,11 @@ pub fn builtinProfileLimits(
             }
             if (!supports_protocol) return .{};
         }
-        if (entry.limits.provenance.freshness != .known) return .{};
+        const window = if ((entry.limits.context_window orelse 0) != 0) entry.limits.context_window else null;
         const listed_output = if ((entry.limits.max_output_tokens orelse 0) != 0) entry.limits.max_output_tokens else null;
         return .{
-            .context_window = if ((entry.limits.context_window orelse 0) != 0) entry.limits.context_window else null,
-            .max_output_tokens = if (isOfficialEndpoint(declared_vendor, endpoint)) listed_output else null,
+            .context_window = window,
+            .max_output_tokens = if (entry.limits.provenance.freshness == .known) listed_output else null,
         };
     }
     return .{};
@@ -145,7 +146,7 @@ test "builtinProfileLimits returns verified limits only for matching vendor and 
     try std.testing.expectEqual(@as(?u32, null), codex.max_output_tokens);
 
     const qwen = builtinProfileLimits(.qwen, null, .openai_chat, "qwen3.8-max", "https://dashscope.aliyuncs.com/compatible-mode/v1");
-    try std.testing.expectEqual(@as(?u32, null), qwen.context_window);
+    try std.testing.expectEqual(@as(?u32, 1_000_000), qwen.context_window);
     try std.testing.expectEqual(@as(?u32, null), qwen.max_output_tokens);
 
     const gemini = builtinProfileLimits(.gemini, null, .gemini_generate_content, "gemini-4-argon", "https://generativelanguage.googleapis.com");
@@ -153,18 +154,21 @@ test "builtinProfileLimits returns verified limits only for matching vendor and 
     try std.testing.expectEqual(@as(?u32, 65_536), gemini.max_output_tokens);
 }
 
-test "builtinProfileLimits keeps the window for any endpoint and the output limit only for the official one" {
+test "builtinProfileLimits gives the window and the output limit only at the official endpoint" {
     const official = builtinProfileLimits(.deepseek, null, .openai_chat, "deepseek-v4-pro", "https://api.deepseek.com");
     try std.testing.expectEqual(@as(?u32, 1_048_576), official.context_window);
     try std.testing.expectEqual(@as(?u32, 393_216), official.max_output_tokens);
 
     const relayed = builtinProfileLimits(.deepseek, null, .openai_chat, "deepseek-v4-pro", "http://127.0.0.1:9/v1");
-    try std.testing.expectEqual(@as(?u32, 1_048_576), relayed.context_window);
+    try std.testing.expectEqual(@as(?u32, null), relayed.context_window);
     try std.testing.expectEqual(@as(?u32, null), relayed.max_output_tokens);
 
     const gemini_relayed = builtinProfileLimits(.gemini, null, .gemini_generate_content, "gemini-4-argon", "https://gateway.example");
-    try std.testing.expectEqual(@as(?u32, 1_048_576), gemini_relayed.context_window);
+    try std.testing.expectEqual(@as(?u32, null), gemini_relayed.context_window);
     try std.testing.expectEqual(@as(?u32, null), gemini_relayed.max_output_tokens);
+
+    const qwen_relayed = builtinProfileLimits(.qwen, null, .openai_chat, "qwen3.8-max", "https://gateway.example/v1");
+    try std.testing.expectEqual(@as(?u32, null), qwen_relayed.context_window);
 }
 
 test "isOfficialEndpoint matches the profile endpoints by host name only" {

@@ -154,7 +154,7 @@ test "L2 output limit: the body idle limit follows a sent limit and ignores one 
     const Case = struct { route: Route, requested: ?u32, scaled_to: u32 };
     for ([_]Case{
         .{ .route = declared, .requested = 12_000, .scaled_to = 12_000 },
-        .{ .route = declared, .requested = null, .scaled_to = 393_216 },
+        .{ .route = declared, .requested = null, .scaled_to = 4096 },
         .{ .route = declared_unknown, .requested = null, .scaled_to = 4096 },
         .{ .route = declared_gemini, .requested = 12_000, .scaled_to = 12_000 },
         .{ .route = declared_gemini, .requested = null, .scaled_to = 8192 },
@@ -169,6 +169,13 @@ test "L2 output limit: the body idle limit follows a sent limit and ignores one 
         );
         try std.testing.expectEqual(want, sent.body_idle_limit_ms);
     }
+    const official = try sendAt(a, declared, .{ .url = "http://api.deepseek.com" }, .{}, .{}, null);
+    defer a.free(official.body);
+    try std.testing.expectEqual(cc.client_mod.bodyIdleLimitMs(
+        cc.client_mod.streamBodyIdleTimeoutMsFromEnv(),
+        cc.client_mod.streamIdleTimeoutMsFromEnv(),
+        393_216,
+    ), official.body_idle_limit_ms);
 }
 
 test "L2 output limit: the run policy's max_tokens reaches a declared route's request and budget, and clearing it removes both" {
@@ -208,10 +215,10 @@ test "L2 output limit: the run policy's max_tokens reaches a declared route's re
     try std.testing.expectEqualStrings("1234", limited.jsonField("max_tokens") orelse "");
 
     try session.setRunPolicy(.{});
-    try std.testing.expectEqual(@as(u32, 393_216), session.provider.provider().maxTokens());
+    try std.testing.expectEqual(@as(u32, 4096), session.provider.provider().maxTokens());
     _ = try session.runText(2, "second", 1, sink);
     const cleared = server.requestAt(1) orelse return error.NoRequestCaptured;
-    try std.testing.expectEqualStrings("393216", cleared.jsonField("max_tokens") orelse "");
+    try std.testing.expect(cleared.jsonField("max_tokens") == null);
 }
 
 fn usageSse(comptime route: Route, comptime prompt_tokens: []const u8) []const u8 {
@@ -562,6 +569,89 @@ test "L2 output limit: an explicit limit on an official endpoint is sent as give
     try std.testing.expect(std.mem.indexOf(u8, sent.body, "393216") == null);
 }
 
+fn windowAt(a: std.mem.Allocator, route: Route, url: []const u8, limits: cc.api_model_limits.ModelLimitsSource, declarations: cc.image_capability.Declarations) !u32 {
+    var owned = try cc.api_provider_factory.makeProviderWithOptions(a, route.kind, .{ .fixed = "key" }, route.model, url, route.protocol, .builtin(), .{
+        .dialect = route.dialect,
+        .limits = limits,
+        .capability_declarations = declarations,
+    });
+    defer owned.deinit();
+    return owned.provider().maxInputTokens();
+}
+
+test "L2 output limit: a builtin model at a non-official endpoint keeps the 0.19.3 window and sends no output limit" {
+    const a = std.testing.allocator;
+    var bundled = cc.api_model_context.ModelContext.init(a);
+    defer bundled.deinit();
+    bundled.parse(cc.api_model_context.BUNDLED);
+    const cases = [_]Route{
+        .{ .kind = .openai, .dialect = .{ .route = .deepseek }, .model = "deepseek-flash" },
+        .{ .kind = .openai, .dialect = .{ .route = .qwen }, .model = "qwen3.8-max" },
+        .{ .kind = .openai, .dialect = .{ .route = .qwen }, .model = "qwen3.8-flash" },
+        .{ .kind = .openai, .protocol = .responses, .dialect = .{ .model = .openai }, .model = "gpt-6-astra" },
+    };
+    for (cases) |route| {
+        errdefer std.debug.print("model: {s}\n", .{route.model});
+        try std.testing.expectEqual(@as(u32, 128_000), try windowAt(a, route, "http://127.0.0.1:9/v1", .{ .model_context = &bundled }, .{}));
+        const sent = try sendAt(a, route, .local, .{ .model_context = &bundled }, .{}, null);
+        defer a.free(sent.body);
+        try expectNoLimitField(sent.body);
+        try std.testing.expectEqual(@as(u32, 4096), sent.budget);
+    }
+}
+
+test "L2 output limit: Qwen 3.8 at its official endpoint has the 1M window and sends no output limit" {
+    const a = std.testing.allocator;
+    var bundled = cc.api_model_context.ModelContext.init(a);
+    defer bundled.deinit();
+    bundled.parse(cc.api_model_context.BUNDLED);
+    const Case = struct { model: []const u8, url: []const u8 };
+    const cases = [_]Case{
+        .{ .model = "qwen3.8-max", .url = "http://dashscope.aliyuncs.com/compatible-mode/v1" },
+        .{ .model = "qwen3.8-flash", .url = "http://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("model: {s}\n", .{case.model});
+        const route = Route{ .kind = .openai, .dialect = .{ .route = .qwen }, .model = case.model };
+        try std.testing.expectEqual(@as(u32, 1_000_000), try windowAt(a, route, case.url, .{ .model_context = &bundled }, .{}));
+        const sent = try sendAt(a, route, .{ .url = case.url }, .{ .model_context = &bundled }, .{}, null);
+        defer a.free(sent.body);
+        try expectNoLimitField(sent.body);
+        try std.testing.expectEqual(@as(u32, 4096), sent.budget);
+    }
+}
+
+test "L2 output limit: the official window of the built-in table is 1M for DeepSeek Flash and GPT-6 Astra" {
+    const a = std.testing.allocator;
+    var bundled = cc.api_model_context.ModelContext.init(a);
+    defer bundled.deinit();
+    bundled.parse(cc.api_model_context.BUNDLED);
+    const flash = Route{ .kind = .openai, .dialect = .{ .route = .deepseek }, .model = "deepseek-flash" };
+    try std.testing.expectEqual(@as(u32, 1_048_576), try windowAt(a, flash, "https://api.deepseek.com", .{ .model_context = &bundled }, .{}));
+    const astra = Route{ .kind = .openai, .protocol = .responses, .dialect = .{ .model = .openai }, .model = "gpt-6-astra" };
+    try std.testing.expectEqual(@as(u32, 1_050_000), try windowAt(a, astra, "https://api.openai.com/v1", .{ .model_context = &bundled }, .{}));
+}
+
+test "L2 output limit: at a non-official endpoint a window the user, the service, or the Host declares still wins" {
+    const a = std.testing.allocator;
+    const route = Route{ .kind = .openai, .dialect = .{ .route = .deepseek }, .model = "deepseek-flash" };
+    const url = "http://127.0.0.1:9/v1";
+
+    var user = cc.api_model_context.ModelContext.init(a);
+    defer user.deinit();
+    user.parse("[models]\n\"deepseek-flash\" = 200000\n");
+    try std.testing.expectEqual(@as(u32, 200_000), try windowAt(a, route, url, .{ .model_context = &user }, .{}));
+
+    var catalog = cc.api_catalog.Catalog.init(a);
+    defer catalog.deinit();
+    try catalog.loadFromModelsListJson("{\"data\":[{\"id\":\"deepseek-flash\",\"max_input_tokens\":500000}]}");
+    try std.testing.expectEqual(@as(u32, 500_000), try windowAt(a, route, url, .{ .catalog = &catalog }, .{}));
+
+    var declarations = try cc.image_capability.Declarations.init(a, &.{.{ .model = "deepseek-flash", .max_input_tokens = 300_000 }});
+    defer declarations.deinit();
+    try std.testing.expectEqual(@as(u32, 300_000), try windowAt(a, route, url, .{}, declarations));
+}
+
 test "L2 output limit: catalog limits emit min(output, window / 2) and update window on OpenAI Chat, Responses, and Gemini" {
     const a = std.testing.allocator;
     const Case = struct { route: Route, json: []const u8, window: u32, output: u32, added: []const u8 };
@@ -634,7 +724,7 @@ test "L2 output limit: catalog limits emit min(output, window / 2) and update wi
     }
 }
 
-test "L2 output limit: unknown models, unverified qwen profile without catalog, window-only catalog entries, and undeclared or refusing routes omit output limits" {
+test "L2 output limit: unknown models, Qwen 3.8 away from its official endpoint, window-only catalog entries, and undeclared or refusing routes omit output limits" {
     const a = std.testing.allocator;
     var bundled = cc.api_model_context.ModelContext.init(a);
     defer bundled.deinit();
@@ -650,7 +740,7 @@ test "L2 output limit: unknown models, unverified qwen profile without catalog, 
     const cases = [_]OmittedCase{
         .{ .route = .{ .kind = .openai, .dialect = .{ .route = .openai }, .model = "o3" }, .catalog = null, .expected_window = 200_000, .expected_output = 4096 },
         .{ .route = .{ .kind = .gemini, .dialect = .{ .route = .gemini }, .model = "gemini-2.5-pro" }, .catalog = null, .expected_window = 1_000_000, .expected_output = 8192 },
-        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .qwen }, .model = "qwen3.8-max" }, .catalog = null, .expected_window = 1_000_000, .expected_output = 4096 },
+        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .qwen }, .model = "qwen3.8-max" }, .catalog = null, .expected_window = 128_000, .expected_output = 4096 },
         .{ .route = .{ .kind = .openai, .dialect = .{ .route = .deepseek }, .model = "window-only-model" }, .catalog = &window_only, .expected_window = 500_000, .expected_output = 4096 },
         .{ .route = .{ .kind = .openai, .dialect = .{}, .model = "deepseek-v4-pro" }, .catalog = &full_catalog, .expected_window = 1_048_576, .expected_output = 4096 },
         .{ .route = .{ .kind = .openai, .protocol = .responses, .dialect = .{ .route = .openai, .request_profile = .chatgpt_codex }, .model = "gpt-6-astra" }, .catalog = &full_catalog, .expected_window = 1_050_000, .expected_output = 4096 },
