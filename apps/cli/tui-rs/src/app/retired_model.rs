@@ -1007,6 +1007,79 @@ mod tests {
     }
 
     #[test]
+    fn switching_folders_drops_the_old_folders_default_and_asks_for_the_list_again() {
+        let source = |model: &str| StartModelSource::StoredAuth {
+            model: model.into(),
+            effort: None,
+            auth_path: PathBuf::from("/nonexistent/auth.json"),
+        };
+        let mut state = make_state(
+            "DeepSeek-V4.1-Flash-1017",
+            Some(source("DeepSeek-V4.1-Flash-1017")),
+            None,
+        );
+        state.user_switched_model = true;
+        state.pending_retired_switch = Some(PendingSwitch {
+            old_model: "DeepSeek-V4.1-Flash-1017".into(),
+            new_model: "DeepSeek-V4.1-Flash-1214".into(),
+            effort: None,
+            writeback_effort: None,
+            target: WritebackTarget::Global { offer_id: None },
+        });
+        state.offers_awaited = crate::app::gateway_list::Awaited::Answer(OffersAsk(1));
+        let route = crate::route::RouteSummary {
+            provider: METASK.into(),
+            provider_name: "Metask".into(),
+            channel: "default".into(),
+            offer_id: None,
+            model: "glm-5.4".into(),
+            endpoint: "https://example.invalid/v1/messages".into(),
+            origin: crate::route::credentials::Origin::MetaskSignIn,
+            effort: None,
+        };
+        let places = state.permission_places.clone();
+        let fx = step(
+            &mut state,
+            Event::FolderSwitched {
+                folder_label: "other".into(),
+                target: crate::kernel::OpenTarget {
+                    id: "cccc00000000000000000003".into(),
+                    line: "/resume other".into(),
+                    title: Some("other".into()),
+                    untitled: false,
+                },
+                result: Ok(Box::new(crate::app::SwitchedFolder {
+                    start_model_source: Some(source("glm-5.4")),
+                    has_endpoint_override: false,
+                    info: SessionInfo {
+                        model: "glm-5.4".into(),
+                        cwd: "/other".into(),
+                        ..SessionInfo::default()
+                    },
+                    messages: Vec::new(),
+                    deferred_target: None,
+                    permission_places: places,
+                    route: Some(route),
+                    offer_in_use: None,
+                    failure_route: None,
+                    offers_json: None,
+                    skills_bound: None,
+                    goal_json: None,
+                })),
+            },
+        );
+        assert_eq!(state.start_model_source, Some(source("glm-5.4")));
+        assert_eq!(state.pending_retired_switch, None);
+        assert!(!state.user_switched_model);
+        assert_eq!(
+            fx.iter()
+                .filter(|e| matches!(e, Effect::RefreshOffers))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn custom_gateway_or_endpoint_mismatch_never_replaces_warns_or_writes_back() {
         let dir = tempfile::tempdir().expect("tempdir");
         let auth_path = dir.path().join("auth.json");

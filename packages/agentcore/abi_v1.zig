@@ -3230,7 +3230,7 @@ const AbiSession = struct {
         return .{ .sessions_root = sessions_root, .id = id };
     }
 
-    fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript, writer_product: []const u8, sync_gate: bool) !core.transcript.Writer {
+    fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript, session_cwd: []const u8, writer_product: []const u8, sync_gate: bool) !core.transcript.Writer {
         const dir = try allocator.dupe(u8, restored.claim.dir);
         const held_lock = restored.session_lock.* orelse {
             allocator.free(dir);
@@ -3240,6 +3240,7 @@ const AbiSession = struct {
         var writer = core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, restored.on_disk_messages, held_lock);
         errdefer writer.deinit();
         writer.setWriterProduct(writer_product);
+        writer.setFolderCwd(session_cwd);
         writer.follow(restored.on_disk);
         if (sync_gate) {
             self.hold = .{ .syncing = .{ .opened = restored.on_disk.content, .overdue = .{ .catch_up = restored.plan } } };
@@ -9174,7 +9175,7 @@ fn buildAbiSession(
             }
             return error.TranscriptBindingFailed;
         } else if (config.restored != null)
-            try self.bindRestoredTranscript(config.restored_transcript orelse return error.TranscriptBindingFailed, runtime_settings.writerProduct(), config.sync_gate)
+            try self.bindRestoredTranscript(config.restored_transcript orelse return error.TranscriptBindingFailed, session_cwd, runtime_settings.writerProduct(), config.sync_gate)
         else if (new_dir) |dir| blk: {
             try core.transcript.checkWritableFormat(dir, allocator);
             try deletion.?.forget();
@@ -9202,6 +9203,7 @@ fn buildAbiSession(
         };
         if (self.transcript_writer) |*writer| {
             writer.setWriterProduct(runtime_settings.writerProduct());
+            writer.setFolderCwd(session_cwd);
             self.presence.adopt(lock_options.presence, writer.session_lock.acquired_wall_ns);
         }
     }

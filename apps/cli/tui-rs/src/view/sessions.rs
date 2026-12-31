@@ -16,6 +16,7 @@ use crate::app::load_failure::NEXT_STEP;
 use crate::app::load_failure::Start;
 use crate::app::sessions::Picker;
 use crate::app::sessions::SourceTab;
+use crate::app::sessions::folder_display_label;
 use crate::app::sessions::format_size;
 use crate::app::sessions::list_rows;
 use crate::app::sessions::shown;
@@ -29,6 +30,7 @@ pub const HINT: &str =
 pub const EMPTY_HINT: &str = "tab source · ctrl+s sort · esc close";
 pub const RENAME_HINT: &str = "enter save · esc cancel · empty resets title";
 const MODEL_MAX: usize = 24;
+const FOLDER_MAX: usize = 32;
 pub const START_HINT: &str =
     "↑/↓ select · enter resume · esc new session · tab source · ctrl+s sort · ctrl+r rename";
 pub const LIST_AGAIN: &str = "Press enter to try again, or esc to start a new session.";
@@ -156,6 +158,12 @@ fn render(
         } else {
             p.dim(crate::l10n::resume_rename_hint());
         }
+    } else if let Some(confirm) = &d.confirm_folder {
+        p.line(
+            theme::accent(),
+            &crate::l10n::resume_confirm_folder(&confirm.folder_label),
+        );
+        p.dim(crate::l10n::resume_confirm_folder_hint());
     } else if let Some(notice) = &d.notice {
         p.line(theme::warn(), notice);
     } else {
@@ -191,7 +199,21 @@ fn render(
         source: String,
         count: String,
         model: String,
+        folder: String,
     }
+
+    let has_other_folder = d
+        .sessions
+        .iter()
+        .skip(d.top)
+        .take(visible)
+        .any(|e| !e.in_current_folder);
+    let folder_max = if cols <= 84 { 18 } else { FOLDER_MAX };
+    let model_max = if has_other_folder && cols <= 96 {
+        14
+    } else {
+        MODEL_MAX
+    };
 
     let window: Vec<RowMeta> = d
         .sessions
@@ -206,12 +228,18 @@ fn render(
             } else {
                 crate::l10n::resume_msgs_size(&e.message_count, &size)
             };
+            let folder = if e.in_current_folder {
+                String::new()
+            } else {
+                search_bar::tail_clip(&folder_display_label(e), folder_max, unicode)
+            };
             RowMeta {
                 index: i,
                 age: d.age(e),
                 source: e.shown_source(),
                 count,
-                model: clipped(&shown(&e.model), MODEL_MAX).0,
+                model: clipped(&shown(&e.model), model_max).0,
+                folder,
             }
         })
         .collect();
@@ -219,6 +247,7 @@ fn render(
     let source_w = window.iter().map(|m| m.source.width()).max().unwrap_or(0);
     let count_w = window.iter().map(|m| m.count.width()).max().unwrap_or(0);
     let model_w = window.iter().map(|m| m.model.width()).max().unwrap_or(0);
+    let folder_w = window.iter().map(|m| m.folder.width()).max().unwrap_or(0);
     let shown_rows: Vec<Row> = window
         .into_iter()
         .map(|m| {
@@ -243,6 +272,13 @@ fn render(
             );
             if model_w > 0 {
                 detail.push_str(&format!(" · {}", padded(&m.model, model_w)));
+            }
+            if folder_w > 0 {
+                if m.folder.is_empty() {
+                    detail.push_str(&" ".repeat(3 + folder_w));
+                } else {
+                    detail.push_str(&format!(" · {}", padded(&m.folder, folder_w)));
+                }
             }
             Row {
                 number: None,

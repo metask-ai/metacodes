@@ -5687,6 +5687,7 @@ pub const App = struct {
         app.transcript_format_unsupported = null;
         app.transcript_meta_error = null;
         app.transcript_writer = w;
+        app.transcript_writer.?.setFolderCwd(files.cwd);
         app.publishSessionDir();
     }
 

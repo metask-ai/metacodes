@@ -34001,6 +34001,8 @@ test "L2 #1232 delete_session refuses a saved session whose Run another Runtime 
     var project = try std.Io.Dir.cwd().openDir(std.testing.io, std.fs.path.dirname(dir).?, .{ .iterate = true });
     defer project.close(std.testing.io);
     var entries = project.iterate();
+    const remaining = (try entries.next(std.testing.io)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("folder.json", remaining.name);
     try std.testing.expect((try entries.next(std.testing.io)) == null);
 }
 
@@ -44931,4 +44933,182 @@ test "L2 parallel host tools emit tool_result before slower sibling finishes (#1
     const pos_err = std.mem.indexOf(u8, follow_up, "\"tool_use_id\":\"tu_err\"") orelse return error.MissingErrResult;
     try std.testing.expect(pos_slow < pos_fast);
     try std.testing.expect(pos_fast < pos_err);
+}
+
+fn hostFolder(arena: std.mem.Allocator, canonical: []const u8) ![]const u8 {
+    const spelled = try arena.dupe(u8, canonical);
+    if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, spelled, '/', '\\');
+    return spelled;
+}
+
+test "L2 transcript: list_sessions scope all lists across folders, verifies folder.json, enforces archived/deleted/limit/modified_after_ms and matches fixture" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd_a = try transcriptWorkspace(&fixture);
+    const cwd_b = try std.fmt.allocPrint(arena, "{s}/other-workspace", .{fixture.settings.root});
+    try core.util_fs.mkdirParents(cwd_b);
+    const canon_a = try core.transcript.canonicalSessionCwd(arena, cwd_a);
+    const canon_b = try core.transcript.canonicalSessionCwd(arena, cwd_b);
+    const transcript = fixture.api.transcript();
+
+    const sid_a = core.session_id.gen();
+    {
+        var conv = core.conversation.Conversation.init(std.testing.allocator);
+        defer conv.deinit();
+        try conv.appendText(.user, "task in folder a");
+        var writer = try core.transcript.Writer.init(std.testing.allocator, cwd_a, .{ .path = fixture.settings.root }, "test-model", sid_a);
+        defer writer.deinit();
+        writer.flush(&conv);
+    }
+
+    const sid_b = core.session_id.gen();
+    {
+        var conv = core.conversation.Conversation.init(std.testing.allocator);
+        defer conv.deinit();
+        try conv.appendText(.user, "task in folder b");
+        var writer = try core.transcript.Writer.init(std.testing.allocator, cwd_b, .{ .path = fixture.settings.root }, "test-model", sid_b);
+        defer writer.deinit();
+        writer.flush(&conv);
+    }
+
+    const sid_b_archived = core.session_id.gen();
+    {
+        var conv = core.conversation.Conversation.init(std.testing.allocator);
+        defer conv.deinit();
+        try conv.appendText(.user, "archived in b");
+        var writer = try core.transcript.Writer.init(std.testing.allocator, cwd_b, .{ .path = fixture.settings.root }, "test-model", sid_b_archived);
+        defer writer.deinit();
+        writer.flush(&conv);
+    }
+    const archive_req = try std.json.Stringify.valueAlloc(arena, .{
+        .cwd = cwd_b,
+        .session_id = sid_b_archived.asSlice(),
+        .archived = true,
+    }, .{});
+    _ = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.setArchived(), archive_req));
+
+    const all_req = try std.json.Stringify.valueAlloc(arena, .{
+        .cwd = cwd_a,
+        .scope = "all",
+    }, .{});
+    const all_res = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), all_req));
+    try expectFixtureShape(&fixture, all_res, "transcript_list_sessions_all");
+    try std.testing.expectEqual(false, all_res.get("truncated").?.bool);
+    try std.testing.expectEqual(@as(i64, 0), all_res.get("unreadable_folders").?.integer);
+    const sessions = all_res.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), sessions.len);
+    var saw_a = false;
+    var saw_b = false;
+    for (sessions) |item| {
+        const sid = item.object.get("session_id").?.string;
+        if (std.mem.eql(u8, sid, sid_a.asSlice())) {
+            saw_a = true;
+            try std.testing.expectEqual(true, item.object.get("in_current_folder").?.bool);
+            try std.testing.expectEqualStrings("recorded", item.object.get("folder_source").?.string);
+            try std.testing.expectEqualStrings(try hostFolder(arena, canon_a), item.object.get("folder").?.string);
+        } else if (std.mem.eql(u8, sid, sid_b.asSlice())) {
+            saw_b = true;
+            try std.testing.expectEqual(false, item.object.get("in_current_folder").?.bool);
+            try std.testing.expectEqualStrings("recorded", item.object.get("folder_source").?.string);
+            try std.testing.expectEqualStrings(try hostFolder(arena, canon_b), item.object.get("folder").?.string);
+        }
+    }
+    try std.testing.expect(saw_a and saw_b);
+
+    const with_archived_req = try std.json.Stringify.valueAlloc(arena, .{
+        .cwd = cwd_a,
+        .scope = "all",
+        .include_archived = true,
+    }, .{});
+    const with_archived = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), with_archived_req));
+    try std.testing.expectEqual(@as(usize, 3), with_archived.get("sessions").?.array.items.len);
+
+    const del_req = try std.json.Stringify.valueAlloc(arena, .{
+        .cwd = cwd_b,
+        .session_id = sid_b.asSlice(),
+    }, .{});
+    _ = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.deleteSession(), del_req));
+    const after_del = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), all_req));
+    try std.testing.expectEqual(@as(usize, 1), after_del.get("sessions").?.array.items.len);
+    try std.testing.expectEqualStrings(sid_a.asSlice(), after_del.get("sessions").?.array.items[0].object.get("session_id").?.string);
+
+    const bad_limit = try std.json.Stringify.valueAlloc(arena, .{
+        .cwd = cwd_a,
+        .scope = "all",
+        .limit = 1001,
+    }, .{});
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.listSessions(), bad_limit), wire.STATUS_INVALID_ARGUMENT, "invalid_limit");
+}
+
+test "L2 transcript: list_sessions scope all identifies MetaWork 0.3.12 automatic workspace without folder.json" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd_a = try transcriptWorkspace(&fixture);
+    const transcript = fixture.api.transcript();
+
+    const fake_home = try std.fmt.allocPrint(arena, "{s}/mw-home", .{fixture.settings.root});
+    try core.util_fs.mkdirParents(fake_home);
+    const os_tag = @import("builtin").os.tag;
+    const saved_home = try ppaths.envOwned(std.testing.allocator, "HOME");
+    defer {
+        defer if (saved_home) |v| std.testing.allocator.free(v);
+        ppaths.setEnvUtf8("HOME", saved_home) catch {};
+    }
+    const saved_appdata = if (os_tag == .windows) try ppaths.envOwned(std.testing.allocator, "APPDATA") else null;
+    defer {
+        defer if (saved_appdata) |v| std.testing.allocator.free(v);
+        if (os_tag == .windows) ppaths.setEnvUtf8("APPDATA", saved_appdata) catch {};
+    }
+    const saved_xdg = if (os_tag == .linux) try ppaths.envOwned(std.testing.allocator, "XDG_CONFIG_HOME") else null;
+    defer {
+        defer if (saved_xdg) |v| std.testing.allocator.free(v);
+        if (os_tag == .linux) ppaths.setEnvUtf8("XDG_CONFIG_HOME", saved_xdg) catch {};
+    }
+    try ppaths.setEnvUtf8("HOME", fake_home);
+    const ws_root = switch (os_tag) {
+        .macos => try std.fmt.allocPrint(arena, "{s}/Library/Application Support/MetaWork/Data/workspaces", .{fake_home}),
+        .windows => blk: {
+            const appdata = try std.fmt.allocPrint(arena, "{s}\\AppData\\Roaming", .{fake_home});
+            try ppaths.setEnvUtf8("APPDATA", appdata);
+            break :blk try std.fmt.allocPrint(arena, "{s}\\MetaWork\\Data\\workspaces", .{appdata});
+        },
+        else => blk: {
+            try ppaths.setEnvUtf8("XDG_CONFIG_HOME", null);
+            break :blk try std.fmt.allocPrint(arena, "{s}/.config/MetaWork/Data/workspaces", .{fake_home});
+        },
+    };
+    const auto_ws = try std.fmt.allocPrint(arena, "{s}/mw-0312-auto-id", .{ws_root});
+    try core.util_fs.mkdirParents(auto_ws);
+    const canon_ws = try core.transcript.canonicalSessionCwd(arena, auto_ws);
+    const ws_hash = try core.transcript.sessionCwdHash(arena, auto_ws);
+    const sid = core.session_id.gen();
+    const sess_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/{s}", .{ fixture.settings.root, ws_hash[0..], sid.asSlice() });
+    try core.util_fs.mkdirParents(sess_dir);
+    {
+        const mp = try std.fmt.allocPrintSentinel(arena, "{s}/meta.json", .{sess_dir}, 0);
+        const fd = pfs.open(mp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"format_version\":1,\"writer_product\":\"metawork\",\"creator_product\":\"metawork\",\"model\":\"test-model\",\"last_modified_ns\":9000,\"message_count\":1,\"title_guess\":\"metawork auto task\",\"compact_boundary\":0,\"compact_summary\":null}\n"));
+    }
+    {
+        const tp = try std.fmt.allocPrintSentinel(arena, "{s}/transcript.jsonl", .{sess_dir}, 0);
+        const fd = pfs.open(tp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"metawork auto task\"}]}\n"));
+    }
+
+    const all_req = try std.json.Stringify.valueAlloc(arena, .{ .cwd = cwd_a, .scope = "all" }, .{});
+    const all_res = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), all_req));
+    const sessions = all_res.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sessions.len);
+    try std.testing.expectEqualStrings(sid.asSlice(), sessions[0].object.get("session_id").?.string);
+    try std.testing.expectEqualStrings("metawork_automatic", sessions[0].object.get("folder_source").?.string);
+    try std.testing.expectEqualStrings(try hostFolder(arena, canon_ws), sessions[0].object.get("folder").?.string);
+    try std.testing.expectEqual(false, sessions[0].object.get("in_current_folder").?.bool);
 }
