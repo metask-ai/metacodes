@@ -88,6 +88,7 @@ const PendingTail = struct {
 pub const StreamJsonBackend = struct {
     allocator: std.mem.Allocator,
     sink: Sink,
+    abort: ?*const @import("metacodes-internal").util.abort.AbortSignal = null,
     mutex: Mutex = .{},
     /// 上一个 text/thinking 增量末尾没凑齐的多字节字符(见文件头"UTF-8 纪律")。
     pending: ?PendingTail = null,
@@ -173,10 +174,16 @@ pub const StreamJsonBackend = struct {
                 "{{\"type\":\"turn_end\",\"turn\":{d},\"tool_calls\":{d}}}\n",
                 .{ d.turn, d.tool_calls },
             ),
-            .diag_run_end => |d| try w.print(
-                "{{\"type\":\"run_end\",\"turns\":{d},\"tool_calls\":{d},\"stop_reason\":\"{s}\"}}\n",
-                .{ d.turns, d.tool_calls, d.stop_reason_name },
-            ),
+            .diag_run_end => |d| {
+                const stop_reason_name = if (std.mem.eql(u8, d.stop_reason_name, "aborted"))
+                    if (self.abort) |sig| if (sig.reason() == .timeout) "timeout" else d.stop_reason_name else d.stop_reason_name
+                else
+                    d.stop_reason_name;
+                try w.print(
+                    "{{\"type\":\"run_end\",\"turns\":{d},\"tool_calls\":{d},\"stop_reason\":\"{s}\"}}\n",
+                    .{ d.turns, d.tool_calls, stop_reason_name },
+                );
+            },
             .context_warning => |c| try w.print(
                 "{{\"type\":\"context_warning\",\"current_tokens\":{d},\"auto_compact_threshold\":{d}}}\n",
                 .{ c.current_tokens, c.auto_compact_threshold },

@@ -101,7 +101,7 @@ metacodes runner --version [--verbose | --json]
 The options are the print-mode options of `metacodes`
 ([API.md](API.md#cli-surface)), parsed by the same parser: among them
 `--provider`, `--model`, `--permission`, `--preview=<feature>`, `--no-theme`,
-`--json` and `--stream-json`. `--check-providers` and `--dump-prompt` work as
+`--timeout <seconds>`, `--json` and `--stream-json`. `--check-providers` and `--dump-prompt` work as
 they do in `metacodes`. A process-mode teammate (`--teammate …`), which a session started with
 `--teammate-mode process` spawns from its own executable, is supported too.
 

@@ -10606,6 +10606,7 @@ metacodes-core.types.Config.prompt: ?[]const u8 = null
 metacodes-core.types.Config.images: ?[]const u8 = null
 metacodes-core.types.Config.json_output: bool = false
 metacodes-core.types.Config.stream_json: bool = false
+metacodes-core.types.Config.timeout_seconds: ?u64 = null
 metacodes-core.types.Config.dump_prompt: bool = false
 metacodes-core.types.Config.dump_prompt_sections: bool = false
 metacodes-core.types.Config.dump_plugins: bool = false

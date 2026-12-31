@@ -74,6 +74,28 @@ pub fn parseArgs(init: std.process.Init, allocator: std.mem.Allocator, help: Hel
     return config;
 }
 
+pub const MAX_TIMEOUT_SECONDS: u64 = 365 * 24 * 3600;
+
+pub const TimeoutParseError = error{
+    Invalid,
+    Zero,
+    TooLarge,
+};
+
+pub fn parseTimeoutSeconds(value: []const u8) TimeoutParseError!u64 {
+    if (!isAllDigits(value)) return error.Invalid;
+    const seconds = std.fmt.parseInt(u64, value, 10) catch |err| switch (err) {
+        error.Overflow => return error.TooLarge,
+        error.InvalidCharacter => return error.Invalid,
+    };
+    if (seconds == 0) return error.Zero;
+    if (seconds > MAX_TIMEOUT_SECONDS) return error.TooLarge;
+    const ns = std.math.mul(u64, seconds, std.time.ns_per_s) catch return error.TooLarge;
+    if (ns > std.math.maxInt(i64)) return error.TooLarge;
+    _ = std.math.mul(u64, seconds, std.time.ms_per_s) catch return error.TooLarge;
+    return seconds;
+}
+
 /// 共享解析逻辑(parseArgs 生产路径 + parseArgsForTest 测试路径都走它)。
 fn isAllDigits(s: []const u8) bool {
     if (s.len == 0) return false;
@@ -130,6 +152,103 @@ const teammate_only_flags = [_][]const u8{
     "--teammate-cwd",
 };
 
+const print_deferrable_flags = [_][]const u8{
+    "--timeout",
+    "--json",
+    "--stream-json",
+    "--model",
+    "--model-display-name",
+    "--reasoning-effort",
+    "--thinking",
+    "--temperature",
+    "--top-p",
+    "--prompt-cache-key",
+    "--parallel-tool-calls",
+    "--response-format",
+    "--api-key",
+    "--permission",
+    "--permission-mode",
+    "--settings",
+    "--allowedTools",
+    "--allowed-tools",
+    "--disallowedTools",
+    "--disallowed-tools",
+    "--preview",
+    "--no-preview",
+    "--verification-checkpoint",
+    "--verification-final-gate",
+    "--verification-final-observe",
+    "--requirement-ledger",
+    "--requirement-ledger-observe",
+    "--delivery-cadence",
+    "--delivery-cadence-observe",
+    "--no-progress-updates",
+    "--progress-updates-observe",
+    "--host-check",
+    "--check-gate",
+    "--check-gate-observe",
+    "--learning-turn",
+    "--harnessmm",
+    "--no-harnessmm",
+    "--rsi",
+    "--no-rsi",
+    "--rsi-policy",
+    "--learning-turn-observe",
+    "--verifier",
+    "--verifier-observe",
+    "--verifier-model",
+    "--test-integrity",
+    "--test-integrity-observe",
+    "--stall-gate",
+    "--stall-gate-observe",
+    "--no-stall-gate",
+    "--check-gate-max",
+    "--delivery-cadence-thresholds",
+    "--add-dir",
+    "--image",
+    "--plugin-dir",
+    "--process-plugin-dir",
+    "--answers-file",
+    "--base-url",
+    "--provider",
+    "--channel",
+    "--offer",
+    "--preset",
+    "--openai-protocol",
+    "--auth-precedence",
+    "--record",
+    "--state-dir",
+    "--sessions-dir",
+    "--max-tokens",
+    "--no-theme",
+    "--verbose",
+    "--lsp",
+    "--no-lsp",
+    "--agent-teams",
+    "--teammate-mode",
+    "--session",
+    "--suspendable",
+    "--resume",
+};
+
+fn isKnownFlagAfterPrint(arg: []const u8) bool {
+    if (std.mem.eql(u8, arg, "--")) return true;
+    if (listed(&print_deferrable_flags, arg) != null) return true;
+    return std.mem.startsWith(u8, arg, "--timeout=") or
+        std.mem.startsWith(u8, arg, "--preview=") or
+        std.mem.startsWith(u8, arg, "--no-preview=") or
+        std.mem.startsWith(u8, arg, "--state-dir=") or
+        std.mem.startsWith(u8, arg, "--sessions-dir=") or
+        std.mem.startsWith(u8, arg, "--resume=");
+}
+
+fn looksLikeOptionFlag(arg: []const u8) bool {
+    if (std.mem.startsWith(u8, arg, "--")) {
+        return arg.len > 2 and std.ascii.isAlphabetic(arg[2]) and std.mem.indexOfAny(u8, arg, " \t\r\n") == null;
+    }
+    return arg.len >= 2 and arg[0] == '-' and std.ascii.isAlphabetic(arg[1]) and std.mem.indexOfAny(u8, arg, " \t\r\n") == null;
+}
+
 fn listed(comptime flags: []const []const u8, arg: []const u8) ?[]const u8 {
     inline for (flags) |flag| {
         if (std.mem.eql(u8, arg, flag)) return flag;
@@ -163,6 +282,7 @@ fn parseArgsIntoWithStdin(
     var peeked: ?[:0]const u8 = null;
     _ = nextArg(args, &peeked);
     var lsp_flag: ?[]const u8 = null;
+    var print_flag: ?[]const u8 = null;
     var terminal_refused: ?[]const u8 = null;
     var teammate_only: ?[]const u8 = null;
     while (nextArg(args, &peeked)) |arg| {
@@ -590,11 +710,42 @@ fn parseArgsIntoWithStdin(
                 return;
             }
         } else if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--print")) {
-            const p = nextArg(args, &peeked) orelse {
+            if (peekArg(args, &peeked)) |next| {
+                if (isKnownFlagAfterPrint(next)) {
+                    print_flag = arg;
+                } else {
+                    const p = nextArg(args, &peeked).?;
+                    config.prompt = allocator.dupe(u8, p) catch p;
+                    print_flag = arg;
+                }
+            } else {
                 setParseError(config, allocator, "missing value for {s}", .{arg});
                 return;
+            }
+        } else if (std.mem.eql(u8, arg, "--")) {
+            if (print_flag != null and config.prompt == null) {
+                const p = nextArg(args, &peeked) orelse {
+                    setParseError(config, allocator, "missing value for {s}", .{print_flag.?});
+                    return;
+                };
+                config.prompt = allocator.dupe(u8, p) catch p;
+            } else {
+                setParseError(config, allocator, "unknown flag '--'", .{});
+                return;
+            }
+        } else if (std.mem.eql(u8, arg, "--timeout") or std.mem.startsWith(u8, arg, "--timeout=")) {
+            const value = if (arg.len > "--timeout".len) arg["--timeout=".len..] else nextArg(args, &peeked) orelse {
+                setParseError(config, allocator, "missing value for --timeout", .{});
+                return;
             };
-            config.prompt = allocator.dupe(u8, p) catch p;
+            config.timeout_seconds = parseTimeoutSeconds(value) catch |err| {
+                switch (err) {
+                    error.Zero => setParseError(config, allocator, "invalid value '{s}' for --timeout: use 1 or more seconds", .{value}),
+                    error.TooLarge => setParseError(config, allocator, "invalid value '{s}' for --timeout: exceeds maximum of {d} seconds", .{ value, MAX_TIMEOUT_SECONDS }),
+                    error.Invalid => setParseError(config, allocator, "invalid value '{s}' for --timeout (expected a positive integer number of seconds)", .{value}),
+                }
+                return;
+            };
         } else if (std.mem.eql(u8, arg, "--json")) {
             config.json_output = true;
         } else if (std.mem.eql(u8, arg, "--stream-json")) {
@@ -734,17 +885,23 @@ fn parseArgsIntoWithStdin(
                     return;
                 };
         } else {
-            // 未识别参数一律 fail-closed:记录后停止解析,由 main 报错退出。
-            // 绝不静默忽略——flag 面是外部契约(评估 harness 靠它传 treatment)。
-            if (arg.len > 0 and arg[0] == '-') {
+            if (print_flag != null and config.prompt == null and !looksLikeOptionFlag(arg)) {
+                config.prompt = allocator.dupe(u8, arg) catch arg;
+            } else if (arg.len > 0 and arg[0] == '-') {
                 setParseError(config, allocator, "unknown flag '{s}'", .{arg});
+                return;
             } else {
                 setParseError(config, allocator, "unexpected positional argument '{s}' (metacodes takes no positionals)", .{arg});
+                return;
             }
-            return;
         }
     }
     if (config.show_version) return;
+    if (print_flag) |flag| {
+        if (config.prompt == null and config.parse_error == null) {
+            setParseError(config, allocator, "missing value for {s}", .{flag});
+        }
+    }
     // `--image` 只在 headless prompt 模式(-p/--print/stdin `-`)消费;其它任何模式
     // (TUI/serve/web/dump)静默忽略违背 issue #10"图绝不静默丢"铁律与 flag 面
     // fail-closed 契约。统一在 parse 尾部拒绝(parseArgsForTest 可测)。
@@ -798,6 +955,8 @@ fn parseArgsIntoWithStdin(
             "--suspendable"
         else if (config.answers_file != null)
             "--answers-file"
+        else if (config.timeout_seconds != null)
+            "--timeout"
         else
             null;
         if (headless_only) |flag| {
@@ -981,6 +1140,7 @@ test "missing or invalid values fail closed on all validated flags" {
         "--teammate-cwd",
         "-p",
         "--print",
+        "--timeout",
         "--session",
         "--resume-response",
     };
@@ -1093,6 +1253,7 @@ test "headless-only flags are rejected in non-headless modes and accepted in all
         &.{"--stream-json"},
         &.{"--suspendable"},
         &.{ "--answers-file", "answers.txt" },
+        &.{ "--timeout", "60" },
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1204,4 +1365,43 @@ test "--version probes accept valid headless and gate flags while rejecting unkn
     try expectParseErrorContains(&.{ "metacodes", "--version", "--not-a-real-bench-feature" }, "unknown flag '--not-a-real-bench-feature'");
     try expectParseErrorContains(&.{ "metacodes", "--preview=not_a_real_bench_feature", "--version" }, "not_a_real_bench_feature");
     try expectParseErrorContains(&.{ "metacodes", "--max-tokens", "bogus", "--version" }, "invalid value 'bogus' for --max-tokens");
+    {
+        const before = [_][*:0]const u8{ "metacodes", "--timeout", "60", "--version" };
+        const c1 = parseArgsForTest(&before, a, noopHelp);
+        try std.testing.expect(c1.parse_error == null);
+        try std.testing.expect(c1.show_version);
+        const after = [_][*:0]const u8{ "metacodes", "--version", "--timeout", "60" };
+        const c2 = parseArgsForTest(&after, a, noopHelp);
+        try std.testing.expect(c2.parse_error == null);
+        try std.testing.expect(c2.show_version);
+    }
+    try expectParseErrorContains(&.{ "metacodes", "--timeout", "0", "--version" }, "invalid value '0' for --timeout");
+    try expectParseErrorContains(&.{ "metacodes", "--timeout", "bogus", "--version" }, "invalid value 'bogus' for --timeout");
+}
+
+test "-p preserves dash-prefixed prompts with and without --timeout" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cases = [_]struct { argv: []const [*:0]const u8, prompt: []const u8, timeout: ?u64 }{
+        .{ .argv = &.{ "metacodes", "-p", "- list 3 items" }, .prompt = "- list 3 items", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "-1" }, .prompt = "-1", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "-" }, .prompt = "-", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "---" }, .prompt = "---", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "--no-ff" }, .prompt = "--no-ff", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "--version" }, .prompt = "--version", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "-h" }, .prompt = "-h", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "--help" }, .prompt = "--help", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "--timeout", "60", "- list 3 items" }, .prompt = "- list 3 items", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "-p", "--timeout", "60", "--", "--timeout" }, .prompt = "--timeout", .timeout = 60 },
+    };
+    for (cases) |c| {
+        const cfg = parseArgsForTest(c.argv, a, noopHelp);
+        try std.testing.expect(cfg.parse_error == null);
+        try std.testing.expect(!cfg.show_version);
+        try std.testing.expectEqualStrings(c.prompt, cfg.prompt orelse "");
+        try std.testing.expectEqual(c.timeout, cfg.timeout_seconds);
+    }
+    try expectParseErrorContains(&.{ "metacodes", "-p", "--timeout", "60", "--unknown-flag", "hi" }, "unknown flag '--unknown-flag'");
 }

@@ -2149,6 +2149,7 @@ const core_help =
     \\Headless:
     \\  -p, --print <prompt>      Run one prompt and exit (no REPL)
     \\  -                         Read prompt from stdin
+    \\  --timeout <seconds>       Stop the run after <seconds> wall-clock seconds
     \\  --json                    Emit NDJSON result event (also with --version/--dump-plugins/--check-providers)
     \\  --stream-json             Stream per-event NDJSON lines live (text/tool/usage/turn)
     \\  --image <path>            Attach an image (png/jpg/jpeg/gif/webp; repeatable)

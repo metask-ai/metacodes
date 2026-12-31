@@ -30,6 +30,9 @@ const permission_mod = @import("metacodes-internal").permission_root;
 const project_activation = @import("metacodes-internal").core.project_rule_activation;
 const lean_trigger = @import("metacodes-internal").formal.lean_trigger;
 const platform_signal = @import("metacodes-internal").platform.signal;
+const platform_sync = @import("metacodes-internal").platform.sync;
+const platform_thread = @import("metacodes-internal").platform.thread;
+const util_time = @import("metacodes-internal").util.time;
 const run_journal = @import("metacodes-internal").core.tool_observation_journal;
 const self_evolution_mod = @import("metacodes-internal").core.self_evolution;
 const request_gate_mod = @import("metacodes-internal").core.request_gate;
@@ -176,6 +179,79 @@ fn saveTurn(app: *app_mod.App) void {
     std.debug.print("warning: {s}\n", .{unsaved});
 }
 
+const DeadlineTimer = struct {
+    app: *app_mod.App,
+    timeout_seconds: ?u64,
+    deadline_ms: i64 = 0,
+    mutex: platform_sync.Mutex = .{},
+    cond: platform_sync.Condition = .{},
+    stopped: bool = false,
+    thread: ?std.Thread = null,
+
+    fn init(app: *app_mod.App, timeout_seconds: ?u64) DeadlineTimer {
+        return .{
+            .app = app,
+            .timeout_seconds = timeout_seconds,
+        };
+    }
+
+    fn start(self: *DeadlineTimer) !void {
+        const seconds = self.timeout_seconds orelse return;
+        const delta_ms = try std.math.mul(u64, seconds, std.time.ms_per_s);
+        const delta_i64 = std.math.cast(i64, delta_ms) orelse return error.Overflow;
+        self.deadline_ms = try std.math.add(i64, util_time.nowMs(), delta_i64);
+        self.thread = try platform_thread.spawn(.waiter, wait, .{self});
+    }
+
+    fn stop(self: *DeadlineTimer) void {
+        const thread = self.thread orelse return;
+        self.thread = null;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.stopped = true;
+            self.cond.signal();
+        }
+        thread.join();
+    }
+
+    fn wait(self: *DeadlineTimer) void {
+        const max_slice_ms: u64 = 60 * std.time.ms_per_s;
+        var fired = false;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            while (!self.stopped) {
+                const now = util_time.nowMs();
+                if (now >= self.deadline_ms) {
+                    fired = true;
+                    break;
+                }
+                const remaining_ms: u64 = @intCast(self.deadline_ms - now);
+                const wait_ms: u64 = @min(remaining_ms, max_slice_ms);
+                _ = self.cond.timedWait(&self.mutex, wait_ms * std.time.ns_per_ms);
+            }
+            if (!fired) return;
+        }
+        self.app.abort.abort(.timeout);
+        self.app.cancelInFlightRequest(&self.app.abort);
+    }
+};
+
+fn emitEarlyTimeout(app: *app_mod.App, allocator: std.mem.Allocator, json_output: bool, stream_json: bool) !void {
+    const seconds = app.config.timeout_seconds orelse return;
+    if (app.abort.reason() != .timeout) return;
+    if (json_output or stream_json) {
+        const empty_result: agent_loop.RunResult = .{
+            .stop_reason = .aborted,
+            .turns = 0,
+            .tool_calls = 0,
+        };
+        try emitJson(allocator, "", "none", &app.file_change_journal, null, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), seconds, empty_result, &app.usage, app.activeModel());
+    }
+    std.debug.print("timed out after {d} s\n", .{seconds});
+}
+
 /// headless 用 WriterBackend null-sink:吞掉 agent_loop 的流式输出（ANSI + tool 注解），
 /// 只要最终文本。工具卡事件 no-op,text_chunk/颜色括号全丢弃。
 /// 跑单次 prompt。返回进程退出码。
@@ -264,11 +340,19 @@ pub fn run(
     // 的 null writer 之上;下游 eval tee 组合拿到的 `be` 已含流式腿,零感知。
     // c_allocator:emit 可能来自工具线程,App arena 非线程安全(WebUI 同则)。
     var sjb = stream_json_mod.StreamJsonBackend.init(std.heap.c_allocator, stdoutStreamSink());
+    sjb.abort = &app.abort;
     var sjb_be = sjb.backend();
     var stream_tee = tee_backend_mod.TeeBackend{ .primary = &notice_ui, .secondary = &sjb_be };
     var be = if (app.config.stream_json) stream_tee.backend() else notice_ui;
+    var deadline_timer = DeadlineTimer.init(app, app.config.timeout_seconds);
+    try deadline_timer.start();
+    defer deadline_timer.stop();
     const run_control: ?*project_activation.RunControl = if (app.sessionDir()) |dir|
-        openRunControl(app, allocator, dir) orelse return 1
+        openRunControl(app, allocator, dir) orelse {
+            deadline_timer.stop();
+            try emitEarlyTimeout(app, allocator, json_output, app.config.stream_json);
+            return 1;
+        }
     else if (rulesNeedMissingSessionDir(app, allocator))
         return 1
     else
@@ -437,12 +521,14 @@ pub fn run(
         effective_be,
         allocator,
     ) catch |err| {
+        deadline_timer.stop();
         // --stream-json:run 报错提前返回没走到 diag_run_end 收口,悬挂的半个字符也要落地(U+FFFD)。
         if (app.config.stream_json) sjb.flush();
         if (run_control) |control| try control.finishRun(@errorName(err));
         std.debug.print("error: {s}\n", .{describeIoFailure(err)});
         return 1;
     };
+    deadline_timer.stop();
     // --stream-json:正常路径 diag_run_end 已触发同一收口;这里幂等兜底,保证 result 行
     // 之前时间线已封口,不留半个字符悬在内存里。
     if (app.config.stream_json) sjb.flush();
@@ -604,17 +690,24 @@ pub fn run(
     const text_kind = if (projected.text != null) projected.kind else fallbackTextKind(final_text);
     defer if (final_text_owned and final_text.len > 0) allocator.free(final_text);
     const abort_reason = app.abort.reason();
+    const timed_out_seconds: ?u64 = if (result.stop_reason == .aborted and abort_reason == .timeout)
+        app.config.timeout_seconds
+    else
+        null;
 
-    if (json_output) {
-        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), result, &app.usage, app.activeModel());
+    if (json_output or (app.config.stream_json and timed_out_seconds != null)) {
+        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), timed_out_seconds, result, &app.usage, app.activeModel());
     } else {
         // 纯文本：直接打模型最终回复 + 结尾换行
         writeStdout(final_text);
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
         printIntegrityNotice(allocator, &integrity_report);
-        printStopNotice(result, abort_reason);
-        if (result.stop_reason == .api_error) printApiErrorNotice(detail_slot.*);
+        if (timed_out_seconds == null) {
+            printStopNotice(result, abort_reason);
+            if (result.stop_reason == .api_error) printApiErrorNotice(detail_slot.*);
+        }
     }
+    if (timed_out_seconds) |seconds| std.debug.print("timed out after {d} s\n", .{seconds});
     // stdout carries the answer (or the result line); the stall notice goes to
     // stderr, where a person running the command still sees it.
     if (result.stall) |report| printStallNotice(allocator, report);
@@ -856,7 +949,14 @@ pub fn resumeSuspended(
     var wb_be = wb.backend();
     var notice_be = NotificationStderrBackend{ .inner = &wb_be };
     const be = notice_be.backend();
-    var run_control = openRunControl(app, allocator, dir) orelse return 1;
+    var deadline_timer = DeadlineTimer.init(app, app.config.timeout_seconds);
+    try deadline_timer.start();
+    defer deadline_timer.stop();
+    var run_control = openRunControl(app, allocator, dir) orelse {
+        deadline_timer.stop();
+        try emitEarlyTimeout(app, allocator, json_output, false);
+        return 1;
+    };
     defer run_control.deinit();
     run_control.requireDetachedIdle(
         (if (app.jobs) |*jobs| jobs.runningCountForOwner(app.session_id) else 0) +|
@@ -923,10 +1023,12 @@ pub fn resumeSuspended(
         &be,
         allocator,
     ) catch |err| {
+        deadline_timer.stop();
         try run_control.finishRun(@errorName(err));
         std.debug.print("error: resuming the run failed ({s})\n", .{@errorName(err)});
         return 1;
     };
+    deadline_timer.stop();
     try run_control.finishRun(@tagName(result.stop_reason));
 
     saveTurn(app);
@@ -948,15 +1050,22 @@ pub fn resumeSuspended(
     const text_kind = if (projected.text != null) projected.kind else fallbackTextKind(final_text);
     defer if (final_text_owned and final_text.len > 0) allocator.free(final_text);
     const abort_reason = app.abort.reason();
+    const timed_out_seconds: ?u64 = if (result.stop_reason == .aborted and abort_reason == .timeout)
+        app.config.timeout_seconds
+    else
+        null;
     if (json_output) {
-        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), result, &app.usage, app.activeModel());
+        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), timed_out_seconds, result, &app.usage, app.activeModel());
     } else {
         writeStdout(final_text);
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
         printIntegrityNotice(allocator, &integrity_report);
-        printStopNotice(result, abort_reason);
-        if (result.stop_reason == .api_error) printApiErrorNotice(local_model_error);
+        if (timed_out_seconds == null) {
+            printStopNotice(result, abort_reason);
+            if (result.stop_reason == .api_error) printApiErrorNotice(local_model_error);
+        }
     }
+    if (timed_out_seconds) |seconds| std.debug.print("timed out after {d} s\n", .{seconds});
     if (result.stall) |report| printStallNotice(allocator, report);
     return runExitCode(result.stop_reason, abort_reason);
 }
@@ -1492,11 +1601,12 @@ fn emitJson(
     integrity: ?*const test_integrity_mod.Report,
     mcp_unavailable: []const McpUnavailable,
     sandbox: ?sandbox_exec.Presence,
+    timed_out_seconds: ?u64,
     result: agent_loop.RunResult,
     usage: *const app_mod.UsageTotals,
     model: []const u8,
 ) !void {
-    const plain = try buildResultLine(allocator, final_text, text_kind, changes, integrity, mcp_unavailable, result, usage, model);
+    const plain = try buildResultLineWithTimeout(allocator, final_text, text_kind, changes, integrity, mcp_unavailable, timed_out_seconds, result, usage, model);
     defer allocator.free(plain);
     const line = try withSandbox(allocator, plain, sandbox);
     defer allocator.free(line);
@@ -1527,7 +1637,22 @@ pub fn buildResultLine(
     usage: *const app_mod.UsageTotals,
     model: []const u8,
 ) ![]u8 {
-    const stop = switch (result.stop_reason) {
+    return buildResultLineWithTimeout(allocator, final_text, text_kind, changes, integrity, mcp_unavailable, null, result, usage, model);
+}
+
+pub fn buildResultLineWithTimeout(
+    allocator: std.mem.Allocator,
+    final_text: []const u8,
+    text_kind: []const u8,
+    changes: ?*@import("metacodes-internal").core.file_change.Journal,
+    integrity: ?*const test_integrity_mod.Report,
+    mcp_unavailable: []const McpUnavailable,
+    timed_out_seconds: ?u64,
+    result: agent_loop.RunResult,
+    usage: *const app_mod.UsageTotals,
+    model: []const u8,
+) ![]u8 {
+    const stop = if (timed_out_seconds != null) "timeout" else switch (result.stop_reason) {
         .end_turn => "end_turn",
         .max_turns => "max_turns",
         .aborted => "aborted",
@@ -1591,6 +1716,9 @@ pub fn buildResultLine(
             try aw.writer.writeByte('}');
         }
         try aw.writer.writeByte(']');
+    }
+    if (timed_out_seconds) |seconds| {
+        try aw.writer.print(",\"timeout_seconds\":{d},\"error\":\"timed out after {d} s\"", .{ seconds, seconds });
     }
     try aw.writer.writeAll("}\n");
     return try aw.toOwnedSlice();

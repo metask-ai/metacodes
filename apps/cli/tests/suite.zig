@@ -79,6 +79,7 @@ comptime {
     _ = @import("component/serve_sessions_test.zig");
     _ = @import("component/provider_io_floor_test.zig");
     _ = @import("component/print_retry_line_test.zig");
+    _ = @import("component/print_timeout_test.zig");
     _ = @import("component/headless_cost_budget_test.zig");
     _ = @import("component/headless_session_resume_compact_test.zig");
     _ = @import("component/swarm_process_test.zig");
