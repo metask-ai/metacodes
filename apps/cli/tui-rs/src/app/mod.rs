@@ -377,6 +377,8 @@ pub enum Event {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchedFolder {
+    pub start_model_source: Option<crate::route::start::StartModelSource>,
+    pub has_endpoint_override: bool,
     pub info: SessionInfo,
     pub messages: Vec<SavedMessage>,
     pub deferred_target: Option<crate::kernel::OpenTarget>,
@@ -1799,6 +1801,12 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 state.skill_rows.clear();
                 state.skill_count = None;
                 state.additional_dirs = state.cli_additional_dirs.clone();
+                state.start_model_source = switched.start_model_source;
+                state.has_endpoint_override = switched.has_endpoint_override;
+                state.user_switched_model = false;
+                state.pending_retired_switch = None;
+                state.offers_awaited = gateway_list::Awaited::Nothing;
+                state.offers_wait_shown = false;
                 state.offer_in_use = switched.offer_in_use;
                 state.failure_route = switched.failure_route;
                 if let Some(route) = switched.route {
@@ -1824,7 +1832,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 if let Some(json) = switched.offers_json {
                     reports::adopt_offers(state, &json);
                 }
-                let mut fx = Vec::new();
+                let mut fx = if state.start_model_source.is_some() {
+                    startup_effects(state)
+                } else {
+                    Vec::new()
+                };
                 if let Some(bound) = switched.skills_bound {
                     fx.extend(skills::bound(state, bound));
                 }

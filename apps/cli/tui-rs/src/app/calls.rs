@@ -674,6 +674,8 @@ pub fn perform_switch_folder<K: Kernel + ?Sized>(
                 None
             };
             Box::new(super::SwitchedFolder {
+                start_model_source: kernel.start_model_source(),
+                has_endpoint_override: kernel.has_endpoint_override(),
                 info,
                 messages: outcome.messages,
                 deferred_target: outcome.deferred_target,
