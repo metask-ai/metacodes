@@ -1,1 +1,0 @@
-- TUI startup now names the settings file or CLI flag, rule list and entry number, rule preview, and limit when a permission rule exceeds 64 KiB, total rules exceed 1024, or total rule bytes exceed 1 MiB.

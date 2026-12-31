@@ -2538,3 +2538,97 @@ test "resolvePathFor keeps Windows cwd_abs drive for root-relative paths and onl
     try std.testing.expect(isSelfAnchoredFor(.linux, "/tmp/foo"));
     try std.testing.expect(!isSelfAnchoredFor(.linux, "tmp/foo"));
 }
+
+test "openForReplace does not retry write-only when sandbox helper replies PERM, and does retry on ACCES" {
+    if (comptime !protocol.supported) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const AccMode = @FieldType(pfs.O, "ACCMODE");
+    const MockHelper = struct {
+        var reply_errno: std.c.E = .PERM;
+        var open_requests: usize = 0;
+        var modes: [4]AccMode = undefined;
+
+        fn answer(path: []const u8, operation: protocol.Operation) anyerror!?pfs.Fd {
+            const open_op = switch (operation) {
+                .open => |op| op,
+                .unlink, .rename => return error.TestUnexpectedOperation,
+            };
+            if (open_requests < modes.len) modes[open_requests] = open_op.flags.ACCMODE;
+            open_requests += 1;
+
+            var pair: [2]c_int = undefined;
+            if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair) != 0) return error.SandboxHelperUnavailable;
+            var closed = false;
+            errdefer if (!closed) {
+                _ = std.c.close(pair[0]);
+                _ = std.c.close(pair[1]);
+            };
+
+            try protocol.sendRequest(pair[0], .{ .path = path, .operation = operation });
+
+            var req_header: [protocol.header_size]u8 = undefined;
+            var got: usize = 0;
+            while (got < req_header.len) {
+                const n = std.c.read(pair[1], req_header[got..].ptr, req_header.len - got);
+                if (n < 0 and pfs.lastErrnoIs(.INTR)) continue;
+                if (n <= 0) return error.SandboxHelperProtocol;
+                got += @intCast(n);
+            }
+            if (std.mem.readInt(u32, req_header[0..4], .little) != protocol.magic) return error.SandboxHelperProtocol;
+            if (std.mem.readInt(u32, req_header[4..8], .little) != path.len) return error.SandboxHelperProtocol;
+            if ((std.mem.readInt(u32, req_header[8..12], .little) & 3) != @intFromEnum(open_op.flags.ACCMODE)) return error.SandboxHelperProtocol;
+
+            var frame: [protocol.response_size]u8 = undefined;
+            std.mem.writeInt(u32, frame[0..4], protocol.magic, .little);
+            std.mem.writeInt(u32, frame[4..8], @intCast(@intFromEnum(reply_errno)), .little);
+            var sent: usize = 0;
+            while (sent < frame.len) {
+                const n = std.c.send(pair[1], frame[sent..].ptr, frame.len - sent, if (builtin.os.tag == .linux) std.c.MSG.NOSIGNAL else 0);
+                if (n < 0 and pfs.lastErrnoIs(.INTR)) continue;
+                if (n <= 0) return error.SandboxHelperProtocol;
+                sent += @intCast(n);
+            }
+
+            const result = protocol.receiveResponse(pair[0], operation);
+            const saved = pfs.lastErrno();
+            _ = std.c.close(pair[0]);
+            _ = std.c.close(pair[1]);
+            closed = true;
+            if (pfs.errnoTag(saved)) |tag| pfs.setErrno(tag);
+            return result;
+        }
+    };
+
+    const sb = @import("metacodes-guard").sandbox.config.SandboxSettings{ .enabled = true };
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx: ToolContext = .{ .allocator = a, .cwd_abs = "/tmp", .sandbox = &sb, .error_detail = &detail };
+    const prev = helper_for_test;
+    helper_for_test = MockHelper.answer;
+    defer helper_for_test = prev;
+
+    MockHelper.reply_errno = .PERM;
+    MockHelper.open_requests = 0;
+    pfs.setErrno(.SUCCESS);
+    try std.testing.expectError(
+        error.SandboxAccessDenied,
+        openForReplace(&ctx, "Write", "/tmp/covered.txt", .{ .ACCMODE = .RDWR, .CREAT = true }, 0o666, false),
+    );
+    try std.testing.expectEqual(@as(usize, 1), MockHelper.open_requests);
+    try std.testing.expectEqual(AccMode.RDWR, MockHelper.modes[0]);
+    try std.testing.expect(pfs.lastErrnoIs(.PERM));
+    try std.testing.expect(!pfs.lastErrnoIs(.ACCES));
+
+    MockHelper.reply_errno = .ACCES;
+    MockHelper.open_requests = 0;
+    pfs.setErrno(.SUCCESS);
+    try std.testing.expectError(
+        error.SandboxAccessDenied,
+        openForReplace(&ctx, "Write", "/tmp/writeonly.txt", .{ .ACCMODE = .RDWR, .CREAT = true }, 0o666, false),
+    );
+    try std.testing.expect(pfs.lastErrnoIs(.ACCES));
+    try std.testing.expect(!pfs.lastErrnoIs(.PERM));
+    try std.testing.expectEqual(@as(usize, 2), MockHelper.open_requests);
+    try std.testing.expectEqual(AccMode.RDWR, MockHelper.modes[0]);
+    try std.testing.expectEqual(AccMode.WRONLY, MockHelper.modes[1]);
+}

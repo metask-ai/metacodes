@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("platform");
 const install = @import("install.zig");
+const metacode_alias = @import("metacode_alias.zig");
 const update = @import("update.zig");
 const state_root = @import("metacodes-base").util.state_root;
 const product_executable = @import("metacodes-base").util.product_executable;
@@ -15,6 +16,8 @@ pub const Options = struct {
     prefix: []const u8,
     executable: []const u8,
     launcher: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+    metacode_data_dir: ?[]const u8 = null,
     self_pid: ?process_scan.Pid = null,
     stop_wait_ms: u64 = 10_000,
 };
@@ -171,6 +174,14 @@ fn runWithSharedHomes(
             try std.Io.Dir.cwd().deleteFile(io, path);
             log.note("removed the launcher {s}", .{path});
         }
+        metacode_alias.removeAndRestorePosix(arena, io, .{
+            .prefix = options.prefix,
+            .executable = options.executable,
+            .launcher = launcher orelse options.launcher,
+            .home = options.home,
+            .metacode_data_dir = options.metacode_data_dir,
+            .log_prefix = "uninstall",
+        }, out);
     }
     if (try removeOwned(arena, io, options.prefix, owned, log) or owned.kept_unchecked) return error.RemovalIncomplete;
     const foreign = try foreignEntries(arena, io, options.prefix, held_until_exit);
@@ -254,6 +265,9 @@ fn ownedPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, inside_s
     } else |_| {}
     try trees.append(arena, try joinRel(arena, prefix, &.{".update"}));
     try appendLeanPaths(arena, io, prefix, &files, &trees);
+    if (is_windows) {
+        try files.appendSlice(arena, try metacode_alias.ownedWindowsAliases(arena, io, prefix));
+    }
     var kept_unchecked = false;
     var kept_rules = false;
     if (inside_state_root) |root| {
@@ -1453,4 +1467,69 @@ test "uninstall never deletes a state root it cannot list once project rules wer
     try std.testing.expect(!containsPath(trees.items, root));
     try std.testing.expectEqual(@as(usize, 0), files.items.len);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "could not be checked for project rules") != null);
+}
+
+test "uninstall removes metacode alias and restores proven legacy, and owns Windows alias shims" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    if (is_windows) {
+        const prefix = try std.fs.path.join(arena, &.{ root, "opt", "mc" });
+        _ = try writeTestInstallForSharedGuard(arena, io, prefix, "state");
+        const launcher_mod = @import("metacodes-base").app.launcher;
+        const alias_cmd = try std.fs.path.join(arena, &.{ prefix, "bin", "metacode.cmd" });
+        const legacy_cmd = try std.fs.path.join(arena, &.{ prefix, "bin", "metacode-legacy.cmd" });
+        try cwd.writeFile(io, .{ .sub_path = alias_cmd, .data = try launcher_mod.windowsAliasBody(arena) });
+        try cwd.writeFile(io, .{ .sub_path = legacy_cmd, .data = try launcher_mod.windowsLegacyAliasBody(arena, "C:\\old\\metacode.exe") });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const owned = try ownedPaths(arena, io, prefix, null, .{ .w = &out.writer, .label = "uninstall" });
+        try std.testing.expect(containsPath(owned.files, alias_cmd));
+        try std.testing.expect(containsPath(owned.files, legacy_cmd));
+        return;
+    }
+
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    const prefix = try std.fs.path.join(arena, &.{ home, ".local", "opt", "metacodes" });
+    const link_dir = try std.fs.path.join(arena, &.{ home, ".local", "bin" });
+    const data_dir = try std.fs.path.join(arena, &.{ home, ".metacode" });
+    try cwd.createDirPath(io, link_dir);
+    try cwd.createDirPath(io, data_dir);
+    const exe = try writeTestInstallForSharedGuard(arena, io, prefix, "state");
+
+    const launcher_mod = @import("metacodes-base").app.launcher;
+    const launcher_path = try std.fs.path.join(arena, &.{ link_dir, "metacodes" });
+    const alias_path = try std.fs.path.join(arena, &.{ link_dir, "metacode" });
+    const legacy_path = try std.fs.path.join(arena, &.{ link_dir, "metacode-legacy" });
+    try cwd.writeFile(io, .{ .sub_path = launcher_path, .data = try launcher_mod.launcherBody(arena, exe) });
+    try cwd.writeFile(io, .{ .sub_path = alias_path, .data = try launcher_mod.posixAliasBody(arena, exe, launcher_path, legacy_path) });
+    const old_bytes = "ELF...\"format\":\"metacode-distribution-identity-v1\",\"product_version\":\"0.2.33\"...";
+    try cwd.writeFile(io, .{ .sub_path = legacy_path, .data = old_bytes });
+    try cwd.writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ data_dir, "install.json" }),
+        .data = try std.json.Stringify.valueAlloc(arena, .{
+            .source = "website-install-script",
+            .install_dir = link_dir,
+            .installed_version = "0.2.33",
+        }, .{}),
+    });
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    _ = try runWithSharedHomes(arena, io, .{
+        .prefix = prefix,
+        .executable = exe,
+        .launcher = launcher_path,
+        .home = home,
+        .metacode_data_dir = data_dir,
+        .self_pid = 1,
+        .stop_wait_ms = 0,
+    }, &.{}, &out.writer);
+    try std.testing.expectEqualStrings(old_bytes, try cwd.readFileAlloc(io, alias_path, arena, .limited(64 << 10)));
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, legacy_path, .{}));
 }
