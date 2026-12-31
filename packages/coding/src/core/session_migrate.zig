@@ -216,7 +216,6 @@ const testing_hooks = struct {
     var rename_override: ?*const fn (staging: [*:0]const u8, dst: [*:0]const u8) pfs.RenameDirError!void = null;
     var sleep_override: ?*const fn (ms: u64) void = null;
     var available_disk_bytes_override: ?u64 = null;
-    var deleted_marker_ttl_ns_override: ?i128 = null;
 };
 
 const ReportBuilder = struct {
@@ -1533,52 +1532,8 @@ fn migrateWithBlobSplit(
     }
     if (blob_failed_start) |slot| slot.* = builder.failed.items.len;
     try migrateLegacyAgentcoreBlobs(allocator, &builder, source_state_dir, target_sessions_root, options);
-    if (!options.dry_run and !options.legacy_blobs_only and !builder.source_unreadable and !builder.compare_incomplete and builder.skipped_locked.items.len == 0 and !builder.target_unwritable) {
-        pruneStaleDeletedMarkers(allocator, source_state_dir, target_sessions_root) catch {};
-    }
 
     return builder.finish();
-}
-
-const DELETED_MARKER_TTL_NS: i128 = 30 * std.time.ns_per_day;
-
-fn pruneStaleDeletedMarkers(
-    allocator: std.mem.Allocator,
-    legacy_state_root: []const u8,
-    target_sessions_root: []const u8,
-) error{OutOfMemory}!void {
-    const markers_dir = try std.fmt.allocPrint(allocator, "{s}/" ++ transcript.DELETED_MARKERS_DIR, .{target_sessions_root});
-    defer allocator.free(markers_dir);
-    var unreadable = false;
-    const names = try listNoting(allocator, markers_dir, &unreadable);
-    defer freeStringSlice(allocator, names);
-    if (names.len == 0) return;
-
-    var target_index = try buildTargetSessionIndex(allocator, target_sessions_root);
-    defer target_index.deinit(allocator);
-    var legacy_index = try buildTargetSessionIndex(allocator, legacy_state_root);
-    defer legacy_index.deinit(allocator);
-
-    const ttl_ns: i128 = if (builtin.is_test)
-        testing_hooks.deleted_marker_ttl_ns_override orelse DELETED_MARKER_TTL_NS
-    else
-        DELETED_MARKER_TTL_NS;
-    const now_ns = util_time.nowWallNs();
-
-    for (names) |name| {
-        if (!isMigratableSessionName(name)) continue;
-        if (target_index.map.contains(name) or legacy_index.map.contains(name)) continue;
-        const legacy_blob_z = try std.fmt.allocPrintSentinel(allocator, "{s}/agentcore/sessions/{s}", .{ legacy_state_root, name }, 0);
-        defer allocator.free(legacy_blob_z);
-        if (pfs.exists(legacy_blob_z.ptr)) continue;
-
-        const marker_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ markers_dir, name }, 0);
-        defer allocator.free(marker_z);
-        const st = pfs.statNoFollow(marker_z.ptr) catch continue;
-        if (st.kind != .regular) continue;
-        if (now_ns - st.modified_ns < ttl_ns) continue;
-        pfs.unlinkPath(marker_z.ptr) catch {};
-    }
 }
 
 pub fn migrateSingleSession(
@@ -5930,51 +5885,6 @@ test "free-space check refuses copy before staging when target lacks room (#1796
     try std.testing.expectEqual(@as(usize, 0), names.len);
 }
 
-test "stale deletion marker is pruned only when no copy remains anywhere (#1796)" {
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
-    const legacy = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
-    defer a.free(legacy);
-    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
-    defer a.free(shared);
-    const h = transcript.hashCwd("/work/prune");
-
-    const sid_gone = transcript.genSessionId();
-    const sid_legacy = transcript.genSessionId();
-    const sid_blob = transcript.genSessionId();
-
-    const markers_dir = try std.fmt.allocPrint(a, "{s}/" ++ transcript.DELETED_MARKERS_DIR, .{shared});
-    defer a.free(markers_dir);
-    try testWriteFile(a, markers_dir, sid_gone.asSlice(), "");
-    try testWriteFile(a, markers_dir, sid_legacy.asSlice(), "");
-    try testWriteFile(a, markers_dir, sid_blob.asSlice(), "");
-
-    const legacy_dir = try testSeedSession(a, legacy, h[0..], sid_legacy.asSlice(), "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"keep\"}]}\n");
-    defer a.free(legacy_dir);
-    const blob_dir = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ legacy, sid_blob.asSlice() });
-    defer a.free(blob_dir);
-    try testWriteFile(a, blob_dir, "keep.blob", "data");
-
-    testing_hooks.deleted_marker_ttl_ns_override = 0;
-    defer testing_hooks.deleted_marker_ttl_ns_override = null;
-
-    var report = try migrate(a, legacy, shared, .{});
-    defer report.deinit(a);
-
-    const gone_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ markers_dir, sid_gone.asSlice() }, 0);
-    defer a.free(gone_z);
-    const legacy_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ markers_dir, sid_legacy.asSlice() }, 0);
-    defer a.free(legacy_z);
-    const blob_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ markers_dir, sid_blob.asSlice() }, 0);
-    defer a.free(blob_z);
-    try std.testing.expect(!pfs.exists(gone_z.ptr));
-    try std.testing.expect(pfs.exists(legacy_z.ptr));
-    try std.testing.expect(pfs.exists(blob_z.ptr));
-}
-
 test "blob-phase failure is reported separately from unmoved sessions (#1796)" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6002,4 +5912,83 @@ test "blob-phase failure is reported separately from unmoved sessions (#1796)" {
     try std.testing.expect(std.mem.indexOf(u8, outcome.notice.?, "was not moved") == null);
     try std.testing.expect(std.mem.indexOf(u8, outcome.notice.?, "were not moved") == null);
     try std.testing.expect(std.mem.indexOf(u8, outcome.notice.?, "tool-result blob copy failed") != null);
+}
+
+test "two legacy roots sharing one sessions root do not resurrect a deleted session after 30 days" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy_a = try std.fmt.allocPrint(a, "{s}/legacy_a", .{base});
+    defer a.free(legacy_a);
+    const legacy_b = try std.fmt.allocPrint(a, "{s}/legacy_b", .{base});
+    defer a.free(legacy_b);
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared);
+    try util_fs.mkdirParents(legacy_a);
+    try util_fs.mkdirParents(legacy_b);
+    try util_fs.mkdirParents(shared);
+
+    const cwd = base;
+    const h = transcript.hashCwd(cwd);
+    const sid = transcript.genSessionId();
+
+    const legacy_b_dir = try testSeedSession(
+        a,
+        legacy_b,
+        h[0..],
+        sid.asSlice(),
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"deleted-session\"}]}\n",
+    );
+    defer a.free(legacy_b_dir);
+
+    var r_init = try migrate(a, legacy_b, shared, .{});
+    defer r_init.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), r_init.migrated.len);
+
+    var del = try transcript.deleteSessionEverywhere(
+        a,
+        .{ .path = shared },
+        .{ .path = legacy_a },
+        cwd,
+        sid,
+    );
+    defer del.deinit(a);
+    try std.testing.expect(transcript.isSessionDeleted(shared, sid.asSlice()));
+
+    const marker_z = try std.fmt.allocPrintSentinel(
+        a,
+        "{s}/" ++ transcript.DELETED_MARKERS_DIR ++ "/{s}",
+        .{ shared, sid.asSlice() },
+        0,
+    );
+    defer a.free(marker_z);
+    const fd = pfs.open(marker_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    try std.testing.expect(fd >= 0);
+    const old_sec: i64 = @intCast(@divFloor(util_time.nowWallNs(), std.time.ns_per_s) - 31 * 86_400);
+    const times = [2]std.c.timespec{
+        .{ .sec = @intCast(old_sec), .nsec = 0 },
+        .{ .sec = @intCast(old_sec), .nsec = 0 },
+    };
+    const futimens_rc = std.c.futimens(fd, &times);
+    _ = pfs.close(fd);
+    try std.testing.expectEqual(@as(c_int, 0), futimens_rc);
+
+    var r_a = try migrate(a, legacy_a, shared, .{});
+    defer r_a.deinit(a);
+
+    var r_b = try migrate(a, legacy_b, shared, .{});
+    defer r_b.deinit(a);
+
+    const shared_transcript_z = try std.fmt.allocPrintSentinel(
+        a,
+        "{s}/projects/{s}/{s}/transcript.jsonl",
+        .{ shared, h[0..], sid.asSlice() },
+        0,
+    );
+    defer a.free(shared_transcript_z);
+    try std.testing.expect(!pfs.exists(shared_transcript_z.ptr));
+    try std.testing.expect(transcript.isSessionDeleted(shared, sid.asSlice()));
 }

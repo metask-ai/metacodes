@@ -1394,7 +1394,7 @@ fn logout_names_the_key_variables_and_unbinds_a_session_left_without_a_key() {
 }
 
 #[test]
-fn logout_when_not_signed_in_does_not_rebind_or_clear_the_active_route() {
+fn logout_for_metask_always_dispatches_sign_out_rebind_even_when_nothing_was_stored() {
     use metacodes_tui::app::Effect;
     use metacodes_tui::app::calls::Ask;
     use metacodes_tui::app::reports::Purpose;
@@ -1419,7 +1419,7 @@ fn logout_when_not_signed_in_does_not_rebind_or_clear_the_active_route() {
         model: "test-model".into(),
         ..Default::default()
     });
-    d.state.credential_label = Some("--api-key".into());
+    d.state.credential_label = Some("Metask".into());
     let fx = reports::reply(
         &mut d.state,
         Purpose::Logout,
@@ -1427,13 +1427,8 @@ fn logout_when_not_signed_in_does_not_rebind_or_clear_the_active_route() {
             r#"{"provider":"metask","known":true,"removed":{"session":false,"auth_file":false,"key":false},"revocation":"none","default_cleared":false,"api_key_env":false}"#.into(),
         )),
     );
-    assert!(!is_metask_rebind(&fx), "{fx:?}");
+    assert!(is_metask_rebind(&fx), "{fx:?}");
     assert_eq!(last(&d).1, "No Metask sign-in was stored.");
-    assert_eq!(d.state.info.unbound, None);
-    assert_eq!(
-        d.state.current_offer.as_ref().map(|o| o.model.as_str()),
-        Some("test-model")
-    );
     let fx_removed = reports::reply(
         &mut d.state,
         Purpose::Logout,
