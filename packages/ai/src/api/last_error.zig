@@ -85,6 +85,12 @@ pub fn noteAttempts(n: u32) void {
     if (has_value) attempts = n;
 }
 
+pub fn holdsProxyDiagnosis() bool {
+    lock();
+    defer unlock();
+    return has_value and std.mem.startsWith(u8, kind_buf[0..kind_len], "Proxy ");
+}
+
 /// 请求成功时清除——陈旧错误不许活过一次成功,否则后续无记录的失败路径
 /// (如 mid-stream 网络断)会把几轮前的无关现场当死因端给用户。
 pub fn clear() void {

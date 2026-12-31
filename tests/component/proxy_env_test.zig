@@ -144,3 +144,156 @@ test "L2 proxy: https through HTTPS_PROXY opens a CONNECT tunnel while ALL_PROXY
     const raw = proxy.requestAt(0).?.raw;
     try std.testing.expect(std.mem.startsWith(u8, raw, "CONNECT api.example.test:443 HTTP/1.1\r\n"));
 }
+
+const Provider = enum { anthropic, openai, gemini, bedrock };
+
+const PROVIDERS = [_]Provider{ .anthropic, .openai, .gemini, .bedrock };
+
+fn retryOnce(arena: std.mem.Allocator, io: std.Io, provider: Provider, base_url: []const u8) !bool {
+    const handle: anyerror!cc.api_provider.StreamHandle = switch (provider) {
+        .anthropic => blk: {
+            var client = cc.client_mod.Client.initWithBaseUrl(arena, io, "proxy-test-key", "claude-sonnet-4-20250514", base_url);
+            defer client.deinit();
+            break :blk client.provider().sendStreamRetry(&MESSAGES, null, null, null, null, null, 2, 1, null, "");
+        },
+        .openai => blk: {
+            var client = cc.api_openai.OpenAIClient.init(arena, io, "proxy-test-key", "gpt-test", base_url);
+            defer client.deinit();
+            break :blk client.provider().sendStreamRetry(&MESSAGES, null, null, null, null, null, 2, 1, null, "");
+        },
+        .gemini => blk: {
+            var client = cc.api_gemini.GeminiClient.init(arena, io, "proxy-test-key", "gemini-2.5-flash", base_url);
+            defer client.deinit();
+            break :blk client.provider().sendStreamRetry(&MESSAGES, null, null, null, null, null, 2, 1, null, "");
+        },
+        .bedrock => blk: {
+            var client = cc.api_bedrock.BedrockClient.init(arena, io, "proxy-test-key", "anthropic.claude-test", base_url);
+            defer client.deinit();
+            break :blk client.provider().sendStreamRetry(&MESSAGES, null, null, null, null, null, 2, 1, null, "");
+        },
+    };
+    if (handle) |response| {
+        var opened = response;
+        opened.deinit();
+        return true;
+    } else |_| return false;
+}
+
+fn baseUrlFor(provider: Provider) []const u8 {
+    return switch (provider) {
+        .anthropic => TARGET_URL,
+        .openai => "http://api.example.test/v1",
+        .gemini => "http://api.example.test/v1beta",
+        .bedrock => "http://api.example.test",
+    };
+}
+
+test "L2 proxy retry: an invalid HTTP_PROXY ends the retry loop naming the variable, for all four providers" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+
+    var proxy = try harness.MockServer.start(MESSAGE_BODY, 0);
+    defer proxy.stop();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTP_PROXY", try std.fmt.allocPrint(arena, "http://alice:hunter2%ZZ@127.0.0.1:{d}", .{proxy.port}));
+
+    for (PROVIDERS) |provider| {
+        var summary: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        _ = lastFailureSummary(&summary);
+        try std.testing.expect(!(try retryOnce(arena, io_runtime.io(), provider, baseUrlFor(provider))));
+        const said = lastFailureSummary(&summary);
+        try std.testing.expect(std.mem.indexOf(u8, said, "HTTP_PROXY") != null);
+        try std.testing.expect(std.mem.indexOf(u8, said, "hunter2") == null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), proxy.requestCount());
+}
+
+test "L2 proxy retry: a proxy that is not running ends the retry loop as Proxy unreachable, for all four providers" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTP_PROXY", try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{try deadPort()}));
+
+    for (PROVIDERS) |provider| {
+        var summary: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        _ = lastFailureSummary(&summary);
+        try std.testing.expect(!(try retryOnce(arena, io_runtime.io(), provider, baseUrlFor(provider))));
+        const said = lastFailureSummary(&summary);
+        try std.testing.expect(std.mem.indexOf(u8, said, "Proxy unreachable") != null);
+        try std.testing.expect(std.mem.indexOf(u8, said, "HTTP_PROXY") != null);
+    }
+}
+
+test "L2 proxy: a model-list fetch through a proxy that is down leaves the session error alone" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+    var http_client = std.http.Client{ .allocator = arena, .io = io_runtime.io() };
+    defer http_client.deinit();
+
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTP_PROXY", try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{try deadPort()}));
+
+    var summary: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+    _ = lastFailureSummary(&summary);
+    var status: u16 = 0;
+    const listed = cc.client_mod.getModelsList(arena, &http_client, TARGET_URL, .{ .header = .{ .name = "x-api-key", .value = "proxy-test-key" } }, &status, 2_000);
+    try std.testing.expect(std.meta.isError(listed));
+    try std.testing.expectEqualStrings("", lastFailureSummary(&summary));
+}
+
+test "L2 proxy: a TLS handshake that fails through the proxy keeps the TLS attempt cap" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+
+    var proxy = try harness.MockServer.start(MESSAGE_BODY, 0);
+    defer proxy.stop();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTPS_PROXY", try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{proxy.port}));
+
+    var client = cc.client_mod.Client.initWithBaseUrl(arena, io_runtime.io(), "proxy-test-key", "claude-sonnet-4-20250514", TLS_TARGET_URL);
+    defer client.deinit();
+    const handle = client.provider().sendStreamRetry(&MESSAGES, null, null, null, null, null, 10, 1, null, "");
+    if (handle) |response| {
+        var opened = response;
+        opened.deinit();
+        return error.TestExpectedFailure;
+    } else |_| {}
+    try std.testing.expectEqual(@as(usize, cc.client_mod.TLS_SETUP_MAX_ATTEMPTS), proxy.requestCount());
+}
+
+test "L2 proxy: a SOCKS5 HTTP_PROXY falls through to a usable ALL_PROXY" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+
+    var proxy = try harness.MockServer.start(MESSAGE_BODY, 0);
+    defer proxy.stop();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTP_PROXY", "socks5://127.0.0.1:1");
+    try setProxyEnv(arena, "ALL_PROXY", try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{proxy.port}));
+
+    _ = try sendOnce(arena, io_runtime.io(), TARGET_URL);
+    try std.testing.expectEqual(@as(usize, 1), proxy.requestCount());
+    const raw = proxy.lastRequest().?.raw;
+    try std.testing.expect(std.mem.startsWith(u8, raw, "POST http://api.example.test/v1/messages HTTP/1.1\r\n"));
+}

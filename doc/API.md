@@ -621,33 +621,41 @@ normative model; the entry points are:
 
 ### Network proxy
 
-Model requests read the standard proxy variables from the environment of the
-`metacodes` process. A request to an `http://` endpoint reads, in order,
-`http_proxy`, `HTTP_PROXY`, `all_proxy`, `ALL_PROXY`; a request to an
-`https://` endpoint reads `https_proxy`, `HTTPS_PROXY`, `all_proxy`,
-`ALL_PROXY`. The first non-empty value that metacodes can use wins. These
-requests are model requests (Messages, OpenAI-compatible, Gemini and Bedrock
-endpoints), the model-list and catalog fetches, and a web search that runs
-through the model provider. Login and OAuth, MCP over HTTP and SSE, telemetry
-and feedback do not read these variables. `web_fetch`, `metacodes update`
-and the installer download through `curl`, which reads its own proxy variables.
+Model requests and the model-list fetch read the standard proxy variables of
+the `metacodes` process. An `http://` endpoint reads, in order, `http_proxy`,
+`HTTP_PROXY`, `all_proxy`, `ALL_PROXY`; an `https://` endpoint reads
+`https_proxy`, `HTTPS_PROXY`, `all_proxy`, `ALL_PROXY`. The first variable that
+holds a usable proxy wins. These requests are model requests (Messages,
+OpenAI-compatible, Gemini and Bedrock endpoints), the model-list and catalog
+fetches, and a web search that runs through the model provider. Login and
+OAuth, MCP over HTTP and SSE, telemetry and feedback do not read these
+variables. `web_fetch`, `metacodes update` and the installer download through
+`curl`, which reads its own proxy variables.
 
-- Only `http://` proxies are used, and a proxy address may omit the scheme
-  (`proxy.local:3128` means `http://proxy.local:3128`). Credentials in the
-  address are sent as basic authentication and are never printed.
-- A value of another type, such as `socks5://`, `socks5h://`, `socks4://` or
-  `https://`, is skipped: the next variable in the list is tried, and when no
-  usable one is left the request connects directly. The first such skip in a
-  process writes one log line that names the variable and says the request
-  connects directly. The value itself is not logged.
-- `localhost`, any `127.0.0.0/8` address and `::1` (including `[::1]`, any
-  letter case, and a trailing dot) always connect directly. `no_proxy` and
-  `NO_PROXY` list hosts that connect directly too: exact names, domain suffixes
-  (`example.com` or `.example.com`), `*`, and an optional `:port`.
-- An address that cannot be parsed fails the request with a configuration
-  error naming the variable. A proxy that is set but not running fails the
-  request with `Proxy unreachable` naming the variable. Neither falls back to a
-  direct connection.
+- Only `http://` proxies are used, and a proxy address may omit the scheme.
+  Credentials in the address are sent as basic authentication and are never
+  printed.
+- A variable that names another type (`socks5://`, `socks5h://`, `socks4://`,
+  `https://`) or holds a malformed address is skipped in favour of the next
+  variable. When no variable holds a usable proxy, a skipped unsupported type
+  connects directly, and the first such skip in a process writes one log line
+  that names the variable. A malformed address fails the request with a
+  configuration error that names the first malformed variable.
+- These connect directly without a proxy: `localhost`, `*.localhost`, and
+  literal IP addresses in `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `169.254.0.0/16`, `0.0.0.0`, `::1`, `::`, `fc00::/7`,
+  `fe80::/10`, and IPv4-mapped forms of these. Only literal addresses are
+  checked; a name is never resolved to decide.
+- `no_proxy` and `NO_PROXY` are both read, and a match in either one connects
+  directly. Entries are exact hosts, domain suffixes (`example.com` or
+  `.example.com`), `*`, an optional `:port`, IP literals, or CIDR ranges
+  (`203.0.113.0/24`, `2001:db8::/32`). A trailing dot is ignored, and an IPv6
+  address matches whatever spelling it uses. A malformed CIDR entry is skipped
+  and matches nothing.
+- A proxy that is set but not running fails the request with
+  `Proxy unreachable`, naming the variable. A failed TLS handshake through a
+  proxy keeps the usual TLS retry limit. Neither falls back to a direct
+  connection.
 
 ### Session auto-title
 

@@ -260,7 +260,7 @@ fn noteConnectRetryEnd(err: anyerror, attempts: u32) void {
         else => {
             // doRequest 已记录具体底层错误（例如 TlsInitializationFailed）；
             // TransientNetwork 是对 send/receive 错误的分类壳，不能在这里覆盖现场。
-            if (err != error.TransientNetwork) {
+            if (err != error.TransientNetwork and !last_error.holdsProxyDiagnosis()) {
                 last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
                 model_error.noteRequestError(err);
             }
@@ -569,7 +569,7 @@ pub fn requestProxyFailure(comptime module: []const u8, rid: log.RequestId, err:
     return error.RequestFailed;
 }
 
-pub fn noteProxyUnreachable(variable: []const u8, err: anyerror) void {
+fn noteProxyUnreachable(variable: []const u8, err: anyerror) void {
     var detail: [96]u8 = undefined;
     last_error.recordNamed("Proxy unreachable", std.fmt.bufPrint(&detail, "{s}: {s}", .{ variable, @errorName(err) }) catch variable);
     var buf: [160]u8 = undefined;
@@ -582,14 +582,9 @@ pub fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, p
     const err = requestSetupError(raw_err, builtin.os.tag);
     log.errId(module, rid, "proxy request setup failed ({s}): {s}", .{ p.variable, @errorName(err) });
     if (!isTransientNetworkError(err)) return error.RequestFailed;
+    if (err == error.TlsInitializationFailed) return err;
     noteProxyUnreachable(p.variable, err);
     return error.TransientNetwork;
-}
-
-pub fn noteProxyRequestFailed(comptime module: []const u8, proxied: ?*const http_proxy.ProxiedClient, err: anyerror) void {
-    const p = proxied orelse return;
-    log.err(module, "proxy request failed ({s}): {s}", .{ p.variable, @errorName(err) });
-    if (isTransientNetworkError(err)) noteProxyUnreachable(p.variable, err);
 }
 
 pub fn noteConnectFailure(err: anyerror) void {
@@ -1762,7 +1757,7 @@ fn getModelsPage(
             header,
         },
     }) catch |err| {
-        noteProxyRequestFailed("client", proxied, err);
+        if (proxied) |p| log.warn("client", "proxy request failed ({s}): {s}", .{ p.variable, @errorName(err) });
         return error.RequestFailed;
     };
     defer req.deinit();
