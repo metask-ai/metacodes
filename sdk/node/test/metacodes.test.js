@@ -1196,17 +1196,32 @@ test('unknown built-in tools are rejected', { skip }, () => {
 // for a call that never completes), so each carries a timeout.
 const TIMEOUT = 30_000;
 
+function runNodeChild(label, args, options) {
+  const child = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: TIMEOUT, ...options });
+  assert.equal(child.status, 0, `${label}: ${child.error || child.signal || child.status}\n${child.stdout}\n${child.stderr}`);
+  return child;
+}
+
 function workerChild(t, scenario) {
-  const root = workspace(t);
-  const child = spawnSync(process.execPath, [path.join(__dirname, 'worker_termination.js'), scenario, root], {
-    encoding: 'utf8', timeout: TIMEOUT,
-  });
-  assert.equal(child.status, 0, `${scenario}: ${child.error || child.signal}\n${child.stdout}\n${child.stderr}`);
+  const child = runNodeChild(scenario, [path.join(__dirname, 'worker_termination.js'), scenario, workspace(t)]);
   assert.match(child.stdout, /process survived/);
 }
 
 test('terminating the only Worker using the addon during a model request leaves the process alive', { skip }, (t) => {
   for (let i = 0; i < 10; i++) workerChild(t, 'model');
+});
+
+test('the model wait reproducer survives ten consecutive Worker terminations from sdk/node', { skip }, (t) => {
+  const root = workspace(t);
+  const cwd = path.join(__dirname, '..');
+  const env = { ...process.env, TMPDIR: root, TMP: root, TEMP: root };
+  for (let i = 1; i <= 10; i++) {
+    const label = `worker_model_repro.cjs ${i}/10 (${process.platform}-${process.arch}, Node ${process.version})`;
+    const child = runNodeChild(label, ['test/worker_model_repro.cjs'], { cwd, env });
+    const output = child.stdout.trim();
+    assert.equal(output, '进程还在', label);
+    t.diagnostic(`${label} stdout=${output} exit=${child.status}`);
+  }
 });
 
 test('a terminated Worker sends no further requests and cannot execute a late tool call', { skip }, (t) => {
