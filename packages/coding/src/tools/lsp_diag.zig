@@ -9,15 +9,22 @@ const log = @import("metacodes-base").util.log;
 const util_json = @import("metacodes-base").util.json;
 
 /// 解析 file_path 为绝对路径(LSP 需绝对做 workspace 检测/URI)。写进 buf(须 max_path_bytes)。
-pub fn absPath(ctx: *const ToolContext, file_path: []const u8, buf: []u8) ?[]const u8 {
-    if (std.fs.path.isAbsolute(file_path)) {
+const util_path = @import("metacodes-base").util.path;
+
+pub fn absPathFor(style: util_path.PathStyle, cwd: []const u8, file_path: []const u8, buf: []u8) ?[]const u8 {
+    if (util_path.isAbsoluteFor(style, file_path)) {
         if (file_path.len > buf.len) return null;
         @memcpy(buf[0..file_path.len], file_path);
         return buf[0..file_path.len];
     }
+    const joined = util_path.joinChildFor(style, cwd, file_path, buf) orelse return null;
+    return joined[0..joined.len];
+}
+
+pub fn absPath(ctx: *const ToolContext, file_path: []const u8, buf: []u8) ?[]const u8 {
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return null; // 哨兵与 Windows 宽字符 cwd 都在 pfs 里
-    return std.fmt.bufPrint(buf, "{s}/{s}", .{ cwd, file_path }) catch null;
+    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse "";
+    return absPathFor(util_path.host_style, cwd, file_path, buf);
 }
 
 /// 写前:用**旧内容** snapshot baseline(delta 基准)。ctx.lsp==null → no-op。
@@ -50,4 +57,15 @@ pub fn appendToResult(ctx: *const ToolContext, alloc: std.mem.Allocator, out: an
     } else {
         log.debug("lsp", "no new diagnostics for {s} (server absent, outside workspace, or code clean)", .{file_path});
     }
+}
+
+test "absPathFor: Windows backslash cwd joins cleanly without trailing-slash duplication" {
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("C:\\proj\\src\\a.zig", absPathFor(.windows, "C:\\proj", "src\\a.zig", &buf) orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings("C:\\a.zig", absPathFor(.windows, "C:\\", "a.zig", &buf) orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings("C:\\Proj\\a.zig", absPathFor(.windows, "D:\\other", "C:\\Proj\\a.zig", &buf) orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings("C:/Proj/a.zig", absPathFor(.windows, "D:\\other", "C:/Proj/a.zig", &buf) orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings("\\\\srv\\share\\a.zig", absPathFor(.windows, "C:\\proj", "\\\\srv\\share\\a.zig", &buf) orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings("/proj/src/a.zig", absPathFor(.posix, "/proj", "src/a.zig", &buf) orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings("/a.zig", absPathFor(.posix, "/", "a.zig", &buf) orelse return error.TestUnexpectedResult);
 }

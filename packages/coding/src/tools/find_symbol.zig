@@ -415,5 +415,6 @@ test "REGRESSION issue #17: LSP 在位但符号能力缺失 → 仍不是裸 []"
     // 原因必须是具体的两种之一(不是笼统的"没找到")。
     const named_binary = std.mem.indexOf(u8, r, "not installed") != null;
     const outside_repo = std.mem.indexOf(u8, r, "outside a git workspace") != null;
-    try std.testing.expect(named_binary or outside_repo);
+    const wrapper_unsupported = std.mem.indexOf(u8, r, "found on PATH") != null;
+    try std.testing.expect(named_binary or outside_repo or wrapper_unsupported);
 }

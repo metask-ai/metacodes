@@ -1247,6 +1247,38 @@ test "W-P1-08 windowsHomeFrom: without USERPROFILE, HOMEDRIVE+HOMEPATH must form
 pub const ENV_NAME_MAX = 255;
 pub const ENV_VALUE_MAX = 1023;
 
+pub fn setEnvUtf8Alloc(gpa: std.mem.Allocator, name: []const u8, value: ?[]const u8) !void {
+    if (name.len == 0 or std.mem.indexOfAny(u8, name, "=\x00") != null) return error.InvalidName;
+    if (value) |v| {
+        if (std.mem.indexOfScalar(u8, v, 0) != null) return error.InvalidValue;
+    }
+    if (!is_windows) {
+        const zname = try gpa.dupeZ(u8, name);
+        defer gpa.free(zname);
+        if (value) |v| {
+            const zvalue = try gpa.dupeZ(u8, v);
+            defer gpa.free(zvalue);
+            if (setenv(zname.ptr, zvalue.ptr, 1) != 0) return error.SetEnvFailed;
+        } else {
+            if (unsetenv(zname.ptr) != 0) return error.SetEnvFailed;
+        }
+        return;
+    }
+    const wname = try std.unicode.utf8ToUtf16LeAllocZ(gpa, name);
+    defer gpa.free(wname);
+    if (value) |v| {
+        const wval = try std.unicode.utf8ToUtf16LeAllocZ(gpa, v);
+        defer gpa.free(wval);
+        if (SetEnvironmentVariableW(wname.ptr, wval.ptr) == 0) return error.SetEnvFailed;
+    } else {
+        const zname = try gpa.dupeZ(u8, name);
+        defer gpa.free(zname);
+        const wide_ok = win32DeleteWideEnv(wname.ptr);
+        const crt_ok = _putenv_s(zname.ptr, "") == 0;
+        if (!wide_ok or !crt_ok) return error.SetEnvFailed;
+    }
+}
+
 pub fn setEnvUtf8(name: []const u8, value: ?[]const u8) !void {
     if (name.len == 0 or std.mem.indexOfAny(u8, name, "=\x00") != null) return error.InvalidName;
     if (name.len > ENV_NAME_MAX) return error.NameTooLong;
@@ -1699,4 +1731,22 @@ test "setEnvUtf8 rejects invalid names and values and checks unset across PEB an
     try std.testing.expect(unsetEnvChecked(name));
     try std.testing.expect(!envIsPresent(name));
     if (is_windows) try std.testing.expect(std.c.getenv(name) == null);
+}
+
+test "setEnvUtf8Alloc: round-trips values longer than 1023 bytes and clears on null" {
+    const a = std.testing.allocator;
+    const name = "METACODES_TEST_ENV_ALLOC_LONG";
+    defer setEnvUtf8Alloc(a, name, null) catch {};
+    const long_val = "A" ** 2500;
+    try std.testing.expectError(error.ValueTooLong, setEnvUtf8(name, long_val));
+    try setEnvUtf8Alloc(a, name, long_val);
+    const got = (try envOwned(a, name)) orelse return error.TestUnexpectedResult;
+    defer a.free(got);
+    try std.testing.expectEqualStrings(long_val, got);
+    try setEnvUtf8Alloc(a, name, null);
+    try std.testing.expect((try envOwned(a, name)) == null);
+    try std.testing.expectError(error.InvalidName, setEnvUtf8Alloc(a, "", "x"));
+    try std.testing.expectError(error.InvalidName, setEnvUtf8Alloc(a, "BAD=NAME", "x"));
+    try std.testing.expectError(error.InvalidName, setEnvUtf8Alloc(a, "BAD\x00NAME", "x"));
+    try std.testing.expectError(error.InvalidValue, setEnvUtf8Alloc(a, name, "a\x00b"));
 }

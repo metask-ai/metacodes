@@ -5,46 +5,50 @@
 //! ——worktree 的 .git 是文件)。路径规范化**不解析 symlink**(保守,避免跨 symlink 误判归属)。
 const std = @import("std");
 const pfs = @import("platform").fs;
+const util_path = @import("metacodes-base").util.path;
 
-const MAX_WALK = 64;
+pub const PathStyle = util_path.PathStyle;
+pub const ExistsProbe = *const fn (ctx: ?*anyopaque, path_z: [*:0]const u8) bool;
 
-/// 文件/目录是否存在(F_OK)。path 须 null 结尾。
-fn exists(path_z: [*:0]const u8) bool {
-    return pfs.exists(path_z); // 宽字符(#121):CJK 项目目录下窄字符 access 找不到 .git
+fn realExistsProbe(_: ?*anyopaque, path_z: [*:0]const u8) bool {
+    return exists(path_z);
 }
 
-/// 从 start 向上找含 `.git` 的最近祖先目录(git worktree root)。找到 → 写进 out_buf 返回 slice;
-/// 无 → null。start 须是绝对路径。out_buf 至少 max_path_bytes。
-pub fn findGitWorktree(start: []const u8, out_buf: []u8) ?[]const u8 {
-    var dir = std.mem.trimEnd(u8, start, "/");
-    if (dir.len == 0) dir = "/";
+pub fn findGitWorktreeWith(
+    style: PathStyle,
+    probe: ExistsProbe,
+    probe_ctx: ?*anyopaque,
+    start: []const u8,
+    out_buf: []u8,
+) ?[]const u8 {
+    var dir = util_path.trimTrailingSepsFor(style, start);
+    if (dir.len == 0) return null;
     var level: usize = 0;
     while (level < MAX_WALK) : (level += 1) {
-        // 拼 <dir>/.git\x00 到临时栈 buf 检测。
         var gbuf: [std.fs.max_path_bytes + 8]u8 = undefined;
-        const gpath = std.fmt.bufPrintZ(&gbuf, "{s}/.git", .{dir}) catch return null;
-        if (exists(gpath.ptr)) {
+        const gpath = util_path.joinChildFor(style, dir, ".git", &gbuf) orelse return null;
+        if (probe(probe_ctx, gpath.ptr)) {
             if (dir.len > out_buf.len) return null;
             @memcpy(out_buf[0..dir.len], dir);
             return out_buf[0..dir.len];
         }
-        if (std.mem.eql(u8, dir, "/")) break;
-        dir = std.fs.path.dirname(dir) orelse break;
-        if (dir.len == 0) dir = "/";
+        dir = util_path.dirnameFor(style, dir) orelse break;
     }
     return null;
 }
 
-/// 解析某文件的 workspace:优先 cwd 的 git 仓(且文件在其内),否则文件自身所在的 git 仓。
-/// 返回 {root, gated_in}:root=null 表示不在任何 git 仓(LSP 不启动)。
-pub const Resolved = struct { root: ?[]const u8, gated_in: bool };
-
-pub fn resolveWorkspaceForFile(file_path: []const u8, cwd: ?[]const u8, out_buf: []u8) Resolved {
-    // 先试 cwd 的 git,且文件在其内。
+pub fn resolveWorkspaceForFileWith(
+    style: PathStyle,
+    probe: ExistsProbe,
+    probe_ctx: ?*anyopaque,
+    file_path: []const u8,
+    cwd: ?[]const u8,
+    out_buf: []u8,
+) Resolved {
     if (cwd) |c| {
         var cwd_git_buf: [std.fs.max_path_bytes]u8 = undefined;
-        if (findGitWorktree(c, &cwd_git_buf)) |cwd_root| {
-            if (isInsideWorkspace(file_path, cwd_root)) {
+        if (findGitWorktreeWith(style, probe, probe_ctx, c, &cwd_git_buf)) |cwd_root| {
+            if (isInsideWorkspaceFor(style, file_path, cwd_root)) {
                 if (cwd_root.len <= out_buf.len) {
                     @memcpy(out_buf[0..cwd_root.len], cwd_root);
                     return .{ .root = out_buf[0..cwd_root.len], .gated_in = true };
@@ -52,47 +56,39 @@ pub fn resolveWorkspaceForFile(file_path: []const u8, cwd: ?[]const u8, out_buf:
             }
         }
     }
-    // 回退:文件自身所在 git 仓。
-    if (findGitWorktree(std.fs.path.dirname(file_path) orelse file_path, out_buf)) |root| {
+    if (findGitWorktreeWith(style, probe, probe_ctx, util_path.dirnameFor(style, file_path) orelse file_path, out_buf)) |root| {
         return .{ .root = root, .gated_in = true };
     }
     return .{ .root = null, .gated_in = false };
 }
 
-/// path 是否在 workspace root 之内(commonpath 包含判断,不解析 symlink)。
-/// root 须是 path 的祖先(逐段前缀 + 边界在 `/`)。
-///
-/// **POSIX 形状,Windows 未支持**:边界只认 `'/'`,故 `C:\proj` + `C:\proj\src\a.zig` 会被
-/// 判成"不在 workspace 内",把整个 LSP 门关掉。修它要连同本文件的 `trimEnd(.., "/")`、
-/// `"{s}/{s}"` 拼接与 `eql(dir, "/")` 终止条件一起平台化。见 `lsp.zig` 的 Windows 状态表。
-pub fn isInsideWorkspace(path: []const u8, root: []const u8) bool {
-    const r = std.mem.trimEnd(u8, root, "/");
-    if (r.len == 0) return true; // root="/" 包含一切
-    if (!std.mem.startsWith(u8, path, r)) return false;
-    // 边界:path[r.len] 必须是 '/' 或 path 恰好等于 root(避免 /foo 匹配 /foobar)。
-    return path.len == r.len or path[r.len] == '/';
+pub fn isInsideWorkspaceFor(style: PathStyle, path: []const u8, root: []const u8) bool {
+    return util_path.isWithinFor(style, path, root);
 }
 
-/// per-server root walk:从 start 向上找含任一 marker 的目录;每层**先查 excludes**(命中即整个
-/// server gate off 返 null),再查 markers。到 ceiling(git root)或 MAX_WALK 停。
-/// markers/excludes 是文件/目录名(如 "package.json"、"deno.json")。找到 → out_buf,否则 null。
-pub fn nearestRoot(
+pub fn nearestRootWith(
+    style: PathStyle,
+    probe: ExistsProbe,
+    probe_ctx: ?*anyopaque,
     start: []const u8,
     markers: []const []const u8,
     excludes: []const []const u8,
     ceiling: ?[]const u8,
     out_buf: []u8,
 ) ?[]const u8 {
-    var dir = std.mem.trimEnd(u8, start, "/");
-    if (dir.len == 0) dir = "/";
+    var dir = util_path.trimTrailingSepsFor(style, start);
+    if (dir.len == 0) return null;
     var level: usize = 0;
     while (level < MAX_WALK) : (level += 1) {
-        // 先 excludes:任一存在 → 该 server 在此不启动。
         for (excludes) |ex| {
-            if (childExists(dir, ex)) return null;
+            var buf: [std.fs.max_path_bytes + 8]u8 = undefined;
+            const p = util_path.joinChildFor(style, dir, ex, &buf) orelse continue;
+            if (probe(probe_ctx, p.ptr)) return null;
         }
         for (markers) |mk| {
-            if (childExists(dir, mk)) {
+            var buf: [std.fs.max_path_bytes + 8]u8 = undefined;
+            const p = util_path.joinChildFor(style, dir, mk, &buf) orelse continue;
+            if (probe(probe_ctx, p.ptr)) {
                 if (dir.len <= out_buf.len) {
                     @memcpy(out_buf[0..dir.len], dir);
                     return out_buf[0..dir.len];
@@ -101,19 +97,42 @@ pub fn nearestRoot(
             }
         }
         if (ceiling) |c| {
-            if (std.mem.eql(u8, dir, std.mem.trimEnd(u8, c, "/"))) break;
+            if (util_path.samePathFor(style, dir, c)) break;
         }
-        if (std.mem.eql(u8, dir, "/")) break;
-        dir = std.fs.path.dirname(dir) orelse break;
-        if (dir.len == 0) dir = "/";
+        dir = util_path.dirnameFor(style, dir) orelse break;
     }
     return null;
 }
 
-fn childExists(dir: []const u8, name: []const u8) bool {
-    var buf: [std.fs.max_path_bytes + 8]u8 = undefined;
-    const p = std.fmt.bufPrintZ(&buf, "{s}/{s}", .{ dir, name }) catch return false;
-    return exists(p.ptr);
+const MAX_WALK = 64;
+
+/// 文件/目录是否存在(F_OK)。path 须 null 结尾。
+fn exists(path_z: [*:0]const u8) bool {
+    return pfs.exists(path_z); // 宽字符(#121):CJK 项目目录下窄字符 access 找不到 .git
+}
+
+pub fn findGitWorktree(start: []const u8, out_buf: []u8) ?[]const u8 {
+    return findGitWorktreeWith(util_path.host_style, realExistsProbe, null, start, out_buf);
+}
+
+pub const Resolved = struct { root: ?[]const u8, gated_in: bool };
+
+pub fn resolveWorkspaceForFile(file_path: []const u8, cwd: ?[]const u8, out_buf: []u8) Resolved {
+    return resolveWorkspaceForFileWith(util_path.host_style, realExistsProbe, null, file_path, cwd, out_buf);
+}
+
+pub fn isInsideWorkspace(path: []const u8, root: []const u8) bool {
+    return isInsideWorkspaceFor(util_path.host_style, path, root);
+}
+
+pub fn nearestRoot(
+    start: []const u8,
+    markers: []const []const u8,
+    excludes: []const []const u8,
+    ceiling: ?[]const u8,
+    out_buf: []u8,
+) ?[]const u8 {
+    return nearestRootWith(util_path.host_style, realExistsProbe, null, start, markers, excludes, ceiling, out_buf);
 }
 
 // ============================================================================
@@ -193,4 +212,118 @@ test "resolveWorkspaceForFile: 无 git → root=null,gated_in=false" {
     const r = resolveWorkspaceForFile("/nonexistent_xyz/file.py", "/nonexistent_xyz", &buf);
     try testing.expect(r.root == null);
     try testing.expect(!r.gated_in);
+}
+
+const FakeWalkFs = struct {
+    existing: []const []const u8,
+    probed: std.ArrayList([]u8),
+    allocator: std.mem.Allocator,
+
+    fn init(allocator: std.mem.Allocator, existing: []const []const u8) FakeWalkFs {
+        return .{ .existing = existing, .probed = .empty, .allocator = allocator };
+    }
+
+    fn deinit(self: *FakeWalkFs) void {
+        for (self.probed.items) |p| self.allocator.free(p);
+        self.probed.deinit(self.allocator);
+    }
+
+    fn probe(ctx: ?*anyopaque, path_z: [*:0]const u8) bool {
+        const self: *FakeWalkFs = @ptrCast(@alignCast(ctx orelse return false));
+        const path = std.mem.span(path_z);
+        if (self.allocator.dupe(u8, path)) |owned| {
+            self.probed.append(self.allocator, owned) catch self.allocator.free(owned);
+        } else |_| {}
+        for (self.existing) |item| {
+            if (std.ascii.eqlIgnoreCase(item, path)) return true;
+        }
+        return false;
+    }
+};
+
+test "isInsideWorkspaceFor: Windows drive, case, mixed slashes, and boundaries" {
+    try testing.expect(isInsideWorkspaceFor(.windows, "C:\\proj\\src\\a.zig", "C:\\proj"));
+    try testing.expect(isInsideWorkspaceFor(.windows, "C:/proj\\src/a.zig", "C:\\proj"));
+    try testing.expect(isInsideWorkspaceFor(.windows, "c:\\PROJ\\src\\a.zig", "C:\\proj"));
+    try testing.expect(isInsideWorkspaceFor(.windows, "C:\\a.zig", "C:\\"));
+    try testing.expect(isInsideWorkspaceFor(.windows, "C:\\", "C:\\"));
+    try testing.expect(!isInsideWorkspaceFor(.windows, "C:\\project\\a.zig", "C:\\proj"));
+    try testing.expect(!isInsideWorkspaceFor(.windows, "D:\\proj\\a.zig", "C:\\proj"));
+    try testing.expect(!isInsideWorkspaceFor(.windows, "C:\\proj\\Ä\\a.zig", "C:\\proj\\ä"));
+    try testing.expect(isInsideWorkspaceFor(.windows, "C:\\proj\\中\\a.zig", "c:/PROJ/中"));
+}
+
+test "isInsideWorkspaceFor: Windows UNC share root and verbatim prefix alignment" {
+    try testing.expect(isInsideWorkspaceFor(.windows, "\\\\srv\\share\\proj\\a.zig", "\\\\srv\\share"));
+    try testing.expect(isInsideWorkspaceFor(.windows, "//SRV/Share/proj/a.zig", "\\\\srv\\share\\"));
+    try testing.expect(!isInsideWorkspaceFor(.windows, "\\\\srv\\share2\\a.zig", "\\\\srv\\share"));
+    try testing.expect(isInsideWorkspaceFor(.windows, "\\\\?\\C:\\proj\\a.zig", "C:\\proj"));
+    try testing.expect(isInsideWorkspaceFor(.windows, "C:\\proj\\a.zig", "\\\\?\\C:\\proj"));
+    try testing.expect(isInsideWorkspaceFor(.windows, "//?/c:/proj/a.zig", "C:\\proj"));
+    try testing.expect(isInsideWorkspaceFor(.windows, "\\\\?\\UNC\\srv\\share\\proj\\a.zig", "\\\\srv\\share"));
+    try testing.expect(isInsideWorkspaceFor(.windows, "\\\\srv\\share\\proj\\a.zig", "\\\\?\\UNC\\SRV\\Share"));
+    try testing.expect(!isInsideWorkspaceFor(.windows, "\\\\srv\\share\\a.zig", "\\\\srv"));
+}
+
+test "findGitWorktreeWith: Windows drive root, UNC share root, and verbatim prefix stop safely" {
+    const a = testing.allocator;
+    var buf: [512]u8 = undefined;
+
+    var fs1 = FakeWalkFs.init(a, &.{"C:\\MyProj\\.git"});
+    defer fs1.deinit();
+    const found1 = findGitWorktreeWith(.windows, FakeWalkFs.probe, &fs1, "C:\\MyProj\\Sub\\Leaf", &buf) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("C:\\MyProj", found1);
+
+    var fs2 = FakeWalkFs.init(a, &.{});
+    defer fs2.deinit();
+    try testing.expect(findGitWorktreeWith(.windows, FakeWalkFs.probe, &fs2, "C:\\a\\b", &buf) == null);
+    try testing.expectEqual(@as(usize, 3), fs2.probed.items.len);
+    try testing.expectEqualStrings("C:\\a\\b\\.git", fs2.probed.items[0]);
+    try testing.expectEqualStrings("C:\\a\\.git", fs2.probed.items[1]);
+    try testing.expectEqualStrings("C:\\.git", fs2.probed.items[2]);
+
+    var fs3 = FakeWalkFs.init(a, &.{});
+    defer fs3.deinit();
+    try testing.expect(findGitWorktreeWith(.windows, FakeWalkFs.probe, &fs3, "\\\\srv\\share\\sub", &buf) == null);
+    try testing.expectEqual(@as(usize, 2), fs3.probed.items.len);
+    try testing.expectEqualStrings("\\\\srv\\share\\sub\\.git", fs3.probed.items[0]);
+    try testing.expectEqualStrings("\\\\srv\\share\\.git", fs3.probed.items[1]);
+
+    var fs4 = FakeWalkFs.init(a, &.{});
+    defer fs4.deinit();
+    try testing.expect(findGitWorktreeWith(.windows, FakeWalkFs.probe, &fs4, "\\\\?\\C:\\sub", &buf) == null);
+    try testing.expectEqual(@as(usize, 2), fs4.probed.items.len);
+    try testing.expectEqualStrings("\\\\?\\C:\\sub\\.git", fs4.probed.items[0]);
+    try testing.expectEqualStrings("\\\\?\\C:\\.git", fs4.probed.items[1]);
+
+    var fs5 = FakeWalkFs.init(a, &.{});
+    defer fs5.deinit();
+    try testing.expect(findGitWorktreeWith(.windows, FakeWalkFs.probe, &fs5, "\\\\?\\UNC\\srv\\share\\sub", &buf) == null);
+    try testing.expectEqual(@as(usize, 2), fs5.probed.items.len);
+    try testing.expectEqualStrings("\\\\?\\UNC\\srv\\share\\sub\\.git", fs5.probed.items[0]);
+    try testing.expectEqualStrings("\\\\?\\UNC\\srv\\share\\.git", fs5.probed.items[1]);
+}
+
+test "nearestRootWith: Windows ceiling matches across case, mixed slashes, and verbatim prefix" {
+    const a = testing.allocator;
+    var buf: [512]u8 = undefined;
+
+    var fs1 = FakeWalkFs.init(a, &.{"C:\\package.json"});
+    defer fs1.deinit();
+    try testing.expect(nearestRootWith(.windows, FakeWalkFs.probe, &fs1, "C:/Proj\\src\\sub", &.{"package.json"}, &.{}, "\\\\?\\c:\\proj", &buf) == null);
+
+    var fs2 = FakeWalkFs.init(a, &.{"C:/Proj\\pkg\\package.json"});
+    defer fs2.deinit();
+    const found = nearestRootWith(.windows, FakeWalkFs.probe, &fs2, "C:/Proj\\pkg\\src", &.{"package.json"}, &.{}, "\\\\?\\c:\\proj", &buf) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("C:/Proj\\pkg", found);
+}
+
+test "resolveWorkspaceForFileWith: Windows mixed-slash file inside backslash cwd worktree" {
+    const a = testing.allocator;
+    var buf: [512]u8 = undefined;
+    var fs = FakeWalkFs.init(a, &.{"C:\\MyProj\\.git"});
+    defer fs.deinit();
+    const res = resolveWorkspaceForFileWith(.windows, FakeWalkFs.probe, &fs, "C:/MyProj/src/main.zig", "C:\\MyProj\\src", &buf);
+    try testing.expect(res.gated_in);
+    try testing.expectEqualStrings("C:\\MyProj", res.root orelse return error.TestUnexpectedResult);
 }
