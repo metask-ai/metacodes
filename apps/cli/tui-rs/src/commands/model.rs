@@ -265,7 +265,10 @@ pub fn resolved(
         }
     };
     match (found, form) {
-        (Outcome::Switch(offer), _) => commit(state, &offer),
+        (Outcome::Switch(offer), _) => {
+            crate::app::retired_model::cancel_pending(state);
+            commit(state, &offer)
+        }
         (Outcome::Wider, _) => ask(&text, form, Within::Catalog),
         (_, Form::Bare) => pick(state, &text),
         (Outcome::Ambiguous(found), Form::Verb) => {

@@ -21,6 +21,7 @@ pub mod oversize;
 pub mod preview;
 pub mod pricing;
 pub mod reports;
+pub mod retired_model;
 pub mod run;
 pub mod sessions;
 pub mod settings;
@@ -36,6 +37,7 @@ pub mod viewer;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -553,6 +555,11 @@ pub struct UiState {
     pub pending_effort: Option<PendingEffort>,
     pub stale_kernel_offer: Option<String>,
     queued_switch_pending: bool,
+    pub start_model_source: Option<crate::route::start::StartModelSource>,
+    pub has_endpoint_override: bool,
+    pub user_switched_model: bool,
+    pub pending_retired_switch: Option<retired_model::PendingSwitch>,
+    pub retired_notices_shown: HashSet<String>,
     pub deferred_goal_after_run: Option<bool>,
     pub pending_skill_changes: Vec<(String, skills::SkillState)>,
     pub credential_label: Option<String>,
@@ -684,6 +691,11 @@ impl UiState {
             pending_effort: None,
             stale_kernel_offer: None,
             queued_switch_pending: false,
+            start_model_source: None,
+            has_endpoint_override: false,
+            user_switched_model: false,
+            pending_retired_switch: None,
+            retired_notices_shown: HashSet::new(),
             deferred_goal_after_run: None,
             pending_skill_changes: Vec::new(),
             credential_label: None,
@@ -1313,6 +1325,8 @@ fn changes_metask_sign_in(ask: &calls::Ask) -> bool {
 }
 
 fn metask_sign_in_changed(state: &mut UiState) -> Vec<Effect> {
+    retired_model::cancel_pending(state);
+    state.retired_notices_shown.clear();
     state.gateway_list.sign_in_changed();
     state.offers_refreshed_at = None;
     state.offers_wait_shown = false;
@@ -2498,12 +2512,20 @@ fn deferred_until_idle(state: &mut UiState) -> Vec<Effect> {
     let mut fx = Vec::new();
     if let Some(commit) = state.queued_commit.take() {
         state.queued_switch_pending = true;
+        state.pending_retired_switch = None;
         fx.push(Effect::SelectOffer(commit));
         if let Some(pending) = state.pending_effort.take() {
             state.pending_effort = Some(PendingEffort::AfterSwitch(pending.into_raw()));
         }
     } else {
         state.queued_switch_pending = false;
+        if retired_model::login_dialog_open(state) {
+            state.pending_retired_switch = None;
+        } else if !state.user_switched_model
+            && let Some(pending) = state.pending_retired_switch.take()
+        {
+            fx.push(retired_model::dispatch_rebind(pending));
+        }
     }
     let skill_changes = std::mem::take(&mut state.pending_skill_changes);
     if !skill_changes.is_empty() {
@@ -3471,17 +3493,23 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
 fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
     state.offers_awaited = gateway_list::Awaited::Nothing;
     state.offers_wait_shown = false;
-    state.offers_refreshed_at = state.gateway_list.answered(&listed).then_some(state.clock);
+    let fresh_complete = state.gateway_list.answered(&listed);
+    state.offers_refreshed_at = fresh_complete.then_some(state.clock);
     let mut reconcile = Vec::new();
+    let mut retired_fx = Vec::new();
     if let Ok(json) = &listed {
         reports::adopt_offers(state, json);
         reconcile = reports::reconcile_current_offer(state);
+        if fresh_complete {
+            retired_fx = retired_model::on_offers_refreshed(state, json);
+        }
     }
     let mut fx = vec![Effect::Redraw];
     if state.picker.is_some() {
         fx.insert(0, Effect::LoadOffers);
     }
     fx.extend(reconcile);
+    fx.extend(retired_fx);
     fx
 }
 
@@ -3521,6 +3549,7 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         model_picker::Outcome::Commit(commit) => {
+            retired_model::cancel_pending(state);
             if !state.share.accepts_work() {
                 state.picker = None;
             }
@@ -3552,6 +3581,7 @@ fn model_selected(
     state.queued_switch_pending = false;
     match result {
         Ok(route) => {
+            retired_model::cancel_pending(state);
             state.stale_kernel_offer = None;
             let picker_key = state.picker.as_ref().and_then(|p| {
                 p.offers
@@ -3619,6 +3649,7 @@ fn model_selected(
             }
         }
         Err(why) if why.starts_with("Busy") && state.is_generating() => {
+            retired_model::cancel_pending(state);
             state.picker = None;
             state.close_segment();
             state.transcript.push(

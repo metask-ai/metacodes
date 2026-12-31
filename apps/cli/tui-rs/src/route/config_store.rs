@@ -5,6 +5,8 @@ use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -22,7 +24,7 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-struct Lock(PathBuf);
+pub(crate) struct Lock(PathBuf);
 
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -211,7 +213,7 @@ fn patiently_on<T>(
     attempt()
 }
 
-fn acquire(target: &Path) -> Result<Lock, String> {
+pub(crate) fn acquire(target: &Path) -> Result<Lock, String> {
     let mut lock = target.as_os_str().to_owned();
     lock.push(".lock");
     let lock = PathBuf::from(lock);
@@ -266,9 +268,12 @@ fn acquire_at(
     Err("LockBusy".into())
 }
 
-fn write_private(target: &Path, text: &str) -> std::io::Result<()> {
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn write_private(target: &Path, text: &str) -> std::io::Result<()> {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut tmp = target.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp);
     let _ = fs::remove_file(&tmp);
     let written = new_file(&tmp, 0o600)
@@ -276,7 +281,7 @@ fn write_private(target: &Path, text: &str) -> std::io::Result<()> {
             file.write_all(text.as_bytes())?;
             file.sync_all()
         })
-        .and_then(|()| fs::rename(&tmp, target));
+        .and_then(|()| rename_patiently(&tmp, target));
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -303,6 +308,43 @@ pub fn load(state_root: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
+pub fn global_selection_offer_id(state_root: &Path) -> Option<String> {
+    let doc = load(state_root).ok()?;
+    let target = doc.get("global_selection")?.get("target")?;
+    if target.get("kind").and_then(Value::as_str) != Some("pinned_offer") {
+        return None;
+    }
+    target
+        .get("offer_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn global_selection_effort(state_root: &Path) -> Option<String> {
+    let doc = load(state_root).ok()?;
+    doc.get("global_selection")?
+        .get("controls")?
+        .get("reasoning_effort")?
+        .get("text")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn global_selection_revision_if_offer(state_root: &Path, expected_offer_id: &str) -> Option<u64> {
+    let doc = load(state_root).ok()?;
+    let target = doc.get("global_selection")?.get("target")?;
+    if target.get("kind").and_then(Value::as_str) != Some("pinned_offer") {
+        return None;
+    }
+    let offer_id = target.get("offer_id").and_then(Value::as_str)?;
+    if offer_id != expected_offer_id {
+        return None;
+    }
+    Some(revision(&doc))
+}
+
 pub fn revision(doc: &Map<String, Value>) -> u64 {
     doc.get("config_revision")
         .and_then(Value::as_u64)
@@ -322,6 +364,9 @@ pub fn commit(
     doc.insert("config_revision".into(), Value::from(next));
     let text = serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())?;
     write_private(&target, &format!("{text}\n")).map_err(|e| format!("{:?}", e.kind()))?;
+    let mut legacy_tmp = target.as_os_str().to_owned();
+    legacy_tmp.push(".tmp");
+    let _ = fs::remove_file(PathBuf::from(legacy_tmp));
     Ok(next)
 }
 

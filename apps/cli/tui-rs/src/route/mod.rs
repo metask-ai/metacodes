@@ -1,3 +1,4 @@
+pub mod auth_store;
 pub mod catalog;
 pub mod config_store;
 pub mod credentials;

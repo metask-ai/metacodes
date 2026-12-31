@@ -39,6 +39,10 @@ const provider_registry = @import("metacodes-internal").provider.registry;
 
 const provider_selection = @import("metacodes-internal").provider.selection;
 
+const provider_controls = @import("metacodes-internal").provider.controls;
+
+const model_family = @import("metacodes-internal").provider.model_family;
+
 const provider_config_doc = @import("metacodes-internal").provider.config_doc;
 
 const provider_config_store = @import("metacodes-internal").provider.config_store;
@@ -183,7 +187,25 @@ pub const MetaskSearch = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     session: *?provider_oauth_mod.Session,
+    allow_retired_fallback: bool = true,
 };
+
+pub fn sessionGatewayMatches(session: ?*const provider_oauth_mod.Session, listed_gateway: []const u8) bool {
+    const loaded = session orelse return false;
+    const tokens = loaded.tokens orelse return false;
+    const stored = (metask_oauth_mod.modelGateway(tokens.gateway_url) catch null) orelse return false;
+    const expected = std.mem.trimEnd(u8, stored, "/");
+    const actual = std.mem.trimEnd(u8, listed_gateway, "/");
+    return expected.len > 0 and std.mem.eql(u8, expected, actual);
+}
+
+pub fn requestGatewayMatches(base_url: []const u8, listed_gateway: []const u8) bool {
+    var buf: [1024]u8 = undefined;
+    const origin = metask_listing.requestGateway(&buf, base_url) orelse return false;
+    const expected = std.mem.trimEnd(u8, origin, "/");
+    const actual = std.mem.trimEnd(u8, listed_gateway, "/");
+    return expected.len > 0 and std.mem.eql(u8, expected, actual);
+}
 
 pub const MetaskList = struct {
     gateway: []const u8,
@@ -193,6 +215,40 @@ pub const MetaskList = struct {
     previous_kept: ?[]const u8 = null,
 };
 
+pub const ModelWarnDedupe = struct {
+    warned: std.ArrayList([]const u8) = .empty,
+
+    pub fn first(self: *ModelWarnDedupe, allocator: std.mem.Allocator, model: []const u8) bool {
+        for (self.warned.items) |existing| {
+            if (std.mem.eql(u8, existing, model)) return false;
+        }
+        self.warned.append(allocator, model) catch {};
+        return true;
+    }
+};
+
+pub const RetiredReplacement = struct {
+    old_model: []const u8,
+    new_model: []const u8,
+    effort: ?types.ReasoningEffort,
+    list: MetaskList,
+};
+
+pub const RetiredUnreplaced = struct {
+    old_model: []const u8,
+    effort: ?types.ReasoningEffort,
+    list: MetaskList,
+};
+
+pub const MetaskModelStatus = union(enum) {
+    listed,
+    replaced: struct {
+        model: []const u8,
+        effort: ?types.ReasoningEffort,
+    },
+    retired_no_replacement,
+};
+
 pub const PinMissing = struct {
     why: []const u8,
     sign_in_again: ?startup_view.SignIn = null,
@@ -200,6 +256,8 @@ pub const PinMissing = struct {
 
 pub const PinLookup = union(enum) {
     found: ?MetaskList,
+    retired_replaced: RetiredReplacement,
+    retired_unreplaced: RetiredUnreplaced,
     missing: PinMissing,
 };
 
@@ -209,6 +267,100 @@ pub const StoredLookup = struct {
     lookup: PinLookup,
 };
 
+pub fn selectionReasoningEffort(selection: provider_selection.RuntimeSelection) ?types.ReasoningEffort {
+    const val = selection.controls.get("reasoning_effort") orelse return null;
+    return switch (val) {
+        .text => |t| types.ReasoningEffort.parse(t.slice()),
+        else => null,
+    };
+}
+
+pub const DecodedMetaskSelection = struct {
+    model: []const u8,
+    effort: ?types.ReasoningEffort,
+    protocol: []const u8 = "anthropic_messages",
+};
+
+pub fn decodeStoredMetaskSelection(
+    allocator: std.mem.Allocator,
+    gateway: []const u8,
+    previous_kept: ?[]const u8,
+    selection: provider_selection.RuntimeSelection,
+) ?DecodedMetaskSelection {
+    const old_host = buildProviderHost(allocator) orelse return null;
+    defer old_host.destroy();
+    if (previous_kept) |kept_body| {
+        old_host.ingestMetask(gateway, kept_body, .messages_and_chat) catch {};
+    }
+    const outcome = provider_startup.resolveSelection(allocator, &old_host.registry, selection) catch return null;
+    switch (outcome) {
+        .route => |resolved| {
+            var owned = resolved;
+            defer owned.deinit();
+            if (!owned.provider_id.eqlText("metask")) return null;
+            const model = allocator.dupe(u8, owned.request_model_id) catch return null;
+            const protocol = allocator.dupe(u8, owned.protocol_id) catch return null;
+            return .{ .model = model, .effort = selectionReasoningEffort(selection), .protocol = protocol };
+        },
+        .failure => return null,
+    }
+}
+
+pub fn evaluateMetaskModelOnProfile(
+    allocator: std.mem.Allocator,
+    profile: provider_profile_mod.ProviderProfile,
+    model_id: []const u8,
+    stored_effort: ?types.ReasoningEffort,
+) MetaskModelStatus {
+    var candidates: std.ArrayList(model_family.Candidate) = .empty;
+    defer candidates.deinit(allocator);
+    for (profile.channels) |channel| {
+        for (channel.models) |entry| {
+            candidates.append(allocator, .{ .id = entry.request_model_id, .supports_chat = true }) catch return .listed;
+        }
+    }
+    if (candidates.items.len == 0) return .listed;
+    if (model_family.isListed(model_id, candidates.items)) return .listed;
+    const matched_id = model_family.matchSameFamily(model_id, candidates.items) orelse return .retired_no_replacement;
+    var allowed_values: []const []const u8 = &.{};
+    var default_str: ?[]const u8 = null;
+    outer: for (profile.channels) |channel| {
+        for (channel.models) |entry| {
+            if (!std.mem.eql(u8, entry.request_model_id, matched_id)) continue;
+            if (provider_controls.findSpec(entry.controls, "reasoning_effort")) |spec| {
+                allowed_values = spec.allowed_values;
+                if (spec.default_value) |dv| {
+                    default_str = switch (dv) {
+                        .text => |t| t.slice(),
+                        else => null,
+                    };
+                }
+            }
+            break :outer;
+        }
+    }
+    const prev_effort: ?[]const u8 = if (stored_effort) |e| e.name() else null;
+    const resolved_str = model_family.resolveEffort(prev_effort, allowed_values, default_str);
+    const resolved_effort = if (resolved_str) |s| types.ReasoningEffort.parse(s) else null;
+    const owned_model = allocator.dupe(u8, matched_id) catch return .retired_no_replacement;
+    return .{ .replaced = .{ .model = owned_model, .effort = resolved_effort } };
+}
+
+pub fn evaluateMetaskModel(
+    allocator: std.mem.Allocator,
+    gateway: []const u8,
+    body: []const u8,
+    wires: provider_host.Host.MetaskWires,
+    model_id: []const u8,
+    stored_effort: ?types.ReasoningEffort,
+) MetaskModelStatus {
+    const host = provider_host.Host.create(allocator) catch return .listed;
+    defer host.destroy();
+    host.ingestMetask(gateway, body, wires) catch return .listed;
+    const profile = host.metaskProfile() orelse return .listed;
+    return evaluateMetaskModelOnProfile(allocator, profile, model_id, stored_effort);
+}
+
 pub fn applyStoredDefault(config: *types.Config, allocator: std.mem.Allocator, metask: ?MetaskSearch, command_name: configuration.CommandName) bool {
     var scratch_state = std.heap.ArenaAllocator.init(allocator);
     defer scratch_state.deinit();
@@ -216,6 +368,7 @@ pub fn applyStoredDefault(config: *types.Config, allocator: std.mem.Allocator, m
     const stored = lookUpStoredDefault(scratch, config.*, metask, command_name) orelse return applyStoredSelection(config, allocator, null);
     return switch (stored.lookup) {
         .found => |list| applyStoredSelection(config, allocator, list),
+        .retired_replaced, .retired_unreplaced => failUnavailableDefault(scratch, .{ .pin = stored.pin, .why = "Metask's model list does not have it" }, stored.config_path, metask != null, command_name),
         .missing => |missing| failUnavailableDefault(scratch, .{ .pin = stored.pin, .why = missing.why, .sign_in_again = missing.sign_in_again }, stored.config_path, metask != null, command_name),
     };
 }
@@ -296,7 +449,7 @@ pub fn metaskGatewayDefault(allocator: std.mem.Allocator, io: std.Io, state_root
     defer if (session) |*value| value.deinit();
     return switch (lookInMetask(allocator, host, state_root, selection, .{ .io = io, .gpa = allocator, .session = &session })) {
         .found => storedPin(allocator, selection.target) catch null,
-        .missing, .no_session => null,
+        .retired_replaced, .retired_unreplaced, .missing, .no_session => null,
     };
 }
 
@@ -317,14 +470,20 @@ pub fn lookUpPin(allocator: std.mem.Allocator, config: types.Config, selection: 
     if (!unresolvedIn(allocator, host, selection)) return .{ .found = null };
     var looked: std.ArrayList([]const u8) = .empty;
     var sign_in_again: ?startup_view.SignIn = null;
-    if (metask) |search| switch (lookInMetask(allocator, host, config.state_root, selection, search)) {
-        .found => |list| return .{ .found = list },
-        .missing => |missing| {
-            looked.append(allocator, missing.why) catch {};
-            sign_in_again = missing.sign_in_again;
-        },
-        .no_session => {},
-    };
+    if (metask) |search| {
+        var effective = search;
+        if (config.base_url != null) effective.allow_retired_fallback = false;
+        switch (lookInMetask(allocator, host, config.state_root, selection, effective)) {
+            .found => |list| return .{ .found = list },
+            .retired_replaced => |rep| return .{ .retired_replaced = rep },
+            .retired_unreplaced => |unrep| return .{ .retired_unreplaced = unrep },
+            .missing => |missing| {
+                looked.append(allocator, missing.why) catch {};
+                sign_in_again = missing.sign_in_again;
+            },
+            .no_session => {},
+        }
+    }
     switch (fetchMissingOpenRouterListing(allocator, config, command_name)) {
         .skipped => {},
         .kept => {
@@ -358,6 +517,8 @@ pub fn unresolvedIn(allocator: std.mem.Allocator, host: *provider_host.Host, sel
 
 pub const MetaskLookup = union(enum) {
     found: MetaskList,
+    retired_replaced: RetiredReplacement,
+    retired_unreplaced: RetiredUnreplaced,
     missing: PinMissing,
     no_session,
 };
@@ -372,7 +533,30 @@ pub fn lookInMetask(allocator: std.mem.Allocator, host: *provider_host.Host, sta
     const unfetched: PinMissing = switch (fetchCurrentMetaskList(allocator, session, search.io, url)) {
         .body => |body| listed: {
             host.ingestMetask(gateway, body, .messages_and_chat) catch break :listed .{ .why = "its answer was not a model list" };
-            if (unresolvedIn(allocator, host, selection)) return .{ .missing = .{ .why = "Metask's model list does not have it" } };
+            if (unresolvedIn(allocator, host, selection)) {
+                if (search.allow_retired_fallback) {
+                    const old_kept = metask_listing.kept(allocator, state_root, .{ .session = .{ .gateway = gateway, .bearer = "" } });
+                    if (decodeStoredMetaskSelection(allocator, gateway, old_kept, selection)) |decoded| {
+                        if (host.metaskProfile()) |profile| {
+                            switch (evaluateMetaskModelOnProfile(allocator, profile, decoded.model, decoded.effort)) {
+                                .replaced => |rep| return .{ .retired_replaced = .{
+                                    .old_model = decoded.model,
+                                    .new_model = rep.model,
+                                    .effort = rep.effort,
+                                    .list = .{ .gateway = gateway, .body = body, .live = true, .complete = true, .previous_kept = old_kept },
+                                } },
+                                .retired_no_replacement => return .{ .retired_unreplaced = .{
+                                    .old_model = decoded.model,
+                                    .effort = decoded.effort,
+                                    .list = .{ .gateway = gateway, .body = body, .live = true, .complete = true, .previous_kept = old_kept },
+                                } },
+                                .listed => {},
+                            }
+                        }
+                    }
+                }
+                return .{ .missing = .{ .why = "Metask's model list does not have it" } };
+            }
             return .{ .found = .{ .gateway = gateway, .body = body, .live = true, .complete = true } };
         },
         .truncated => |body| listed: {
@@ -914,6 +1098,13 @@ pub fn applyDecidedPreset(
             }
             outcome = presets_mod.apply(allocator, &host.registry, selection.*, config) catch presetFactsOutOfMemory();
         },
+        .retired_replaced, .retired_unreplaced => return .{ .unavailable = .{
+            .name = found.name,
+            .config_path = facts.config_path,
+            .pin = storedPin(allocator, selection.target) catch "it",
+            .why = "Metask's model list does not have it",
+            .sign_in_again = null,
+        } },
         .missing => |missing| return .{ .unavailable = .{
             .name = found.name,
             .config_path = facts.config_path,
@@ -1682,4 +1873,174 @@ test "applyStoredLoginSelectionSource distinguishes stored auth selection from e
     try std.testing.expect(ModelSource.stored_default.isStored());
     try std.testing.expect(!ModelSource.explicit.isStored());
     try std.testing.expect(!ModelSource.listed_default.isStored());
+}
+
+test "evaluateMetaskModel handles same-family replacement, effort preserve/fallback, version non-replacement, and dedupe" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const gw = "http://127.0.0.1:9000";
+
+    const live_with_effort =
+        "{\"object\":\"list\",\"data\":[{" ++
+        "\"id\":\"DeepSeek-V4.1-Flash-1214\"," ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}" ++
+        "},{" ++
+        "\"id\":\"claude-haiku-4-5\"" ++
+        "},{" ++
+        "\"id\":\"glm-5.4\"" ++
+        "}]}";
+
+    switch (evaluateMetaskModel(a, gw, live_with_effort, .messages_and_chat, "DeepSeek-V4.1-Flash-1017", .high)) {
+        .replaced => |rep| {
+            try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", rep.model);
+            try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), rep.effort);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    switch (evaluateMetaskModel(a, gw, live_with_effort, .messages_and_chat, "DeepSeek-V4.1-Flash-1017", .xhigh)) {
+        .replaced => |rep| {
+            try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", rep.model);
+            try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), rep.effort);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    switch (evaluateMetaskModel(a, gw, live_with_effort, .messages_and_chat, "claude-haiku-4-5-20251001", .high)) {
+        .replaced => |rep| {
+            try std.testing.expectEqualStrings("claude-haiku-4-5", rep.model);
+            try std.testing.expectEqual(@as(?types.ReasoningEffort, null), rep.effort);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    try std.testing.expectEqual(
+        MetaskModelStatus.retired_no_replacement,
+        evaluateMetaskModel(a, gw, live_with_effort, .messages_and_chat, "glm-5.3", .high),
+    );
+    try std.testing.expectEqual(
+        MetaskModelStatus.listed,
+        evaluateMetaskModel(a, gw, live_with_effort, .messages_and_chat, "DeepSeek-V4.1-Flash-1214", .high),
+    );
+
+    var dedupe: ModelWarnDedupe = .{};
+    try std.testing.expect(dedupe.first(a, "glm-5.3"));
+    try std.testing.expect(!dedupe.first(a, "glm-5.3"));
+    try std.testing.expect(dedupe.first(a, "DeepSeek-V4.1-Flash-1017"));
+}
+
+test "lookInMetask resolves retired global_selection via kept cache and ignores truncated pagination" {
+    const net = @import("metacodes-internal").platform.net;
+    const Server = struct {
+        listener: net.Socket,
+        answers: []const []const u8,
+
+        fn run(self: *@This()) void {
+            for (self.answers) |reply| {
+                const conn = net.acceptConn(self.listener) orelse return;
+                defer net.closeSocket(conn);
+                var req_buf: [2048]u8 = undefined;
+                var total: usize = 0;
+                while (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") == null and total < req_buf.len) {
+                    const n = net.recv(conn, req_buf[total..]);
+                    if (n < 0 and net.lastSocketFailure() == .interrupted) continue;
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                }
+                var sent: usize = 0;
+                while (sent < reply.len) {
+                    const n = net.send(conn, reply[sent..]);
+                    if (n < 0 and net.lastSocketFailure() == .interrupted) continue;
+                    if (n <= 0) break;
+                    sent += @intCast(n);
+                }
+            }
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_kept = "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1017\"}]}";
+    const live_replaced =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"," ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}]}";
+    const live_no_family = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5.4\"}]}";
+    const page_one_trunc = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5.4\"}],\"has_more\":true,\"last_id\":\"glm-5.4\"}";
+
+    const ok_replaced = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ live_replaced.len, live_replaced });
+    const ok_no_family = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ live_no_family.len, live_no_family });
+    const ok_trunc = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ page_one_trunc.len, page_one_trunc });
+    const err_500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    const bound = try net.listenLoopback(0, 8);
+    defer net.closeSocket(bound.sock);
+    var server = Server{ .listener = bound.sock, .answers = &.{ ok_replaced, ok_no_family, ok_trunc, err_500 } };
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    defer thread.join();
+
+    const gw = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{bound.port});
+    const token_json = try std.fmt.allocPrint(
+        a,
+        "{{\"access_token\":\"at-look\",\"refresh_token\":\"rt-look\",\"token_type\":\"bearer\",\"expires_in\":3600,\"gateway_url\":\"{s}\",\"models_url\":\"{s}/v1/models\"}}",
+        .{ gw, gw },
+    );
+    try @import("metacodes-internal").api.provider_login.importTokenResponse(std.testing.allocator, root, provider_ids_mod.Slug.lit("metask"), token_json, null, null);
+    metask_listing.keep(std.testing.allocator, root, .{ .session = .{ .gateway = gw, .bearer = "" } }, old_kept);
+
+    const seed_host = buildProviderHost(a) orelse return error.TestUnexpectedResult;
+    defer seed_host.destroy();
+    try seed_host.ingestMetask(gw, old_kept, .messages_and_chat);
+    const old_offer = for (seed_host.kernel.catalogSnapshot().items()) |*offer| {
+        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, "DeepSeek-V4.1-Flash-1017")) break offer;
+    } else return error.TestUnexpectedResult;
+    var selection = provider_selection.RuntimeSelection.pinned(old_offer.offer_id, old_offer.offer_revision, .global);
+    try selection.controls.set("reasoning_effort", try provider_controls.Value.fromText("xhigh"));
+
+    var io_rt = @import("metacodes-internal").platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+    var session_slot: ?provider_oauth_mod.Session = null;
+    defer if (session_slot) |*s| s.deinit();
+    const search: MetaskSearch = .{ .io = io_rt.io(), .gpa = std.testing.allocator, .session = &session_slot };
+
+    {
+        const host = buildProviderHost(a) orelse return error.TestUnexpectedResult;
+        defer host.destroy();
+        switch (lookInMetask(a, host, root, selection, search)) {
+            .retired_replaced => |rep| {
+                try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1017", rep.old_model);
+                try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", rep.new_model);
+                try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), rep.effort);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    {
+        const host = buildProviderHost(a) orelse return error.TestUnexpectedResult;
+        defer host.destroy();
+        switch (lookInMetask(a, host, root, selection, search)) {
+            .retired_unreplaced => |unrep| {
+                try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1017", unrep.old_model);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    {
+        const host = buildProviderHost(a) orelse return error.TestUnexpectedResult;
+        defer host.destroy();
+        switch (lookInMetask(a, host, root, selection, search)) {
+            .found => |list| {
+                try std.testing.expect(!list.live);
+                try std.testing.expect(!list.complete);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
 }

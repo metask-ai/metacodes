@@ -680,6 +680,7 @@ pub fn open(state: &mut UiState, args: MetaskArgs, json: Result<String, String>)
     let others = others_of(&status);
     if !args.reauth && metask_session_stored(&status) {
         let standing = standing(state);
+        state.pending_retired_switch = None;
         state.metask_kept = Some(KeptBox {
             sel: if standing == Standing::Refused { 1 } else { 0 },
             standing,
@@ -736,6 +737,7 @@ fn open_dialog(state: &mut UiState, args: MetaskArgs, others: String) -> Vec<Eff
     } else {
         dialog.start()
     };
+    state.pending_retired_switch = None;
     state.metask_dialog = Some(dialog);
     super::fit_page_rows(state);
     let mut fx = apply(state, action);
@@ -963,6 +965,7 @@ pub fn open_first_choice(state: &mut UiState) -> Vec<Effect> {
     );
     dialog.chooser = true;
     let action = dialog.start();
+    state.pending_retired_switch = None;
     state.metask_dialog = Some(dialog);
     super::fit_page_rows(state);
     let mut fx = apply(state, action);
@@ -1235,6 +1238,11 @@ pub fn completed(state: &mut UiState, outcome: Result<String, String>) -> Vec<Ef
     }
     fx.push(cancel);
     fx.push(Effect::LoadOffers);
+    if dialog.chosen_model().is_none()
+        && super::retired_model::rearm_for_metask_account(state)
+    {
+        fx.push(Effect::RefreshOffers);
+    }
     fx.push(super::reports::menu_rows_request());
     fx
 }

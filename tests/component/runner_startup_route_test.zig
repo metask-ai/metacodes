@@ -2058,3 +2058,106 @@ test "runner -p protocol route: an explicit responses protocol on a provider who
     try expectAbsent(out.stderr, "/relay/v1/chat/completions");
     try expectAbsent(out.stderr, HOUSE_KEY);
 }
+
+test "runner -p retired model: stored auth.json switches to same family with effort fallback, keeps --stream-json stdout clean, and never writes back" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    const live_models =
+        "{\"object\":\"list\",\"data\":[{" ++
+        "\"id\":\"DeepSeek-V4.1-Flash-1214\"," ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}" ++
+        "}]}";
+    var gateway = try harness.MockServer.startCassette(&.{ live_models, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    const auth_before = "{\"selected_model\":\"DeepSeek-V4.1-Flash-1017\",\"reasoning_effort\":\"xhigh\"}\n";
+    try case.write("state/auth.json", auth_before);
+
+    const out = try case.runProbing(&.{}, &.{ "--stream-json", "-p", "hi" });
+    try expectListingThenTurn(out, gateway, SESSION_TOKEN, "DeepSeek-V4.1-Flash-1214");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "warning: model DeepSeek-V4.1-Flash-1017 is retired; switched to DeepSeek-V4.1-Flash-1214 for this run."));
+    try expectAbsent(out.stdout, "warning:");
+    try expectAbsent(out.stdout, "retired");
+    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, out.stdout, "\r\n"), '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        parsed.deinit();
+    }
+    const auth_after = try std.Io.Dir.cwd().readFileAlloc(testing.io, try case.path("state/auth.json"), a, .limited(4096));
+    try testing.expectEqualStrings(auth_before, auth_after);
+}
+
+test "runner -p retired model: no same-family warns once on stderr and still sends the request without modifying auth.json" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    const live_models = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5.4\"}]}";
+    var gateway = try harness.MockServer.startCassette(&.{ live_models, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    const auth_before = "{\"selected_model\":\"glm-5.3\"}\n";
+    try case.write("state/auth.json", auth_before);
+
+    const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    try expectListingThenTurn(out, gateway, SESSION_TOKEN, "glm-5.3");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "warning: model glm-5.3 is retired; no same-family replacement is available."));
+    const auth_after = try std.Io.Dir.cwd().readFileAlloc(testing.io, try case.path("state/auth.json"), a, .limited(4096));
+    try testing.expectEqualStrings(auth_before, auth_after);
+}
+
+test "runner -p retired model: explicit --model is never replaced and only warns once on stderr" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    const live_models = "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"}]}";
+    var gateway = try harness.MockServer.startCassette(&.{ live_models, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    const auth_before = "{\"selected_model\":\"DeepSeek-V4.1-Flash-1214\"}\n";
+    try case.write("state/auth.json", auth_before);
+
+    const out = try case.runProbing(&.{}, &.{ "--model", "DeepSeek-V4.1-Flash-1017", "-p", "hi" });
+    try expectListingThenTurn(out, gateway, SESSION_TOKEN, "DeepSeek-V4.1-Flash-1017");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "warning: model DeepSeek-V4.1-Flash-1017 is not in Metask's current model list; continuing with it as requested."));
+    const auth_after = try std.Io.Dir.cwd().readFileAlloc(testing.io, try case.path("state/auth.json"), a, .limited(4096));
+    try testing.expectEqualStrings(auth_before, auth_after);
+}
+
+test "runner -p retired model: custom --base-url and METACODES_BASE_URL never replace, warn, or write back" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    const gw_b_models = "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"}]}";
+    var gateway_a = try harness.MockServer.startCassette(&.{ gw_b_models, ANTHROPIC_SSE }, 0);
+    defer gateway_a.stop();
+    var gateway_b = try harness.MockServer.startCassette(&.{ gw_b_models, ANTHROPIC_SSE }, 0);
+    defer gateway_b.stop();
+    var gateway_c = try harness.MockServer.startCassette(&.{ gw_b_models, ANTHROPIC_SSE }, 0);
+    defer gateway_c.stop();
+    try case.storeSession(try originOf(a, gateway_a));
+    const auth_before = "{\"selected_model\":\"DeepSeek-V4.1-Flash-1017\",\"reasoning_effort\":\"xhigh\"}\n";
+    try case.write("state/auth.json", auth_before);
+
+    const out_flag = try case.runProbing(&.{}, &.{ "--base-url", try originOf(a, gateway_b), "-p", "hi" });
+    try expectListingThenTurn(out_flag, gateway_b, SESSION_TOKEN, "DeepSeek-V4.1-Flash-1017");
+    try expectAbsent(out_flag.stderr, "retired");
+    try expectAbsent(out_flag.stderr, "not in Metask's current model list");
+    try testing.expectEqual(@as(usize, 0), gateway_a.requestCount());
+    const auth_after_flag = try std.Io.Dir.cwd().readFileAlloc(testing.io, try case.path("state/auth.json"), a, .limited(4096));
+    try testing.expectEqualStrings(auth_before, auth_after_flag);
+
+    const env_base = try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}", .{try originOf(a, gateway_c)});
+    const out_env = try case.runProbing(&.{env_base}, &.{ "-p", "hi" });
+    try expectListingThenTurn(out_env, gateway_c, SESSION_TOKEN, "DeepSeek-V4.1-Flash-1017");
+    try expectAbsent(out_env.stderr, "retired");
+    try expectAbsent(out_env.stderr, "not in Metask's current model list");
+    try testing.expectEqual(@as(usize, 0), gateway_a.requestCount());
+    const auth_after_env = try std.Io.Dir.cwd().readFileAlloc(testing.io, try case.path("state/auth.json"), a, .limited(4096));
+    try testing.expectEqualStrings(auth_before, auth_after_env);
+}
