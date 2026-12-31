@@ -4655,6 +4655,8 @@ const MarkerRoom = enum { record, empty_file, nothing };
 
 const testing_hooks = struct {
     var before_rename: ?*const fn (session_dir: []const u8, tombstone: [:0]const u8) void = null;
+    var rename_refusals: ?usize = null;
+    var on_rename_refusal: ?*const fn (session_dir: []const u8) void = null;
     var write: ?*const fn (fd: pfs.Fd, bytes: []const u8) error{ NoSpace, WriteFailed }!void = null;
     var meta_stops_at: ?MetaStep = null;
     var marker_room: MarkerRoom = .record;
@@ -5481,13 +5483,51 @@ const Removal = struct {
         return .{ .allocator = self.allocator, .dir = self.dir, .lock = self.lock };
     }
 
+    const RENAME_ATTEMPTS = 20;
+    const RENAME_RETRY_MS = 50;
+
+    fn moveAside(self: *const Removal) DeleteError!void {
+        const before = self.savedState();
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            if (self.renameOnce()) return;
+            const transient = pfs.isWindowsTransientFileError(false) or
+                (@import("builtin").is_test and testing_hooks.rename_refusals != null);
+            if (!transient or attempt + 1 >= RENAME_ATTEMPTS) return error.DeleteFailed;
+            util_time.sleepMs(RENAME_RETRY_MS);
+            if (!std.meta.eql(before, self.savedState())) return error.DeleteFailed;
+        }
+    }
+
+    fn renameOnce(self: *const Removal) bool {
+        if (@import("builtin").is_test) if (testing_hooks.rename_refusals) |*left| if (left.* > 0) {
+            left.* -= 1;
+            if (testing_hooks.on_rename_refusal) |hook| hook(self.dir);
+            return false;
+        };
+        return pfs.renameReplace(self.dir_z.ptr, self.tomb.ptr) == 0;
+    }
+
+    const SavedState = [2]?struct { size: u64, modified_ns: i128, inode: u64 };
+
+    fn savedState(self: *const Removal) SavedState {
+        var state: SavedState = .{ null, null };
+        for ([_][]const u8{ "transcript.jsonl", "meta.json" }, &state) |name, *slot| {
+            var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+            const path = std.fmt.bufPrintZ(&buf, "{s}/{s}", .{ self.dir, name }) catch continue;
+            const st = pfs.statNoFollow(path.ptr) catch continue;
+            slot.* = .{ .size = st.size, .modified_ns = st.modified_ns, .inode = st.inode };
+        }
+        return state;
+    }
+
     fn commit(self: *Removal) DeleteError!void {
         if (@import("builtin").os.tag == .windows) {
             self.lease.giveUp();
             self.writer_lock.giveUp();
         }
         if (@import("builtin").is_test) if (testing_hooks.before_rename) |hook| hook(self.dir, self.tomb);
-        if (pfs.renameReplace(self.dir_z.ptr, self.tomb.ptr) != 0) return error.DeleteFailed;
+        try self.moveAside();
         self.lease.close();
         self.writer_lock.disown();
         self.lock.disown();
@@ -7722,6 +7762,45 @@ test "a delete by content id keeps the session lock to the end; where the lock h
     deleted.deinit(a);
     try testExpectDirEntries(a, project, &.{FOLDER_META_NAME});
     std.debug.print("ran on Windows: a session opened in the delete gap stays whole\n", .{});
+}
+
+test "a delete waits out a short refusal of the rename and gives up when the session was written meanwhile" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root: StateRoot = .{ .path = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)] };
+    defer {
+        testing_hooks.rename_refusals = null;
+        testing_hooks.on_rename_refusal = null;
+    }
+
+    const first = genSessionId();
+    const first_dir = try testSavedSession(a, root, first);
+    defer a.free(first_dir);
+    const first_z = try a.dupeZ(u8, first_dir);
+    defer a.free(first_z);
+    testing_hooks.rename_refusals = 3;
+    var deleted = try deleteSessionIfUnchanged(a, root, null, "/dummy/cwd", first, null);
+    deleted.deinit(a);
+    try std.testing.expectEqual(@as(?usize, 0), testing_hooks.rename_refusals);
+    try std.testing.expect(!pfs.exists(first_z.ptr));
+
+    const second = genSessionId();
+    const second_dir = try testSavedSession(a, root, second);
+    defer a.free(second_dir);
+    const second_z = try a.dupeZ(u8, second_dir);
+    defer a.free(second_z);
+    const Late = struct {
+        fn write(session_dir: []const u8) void {
+            writeTestFile(std.testing.allocator, session_dir, "meta.json", "{\"written\":\"meanwhile\"}") catch {};
+        }
+    };
+    testing_hooks.on_rename_refusal = Late.write;
+    testing_hooks.rename_refusals = 1;
+    try std.testing.expectError(error.DeleteFailed, deleteSessionIfUnchanged(a, root, null, "/dummy/cwd", second, null));
+    try std.testing.expect(pfs.exists(second_z.ptr));
+    try std.testing.expect(!isSessionDeleted(root.path, second.asSlice()));
 }
 
 test "a directory with an open file in it cannot be renamed on Windows, which a delete relies on" {
