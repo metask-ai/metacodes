@@ -1026,6 +1026,8 @@ struct AllSessionsListState {
 pub struct RealKernel {
     api: sys::Api,
     config: RealConfig,
+    host_sink: KernelSink,
+    muted: Arc<AtomicBool>,
     bridge: Arc<Bridge>,
     session: *mut raw::metask_agentcore_session,
     runtime: RuntimeHandle,
@@ -1093,6 +1095,16 @@ impl RealKernel {
             detail: format!("{e:?}"),
         })?;
         let runtime = create_runtime(api, &config)?;
+        let host_sink = sink;
+        let muted = Arc::new(AtomicBool::new(false));
+        let sink: KernelSink = {
+            let (host_sink, muted) = (host_sink.clone(), muted.clone());
+            Arc::new(move |msg| {
+                if !muted.load(Ordering::Acquire) {
+                    host_sink(msg);
+                }
+            })
+        };
         let bridge = Arc::new(Bridge {
             sink,
             pending: Mutex::new(None),
@@ -1107,6 +1119,8 @@ impl RealKernel {
         let mut kernel = RealKernel {
             api,
             config,
+            host_sink,
+            muted,
             bridge,
             session: ptr::null_mut(),
             runtime,
@@ -3117,15 +3131,20 @@ impl Kernel for RealKernel {
             next_config.startup = None;
         }
 
-        struct CwdRestore(Option<PathBuf>);
+        struct CwdRestore(Option<PathBuf>, KernelSink);
         impl Drop for CwdRestore {
             fn drop(&mut self) {
-                if let Some(prev) = self.0.take() {
-                    let _ = std::env::set_current_dir(prev);
+                if let Some(prev) = self.0.take()
+                    && let Err(why) = std::env::set_current_dir(&prev)
+                {
+                    (self.1)(KernelMsg::Warning(crate::l10n::resume_folder_not_restored(
+                        &prev.display().to_string(),
+                        &why.to_string(),
+                    )));
                 }
             }
         }
-        let mut cwd_restore = CwdRestore(std::env::current_dir().ok());
+        let mut cwd_restore = CwdRestore(std::env::current_dir().ok(), self.host_sink.clone());
         std::env::set_current_dir(&new_workspace)
             .map_err(|e| format!("cannot enter {}: {e}", new_workspace.display()))?;
 
@@ -3196,7 +3215,9 @@ impl Kernel for RealKernel {
         self.stop_compaction();
         self.stop_shell();
         self.save_goal_before_leaving();
-        let live_sink = self.bridge.sink.clone();
+        let live_sink = self.host_sink.clone();
+        self.muted.store(true, Ordering::Release);
+        let _ = self.kill_background_jobs();
         *self = next;
         {
             let mut guard = switch_sink_state
@@ -3887,8 +3908,8 @@ impl Drop for RealKernel {
             let _ = handle.join();
         }
         self.persist_current_goal();
-        let _ = self.destroy_session();
-        if !self.end_jobs() {
+        let session_open = self.destroy_session().is_err();
+        if !self.end_jobs() || session_open {
             self.runtime.leak = true;
             std::mem::forget(self.bridge.clone());
         }

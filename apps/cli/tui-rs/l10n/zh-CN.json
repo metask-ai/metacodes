@@ -437,6 +437,7 @@
   "resume.sort_label": "   排序：{sort}",
   "resume.sort_updated": "更新时间",
   "resume.start_hint": "↑/↓ 移动 · enter 恢复 · esc 新建会话 · tab 切换来源 · ctrl+s 排序 · ctrl+r 重命名",
+  "resume.folder_not_restored": "无法回到原来的工作目录 {folder}：{reason}",
   "resume.switch_failed": "无法切换到 {folder}：{reason}",
   "resume.tab_all": "全部",
   "resume.title": "恢复会话",

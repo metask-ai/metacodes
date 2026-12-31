@@ -685,3 +685,69 @@ fn archived_cross_folder_session_can_be_resumed_via_switch_folder() {
         assert_eq!(kernel.session_id().as_deref(), Some(id_b));
     });
 }
+
+#[test]
+fn switching_folders_stops_the_old_folders_background_command_and_silences_its_kernel() {
+    kernel_support::run_on_big_stack(|| {
+        let _lock = PROCESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cwd = CwdGuard::capture();
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let (state_dir, sessions_dir) = shared_dirs();
+        let home_dir = real_dir(&root.path().join("home"));
+        let folder_a = real_dir(&root.path().join("folder-a"));
+        let folder_b = real_dir(&root.path().join("folder-b"));
+        let marker = folder_a.join("late.txt");
+
+        let provider = MockProvider::start(vec![
+            Step::Text("saved in b".into()),
+            Step::Tool(
+                "Bash".into(),
+                serde_json::json!({
+                    "command": "sleep 3; echo late > late.txt",
+                    "run_in_background": true,
+                }),
+            ),
+            Step::Text("started".into()),
+        ]);
+        let id_b = "aaaa88880000000000000008";
+        {
+            let (sink, mut inbox) = kernel_support::channel_sink();
+            let mut cfg = make_config(&state_dir, &sessions_dir, &home_dir, &folder_b, &provider);
+            cfg.new_session_id = Some(id_b.into());
+            let mut kb = RealKernel::start(cfg, sink).expect("start in b");
+            kb.run_input("prompt in b").expect("run in b");
+            inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        }
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = make_config(&state_dir, &sessions_dir, &home_dir, &folder_a, &provider);
+        cfg.permission_mode = "bypassPermissions".into();
+        let mut kernel = RealKernel::start(cfg, sink).expect("start in a");
+        kernel.run_input("start it").expect("run in a");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+
+        let switched_at = std::time::Instant::now();
+        kernel
+            .switch_folder(
+                &folder_b,
+                &OpenTarget {
+                    id: id_b.into(),
+                    line: "/resume prompt in b".into(),
+                    title: None,
+                    untitled: false,
+                },
+            )
+            .expect("switch to b");
+        assert!(
+            switched_at.elapsed() < std::time::Duration::from_secs(3),
+            "the switch waited for the background command"
+        );
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(
+            !marker.exists(),
+            "the old folder's background command kept running after the switch"
+        );
+        assert_eq!(kernel.session_id().as_deref(), Some(id_b));
+    });
+}

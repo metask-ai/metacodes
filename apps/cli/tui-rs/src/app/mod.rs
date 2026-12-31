@@ -1780,6 +1780,20 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             Ok(switched) => {
                 let switched = *switched;
                 let notices = switched.info.notices.clone();
+                state.forget_route();
+                state.gateway_list = gateway_list::GatewayList::default();
+                state.offers_refreshed_at = None;
+                state.retired_notices_shown.clear();
+                state.cron_poll = false;
+                state.cron_checked = None;
+                state.wakeup_stop_owed = false;
+                state.model_error = None;
+                state.live_cards.clear();
+                state.run_draft = None;
+                state.listing = None;
+                state.metask_refused = false;
+                state.help_dialog = None;
+                state.search = None;
                 state.info = switched.info;
                 state.permission_places = switched.permission_places;
                 state.session_rules = crate::kernel::PermissionRules::default();

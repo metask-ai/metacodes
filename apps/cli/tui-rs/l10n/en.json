@@ -485,6 +485,7 @@
   "resume.sort_label": "   sort: {sort}",
   "resume.sort_updated": "updated",
   "resume.start_hint": "↑/↓ select · enter resume · esc new session · tab source · ctrl+s sort · ctrl+r rename",
+  "resume.folder_not_restored": "The working directory could not be set back to {folder}: {reason}",
   "resume.switch_failed": "Could not switch to {folder}: {reason}",
   "resume.tab_all": "All",
   "resume.title": "Resume a session",
