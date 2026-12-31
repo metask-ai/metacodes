@@ -903,8 +903,15 @@ fn pathNamespace(path: []const u8, windows_style: bool) PathNamespace {
     return .dos;
 }
 
+fn comparableNamespaces(a: []const u8, b: []const u8, windows_style: bool) bool {
+    const space_a = pathNamespace(a, windows_style);
+    const space_b = pathNamespace(b, windows_style);
+    if (space_a == space_b) return true;
+    return (space_a == .dos or space_a == .unc) and (space_b == .dos or space_b == .unc);
+}
+
 fn sameNamespaceOverlap(a: []const u8, b: []const u8, windows_style: bool) error{ContainsSharedSessions}!bool {
-    if (pathNamespace(a, windows_style) != pathNamespace(b, windows_style)) return error.ContainsSharedSessions;
+    if (!comparableNamespaces(a, b, windows_style)) return error.ContainsSharedSessions;
     return sameNameIn(a, b, windows_style) or
         insideCanonicalIn(b, a, windows_style) or
         insideCanonicalIn(a, b, windows_style);
@@ -942,7 +949,7 @@ fn guardInsideStateRoot(
             },
             else => return err,
         };
-        if (pathNamespace(canon_root, is_windows) != pathNamespace(canon_home, is_windows)) {
+        if (!comparableNamespaces(canon_root, canon_home, is_windows)) {
             log.note("refused to remove {s}: could not compare volume namespaces with shared metask directory {s}", .{ recorded_root, home });
             return error.ContainsSharedSessions;
         }
@@ -1301,7 +1308,9 @@ test "uninstall shared metask overlap handles Windows case, verbatim prefixes, a
     try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap("C:\\Users\\Dev\\.metask", vol_path, true));
     try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap("C:\\Users\\Dev\\.metask", ram_sub, true));
     try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap(vol_path, ram_sub, true));
-    try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap("C:\\Users\\Dev\\.metask", "\\\\srv\\share\\metask", true));
+    try std.testing.expect(!try sameNamespaceOverlap("C:\\Users\\Dev\\.metask", "\\\\srv\\share\\metask", true));
+    try std.testing.expect(!try sameNamespaceOverlap("\\\\srv\\share\\metacodes", "C:\\Users\\Dev\\.metask", true));
+    try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap("\\\\srv\\share\\metacodes", vol_path, true));
 
     if (is_windows) {
         try std.testing.expect(try overlapsSharedMetask(arena, "\\\\?\\C:\\Users\\Dev\\.METASK", &.{"c:/users/dev/.metask"}));
