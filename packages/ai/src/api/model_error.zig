@@ -816,12 +816,12 @@ fn categoryForStatus(status: u16) Category {
         402 => .payment_required,
         403 => .permission,
         404 => .not_found,
-        408, 504 => .timeout,
+        408, 504, 524 => .timeout,
         429 => .rate_limited,
         503, 529 => .overloaded,
         300...399 => .invalid_request,
         400, 405...407, 409...428, 430...499 => .invalid_request,
-        500...502, 505...528, 530...599 => .server_error,
+        500...502, 505...523, 525...528, 530...599 => .server_error,
         else => .unknown,
     };
 }
@@ -830,9 +830,9 @@ fn retryForStatus(status: u16, has_retry_after: bool, parsed: Parsed) Retry {
     // A server that names a time to come back has answered the question.
     if (has_retry_after and status >= 400) return .retryable;
     return switch (status) {
-        408, 429, 500...599 => if (upstreamIsTechnical(parsed)) .retryable else .unknown,
+        408, 429, 500, 502...599 => if (upstreamIsTechnical(parsed)) .retryable else .unknown,
         409, 425 => .unknown,
-        300...399, 400...407, 410...424, 426...428, 430...499 => .not_retryable,
+        300...399, 400...407, 410...424, 426...428, 430...499, 501 => .not_retryable,
         else => .unknown,
     };
 }
@@ -1721,4 +1721,35 @@ test "a held failure comes back whole after a later one, in the Run's detail and
     try testing.expectEqual(@as(u32, 1), detail.view().attempts);
     var summary: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
     try testing.expectEqualStrings("HTTP 400: the first", last_error.take(&summary).?);
+}
+
+test "transient HTTP statuses classify as retryable when upstream error is absent or technical" {
+    var capture = Capture{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    for ([_]u16{ 408, 504, 507, 520, 522, 524 }) |status| {
+        noteResponseHead(status, null, null, "");
+        noteHttpFailure(status, "");
+        var detail: Detail = .{};
+        capture.finish(&detail);
+        try testing.expectEqual(Retry.retryable, detail.view().retry);
+        if (status == 408 or status == 504 or status == 524) {
+            try testing.expectEqual(Category.timeout, detail.view().category);
+        }
+    }
+    noteResponseHead(501, null, null, "");
+    noteHttpFailure(501, "");
+    var not_impl: Detail = .{};
+    capture.finish(&not_impl);
+    try testing.expectEqual(Retry.not_retryable, not_impl.view().retry);
+    noteResponseHead(409, null, null, "");
+    noteHttpFailure(409, "");
+    var bare_conflict: Detail = .{};
+    capture.finish(&bare_conflict);
+    try testing.expectEqual(Retry.unknown, bare_conflict.view().retry);
+    noteResponseHead(409, null, null, "");
+    noteHttpFailure(409, "{\"error\":{\"code\":\"business_conflict\",\"message\":\"nope\"}}");
+    var business: Detail = .{};
+    capture.finish(&business);
+    try testing.expectEqual(Retry.unknown, business.view().retry);
 }
