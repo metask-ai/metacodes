@@ -584,7 +584,11 @@ At start, metacodes takes the first of these that applies:
    looked up there: in the list the gateway serves, or in the copy kept on
    this machine when that cannot be fetched, then in OpenRouter's. When no
    list has it, the terminal UI passes it over too and says why in red under
-   its banner; `-p` and `serve` stop and say what to do.
+   its banner; `-p` and `serve` stop and say what to do. One exception: when
+   the gateway no longer offers a Metask default and neither `--model` nor
+   `METACODES_MODEL` in the shell names a model, `-p` and `serve` continue on
+   the newer batch of the same model, or on the stored model when there is
+   none, with a warning.
 5. **A Metask sign-in**: `--api-key`, `METASK_API_KEY` in the shell, a key in
    `auth.json`, or the Metask session `metacodes login` (or `/login`) stored
    in `oauth/metask.json`; a key comes before the session. `METASK_API_KEY` in this

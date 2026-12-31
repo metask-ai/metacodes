@@ -102,6 +102,9 @@ pub enum StartModelSource {
         effort: Option<String>,
         auth_path: PathBuf,
     },
+    StoredKept {
+        model: String,
+    },
     Explicit {
         model: String,
     },
@@ -986,7 +989,11 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                 })
         })
         .and_then(|r| {
-            if decision == Decision::StoredDefault {
+            if decision == Decision::StoredDefault && model.is_some() {
+                Some(StartModelSource::StoredKept {
+                    model: r.model.clone(),
+                })
+            } else if decision == Decision::StoredDefault {
                 Some(StartModelSource::StoredGlobal {
                     model: r.model.clone(),
                     effort: stored_effort.clone(),

@@ -5026,105 +5026,116 @@ fn retired_metask_session_auth_model_switches_on_background_offers_refresh_and_w
     });
 }
 
+fn started_on_a_stored_default_the_gateway_drops_next(
+    named_model: Option<&str>,
+) -> (Started, String) {
+    let old_models = json!({
+        "object": "list",
+        "data": [{
+            "id": "DeepSeek-V4.1-Flash-1017",
+            "display_name": "DeepSeek V4.1 Flash 1017",
+            "capabilities": {
+                "reasoning": {
+                    "supported": true,
+                    "translated": true,
+                    "efforts": ["low", "medium", "high", "xhigh"],
+                    "default_effort": "medium"
+                }
+            }
+        }]
+    })
+    .to_string();
+    let new_models = json!({
+        "object": "list",
+        "data": [{
+            "id": "DeepSeek-V4.1-Flash-1214",
+            "display_name": "DeepSeek V4.1 Flash 1214",
+            "capabilities": {
+                "reasoning": {
+                    "supported": true,
+                    "translated": true,
+                    "efforts": ["low", "medium", "high"],
+                    "default_effort": "medium"
+                }
+            }
+        }]
+    })
+    .to_string();
+    let mut seed_boot = Boot::new();
+    seed_boot.provider = MockProvider::start(vec![
+        Step::Json(old_models),
+        Step::Json(new_models),
+        Step::Text("ok".into()),
+    ]);
+    let signed = signed_in_to(&seed_boot.provider).to_string();
+
+    let mut seed = seed_boot
+        .file("oauth/metask.json", &signed)
+        .file(
+            "auth.json",
+            &json!({"selected_model": "DeepSeek-V4.1-Flash-1017"}).to_string(),
+        )
+        .start();
+    let _ = refresh(&mut seed);
+    seed.kernel()
+        .call(&Call::Json(
+            Slot::ProviderSetDefault,
+            json!({"provider": "metask", "model": "DeepSeek-V4.1-Flash-1017", "effort": "xhigh"})
+                .to_string(),
+        ))
+        .expect("set global default");
+    let old_offer_id =
+        metacodes_tui::route::config_store::global_selection_offer_id(&seed.boot.sandbox.state)
+            .expect("old offer id");
+    let Started {
+        boot: kept_boot,
+        kernel: seed_kernel,
+        inbox: seed_inbox,
+    } = seed;
+    drop(seed_kernel);
+    drop(seed_inbox);
+    let saved_state = kept_boot.sandbox.state.clone();
+    let kept_files: Vec<(std::path::PathBuf, String)> =
+        ["config.json", "auth.json", "oauth/metask.json"]
+            .iter()
+            .map(|name| {
+                let path = saved_state.join(name);
+                let text = std::fs::read_to_string(&path).expect(name);
+                (path, text)
+            })
+            .collect();
+    forget_the_gateway_list_this_process_holds();
+    for (path, text) in &kept_files {
+        write(path, text);
+    }
+
+    let saved_workspace = kept_boot.sandbox.workspace.clone();
+    let input = StartInput {
+        state_root: saved_state.clone(),
+        cwd: saved_workspace.clone(),
+        flags: Flags {
+            model: named_model.map(str::to_string),
+            ..Flags::default()
+        },
+        env: Env::from_pairs(Vec::<(String, String)>::new()),
+        now: metacodes_tui::route::start::now_seconds(),
+    };
+    let config = RealConfig::startup(saved_state.clone(), saved_workspace.clone(), input);
+    let (sink, inbox) = kernel_support::channel_sink();
+    let s = Started {
+        boot: kept_boot,
+        kernel: RealKernel::start(config, sink),
+        inbox,
+    };
+    (s, old_offer_id)
+}
+
 #[test]
 fn retired_metask_session_global_selection_switches_on_background_offers_refresh_and_writes_back_config_json()
  {
     locked(|| {
-        let old_models = json!({
-            "object": "list",
-            "data": [{
-                "id": "DeepSeek-V4.1-Flash-1017",
-                "display_name": "DeepSeek V4.1 Flash 1017",
-                "capabilities": {
-                    "reasoning": {
-                        "supported": true,
-                        "translated": true,
-                        "efforts": ["low", "medium", "high", "xhigh"],
-                        "default_effort": "medium"
-                    }
-                }
-            }]
-        })
-        .to_string();
-        let new_models = json!({
-            "object": "list",
-            "data": [{
-                "id": "DeepSeek-V4.1-Flash-1214",
-                "display_name": "DeepSeek V4.1 Flash 1214",
-                "capabilities": {
-                    "reasoning": {
-                        "supported": true,
-                        "translated": true,
-                        "efforts": ["low", "medium", "high"],
-                        "default_effort": "medium"
-                    }
-                }
-            }]
-        })
-        .to_string();
-        let mut seed_boot = Boot::new();
-        seed_boot.provider = MockProvider::start(vec![
-            Step::Json(old_models),
-            Step::Json(new_models),
-            Step::Text("ok".into()),
-        ]);
-        let signed = signed_in_to(&seed_boot.provider).to_string();
-
-        let mut seed = seed_boot
-            .file("oauth/metask.json", &signed)
-            .file(
-                "auth.json",
-                &json!({"selected_model": "DeepSeek-V4.1-Flash-1017"}).to_string(),
-            )
-            .start();
-        let _ = refresh(&mut seed);
-        seed.kernel()
-            .call(&Call::Json(
-                Slot::ProviderSetDefault,
-                json!({"provider": "metask", "model": "DeepSeek-V4.1-Flash-1017", "effort": "xhigh"})
-                    .to_string(),
-            ))
-            .expect("set global default");
-        let old_offer_id =
-            metacodes_tui::route::config_store::global_selection_offer_id(&seed.boot.sandbox.state)
-                .expect("old offer id");
-        let Started {
-            boot: kept_boot,
-            kernel: seed_kernel,
-            inbox: seed_inbox,
-        } = seed;
-        drop(seed_kernel);
-        drop(seed_inbox);
-        let saved_state = kept_boot.sandbox.state.clone();
-        let kept_files: Vec<(std::path::PathBuf, String)> =
-            ["config.json", "auth.json", "oauth/metask.json"]
-                .iter()
-                .map(|name| {
-                    let path = saved_state.join(name);
-                    let text = std::fs::read_to_string(&path).expect(name);
-                    (path, text)
-                })
-                .collect();
-        forget_the_gateway_list_this_process_holds();
-        for (path, text) in &kept_files {
-            write(path, text);
-        }
-
-        let saved_workspace = kept_boot.sandbox.workspace.clone();
-        let input = StartInput {
-            state_root: saved_state.clone(),
-            cwd: saved_workspace.clone(),
-            flags: Flags::default(),
-            env: Env::from_pairs(Vec::<(String, String)>::new()),
-            now: metacodes_tui::route::start::now_seconds(),
-        };
-        let config = RealConfig::startup(saved_state.clone(), saved_workspace.clone(), input);
-        let (sink, inbox) = kernel_support::channel_sink();
-        let mut s = Started {
-            boot: kept_boot,
-            kernel: RealKernel::start(config, sink),
-            inbox,
-        };
+        let (mut s, old_offer_id) = started_on_a_stored_default_the_gateway_drops_next(None);
+        let saved_state = s.boot.sandbox.state.clone();
 
         assert_eq!(model_list_requests(&s.boot.provider), 1);
         let route_before = s.kernel().route_summary().expect("route before");
@@ -5146,6 +5157,42 @@ fn retired_metask_session_global_selection_switches_on_background_offers_refresh
         assert_ne!(new_offer_id, old_offer_id);
         let (_head, body) = s.first_request();
         assert_eq!(body["model"], "DeepSeek-V4.1-Flash-1214");
+    });
+}
+
+#[test]
+fn a_named_model_keeps_a_retired_stored_default_unswitched_and_unwritten() {
+    locked(|| {
+        let (mut s, old_offer_id) =
+            started_on_a_stored_default_the_gateway_drops_next(Some("glm-5"));
+        let config_path = s.boot.sandbox.state.join("config.json");
+        let auth_path = s.boot.sandbox.state.join("auth.json");
+        let config_before = std::fs::read_to_string(&config_path).expect("config before");
+        let auth_before = std::fs::read_to_string(&auth_path).expect("auth before");
+        assert!(config_before.contains(&old_offer_id));
+        let route_before = s.kernel().route_summary().expect("route before");
+        assert_eq!(route_before.model, "DeepSeek-V4.1-Flash-1017");
+
+        let mut state = ui_state_for_started(&mut s);
+        drive_retired_refresh(&mut s, &mut state);
+
+        let route_after = s.kernel().route_summary().expect("route after");
+        assert_eq!(route_after.model, "DeepSeek-V4.1-Flash-1017");
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("config after"),
+            config_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(&auth_path).expect("auth after"),
+            auth_before
+        );
+        let notices = transcript_texts(&state)
+            .iter()
+            .filter(|text| text.contains("DeepSeek-V4.1-Flash-1017 is retired. Use /model"))
+            .count();
+        assert_eq!(notices, 1);
+        let (_head, body) = s.first_request();
+        assert_eq!(body["model"], "DeepSeek-V4.1-Flash-1017");
     });
 }
 

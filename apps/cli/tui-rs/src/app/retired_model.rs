@@ -132,6 +132,7 @@ pub fn session_uses(state: &UiState, model: &str) -> bool {
 fn source_model(source: &StartModelSource) -> &str {
     match source {
         StartModelSource::Explicit { model }
+        | StartModelSource::StoredKept { model }
         | StartModelSource::StoredGlobal { model, .. }
         | StartModelSource::StoredAuth { model, .. } => model,
     }
@@ -228,6 +229,13 @@ pub fn on_offers_refreshed(state: &mut UiState, json: &str) -> Vec<Effect> {
             }
             Vec::new()
         }
+        StartModelSource::StoredKept { model } => {
+            state.start_model_source = None;
+            if model_family::is_listed(&model, &candidates) {
+                return Vec::new();
+            }
+            warn_retired_once(state, model)
+        }
         StartModelSource::StoredGlobal {
             model,
             effort,
@@ -255,6 +263,18 @@ pub fn on_offers_refreshed(state: &mut UiState, json: &str) -> Vec<Effect> {
     }
 }
 
+fn warn_retired_once(state: &mut UiState, model: String) -> Vec<Effect> {
+    if !state.retired_notices_shown.insert(model.clone()) {
+        return Vec::new();
+    }
+    state.transcript.push(
+        CellKind::ResultWarn,
+        &crate::l10n::route_retired_no_replacement(&model),
+    );
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
+}
+
 fn handle_stored(
     state: &mut UiState,
     metask_offers: &[model_picker::Offer],
@@ -268,15 +288,7 @@ fn handle_stored(
         return Vec::new();
     }
     let Some(matched) = model_family::match_same_family(&old_model, candidates) else {
-        if state.retired_notices_shown.insert(old_model.clone()) {
-            state.transcript.push(
-                CellKind::ResultWarn,
-                &crate::l10n::route_retired_no_replacement(&old_model),
-            );
-            state.transcript.scroll_to_bottom();
-            return vec![Effect::Redraw];
-        }
-        return Vec::new();
+        return warn_retired_once(state, old_model);
     };
     let wants_chat = state
         .route_endpoint

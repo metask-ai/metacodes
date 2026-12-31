@@ -2161,3 +2161,231 @@ test "runner -p retired model: custom --base-url and METACODES_BASE_URL never re
     const auth_after_env = try std.Io.Dir.cwd().readFileAlloc(testing.io, try case.path("state/auth.json"), a, .limited(4096));
     try testing.expectEqualStrings(auth_before, auth_after_env);
 }
+
+const RETIRED_DEFAULT = "DeepSeek-V4.1-Flash-1017";
+const RETIRED_SUCCESSOR = "DeepSeek-V4.1-Flash-1214";
+const RETIRED_BUILTIN = "claude-sonnet-4-20250514";
+const LISTS_DEFAULT = "{\"object\":\"list\",\"data\":[{\"id\":\"" ++ RETIRED_DEFAULT ++ "\"},{\"id\":\"glm-5\"}]}";
+const LISTS_SUCCESSOR = "{\"object\":\"list\",\"data\":[{\"id\":\"" ++ RETIRED_SUCCESSOR ++ "\"},{\"id\":\"glm-5\"}]}";
+const LISTS_NO_SUCCESSOR = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\"}]}";
+const LISTS_BUILTIN_SUCCESSOR = "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-4-20250929\"},{\"id\":\"glm-5\"}]}";
+
+fn startListingGateway(comptime listing: []const u8) !*harness.MockServer {
+    const Routes = struct {
+        var routes = [_]harness.MockServer.Route{.{ .needle = "GET /v1/models", .bodies = &.{listing} }};
+    };
+    return harness.MockServer.startCassetteRouted(&.{ ANTHROPIC_SSE, ANTHROPIC_SSE }, &Routes.routes);
+}
+
+fn metaskSelection(origin: []const u8, listing: ?[]const u8, model: []const u8, scope: core.provider_selection.Scope) !core.provider_selection.RuntimeSelection {
+    const host = try core.provider_host.Host.create(testing.allocator);
+    defer host.destroy();
+    if (listing) |body| try host.ingestMetask(origin, body, .messages_and_chat);
+    for (host.kernel.catalogSnapshot().items()) |item| {
+        if (item.provider_id.eqlText("metask") and std.mem.eql(u8, item.request_model_id, model) and std.mem.eql(u8, item.protocol, "anthropic_messages"))
+            return core.provider_selection.RuntimeSelection.pinned(item.offer_id, item.offer_revision, scope);
+    }
+    return error.NoMessagesOffer;
+}
+
+fn storeMetaskDefault(case: *Case, origin: []const u8, listing: ?[]const u8, model: []const u8) !void {
+    var store = try core.provider_config_store.Store.initHome(case.arena(), case.state);
+    defer store.deinit();
+    _ = try core.provider_config_store.setGlobalSelection(&store, try metaskSelection(origin, listing, model, .global), null, null);
+    try case.storeSession(origin);
+    if (listing) |body| core.api_metask_listing.keep(testing.allocator, case.state, .{ .session = .{ .gateway = origin, .bearer = "" } }, body);
+}
+
+fn storedConfig(case: *Case) ![]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(testing.io, try case.path("state/config.json"), case.arena(), .limited(1 << 16));
+}
+
+fn expectTurnOn(run: Run, gateway: *harness.MockServer, model: []const u8) !void {
+    errdefer std.debug.print("expected a turn on {s}; exit {d}; stderr:\n{s}\n", .{ model, run.exit_code, run.stderr });
+    try testing.expectEqual(@as(i32, 0), run.exit_code);
+    try testing.expectEqual(@as(usize, 1), messagesRequests(gateway));
+    const turn = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    var model_buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&model_buf, "\"{s}\"", .{model}), turn.jsonField("model") orelse "");
+}
+
+fn expectStoppedOnRetiredDefault(case: *Case, exit_code: i32, stderr: []const u8, gateway: *harness.MockServer) !void {
+    errdefer std.debug.print("exit {d}; {d} turns; stderr:\n{s}\n", .{ exit_code, messagesRequests(gateway), stderr });
+    try testing.expectEqual(@as(usize, 0), messagesRequests(gateway));
+    try testing.expectEqual(@as(i32, 2), exit_code);
+    const a = case.arena();
+    const stored = try metaskSelection(try originOf(a, gateway), LISTS_DEFAULT, RETIRED_DEFAULT, .global);
+    const command_start = (std.mem.indexOf(u8, stderr, "another route (`") orelse return error.NoAdvice) + "another route (`".len;
+    const command = stderr[command_start .. std.mem.indexOfPos(u8, stderr, command_start, " --provider metask`") orelse return error.NoAdvice];
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "error: the default model stored with /model (offer {s}) cannot be used: Metask's model list does not have it.\n" ++
+        "Pass --provider/--model to choose another route (`{s} --provider metask` starts on your Metask sign-in without it), choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{
+        &stored.target.pinned_offer.offer_id.render(), command, command, try case.path("state/config.json"),
+    }), stderr);
+}
+
+fn namedModelStops(comptime listing: []const u8, env: []const []const u8, flags: []const []const u8) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try startListingGateway(listing);
+    defer gateway.stop();
+    try storeMetaskDefault(&case, try originOf(a, gateway), LISTS_DEFAULT, RETIRED_DEFAULT);
+    const before = try storedConfig(&case);
+    const out = try case.runProbing(env, try std.mem.concat(a, []const u8, &.{ &.{ "-p", "hi" }, flags }));
+    try expectStoppedOnRetiredDefault(&case, out.exit_code, out.stderr, gateway);
+    try testing.expectEqualStrings(before, try storedConfig(&case));
+}
+
+test "runner named model: -p --model stops with exit 2 and sends nothing when the stored default is retired and has a same-family successor" {
+    try namedModelStops(LISTS_SUCCESSOR, &.{}, &.{ "--model", "glm-5" });
+}
+
+test "runner named model: -p --model stops with exit 2 and sends nothing when the stored default is retired and has no successor" {
+    try namedModelStops(LISTS_NO_SUCCESSOR, &.{}, &.{ "--model", "glm-5" });
+}
+
+test "runner named model: METACODES_MODEL in the shell counts as naming the model when the stored default is retired" {
+    try namedModelStops(LISTS_SUCCESSOR, &.{"METACODES_MODEL=glm-5"}, &.{});
+    try namedModelStops(LISTS_NO_SUCCESSOR, &.{"METACODES_MODEL=glm-5"}, &.{});
+}
+
+test "runner named model: serve --model stops with exit 2 and sends nothing when the stored default is retired" {
+    inline for (.{ LISTS_SUCCESSOR, LISTS_NO_SUCCESSOR }) |listing| {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var gateway = try startListingGateway(listing);
+        defer gateway.stop();
+        try storeMetaskDefault(&case, try originOf(a, gateway), LISTS_DEFAULT, RETIRED_DEFAULT);
+        const out = (try case.runCliBriefly(&.{}, &.{ "serve", "0", "--model", "glm-5" }, 60_000, try case.path("serve.stderr"))) orelse {
+            std.debug.print("serve kept running; stderr:\n{s}\n", .{try case.tmp.dir.readFileAlloc(testing.io, "serve.stderr", a, .limited(1 << 20))});
+            return error.ServeKeptRunning;
+        };
+        const stderr = try case.tmp.dir.readFileAlloc(testing.io, "serve.stderr", a, .limited(1 << 20));
+        try expectStoppedOnRetiredDefault(&case, out.exit_code, stderr, gateway);
+    }
+}
+
+test "runner named model: a built-in stored default the list no longer has is not switched to its successor when a model is named" {
+    for ([_]bool{ true, false }) |by_flag| {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var gateway = try startListingGateway(LISTS_BUILTIN_SUCCESSOR);
+        defer gateway.stop();
+        try storeMetaskDefault(&case, try originOf(a, gateway), null, RETIRED_BUILTIN);
+        const out = if (by_flag)
+            try case.runProbing(&.{}, &.{ "-p", "hi", "--model", "glm-5" })
+        else
+            try case.runProbing(&.{"METACODES_MODEL=glm-5"}, &.{ "-p", "hi" });
+        try expectTurnOn(out, gateway, RETIRED_BUILTIN);
+        try expectAbsent(out.stderr, "switched to");
+    }
+}
+
+test "runner named model: --resume keeps the named model when the session's own model is retired, and still switches when none is named" {
+    for ([_]bool{ true, false }) |named| {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var gateway = try startListingGateway(LISTS_SUCCESSOR);
+        defer gateway.stop();
+        const origin = try originOf(a, gateway);
+        try case.storeSession(origin);
+        try case.write("state/auth.json", "{\"selected_model\":\"glm-5\"}");
+        const first = try case.runProbing(&.{}, &.{ "-p", "hi" });
+        try expectTurnOn(first, gateway, "glm-5");
+        const session = try onlySessionDirectory(&case);
+        {
+            var store = try core.provider_config_store.Store.initSessionFile(a, session);
+            defer store.deinit();
+            _ = try core.provider_config_store.setSessionSelection(&store, try metaskSelection(origin, LISTS_DEFAULT, RETIRED_DEFAULT, .session), null, null);
+        }
+        core.api_metask_listing.keep(testing.allocator, case.state, .{ .session = .{ .gateway = origin, .bearer = "" } }, LISTS_DEFAULT);
+        const id = std.fs.path.basename(session);
+        const resumed = if (named)
+            try case.runProbing(&.{}, &.{ "-p", "again", "--resume", id, "--model", "glm-5" })
+        else
+            try case.runProbing(&.{}, &.{ "-p", "again", "--resume", id });
+        errdefer std.debug.print("named {}; exit {d}; stderr:\n{s}\n", .{ named, resumed.exit_code, resumed.stderr });
+        try testing.expectEqual(@as(i32, 0), resumed.exit_code);
+        try testing.expectEqual(@as(usize, 2), messagesRequests(gateway));
+        const turn = gateway.lastRequest() orelse return error.NoRequestCaptured;
+        try testing.expectEqualStrings(if (named) "\"glm-5\"" else "\"" ++ RETIRED_SUCCESSOR ++ "\"", turn.jsonField("model") orelse "");
+        try testing.expectEqual(@as(usize, if (named) 0 else 1), std.mem.count(u8, resumed.stderr, "switched to " ++ RETIRED_SUCCESSOR ++ " for this resumed session."));
+    }
+}
+
+fn onlySessionDirectory(case: *Case) ![]const u8 {
+    const a = case.arena();
+    const projects = try std.fs.path.join(a, &.{ case.state, "projects" });
+    var dir = try std.Io.Dir.openDirAbsolute(testing.io, projects, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var found: ?[]const u8 = null;
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |project| {
+        var sub = try dir.openDir(testing.io, project.name, .{ .iterate = true });
+        defer sub.close(testing.io);
+        var entries = sub.iterate();
+        while (try entries.next(testing.io)) |entry| {
+            if (entry.kind != .directory or std.mem.eql(u8, entry.name, "memory")) continue;
+            if (found != null) return error.MoreThanOneSession;
+            found = try std.fs.path.join(a, &.{ projects, project.name, entry.name });
+        }
+    }
+    return found orelse error.NoSession;
+}
+
+test "runner unnamed model: a retired stored default still switches to its successor for the run, also when only .env sets METACODES_MODEL" {
+    for ([_]bool{ false, true }) |file_model| {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var gateway = try startListingGateway(LISTS_SUCCESSOR);
+        defer gateway.stop();
+        try storeMetaskDefault(&case, try originOf(a, gateway), LISTS_DEFAULT, RETIRED_DEFAULT);
+        if (file_model) try case.write("state/.env", "METACODES_MODEL=glm-5\n");
+        const before = try storedConfig(&case);
+        const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
+        try expectTurnOn(out, gateway, RETIRED_SUCCESSOR);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "warning: model " ++ RETIRED_DEFAULT ++ " is retired; switched to " ++ RETIRED_SUCCESSOR ++ " for this run."));
+        try testing.expectEqualStrings(before, try storedConfig(&case));
+    }
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try startListingGateway(LISTS_BUILTIN_SUCCESSOR);
+    defer gateway.stop();
+    try storeMetaskDefault(&case, try originOf(case.arena(), gateway), null, RETIRED_BUILTIN);
+    const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    try expectTurnOn(out, gateway, "claude-sonnet-4-20250929");
+}
+
+test "runner named model: --provider metask --model runs on the named model while the stored default is retired" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try startListingGateway(LISTS_SUCCESSOR);
+    defer gateway.stop();
+    try storeMetaskDefault(&case, try originOf(case.arena(), gateway), LISTS_DEFAULT, RETIRED_DEFAULT);
+    const out = try case.runProbing(&.{}, &.{ "-p", "hi", "--provider", "metask", "--model", "glm-5" });
+    try expectTurnOn(out, gateway, "glm-5");
+    try expectAbsent(out.stderr, "retired");
+}
+
+test "runner named model: a stored default the list still has keeps deciding the model" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try startListingGateway(LISTS_DEFAULT);
+    defer gateway.stop();
+    try storeMetaskDefault(&case, try originOf(case.arena(), gateway), LISTS_DEFAULT, RETIRED_DEFAULT);
+    const out = try case.runProbing(&.{}, &.{ "-p", "hi", "--model", "glm-5" });
+    try expectTurnOn(out, gateway, RETIRED_DEFAULT);
+    try expectAbsent(out.stderr, "retired");
+}
