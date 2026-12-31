@@ -2516,6 +2516,38 @@ class CacheTest(unittest.TestCase):
                 self.assertIn("steps.lean.outputs.cache-hit != 'true'", save["if"])
                 self.assertLess(steps.index(restore), steps.index(save))
 
+    def test_warm_run_prunes_superseded_zig_caches_with_isolated_permissions(self) -> None:
+        workflow = self.workflows["ci.yml"]
+        self.assertEqual(workflow["permissions"]["actions"], "read")
+        jobs = workflow["jobs"]
+        prune = jobs["prune-warm-caches"]
+        self.assertEqual(prune["permissions"], {"contents": "read", "actions": "write"})
+        self.assertEqual(prune["runs-on"], "ubuntu-latest")
+        self.assertIs(prune["steps"][0]["with"]["persist-credentials"], False)
+        self.assertEqual(
+            prune["if"],
+            "${{ always() && !cancelled() && github.ref == 'refs/heads/main' && "
+            "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}",
+        )
+        warm_savers = {
+            job_id
+            for job_id, job in jobs.items()
+            if not job_id.endswith("-vm")
+            and any(
+                step["with"]["key"].endswith(RUN_SUFFIX)
+                for step in zig_cache_steps(job.get("steps", []), "actions/cache/save@")
+            )
+        }
+        self.assertEqual(set(prune["needs"]), warm_savers)
+        for result in ("gates-linux-result", "gates-macos-result", "gates-windows-result", "full-pr-evidence"):
+            self.assertNotIn("prune-warm-caches", jobs[result]["needs"])
+        self.assertEqual(ci_scope.JOB_LEGS["prune-warm-caches"], ())
+        self.assertIn(
+            'python3 scripts/ci_cache_prune.py --repository "$GITHUB_REPOSITORY" '
+            '--run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --best-effort',
+            prune["steps"][-1]["run"],
+        )
+
 
 class RustTuiTest(unittest.TestCase):
     """apps/cli/tui-rs/ is not the Zig cli package: no Zig suite of ci.yml

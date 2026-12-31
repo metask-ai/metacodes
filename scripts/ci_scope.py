@@ -150,6 +150,7 @@ JOB_LEGS = {
     "tui-rs-linux": ("tui_rs",),
     "tui-rs": ("tui_rs",),
     "merged-scopes": (),
+    "prune-warm-caches": (),
 }
 WORKFLOW_JOB = re.compile(r"^  ([A-Za-z0-9_-]+):$")
 JOB_STEPS = re.compile(r"^    steps:(?: &[A-Za-z0-9_-]+)?$")
