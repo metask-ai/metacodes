@@ -1,1 +1,0 @@
-- Enable OpenTelemetry OTLP trace export in the interactive TUI when standard `OTEL_*` variables configure a collector, while remaining idle with no connections or exporter threads when unconfigured (#1924).

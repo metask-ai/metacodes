@@ -10,6 +10,99 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.19.4 — 2026-12-31
+
+### Added
+
+- Add `--timeout <seconds>` (or `--timeout=<seconds>`) for `-p`/`--print` runs to enforce a wall-clock deadline across model calls, retries, tools, and background waits, stopping via the Ctrl+C cancellation path with `timed out after <N> s` on stderr and exit code 1 (#1794).
+
+- `/resume` and `metacodes --resume` list the conversations of every folder, those of the current folder first, and conversations started in MetaWork without a project folder are shown too. Choosing one from another folder asks first, then continues there with the permissions, project rules, `AGENTS.md` and sandbox of that folder. `-p --resume` still looks only in the current folder.
+
+### Changed
+
+- Split hosted `SDK bindings (macOS)` into two parallel legs (`agentcore-test` running `zig build agentcore:test` and `packages-rehearsal` running the bundle, Python/wheel/Node suites, and release rehearsal) with `timeout-minutes: 60`, keeping the self-hosted pool invocation and single macOS `sdk` cache line unchanged (#1594).
+
+- Improved `/model` and Metask sign-in model picker display: keep Metask first with the active provider second while preserving cursor visibility, group Metask models by vendor with newer models first, show explicit scroll and end-of-list counts in English and Chinese with steady picker height, drop scattered fuzzy matches whenever complete multi-word matches exist, and show platform display names on the Metask sign-in model picker while keeping raw model IDs in requests and search.
+
+### Fixed
+
+- Fall back from `f_frsize` to `f_bsize` in `freeDiskBytes` and treat zero block size or zero total blocks/bytes as indeterminate so virtual or network filesystems do not falsely trigger `NoSpace`, while genuinely full disks still return zero available bytes.
+
+- Keep legacy `agentcore/sessions/<id>` tool-result blobs intact when deleting a session retains or leaves another legacy copy, removing them only once no legacy copy remains.
+
+- Metask API-key route now ingests gateway `/v1/models` catalogs on both Messages and Chat Completions (`messages_and_chat`), offering chat-only models on `<gateway>/v1/chat/completions` while preferring `/v1/messages` for models served on both wires (#1560).
+
+- `stall_gate` now keys external MCP tools annotated with `readOnlyHint: true` (and without `destructiveHint: true`) by canonical JSON query input and normalized result, so distinct read-only MCP lookups returning identical status complete without false `stale` stops while repeats, cosmetic JSON churn, and non-read-only MCP tools stay guarded (#1738).
+
+- Send the output token limit that a verified built-in provider profile declares at its official endpoint, on OpenAI Chat, OpenAI Responses, Gemini, and DeepSeek Chat routes, and the limit the service's model list declares on the Messages and Metask chat routes that read it at startup, when no explicit output limit or Host declaration is given, capping both the emitted value and local reservation to `min(limit, window / 2)`. A built-in profile limit is never sent to a third-party gateway or a local model, which keep the request body they had before. Unknown models, unverified profiles, Host declarations, and undeclared or refusing routes stay unsent.
+- Remove the broad `"qwen"` and `"deepseek"` substring entries from the bundled `models.toml`. The 1M windows of Qwen 3.8 Max and Flash and of DeepSeek Flash come from the built-in profiles at their official endpoints; other endpoints keep the 128K window. A new install gets this at once. An upgrade keeps an existing `models.toml` as it is, so its `"deepseek"` and `"qwen"` lines (128000) keep those models at 128K until both lines are deleted from `[models]` and the program is restarted. On the Messages and Bedrock routes, a Qwen or DeepSeek model without its own entry now gets the route default (200000) instead of 128000.
+- Attach `model_context` when `switchRoute` initializes a Gemini client.
+
+- When a model response ends with `refusal`, the triggering user turn (including any tool calls, tool results, and host messages from that turn) is now omitted from subsequent provider requests and token estimates while staying in the local conversation history and transcript. Explicitly retrying that turn with rollback/rewind resends it, and non-refusal abnormal stops keep the prompt in context. (#1746)
+
+- Migrate the remaining 72 production `std.c.getenv` calls across `apps/`, `packages/`, and `example/` to `platform.paths` (`envRaw`, `envIsPresent`, `envIsSet`, `envUtf8`, `envOwnedZ`, `envInterned`), empty `scripts/tests/getenv_baseline.tsv`, and clear the pending UTF-8/indirect allowlists in `scripts/tests/test_windows_path_env_discipline.py` (#1780).
+
+- Allow Read to inspect Jupyter notebooks (`.ipynb`) larger than 256 KiB (up to the 10 MiB streaming threshold) when they contain oversized inline `image/*` base64 outputs, attachments, or `data:image/*;base64,...` URLs by omitting the oversized payloads with a mime type and byte-count placeholder while preserving cell source, metadata, ids, and non-image outputs, respecting `MAX_READ_OUTPUT_BYTES`, and recording full-file `ReadState` so subsequent edits and `NotebookEdit` calls succeed.
+
+- Signing out of Metask unbinds sessions without another configured key while keeping explicit `--api-key`, `METASK_API_KEY`, and non-Metask CLI or environment routes active (#1791).
+
+- Guarded `on_pending_input` in the Rust TUI's `RealKernel` FFI callbacks with `crate::term::catch_quietly` so every Zig-invoked callback suppresses panic-hook terminal restoration while unwinding is caught (#1791).
+- Extended the Unix lone-ESC hold window from 100 ms to 500 ms over SSH sessions (`SSH_CONNECTION`, `SSH_CLIENT`, or `SSH_TTY`) so slow split arrow-key sequences (`ESC` followed by `[D`) join without regressing local lone-`Esc` latency (#1793).
+
+- Prevent a single oversized assistant reply from poisoning later turns with repeated context-blocking errors, add readable path/reason diagnostics for `MkdirFailed` (when `projects` is occupied by a file) and `CheckpointResourceLimit`, fix misleading read-only card load/release-failure texts, remove nonexistent `copy/fork` guidance from busy-session messages, and make `Ctrl+C` in the startup resume picker exit cleanly instead of silently starting a new session (#1792).
+
+- Distinguish sessions deleted in another app from missing/unreadable sessions when opening them, hide nested internal engine error names in `Not released:` and `Could not list saved sessions:` messages (while preserving BiDi/disallowed-character sanitization), omit `Run --resume in a terminal to pick one.` in both `startup.zig` and `entry.rs` when fullscreen is unavailable (piped stdin or `TERM=dumb`), and refresh footer model/route state on resume via `Ask::RouteRefresh` (#1792).
+
+- Fixed Windows drive, UNC, and verbatim-prefix `file://` URI conversion and round-trip decoding in `packages/lsp`, shared by `service.getOrSpawn` (#1793).
+- Updated `user_context` and `lsp_service` workspace root when a process teammate switches into a worktree (#1799).
+- Invalidated `task_verification` runs immediately after mutating slots in a sequential batch, sanitized verification output before appending it to TinyKG closure evidence, synced KG task mirror edits before status transitions, and omitted `verification` from KG error messages while the preview flag is off (#1799).
+- Added RFC 3161 `signtool` timestamp flags (`/tr`, `/td SHA256`) to `scripts/build-lean-kernel.sh`, added an opt-in-enforced Windows PE Authenticode verification check to `scripts/verify_release_bundle.py`, and included candidate session IDs in Python `AgentCoreError` messages for `resolve_session_id` refusals (#1800).
+
+- Retry transient HTTP `408`, `504`, `507`, `520`, `522`, and `524` responses consistently across all five provider protocols and align `defaultClassifyError` and `model_error` classification (`408`/`504`/`524` as `timeout`; `409` stays non-retried on transport and `unknown` in `model_error`, and `501` is non-retryable).
+- Retry mid-stream `overloaded` error frames after `tool_start`/`tool_stop` when no tool has actually executed yet, discarding partial tool calls cleanly before re-issuing the turn.
+- Print a readable failure cause and attempt count on `-p` stderr for `stream_interrupted`, `connection`, and headerless `timeout` failures instead of leaving only a bare `RequestFailed` log line.
+- `metacodes uninstall` on Windows can check a program directory on a volume without a drive letter or on a RAM disk. It still refuses when it cannot tell whether that directory holds shared sessions, and a program directory on a network share uninstalls as before when the sessions are on a local drive.
+
+- Support `HTTP_PROXY`/`http_proxy`, `HTTPS_PROXY`/`https_proxy`, `ALL_PROXY`/`all_proxy`, and `NO_PROXY`/`no_proxy` environment variables on model and catalog requests, retry `/compact` summary requests on disconnects, `429`, and `500`, retry Gemini `MALFORMED_FUNCTION_CALL` once when there is no visible output, and bound non-cached startup `/v1/models` probes to 2 seconds so `-p` does not block for 10 seconds when the endpoint hangs (#1794).
+- Proxy variables fall back to the next usable one when a value is malformed or names an unsupported type (for example `socks5://`); private and loopback addresses and `no_proxy`/`NO_PROXY` entries, including CIDR ranges, connect directly; an unreachable proxy fails the request and names its variable.
+
+- Persist diverged migration state in `.migration-state` with reader helpers so session listings and metadata consumers can surface divergence across restarts and clear it once resolved.
+- Merge refreshed `meta.json` user fields (`custom_title`, `archived`, `auto_title`) by per-field nanosecond update timestamps instead of coarse file mtime, falling back to mtime only when neither copy records a field timestamp.
+- Cache rederived legacy `title_guess` values in a bounded in-process cache keyed by `(dir, stored_title, size, modified_ns, changed_ns)` so repeated session listings avoid rescanning up to 512 KiB of `transcript.jsonl` while leaving `meta.json` untouched on disk, and fail fast with actionable recovery guidance when `transcript.jsonl` exceeds 128 MiB.
+
+- Background plain Bash jobs now stop with a truncation notice once their combined stdout/stderr spool output exceeds 256 MiB, preventing runaway commands from filling the disk. (#1795)
+- `tool-observations.jsonl` now rotates aside to `tool-observations.<run_id>.rotated.jsonl` under normal sessions (`record_abandoned`) when approaching or exceeding the 64 MiB limit instead of poisoning the session permanently, keeping rotated journals covered by session file protection; `loadRunDispatches` now reports `error.ArtifactTooLarge` instead of `error.NotRegularFile` for oversized journals. (#1795)
+- `skillInvocationTitle` now handles Skill invocation JSON regardless of key order while still rejecting duplicate or missing keys. (#1795)
+- `import_session` now falls back to reading the newly imported session directly if merged session listing fails or omits it, avoiding false failures that trigger duplicate imports. (#1795)
+
+- Check target free space before copying sessions during migration, separate tool-result blob copy failures from unmoved-session notices, clean leftover `agentcore/sessions/<id>` blobs on legacy delete, and retry briefly on transient `SessionOpen`/`LockBusy` during concurrent session rename/archive (#1796).
+
+- Earlier delivered images that exceed the active request image budget are now projected out of outbound provider requests only, keeping the originals in conversation history and `transcript.jsonl` without rewriting the transcript while still emitting the cleared-image notification. (#1797)
+- Undelivered new images that exceed the available image budget in a single turn now also degrade to descriptive placeholders with a notification at the default 16 MiB cap (matching smaller Host caps). The existing compile-time check linking `DEFAULT_PROVIDER_REQUEST_CAP_BYTES` and `MAX_IMAGE_RESULT_BYTES_PER_REQUEST` remains enforced. (#1797)
+
+- Skip Windows UNC (`\\server\share\`), verbatim UNC (`\\?\UNC\server\share\`), verbatim/device drive (`\\?\C:\`, `\\.\C:\`), and forward-slash equivalent root prefixes in `ensureDirOrReadOnly` when creating Lean install directories, matching `#1774` (#1798).
+- Update `doc/GETTING_STARTED.md` and `doc/API.md` so they no longer claim upgrades keep the AgentCore SDK under `<prefix>/sdk/agentcore/`, accurately distinguishing published-release `install.sh`, `install.sh --dev`, `install.ps1`, and `metacodes update` (with and without `--no-sdk`) (#1798).
+
+- Project-rules lookup no longer fails closed on an unreadable ancestor directory's `.git` probe when configured state, session, and legacy roots are reachable and contain no active project rules (#1798).
+- Lean kernel downloads now follow same-origin redirects from the primary source while origin, protocol, size, and SHA-256 checks remain enforced (#1798).
+- `metacodes uninstall` now reports that an inside-prefix state root was kept for its project rules instead of claiming it was removed, and `metacodes lean remove` now names `projects/<hash>/project-rules` (#1798).
+
+- `cron` expressions now evaluate in the process's local timezone (falling back to UTC when unavailable), and the `CronCreate` tool and `cron` argument descriptions document this; `serve` includes `"Did you mean /<command>?"` suggestions for typoed slash commands matching the TUI; and `AgentSession` re-emits `request_overrides_unsent` when switching to a different wire protocol that omits the same override fields (such as `response_format` on Anthropic Messages). (#1799)
+
+- Reusing a deleted session ID (such as `-p --session <deleted_id>` or host `new_session_id`) and closing without saving any conversation content no longer clears `.deleted-sessions/<id>`; the deletion marker is removed only when a non-empty conversation is actually persisted and is restored if that write fails. (#1816)
+
+- Emit `tool_result` events as each parallel host tool finishes instead of waiting for the entire execution batch and window to complete (#1845).
+
+- Enable OpenTelemetry OTLP trace export in the interactive TUI when standard `OTEL_*` variables configure a collector, while remaining idle with no connections or exporter threads when unconfigured (#1924).
+
+- Clarify the unavailable language server message to state that language server integration is on by default and only headless `-p` mode accepts `--no-lsp` to disable it (#1925).
+
+- Deleting a session on Windows waits up to one second when a file of it is briefly open elsewhere, instead of reporting that the session was not deleted. A session that is written in that time is kept.
+
+- When the default model stored by a Metask sign-in is no longer offered, MetaCodes switches to the newer batch of the same model and says so in one line. The TUI saves the new default; `-p`, `serve` and `-p --resume` switch for that run only and warn on stderr. A custom gateway address and an incomplete model list change nothing, and it never switches to an older batch. A start that names a model with `--model` or `METACODES_MODEL` never switches: when the stored default is no longer offered, `-p` and `serve` stop before sending anything and say how to continue, for example with `--provider metask --model <id>`.
+
+- Fixed sessions becoming unusable when Grep matched non-UTF-8 text or a tool returned malformed bytes. Inline results replace invalid bytes with U+FFFD before budgeting. Published binary results remain recoverable through `ReadArtifact`.
+
 ## 0.19.3 — 2026-12-30
 
 ### Added

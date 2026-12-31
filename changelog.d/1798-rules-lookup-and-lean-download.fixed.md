@@ -1,3 +1,0 @@
-- Project-rules lookup no longer fails closed on an unreadable ancestor directory's `.git` probe when configured state, session, and legacy roots are reachable and contain no active project rules (#1798).
-- Lean kernel downloads now follow same-origin redirects from the primary source while origin, protocol, size, and SHA-256 checks remain enforced (#1798).
-- `metacodes uninstall` now reports that an inside-prefix state root was kept for its project rules instead of claiming it was removed, and `metacodes lean remove` now names `projects/<hash>/project-rules` (#1798).

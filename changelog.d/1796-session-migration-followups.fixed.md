@@ -1,1 +1,0 @@
-- Check target free space before copying sessions during migration, separate tool-result blob copy failures from unmoved-session notices, clean leftover `agentcore/sessions/<id>` blobs on legacy delete, and retry briefly on transient `SessionOpen`/`LockBusy` during concurrent session rename/archive (#1796).

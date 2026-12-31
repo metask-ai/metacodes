@@ -1,4 +1,0 @@
-- Background plain Bash jobs now stop with a truncation notice once their combined stdout/stderr spool output exceeds 256 MiB, preventing runaway commands from filling the disk. (#1795)
-- `tool-observations.jsonl` now rotates aside to `tool-observations.<run_id>.rotated.jsonl` under normal sessions (`record_abandoned`) when approaching or exceeding the 64 MiB limit instead of poisoning the session permanently, keeping rotated journals covered by session file protection; `loadRunDispatches` now reports `error.ArtifactTooLarge` instead of `error.NotRegularFile` for oversized journals. (#1795)
-- `skillInvocationTitle` now handles Skill invocation JSON regardless of key order while still rejecting duplicate or missing keys. (#1795)
-- `import_session` now falls back to reading the newly imported session directly if merged session listing fails or omits it, avoiding false failures that trigger duplicate imports. (#1795)
