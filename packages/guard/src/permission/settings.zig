@@ -306,7 +306,15 @@ pub fn isProtectedSessionPath(sessions_root: []const u8, path: []const u8) bool 
     for ([_][]const u8{ "meta.json", "session.lock", "handoff.request", "handoff.reply", "copy.incomplete" }) |name| {
         if (segmentNames(leaf, name)) return true;
     }
+    if (below.len >= 3 and isFolderMetaEntry(alloc, below[2])) return true;
     return below.len >= 4 and isSessionDirName(below[2]) and isEngineSessionEntry(alloc, below[3]);
+}
+
+fn isFolderMetaEntry(alloc: std.mem.Allocator, segment: []const u8) bool {
+    const name = foldedName(alloc, segment) catch return true;
+    defer alloc.free(name);
+    const rest = std.mem.cutPrefix(u8, name, "folder.json") orelse return false;
+    return rest.len == 0 or rest[0] == '.';
 }
 
 fn isSessionStoreEntry(alloc: std.mem.Allocator, segment: []const u8) bool {
@@ -927,6 +935,11 @@ test "isProtectedSessionPath protects meta.json and session.lock under sessions_
     try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/0001/session.lock"));
     try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/0001/handoff.request"));
     try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/0001/handoff.reply"));
+    try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/folder.json"));
+    try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/folder.json.12.0.tmp"));
+    try testing.expect(isProtectedSessionPath("C:\\shared\\sessions", "c:/shared/sessions/projects/abcd/FOLDER.JSON"));
+    try testing.expect(!isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/folder.json"));
+    try testing.expect(!isProtectedSessionPath("/shared/sessions", "/repo/folder.json"));
     try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/tmp/../projects/abcd/0001/meta.json"));
     try testing.expect(isProtectedSessionPath("C:\\shared\\sessions", "c:/shared/sessions/PROJECTS/abcd/0001/META.JSON"));
     try testing.expect(isProtectedSessionPath("C:\\shared\\sessions", "\\\\?\\C:\\shared\\sessions\\projects\\abcd\\0001\\session.lock.:$DATA"));

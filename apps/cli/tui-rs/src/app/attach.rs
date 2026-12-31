@@ -2691,6 +2691,28 @@ pub fn left_for_new_session(state: &mut UiState) {
     settle_box(state);
 }
 
+pub fn reset_for_folder_switch(state: &mut UiState, on_screen: Option<String>) {
+    state.share.attachment = Attachment::default();
+    state.share.list = ListWatch::default();
+    state.share.opening = None;
+    state.share.kept_notices.clear();
+    state.share.notice = None;
+    state.share.list_notice = None;
+    state.share.unreleased = None;
+    state.share.pending_model = None;
+    state.share.wait_notice_cell = None;
+    state.share.draft = None;
+    state.share.card_up = false;
+    state.share.card_fresh = false;
+    state.share.transcript = None;
+    state.share.renaming = None;
+    state.share.cancelled.clear();
+    state.share.cancelled_forks.clear();
+    state.share.saving = false;
+    state.share.turn_at_risk = false;
+    state.share.on_screen = on_screen;
+}
+
 fn list_ids(state: &UiState) -> Vec<String> {
     let Some(picker) = &state.resume_picker else {
         return Vec::new();
@@ -2701,6 +2723,7 @@ fn list_ids(state: &UiState) -> Vec<String> {
         .iter()
         .skip(picker.top)
         .take(visible)
+        .filter(|entry| entry.in_current_folder)
         .map(|entry| entry.session_id.clone())
         .collect()
 }
@@ -3275,6 +3298,8 @@ pub fn needs_session(effect: &Effect) -> bool {
         | Effect::LoadOffers
         | Effect::Answer(_)
         | Effect::NewSession
+        | Effect::ListAllSessions { .. }
+        | Effect::SwitchFolder { .. }
         | Effect::KernelAdvance
         | Effect::WriteStderr(_)
         | Effect::Panic

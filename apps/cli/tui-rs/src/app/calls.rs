@@ -20,6 +20,7 @@ pub enum Ask {
     RenameSession {
         session_id: String,
         custom_title: String,
+        folder: Option<String>,
     },
     Resume {
         id: String,
@@ -73,6 +74,7 @@ impl Ask {
             Ask::RenameSession {
                 session_id,
                 custom_title,
+                folder: _,
             } => Call::RenameSession {
                 session_id: session_id.clone(),
                 custom_title: custom_title.clone(),
@@ -135,18 +137,12 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
     if let Ask::RenameSession {
         session_id,
         custom_title,
+        folder,
     } = ask
     {
-        let active_match = kernel.resume_id().as_deref() == Some(session_id.as_str());
-        let result = kernel
-            .call(&Call::RenameSession {
-                session_id,
-                custom_title,
-            })
-            .map(|reply| match reply {
-                Reply::Json(json) => json,
-                _ => String::new(),
-            });
+        let active_match =
+            folder.is_none() && kernel.resume_id().as_deref() == Some(session_id.as_str());
+        let result = kernel.rename_session_in(folder.as_deref(), &session_id, &custom_title);
         return Event::SessionRenamed {
             active_match,
             result,
@@ -629,6 +625,73 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             Vec::new()
         }
         Ask::SessionTitle { .. } => Vec::new(),
+    }
+}
+
+pub fn perform_switch_folder<K: Kernel + ?Sized>(
+    state: &UiState,
+    kernel: &mut K,
+    folder: &str,
+    folder_label: String,
+    target: crate::kernel::OpenTarget,
+) -> Event {
+    let result = kernel
+        .switch_folder(std::path::Path::new(folder), &target)
+        .map(|outcome| {
+            let info = kernel.session_info();
+            let home = state.permission_places.home.clone();
+            let permission_places = super::settings::PermissionPlaces::discover(
+                std::path::Path::new(&info.cwd),
+                home.clone(),
+            )
+            .with_cli(state.permission_places.cli.clone());
+            let route = kernel.route_summary();
+            let offer_in_use = kernel.current_offer();
+            let failure_route = kernel.failure_route();
+            let offers_json = kernel.model_offers().ok();
+            let skills_bound = super::skills::catalog_request(
+                &info.cwd,
+                home.as_deref(),
+                state.state_root.as_deref(),
+            )
+            .map(|request| {
+                kernel
+                    .call(&Call::Json(crate::kernel::Slot::SkillBind, request))
+                    .and_then(|reply| match reply {
+                        Reply::Json(json) => Ok(json),
+                        _ => Err("InvalidResponse".to_string()),
+                    })
+            });
+            let goal_json = if outcome.deferred_target.is_none() {
+                kernel
+                    .call(&Call::Goal(GoalCall::Get))
+                    .ok()
+                    .and_then(|reply| match reply {
+                        Reply::Json(json) => Some(json),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            Box::new(super::SwitchedFolder {
+                start_model_source: kernel.start_model_source(),
+                has_endpoint_override: kernel.has_endpoint_override(),
+                info,
+                messages: outcome.messages,
+                deferred_target: outcome.deferred_target,
+                permission_places,
+                route,
+                offer_in_use,
+                failure_route,
+                offers_json,
+                skills_bound,
+                goal_json,
+            })
+        });
+    Event::FolderSwitched {
+        folder_label,
+        target,
+        result,
     }
 }
 

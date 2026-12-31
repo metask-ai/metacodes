@@ -578,6 +578,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
         .iter()
         .map(|d| crate::commands::add_dir::resolve(&workspace.display().to_string(), d))
         .collect();
+    let launch_flags = args.flags.clone();
     let input = StartInput {
         state_root: state_dir.clone(),
         cwd: workspace.clone(),
@@ -586,6 +587,12 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
         now: crate::route::start::now_seconds(),
     };
     let mut config = RealConfig::startup(state_dir.clone(), workspace, input);
+    config.launch = crate::kernel::real::LaunchBlueprint {
+        cli_permission_mode: args.permission_mode.clone(),
+        cli_permissions: args.permissions.clone(),
+        cli_flags: launch_flags,
+        cli_add_dirs: add_dirs.clone(),
+    };
     config.switches.host_command = Some(crate::kernel::real::invoked_command(
         handoff.invoked_command.map(OsString::from),
         std::env::args_os().next().as_deref(),

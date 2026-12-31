@@ -73,6 +73,9 @@ fn session_entry(id: &str, title: &str) -> sessions::SessionEntry {
         format_version: 1,
         writer_product: String::new(),
         creator_product: String::new(),
+        folder: None,
+        folder_source: String::new(),
+        in_current_folder: true,
     }
 }
 
@@ -194,6 +197,7 @@ fn resume_picker_places_cursor_in_search_and_rename_rows() {
         session_id: "s1".to_string(),
         input: "新标题".to_string(),
         hint: None,
+        folder: None,
     });
     state.resume_picker = Some(renaming);
     let (pos, rows) = draw(&state);
@@ -205,6 +209,7 @@ fn resume_picker_places_cursor_in_search_and_rename_rows() {
         session_id: "s1".to_string(),
         input: "r".repeat(120),
         hint: None,
+        folder: None,
     });
     state.resume_picker = Some(long_ascii_rename);
     let (pos, rows) = draw(&state);
@@ -216,6 +221,7 @@ fn resume_picker_places_cursor_in_search_and_rename_rows() {
         session_id: "s1".to_string(),
         input: "重命名会话测试".repeat(20),
         hint: None,
+        folder: None,
     });
     state.resume_picker = Some(long_cjk_rename);
     let (pos, rows) = draw(&state);

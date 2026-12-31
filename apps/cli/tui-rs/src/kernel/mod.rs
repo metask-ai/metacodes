@@ -138,6 +138,10 @@ pub enum KernelMsg {
         ask: OffersAsk,
         listed: Result<String, String>,
     },
+    AllSessionsListed {
+        seq: u64,
+        listed: Result<String, String>,
+    },
     OpenRouterListed(Result<usize, crate::route::openrouter_listing::Failure>),
     Warning(String),
     McpWait(bool),
@@ -384,6 +388,12 @@ pub struct OpenTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchOutcome {
+    pub messages: Vec<event::SavedMessage>,
+    pub deferred_target: Option<OpenTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     Done,
     Json(String),
@@ -622,6 +632,30 @@ pub trait Kernel {
     }
     fn call(&mut self, _call: &Call) -> Result<Reply, String> {
         Err("Unsupported".to_string())
+    }
+    fn start_all_sessions_list(&mut self, _seq: u64, _query: &SessionListQuery) {}
+    fn switch_folder(
+        &mut self,
+        _folder: &std::path::Path,
+        _target: &OpenTarget,
+    ) -> Result<SwitchOutcome, String> {
+        Err("Unsupported".to_string())
+    }
+    fn rename_session_in(
+        &mut self,
+        cwd: Option<&str>,
+        session_id: &str,
+        custom_title: &str,
+    ) -> Result<String, String> {
+        let _ = cwd;
+        self.call(&Call::RenameSession {
+            session_id: session_id.to_string(),
+            custom_title: custom_title.to_string(),
+        })
+        .map(|reply| match reply {
+            Reply::Json(json) => json,
+            _ => String::new(),
+        })
     }
     fn sharing(&self) -> bool {
         false
