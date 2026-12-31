@@ -2991,12 +2991,14 @@ pub fn build(b: *std.Build) void {
     });
     facade_test_step.dependOn(&core_suites[lower_packages.len].compile.step);
     facade_test_step.dependOn(&addTestRunArtifact(b, internal_test).step);
+    var package_tests: [lower_packages.len]*std.Build.Step.Compile = undefined;
     for (lower_packages, package_test_steps, 0..) |name, package_test_step, index| {
         const package_test = addRecordedTest(b, .{
             .name = b.fmt("{s}-test", .{name}),
             .root_module = packageTestModule(b, index, target, optimize),
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
+        package_tests[index] = package_test;
         const package_test_run = addTestRunArtifact(b, package_test);
         if (resolvesStateRoot(name)) agentcore.isolateHome(package_test_run, package_test.name);
         selectInlineTests(b, package_test_run, name);
@@ -3216,6 +3218,12 @@ pub fn build(b: *std.Build) void {
     } else {
         compileInTurn(b, optimize, &.{ agentcore_shared_lib, agentcore_outputs.agentcore_lib, agentcore_runner_exe, separate_runner_exe });
     }
+    compileInTurn(b, optimize, &.{
+        package_tests[packageIndex("coding")],
+        integration_suite_test,
+        cli_suite_test,
+        test_obj,
+    });
     const agentcore_dns_abort_run = addTestRunArtifact(b, agentcore_dns_abort_test);
     agentcore.isolateHome(agentcore_dns_abort_run, "agentcore-dns-abort");
     const agentcore_dns_abort_step = b.step("test:agentcore-dns-abort", "Run the AgentCore ABI DNS-abort cancellation L2 suite");
