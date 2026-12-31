@@ -5149,8 +5149,41 @@ fn retired_metask_session_global_selection_switches_on_background_offers_refresh
     });
 }
 
+fn kernel_reports_a_truncated_metask_list(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let parts: Vec<u32> = core.split('.').filter_map(|s| s.parse().ok()).collect();
+    matches!(parts.as_slice(), [maj, min, pat] if (*maj, *min, *pat) >= (0, 24, 1))
+}
+
+fn bundle_takes_a_truncated_list_as_complete() -> bool {
+    let version = metacodes_tui::kernel::real::BUNDLE_VERSION;
+    if kernel_reports_a_truncated_metask_list(version) {
+        return false;
+    }
+    kernel_support::record_skip(
+        kernel_support::SkipKind::Version,
+        &format!(
+            "AgentCore {version} predates telling a truncated Metask model list from a complete one"
+        ),
+    );
+    true
+}
+
+#[test]
+fn a_truncated_metask_list_is_told_apart_from_agentcore_0_24_1_on() {
+    assert!(!kernel_reports_a_truncated_metask_list("0.23.0"));
+    assert!(!kernel_reports_a_truncated_metask_list("0.24.0"));
+    assert!(kernel_reports_a_truncated_metask_list(
+        "0.24.1-dev+5df6693bcbfa"
+    ));
+    assert!(kernel_reports_a_truncated_metask_list("0.25.0"));
+}
+
 #[test]
 fn retired_metask_session_truncated_refresh_does_not_replace_stored_model() {
+    if bundle_takes_a_truncated_list_as_complete() {
+        return;
+    }
     locked(|| {
         let page_one = json!({
             "object": "list",
