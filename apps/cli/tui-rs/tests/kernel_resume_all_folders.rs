@@ -25,6 +25,8 @@ use metacodes_tui::kernel::real::RealKernel;
 
 static PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
+const ALL_FOLDERS: &str = "saved sessions listed across every folder";
+
 struct SharedDirs {
     _root: tempfile::TempDir,
     state_dir: PathBuf,
@@ -134,6 +136,9 @@ fn wait_all_listed(
 
 #[test]
 fn all_folders_listing_orders_current_first_and_hints_other_folder_on_title_resume() {
+    if kernel_support::skip_below_kernel_version((0, 24, 1), ALL_FOLDERS) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let _lock = PROCESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _cwd = CwdGuard::capture();
@@ -427,6 +432,9 @@ fn folder_switch_isolates_permissions_and_keeps_origin_when_target_settings_are_
 
 #[test]
 fn metawork_0_3_12_automatic_workspace_without_folder_json_e2e_resume_and_continue() {
+    if kernel_support::skip_below_kernel_version((0, 24, 1), ALL_FOLDERS) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let _lock = PROCESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _cwd = CwdGuard::capture();
@@ -573,6 +581,9 @@ fn metawork_0_3_12_automatic_workspace_without_folder_json_e2e_resume_and_contin
 
 #[test]
 fn deleted_other_folder_remains_listed_and_refuses_switch_while_keeping_origin() {
+    if kernel_support::skip_below_kernel_version((0, 24, 1), ALL_FOLDERS) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let _lock = PROCESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _cwd = CwdGuard::capture();
