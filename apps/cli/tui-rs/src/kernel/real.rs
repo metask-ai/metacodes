@@ -1063,6 +1063,7 @@ struct Binding {
     notices: Vec<String>,
     endpoint_override: Option<(String, String)>,
     preset: Option<String>,
+    start_model_source: Option<crate::route::start::StartModelSource>,
 }
 
 impl RealKernel {
@@ -1205,6 +1206,7 @@ impl RealKernel {
                 notices: chosen.notices,
                 endpoint_override: chosen.endpoint_override,
                 preset: chosen.preset,
+                start_model_source: chosen.start_model_source,
             });
         }
         let mut resume = kernel.config.resume_session_id.clone();
@@ -2576,6 +2578,18 @@ impl Kernel for RealKernel {
 
     fn route_summary(&self) -> Option<crate::route::RouteSummary> {
         self.config.route.as_ref().map(crate::route::Route::summary)
+    }
+
+    fn start_model_source(&self) -> Option<crate::route::start::StartModelSource> {
+        self.binding
+            .as_ref()
+            .and_then(|b| b.start_model_source.clone())
+    }
+
+    fn has_endpoint_override(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|b| b.endpoint_override.is_some())
     }
 
     fn select_offer(&mut self, commit: &crate::app::model_picker::Commit) -> Result<(), String> {

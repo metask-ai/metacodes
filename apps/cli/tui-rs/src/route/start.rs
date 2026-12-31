@@ -39,6 +39,17 @@ pub const BASE_URL_ENV: &str = "METACODES_BASE_URL";
 pub const METASK_RESPONSES_REFUSED: &str =
     "Metask exposes the OpenAI chat/completions route, not Responses API";
 
+pub(crate) fn gateway_origin(url: &str) -> &str {
+    let mut trimmed = url.trim_end_matches('/');
+    for suffix in ["/v1/messages", "/v1/chat/completions"] {
+        if let Some(root) = trimmed.strip_suffix(suffix) {
+            trimmed = root.trim_end_matches('/');
+            break;
+        }
+    }
+    trimmed
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Flags {
     pub provider: Option<String>,
@@ -79,6 +90,23 @@ pub fn now_seconds() -> i64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartModelSource {
+    StoredGlobal {
+        model: String,
+        effort: Option<String>,
+        offer_id: Option<String>,
+    },
+    StoredAuth {
+        model: String,
+        effort: Option<String>,
+        auth_path: PathBuf,
+    },
+    Explicit {
+        model: String,
+    },
+}
+
 #[derive(Debug)]
 pub struct Chosen {
     pub route: Option<Route>,
@@ -92,6 +120,7 @@ pub struct Chosen {
     pub metask_key_requested: bool,
     pub endpoint_override: Option<(String, String)>,
     pub preset: Option<String>,
+    pub start_model_source: Option<StartModelSource>,
 }
 
 impl Chosen {
@@ -110,6 +139,7 @@ pub struct ConfigFacts {
     pub directory_presets: Vec<(String, String)>,
     pub global_default: bool,
     pub stored_pin: Option<String>,
+    pub stored_offer_id: Option<String>,
     pub other_env: Vec<String>,
 }
 
@@ -185,6 +215,15 @@ pub fn read_config(state_root: &Path) -> ConfigFacts {
         facts.global_default = on;
     }
     facts.stored_pin = stored_pin(&root["global_selection"]["target"]);
+    facts.stored_offer_id = (root["global_selection"]["target"]["kind"].as_str()
+        == Some("pinned_offer"))
+    .then(|| {
+        root["global_selection"]["target"]["offer_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+    .flatten();
     if let Some(map) = root.get("providers").and_then(Value::as_object) {
         for entry in map.values() {
             for pooled in entry["credentials"].as_array().into_iter().flatten() {
@@ -899,6 +938,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
             route.base_url
         ));
     }
+    let stored_effort = route.as_ref().and_then(|r| r.effort.clone());
     if let (Some(route), Some(effort)) = (route.as_mut(), flags.reasoning_effort.clone()) {
         route.effort = Some(effort);
     }
@@ -931,6 +971,49 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         unchosen_local,
     };
     let preset = route.as_ref().and(preset_line);
+    let session_gateway = credentials
+        .metask_session()
+        .and_then(|session| session.gateway);
+    let start_model_source = route
+        .as_ref()
+        .filter(|r| {
+            r.provider == METASK
+                && r.origin == Origin::MetaskSignIn
+                && endpoint_override.is_none()
+                && session_gateway.as_deref().is_some_and(|gw| {
+                    let expected = gateway_origin(gw);
+                    !expected.is_empty() && gateway_origin(&r.base_url) == expected
+                })
+        })
+        .and_then(|r| {
+            if decision == Decision::StoredDefault {
+                Some(StartModelSource::StoredGlobal {
+                    model: r.model.clone(),
+                    effort: stored_effort.clone(),
+                    offer_id: config.stored_offer_id.clone(),
+                })
+            } else if matches!(
+                decision,
+                Decision::Preset | Decision::DirectoryPreset | Decision::LocalPreset
+            ) || model.is_some()
+                || flags.offer.is_some()
+            {
+                Some(StartModelSource::Explicit {
+                    model: r.model.clone(),
+                })
+            } else if matches!(decision, Decision::MetaskSession | Decision::Named)
+                && listed_default.is_none()
+                && auth.selected_model.as_deref() == Some(r.model.as_str())
+            {
+                Some(StartModelSource::StoredAuth {
+                    model: r.model.clone(),
+                    effort: stored_effort.clone(),
+                    auth_path: credentials.auth_file_path(),
+                })
+            } else {
+                None
+            }
+        });
     Ok(Chosen {
         route,
         decision,
@@ -943,6 +1026,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         metask_key_requested,
         endpoint_override,
         preset,
+        start_model_source,
     })
 }
 

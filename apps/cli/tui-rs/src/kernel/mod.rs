@@ -600,6 +600,12 @@ pub trait Kernel {
     fn route_summary(&self) -> Option<crate::route::RouteSummary> {
         None
     }
+    fn start_model_source(&self) -> Option<crate::route::start::StartModelSource> {
+        None
+    }
+    fn has_endpoint_override(&self) -> bool {
+        false
+    }
     fn rebind(
         &mut self,
         _provider: &str,

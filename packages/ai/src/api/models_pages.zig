@@ -14,6 +14,29 @@ const json_depth = @import("metacodes-base").util.json_depth;
 pub const MAX_PAGES: usize = 50;
 pub const PAGE_LIMIT: u32 = 1000;
 
+pub const PageStatus = union(enum) {
+    done,
+    next: []u8,
+    incomplete,
+};
+
+pub fn inspectPage(gpa: std.mem.Allocator, body: []const u8) error{OutOfMemory}!PageStatus {
+    var parsed = json_depth.parseFromSlice(std.json.Value, gpa, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .incomplete,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return .incomplete;
+    const data = parsed.value.object.get("data") orelse return .incomplete;
+    if (data != .array) return .incomplete;
+    const more = parsed.value.object.get("has_more") orelse return .done;
+    if (more != .bool) return .incomplete;
+    if (!more.bool) return .done;
+    const last = parsed.value.object.get("last_id") orelse return .incomplete;
+    if (last != .string or last.string.len == 0) return .incomplete;
+    return .{ .next = try gpa.dupe(u8, last.string) };
+}
+
 /// The `after_id` that fetches the page after `body` (owned by `gpa`), or
 /// null when `body` is the last page or not a list document at all.
 pub fn nextCursor(gpa: std.mem.Allocator, body: []const u8) error{OutOfMemory}!?[]u8 {
@@ -113,4 +136,21 @@ test "merge keeps every entry of every page, with its fields, in order" {
         "{\"object\":\"list\",\"data\":[{\"id\":\"a\",\"max_tokens\":8},{\"id\":\"b\",\"capabilities\":{\"thinking\":{\"supported\":true}}},{\"id\":\"c\",\"display_name\":\"C\"}],\"has_more\":false}",
         merged,
     );
+}
+
+test "inspectPage distinguishes done, next cursor, and incomplete payloads" {
+    const a = testing.allocator;
+    switch (try inspectPage(a, "{\"data\":[{\"id\":\"a\"}],\"has_more\":true,\"last_id\":\"a\"}")) {
+        .next => |cursor| {
+            defer a.free(cursor);
+            try testing.expectEqualStrings("a", cursor);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(try inspectPage(a, "{\"data\":[],\"has_more\":false,\"last_id\":\"a\"}") == .done);
+    try testing.expect(try inspectPage(a, "{\"data\":[{\"id\":\"a\"}]}") == .done);
+    try testing.expect(try inspectPage(a, "{\"data\":[],\"has_more\":true}") == .incomplete);
+    try testing.expect(try inspectPage(a, "{\"data\":[],\"has_more\":true,\"last_id\":\"\"}") == .incomplete);
+    try testing.expect(try inspectPage(a, "{\"data\":\"not-array\",\"has_more\":false}") == .incomplete);
+    try testing.expect(try inspectPage(a, "not json") == .incomplete);
 }
