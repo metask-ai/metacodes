@@ -533,8 +533,9 @@ pub const OpenAIClient = struct {
         const extra_headers = self.requestHeaders(&headers_buffer, auth, account_fba.allocator(), rid);
         const manager = try http_connection.managerClient(&self.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
-        const proxied = if (manager == null) http_proxy.openClient(&self.http_client, uri) catch |err| {
-            return client_mod.requestProxyFailure("openai", rid, err);
+        var proxy_diag: http_proxy.Diagnostic = .{};
+        const proxied = if (manager == null) http_proxy.openClient(&self.http_client, uri, &proxy_diag) catch |err| {
+            return client_mod.requestProxyFailure("openai", rid, err, proxy_diag.variable);
         } else null;
         errdefer http_proxy.releaseClient(proxied);
         const transport = manager orelse if (proxied) |p| &p.client else &self.http_client;
@@ -555,7 +556,7 @@ pub const OpenAIClient = struct {
                 return error.Aborted;
             }
             // req_ptr.* 未初始化, errdefer destroy 即可
-            return client_mod.requestSetupFailure("openai", rid, raw_err);
+            return client_mod.requestSetupFailureVia("openai", rid, proxied, raw_err);
         };
         // Ask the server to keep the connection open; `keep_alive = false`
         // still closes it once the answer is read (#573).

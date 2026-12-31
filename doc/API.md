@@ -619,6 +619,36 @@ normative model; the entry points are:
 | `<session_dir>/runtime-selection.json` | `session_selection`; a session-scoped choice never reaches `config.json` |
 | `packages/ai/src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
 
+### Network proxy
+
+Model requests read the standard proxy variables from the environment of the
+`metacodes` process. A request to an `http://` endpoint reads, in order,
+`http_proxy`, `HTTP_PROXY`, `all_proxy`, `ALL_PROXY`; a request to an
+`https://` endpoint reads `https_proxy`, `HTTPS_PROXY`, `all_proxy`,
+`ALL_PROXY`. The first non-empty value that metacodes can use wins. These
+requests are model requests (Messages, OpenAI-compatible, Gemini and Bedrock
+endpoints), the model-list and catalog fetches, and a web search that runs
+through the model provider. Login and OAuth, MCP over HTTP and SSE, telemetry
+and feedback do not read these variables. `web_fetch`, `metacodes update`
+and the installer download through `curl`, which reads its own proxy variables.
+
+- Only `http://` proxies are used, and a proxy address may omit the scheme
+  (`proxy.local:3128` means `http://proxy.local:3128`). Credentials in the
+  address are sent as basic authentication and are never printed.
+- A value of another type, such as `socks5://`, `socks5h://`, `socks4://` or
+  `https://`, is skipped: the next variable in the list is tried, and when no
+  usable one is left the request connects directly. The first such skip in a
+  process writes one log line that names the variable and says the request
+  connects directly. The value itself is not logged.
+- `localhost`, any `127.0.0.0/8` address and `::1` (including `[::1]`, any
+  letter case, and a trailing dot) always connect directly. `no_proxy` and
+  `NO_PROXY` list hosts that connect directly too: exact names, domain suffixes
+  (`example.com` or `.example.com`), `*`, and an optional `:port`.
+- An address that cannot be parsed fails the request with a configuration
+  error naming the variable. A proxy that is set but not running fails the
+  request with `Proxy unreachable` naming the variable. Neither falls back to a
+  direct connection.
+
 ### Session auto-title
 
 A persisted interactive session whose Host asks for a title (see the opt-in

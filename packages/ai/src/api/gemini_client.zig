@@ -448,8 +448,9 @@ pub const GeminiClient = struct {
             return credential_mod.requestError(err);
         };
         defer secure.free(self.allocator, auth.value);
-        const proxied = http_proxy.openClient(&self.http_client, uri) catch |err| {
-            return client_mod.requestProxyFailure("gemini", rid, err);
+        var proxy_diag: http_proxy.Diagnostic = .{};
+        const proxied = http_proxy.openClient(&self.http_client, uri, &proxy_diag) catch |err| {
+            return client_mod.requestProxyFailure("gemini", rid, err, proxy_diag.variable);
         };
         errdefer http_proxy.releaseClient(proxied);
         const transport = if (proxied) |p| &p.client else &self.http_client;
@@ -474,7 +475,7 @@ pub const GeminiClient = struct {
                 return error.Aborted;
             }
             // errdefer destroy(req_ptr);req_ptr.* 未初始化, 无需 deinit
-            return client_mod.requestSetupFailure("gemini", rid, raw_err);
+            return client_mod.requestSetupFailureVia("gemini", rid, proxied, raw_err);
         };
         // Ask the server to keep the connection open; `keep_alive = false`
         // still closes it once the answer is read (#573).

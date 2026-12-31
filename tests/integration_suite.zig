@@ -19,6 +19,7 @@ test {
     _ = @import("component/gateway_catalog_request_test.zig");
     _ = @import("component/gemini_thought_signature_test.zig");
     _ = @import("component/redirect_credential_test.zig");
+    _ = @import("component/proxy_env_test.zig");
     _ = @import("component/http_send_failure_test.zig");
     _ = @import("component/request_body_transport_test.zig");
     _ = @import("component/tls_front_test.zig");

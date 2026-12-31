@@ -1,0 +1,146 @@
+const std = @import("std");
+const harness = @import("harness");
+const cc = @import("test_core");
+const platform = @import("platform");
+
+const TARGET_URL = "http://api.example.test/v1/messages";
+const TLS_TARGET_URL = "https://api.example.test/v1/messages";
+const MESSAGE_BODY = "{\"id\":\"msg_proxy\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-20250514\",\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}";
+
+const MESSAGES = [_]cc.types_mod.ApiMessage{
+    .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+};
+
+const PROXY_ENV_NAMES = [_][*:0]const u8{
+    "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+    "all_proxy",  "ALL_PROXY",  "no_proxy",    "NO_PROXY",
+};
+
+fn clearProxyEnv() void {
+    for (PROXY_ENV_NAMES) |name| platform.paths.unsetEnv(name);
+}
+
+fn setProxyEnv(arena: std.mem.Allocator, name: [*:0]const u8, value: []const u8) !void {
+    const z = try std.fmt.allocPrintSentinel(arena, "{s}", .{value}, 0);
+    platform.paths.setEnv(name, z.ptr);
+}
+
+fn deadPort() !u16 {
+    const server = try harness.MockServer.start("", 0);
+    const port = server.port;
+    server.stop();
+    return port;
+}
+
+fn sendOnce(arena: std.mem.Allocator, io: std.Io, url: []const u8) !bool {
+    var client = cc.client_mod.Client.initWithBaseUrl(arena, io, "proxy-test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    if (client.sendMessageStream(&MESSAGES, null, null)) |response| {
+        var opened = response;
+        opened.deinit();
+        return true;
+    } else |_| return false;
+}
+
+fn lastFailureSummary(buffer: *[cc.api_last_error.SUMMARY_BUF_LEN]u8) []const u8 {
+    return cc.api_last_error.take(buffer) orelse "";
+}
+
+test "L2 proxy: a plain http request goes to HTTP_PROXY in absolute form" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+
+    var proxy = try harness.MockServer.start(MESSAGE_BODY, 0);
+    defer proxy.stop();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTP_PROXY", try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{proxy.port}));
+
+    _ = try sendOnce(arena, io_runtime.io(), TARGET_URL);
+    try std.testing.expectEqual(@as(usize, 1), proxy.requestCount());
+    const raw = proxy.lastRequest().?.raw;
+    try std.testing.expect(std.mem.startsWith(u8, raw, "POST http://api.example.test/v1/messages HTTP/1.1\r\n"));
+}
+
+test "L2 proxy: a loopback target ignores a dead HTTP_PROXY and reaches the server directly" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+
+    var target = try harness.MockServer.start(MESSAGE_BODY, 0);
+    defer target.stop();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTP_PROXY", try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{try deadPort()}));
+
+    const url = try target.urlOwned(arena);
+    _ = try sendOnce(arena, io_runtime.io(), url);
+    try std.testing.expectEqual(@as(usize, 1), target.requestCount());
+    const raw = target.lastRequest().?.raw;
+    try std.testing.expect(std.mem.startsWith(u8, raw, "POST /v1/messages HTTP/1.1\r\n"));
+}
+
+test "L2 proxy: a proxy that is not running fails the call and names HTTP_PROXY" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTP_PROXY", try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{try deadPort()}));
+
+    try std.testing.expect(!(try sendOnce(arena, io_runtime.io(), TARGET_URL)));
+    var summary: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+    const said = lastFailureSummary(&summary);
+    try std.testing.expect(std.mem.indexOf(u8, said, "HTTP_PROXY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "proxy") != null or std.mem.indexOf(u8, said, "Proxy") != null);
+}
+
+test "L2 proxy: an invalid HTTP_PROXY address fails before any byte is sent and names the variable without its credentials" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+
+    var proxy = try harness.MockServer.start(MESSAGE_BODY, 0);
+    defer proxy.stop();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTP_PROXY", try std.fmt.allocPrint(arena, "http://alice:hunter2%ZZ@127.0.0.1:{d}", .{proxy.port}));
+
+    try std.testing.expect(!(try sendOnce(arena, io_runtime.io(), TARGET_URL)));
+    try std.testing.expectEqual(@as(usize, 0), proxy.requestCount());
+    var summary: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+    const said = lastFailureSummary(&summary);
+    try std.testing.expect(std.mem.indexOf(u8, said, "HTTP_PROXY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "hunter2") == null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "alice") == null);
+}
+
+test "L2 proxy: https through HTTPS_PROXY opens a CONNECT tunnel while ALL_PROXY=socks5 is never contacted" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+
+    var proxy = try harness.MockServer.start(MESSAGE_BODY, 0);
+    defer proxy.stop();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTPS_PROXY", try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{proxy.port}));
+    try setProxyEnv(arena, "ALL_PROXY", "socks5://127.0.0.1:1");
+
+    _ = try sendOnce(arena, io_runtime.io(), TLS_TARGET_URL);
+    try std.testing.expect(proxy.requestCount() >= 1);
+    const raw = proxy.requestAt(0).?.raw;
+    try std.testing.expect(std.mem.startsWith(u8, raw, "CONNECT api.example.test:443 HTTP/1.1\r\n"));
+}

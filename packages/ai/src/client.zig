@@ -556,12 +556,40 @@ pub fn requestTransportFailure(comptime module: []const u8, rid: log.RequestId, 
 
 /// A connection-level failure before any response head, for the structured
 /// detail. Shared by the three provider clients.
-pub fn requestProxyFailure(comptime module: []const u8, rid: log.RequestId, err: http_proxy.Error) anyerror {
-    log.errId(module, rid, "proxy setup failed: {s}", .{@errorName(err)});
-    last_error.recordNamed("Proxy setup failed", @errorName(err));
-    var buf: [96]u8 = undefined;
-    model_error.noteTransportFailure(.connection, .not_retryable, std.fmt.bufPrint(&buf, "Invalid proxy configuration: {s}.", .{@errorName(err)}) catch "Invalid proxy configuration.");
+pub fn requestProxyFailure(comptime module: []const u8, rid: log.RequestId, err: http_proxy.Error, variable: []const u8) anyerror {
+    log.errId(module, rid, "proxy setup failed ({s}): {s}", .{ variable, @errorName(err) });
+    var detail: [96]u8 = undefined;
+    last_error.recordNamed("Proxy setup failed", std.fmt.bufPrint(&detail, "{s}: {s}", .{ variable, @errorName(err) }) catch @errorName(err));
+    var buf: [160]u8 = undefined;
+    const text = if (variable.len == 0)
+        std.fmt.bufPrint(&buf, "Invalid proxy configuration: {s}.", .{@errorName(err)}) catch "Invalid proxy configuration."
+    else
+        std.fmt.bufPrint(&buf, "Invalid proxy configuration in {s}: {s}.", .{ variable, @errorName(err) }) catch "Invalid proxy configuration.";
+    model_error.noteTransportFailure(.connection, .not_retryable, text);
     return error.RequestFailed;
+}
+
+pub fn noteProxyUnreachable(variable: []const u8, err: anyerror) void {
+    var detail: [96]u8 = undefined;
+    last_error.recordNamed("Proxy unreachable", std.fmt.bufPrint(&detail, "{s}: {s}", .{ variable, @errorName(err) }) catch variable);
+    var buf: [160]u8 = undefined;
+    model_error.noteTransportFailure(.connection, .retryable, std.fmt.bufPrint(&buf, "Could not reach the proxy set by {s}: {s}.", .{ variable, @errorName(err) }) catch "Could not reach the proxy.");
+}
+
+pub fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, proxied: ?*const http_proxy.ProxiedClient, raw_err: anyerror) anyerror {
+    const p = proxied orelse return requestSetupFailure(module, rid, raw_err);
+    if (raw_err == error.Aborted) return error.Aborted;
+    const err = requestSetupError(raw_err, builtin.os.tag);
+    log.errId(module, rid, "proxy request setup failed ({s}): {s}", .{ p.variable, @errorName(err) });
+    if (!isTransientNetworkError(err)) return error.RequestFailed;
+    noteProxyUnreachable(p.variable, err);
+    return error.TransientNetwork;
+}
+
+pub fn noteProxyRequestFailed(comptime module: []const u8, proxied: ?*const http_proxy.ProxiedClient, err: anyerror) void {
+    const p = proxied orelse return;
+    log.err(module, "proxy request failed ({s}): {s}", .{ p.variable, @errorName(err) });
+    if (isTransientNetworkError(err)) noteProxyUnreachable(p.variable, err);
 }
 
 pub fn noteConnectFailure(err: anyerror) void {
@@ -1428,8 +1456,9 @@ pub const Client = struct {
         // 发送失败的连接靠 http_connection 丢弃。
         const manager = try http_connection.managerClient(&client.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
-        const proxied = if (manager == null) http_proxy.openClient(&client.http_client, uri) catch |err| {
-            return requestProxyFailure("client", rid, err);
+        var proxy_diag: http_proxy.Diagnostic = .{};
+        const proxied = if (manager == null) http_proxy.openClient(&client.http_client, uri, &proxy_diag) catch |err| {
+            return requestProxyFailure("client", rid, err, proxy_diag.variable);
         } else null;
         errdefer http_proxy.releaseClient(proxied);
         const transport = manager orelse if (proxied) |p| &p.client else &client.http_client;
@@ -1452,14 +1481,7 @@ pub const Client = struct {
                 log.warnId("client", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
                 return error.Aborted;
             }
-            const err = requestSetupError(raw_err, builtin.os.tag);
-            log.errId("client", rid, "request setup failed: {s}", .{@errorName(err)});
-            if (isTransientNetworkError(err)) {
-                last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
-                noteConnectFailure(err);
-                return err;
-            }
-            return error.RequestFailed;
+            return requestSetupFailureVia("client", rid, proxied, raw_err);
         };
         // errdefer 销毁顺序：先 req.deinit()（释放连接/缓冲），再 destroy 槽位。
         errdefer req_ptr.deinit();
@@ -1725,7 +1747,11 @@ fn getModelsPage(
     };
     const manager = try http_connection.managerClient(http_client, uri, header.value);
     defer http_connection.releaseManagerClient(manager);
-    const proxied = if (manager == null) http_proxy.openClient(http_client, uri) catch return error.RequestFailed else null;
+    var proxy_diag: http_proxy.Diagnostic = .{};
+    const proxied = if (manager == null) http_proxy.openClient(http_client, uri, &proxy_diag) catch |err| {
+        log.warn("client", "proxy setup failed ({s}): {s}", .{ proxy_diag.variable, @errorName(err) });
+        return error.RequestFailed;
+    } else null;
     defer http_proxy.releaseClient(proxied);
     const transport = manager orelse if (proxied) |p| &p.client else http_client;
     var req = transport.request(.GET, uri, .{
@@ -1735,7 +1761,10 @@ fn getModelsPage(
             .{ .name = "anthropic-version", .value = "2023-06-01" },
             header,
         },
-    }) catch return error.RequestFailed;
+    }) catch |err| {
+        noteProxyRequestFailed("client", proxied, err);
+        return error.RequestFailed;
+    };
     defer req.deinit();
     // As the stream request (#573): std does not check a `content-length`
     // body for a cut, so a list the proxy cut short read as a complete one.

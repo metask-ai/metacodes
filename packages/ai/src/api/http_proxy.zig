@@ -1,5 +1,7 @@
 const std = @import("std");
-const platform_paths = @import("platform").paths;
+const platform = @import("platform");
+const platform_paths = platform.paths;
+const log = @import("metacodes-base").util.log;
 
 pub const Error = error{
     OutOfMemory,
@@ -27,7 +29,24 @@ pub const ProxiedClient = struct {
     authorization: ?[]u8,
     target_host: ?[]u8 = null,
     tunnel: ?TunnelIo = null,
+    variable: []const u8 = "",
 };
+
+pub const Diagnostic = struct {
+    variable: []const u8 = "",
+};
+
+var unsupported_notice_claimed = std.atomic.Value(bool).init(false);
+
+pub fn claimUnsupportedNotice() bool {
+    return unsupported_notice_claimed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null;
+}
+
+fn noteUnsupportedProxy(name: []const u8) void {
+    if (claimUnsupportedNotice()) {
+        log.warn("proxy", "{s} names a proxy type that is not supported (only http:// is); this request connects directly", .{name});
+    }
+}
 
 const MAX_PROXY_CREDENTIAL_BYTES: usize = 4096;
 const MAX_CONNECT_RESPONSE_BYTES: usize = 16 * 1024;
@@ -211,22 +230,38 @@ const tunnel_vtable: std.Io.VTable = blk: {
     break :blk table;
 };
 
-pub fn openClient(normal: *std.http.Client, uri: std.Uri) Error!?*ProxiedClient {
+pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Error!?*ProxiedClient {
     const scheme_protocol = std.http.Client.Protocol.fromUri(uri) orelse return null;
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
     const target_host = uri.getHost(&host_buf) catch return null;
     const target_port = uri.port orelse defaultPort(scheme_protocol);
 
+    if (isLoopbackHost(target_host.bytes)) return null;
     if (try envMatchesNoProxy(normal.allocator, target_host.bytes, target_port)) return null;
 
     const env_names = switch (scheme_protocol) {
         .plain => &HTTP_PROXY_VARS,
         .tls => &HTTPS_PROXY_VARS,
     };
-    const raw = (try firstEnvOwned(normal.allocator, env_names)) orelse return null;
-    defer normal.allocator.free(raw);
-
-    var parsed = try parseProxySpec(normal.allocator, raw);
+    var selected: ?struct { name: []const u8, parsed: ParsedProxy } = null;
+    for (env_names) |name| {
+        const raw = (try envValueOwned(normal.allocator, name)) orelse continue;
+        defer normal.allocator.free(raw);
+        const parsed = parseProxySpec(normal.allocator, raw) catch |err| switch (err) {
+            error.UnsupportedProxyScheme => {
+                noteUnsupportedProxy(name);
+                continue;
+            },
+            else => {
+                diag.variable = name;
+                return err;
+            },
+        };
+        selected = .{ .name = name, .parsed = parsed };
+        break;
+    }
+    const chosen = selected orelse return null;
+    var parsed = chosen.parsed;
     errdefer parsed.deinit(normal.allocator);
 
     const proxied = try normal.allocator.create(ProxiedClient);
@@ -245,6 +280,7 @@ pub fn openClient(normal: *std.http.Client, uri: std.Uri) Error!?*ProxiedClient 
                 },
                 .host_bytes = @constCast(parsed.host.bytes),
                 .authorization = parsed.authorization,
+                .variable = chosen.name,
             };
             proxied.client.http_proxy = &proxied.proxy;
         },
@@ -271,11 +307,25 @@ pub fn openClient(normal: *std.http.Client, uri: std.Uri) Error!?*ProxiedClient 
                     .target_port = target_port,
                     .authorization = parsed.authorization,
                 },
+                .variable = chosen.name,
             };
             proxied.client.io = proxied.tunnel.?.io();
         },
     }
     return proxied;
+}
+
+fn isLoopbackHost(host_raw: []const u8) bool {
+    var host = stripIpv6Brackets(host_raw);
+    if (host.len > 0 and host[host.len - 1] == '.') host = host[0 .. host.len - 1];
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (std.Io.net.Ip4Address.parse(host, 0)) |ip4| {
+        return ip4.bytes[0] == 127;
+    } else |_| {}
+    if (std.Io.net.Ip6Address.parse(host, 0)) |ip6| {
+        return std.mem.allEqual(u8, ip6.bytes[0..15], 0) and ip6.bytes[15] == 1;
+    } else |_| {}
+    return false;
 }
 
 pub fn releaseClient(proxied: ?*ProxiedClient) void {
@@ -291,6 +341,9 @@ pub fn releaseClient(proxied: ?*ProxiedClient) void {
 pub fn parseProxySpec(allocator: std.mem.Allocator, raw: []const u8) Error!ParsedProxy {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return error.InvalidProxyUrl;
+    if (std.mem.indexOf(u8, trimmed, "://")) |scheme_end| {
+        if (scheme_end > 0 and !std.ascii.eqlIgnoreCase(trimmed[0..scheme_end], "http")) return error.UnsupportedProxyScheme;
+    }
     const has_scheme = std.mem.indexOf(u8, trimmed, "://") != null;
     const with_scheme: ?[]u8 = if (has_scheme) null else try std.fmt.allocPrint(allocator, "http://{s}", .{trimmed});
     defer if (with_scheme) |buf| allocator.free(buf);
@@ -458,6 +511,15 @@ fn envMatchesNoProxy(allocator: std.mem.Allocator, host: []const u8, port: u16) 
     return shouldBypassNoProxy(host, port, raw);
 }
 
+fn envValueOwned(allocator: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[]u8 {
+    const value = (try platform_paths.envOwned(allocator, name)) orelse return null;
+    if (std.mem.trim(u8, value, " \t\r\n").len == 0) {
+        allocator.free(value);
+        return null;
+    }
+    return value;
+}
+
 fn firstEnvOwned(allocator: std.mem.Allocator, names: []const []const u8) error{OutOfMemory}!?[]u8 {
     for (names) |name| {
         const value = (try platform_paths.envOwned(allocator, name)) orelse continue;
@@ -522,4 +584,155 @@ test "parseProxySpec handles http, schemeless, percent-encoded auth, large creds
     try std.testing.expectError(error.InvalidProxyUrl, parseProxySpec(std.testing.allocator, "   "));
     try std.testing.expectError(error.InvalidProxyUrl, parseProxySpec(std.testing.allocator, "http://"));
     try std.testing.expectError(error.InvalidProxyUrl, parseProxySpec(std.testing.allocator, "http://u%ZZ:p@127.0.0.1:8080"));
+}
+
+const PROXY_ENV_NAMES = [_][*:0]const u8{
+    "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+    "all_proxy",  "ALL_PROXY",  "no_proxy",    "NO_PROXY",
+};
+
+fn clearProxyEnv() void {
+    for (PROXY_ENV_NAMES) |name| platform_paths.unsetEnv(name);
+}
+
+fn openFor(client: *std.http.Client, target: []const u8, diag: *Diagnostic) Error!?*ProxiedClient {
+    return openClient(client, std.Uri.parse(target) catch unreachable, diag);
+}
+
+test "openClient goes direct when the only proxy variable is an unsupported type" {
+    clearProxyEnv();
+    defer clearProxyEnv();
+    platform_paths.setEnv("ALL_PROXY", "socks5://alice:hunter2@127.0.0.1:1080");
+    var io_runtime = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_runtime.deinit();
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io_runtime.io() };
+    defer client.deinit();
+    var diag: Diagnostic = .{};
+    try std.testing.expect((try openFor(&client, "http://api.example.test/v1/messages", &diag)) == null);
+    try std.testing.expect((try openFor(&client, "https://api.example.test/v1/messages", &diag)) == null);
+}
+
+test "an https target uses HTTPS_PROXY while plain http goes direct when ALL_PROXY is socks5" {
+    clearProxyEnv();
+    defer clearProxyEnv();
+    platform_paths.setEnv("HTTPS_PROXY", "http://127.0.0.1:8443");
+    platform_paths.setEnv("ALL_PROXY", "socks5://127.0.0.1:1080");
+    var io_runtime = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_runtime.deinit();
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io_runtime.io() };
+    defer client.deinit();
+    var diag: Diagnostic = .{};
+    const tls = (try openFor(&client, "https://api.example.test/v1/messages", &diag)).?;
+    defer releaseClient(tls);
+    try std.testing.expectEqual(@as(u16, 8443), tls.proxy.port);
+    try std.testing.expectEqualStrings("HTTPS_PROXY", tls.variable);
+    try std.testing.expect((try openFor(&client, "http://api.example.test/v1/messages", &diag)) == null);
+}
+
+test "the first unsupported proxy variable is skipped for a usable later one" {
+    clearProxyEnv();
+    defer clearProxyEnv();
+    platform_paths.setEnv("HTTP_PROXY", "socks5://127.0.0.1:1080");
+    platform_paths.setEnv("ALL_PROXY", "http://127.0.0.1:9000");
+    var io_runtime = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_runtime.deinit();
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io_runtime.io() };
+    defer client.deinit();
+    var diag: Diagnostic = .{};
+    const plain = (try openFor(&client, "http://api.example.test/v1/messages", &diag)).?;
+    defer releaseClient(plain);
+    try std.testing.expectEqual(@as(u16, 9000), plain.proxy.port);
+    try std.testing.expectEqualStrings("ALL_PROXY", plain.variable);
+}
+
+test "loopback targets go direct even when a proxy is set" {
+    clearProxyEnv();
+    defer clearProxyEnv();
+    platform_paths.setEnv("HTTP_PROXY", "http://127.0.0.1:9");
+    platform_paths.setEnv("HTTPS_PROXY", "http://127.0.0.1:9");
+    var io_runtime = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_runtime.deinit();
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io_runtime.io() };
+    defer client.deinit();
+    const targets = [_][]const u8{
+        "http://localhost:8080/x",
+        "http://LOCALHOST/x",
+        "https://Localhost./x",
+        "http://127.0.0.1:8080/x",
+        "http://127.200.0.9/x",
+        "http://[::1]:8080/x",
+        "https://[::1]/x",
+    };
+    for (targets) |target| {
+        var diag: Diagnostic = .{};
+        try std.testing.expect((try openFor(&client, target, &diag)) == null);
+    }
+}
+
+test "an http proxy named by HTTP_PROXY is used and reported by its variable" {
+    clearProxyEnv();
+    defer clearProxyEnv();
+    platform_paths.setEnv("HTTP_PROXY", "http://127.0.0.1:8888");
+    var io_runtime = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_runtime.deinit();
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io_runtime.io() };
+    defer client.deinit();
+    var diag: Diagnostic = .{};
+    const proxied = (try openFor(&client, "http://api.example.test/v1/messages", &diag)).?;
+    defer releaseClient(proxied);
+    try std.testing.expectEqual(@as(u16, 8888), proxied.proxy.port);
+    try std.testing.expectEqualStrings("HTTP_PROXY", proxied.variable);
+}
+
+test "lowercase proxy variable names are read" {
+    clearProxyEnv();
+    defer clearProxyEnv();
+    platform_paths.setEnv("http_proxy", "http://127.0.0.1:8889");
+    var io_runtime = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_runtime.deinit();
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io_runtime.io() };
+    defer client.deinit();
+    var diag: Diagnostic = .{};
+    const proxied = (try openFor(&client, "http://api.example.test/v1/messages", &diag)).?;
+    defer releaseClient(proxied);
+    try std.testing.expectEqual(@as(u16, 8889), proxied.proxy.port);
+    try std.testing.expectEqualStrings("http_proxy", proxied.variable);
+}
+
+test "an invalid proxy address is an error naming its variable, not a direct connection" {
+    clearProxyEnv();
+    defer clearProxyEnv();
+    platform_paths.setEnv("HTTP_PROXY", "http://alice:u%ZZ@127.0.0.1:8080");
+    var io_runtime = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_runtime.deinit();
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io_runtime.io() };
+    defer client.deinit();
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(error.InvalidProxyUrl, openFor(&client, "http://api.example.test/v1/messages", &diag));
+    try std.testing.expectEqualStrings("HTTP_PROXY", diag.variable);
+}
+
+test "parseProxySpec judges the type before reading the address" {
+    try std.testing.expectError(error.UnsupportedProxyScheme, parseProxySpec(std.testing.allocator, "socks5h://[::1"));
+    try std.testing.expectError(error.UnsupportedProxyScheme, parseProxySpec(std.testing.allocator, "SOCKS5://127.0.0.1:1080"));
+    try std.testing.expectError(error.UnsupportedProxyScheme, parseProxySpec(std.testing.allocator, "socks4://127.0.0.1:1080"));
+}
+
+test "the unsupported-type notice is claimed once per process" {
+    unsupported_notice_claimed.store(false, .release);
+    try std.testing.expect(claimUnsupportedNotice());
+    try std.testing.expect(!claimUnsupportedNotice());
+}
+
+fn claimWorker(wins: *std.atomic.Value(u32)) void {
+    if (claimUnsupportedNotice()) _ = wins.fetchAdd(1, .acq_rel);
+}
+
+test "concurrent claims of the unsupported-type notice yield one winner" {
+    unsupported_notice_claimed.store(false, .release);
+    var wins = std.atomic.Value(u32).init(0);
+    var threads: [8]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, claimWorker, .{&wins});
+    for (threads) |thread| thread.join();
+    try std.testing.expectEqual(@as(u32, 1), wins.load(.acquire));
 }
