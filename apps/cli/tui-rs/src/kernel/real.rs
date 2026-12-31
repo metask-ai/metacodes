@@ -2513,7 +2513,7 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
         });
     }
     settings.signal_policy_code = raw::METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED;
-    settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_OFF;
+    settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_ON;
     settings.install_layout_code = if config.install_layout {
         raw::METASK_AGENTCORE_INSTALL_LAYOUT_RELEASE
     } else {

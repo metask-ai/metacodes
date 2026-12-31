@@ -1,0 +1,1 @@
+- Clarify the unavailable language server message to state that language server integration is on by default and only headless `-p` mode accepts `--no-lsp` to disable it (#1925).

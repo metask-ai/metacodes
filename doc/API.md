@@ -1320,7 +1320,17 @@ value (`error: missing value for <flag>`). No unknown argument is silently
 ignored, because evaluation harnesses pass treatment configuration through
 this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
-NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
+NDJSON output and optional `--timeout <seconds>` (positive integer seconds,
+also accepted as `--timeout=<seconds>`, headless only — refused with exit 2
+outside `-p/--print`). When `--timeout` elapses from the start of the run,
+the run stops through the same cancellation path as Ctrl+C (aborting in-flight
+model requests, retry backoff waits, running tool subprocesses, background
+sub-agents, and background job waits while saving completed session turns),
+writes `timed out after <N> s` to stderr, reports `"stop_reason":"timeout"`
+with `"timeout_seconds":<N>` and `"error":"timed out after <N> s"` in
+`--json`/`--stream-json` output, and exits with code 1. The `--timeout` timer
+starts after MCP servers finish connecting; MCP server startup uses its own
+connection timeout. Introspection uses `--dump-prompt` and `--dump-plugins`.
 Before each retry of a model request, print mode writes one line to stderr,
 `model request attempt <n>/<max> failed after <s>s: <reason>; retrying in <s>s`;
 stdout and `--json` are unchanged.
