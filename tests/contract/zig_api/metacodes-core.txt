@@ -4862,6 +4862,7 @@ metacodes-core.transcript.FormatInfo.kernel_version: []const u8 = ""
 metacodes-core.transcript.FormatInfo.deinit: fn deinit(self: FormatInfo, allocator: std.mem.Allocator) void
 metacodes-core.transcript.FormatInfo.isFutureFormat: fn isFutureFormat(self: FormatInfo) bool
 metacodes-core.transcript.formatUnsupportedDiagnostic: fn formatUnsupportedDiagnostic(allocator: std.mem.Allocator, info: FormatInfo) error{OutOfMemory}![]u8
+metacodes-core.transcript.transcriptTooLargeDiagnostic: fn transcriptTooLargeDiagnostic(allocator: std.mem.Allocator, session_dir: []const u8, byte_size: u64) error{OutOfMemory}![]u8
 metacodes-core.transcript.LEGACY_TITLE_SCAN_BYTES: const usize = 512 * 1024
 metacodes-core.transcript.MAX_META_BYTES: const usize = 1 * 1024 * 1024
 metacodes-core.transcript.MAX_CUSTOM_TITLE_BYTES: const usize = 256
@@ -5315,6 +5316,8 @@ metacodes-core.session_migrate.SessionsInUse.describe: fn describe(self: Session
 metacodes-core.session_migrate.sessionsInUse: fn sessionsInUse(sessions_root: []const u8, legacy_state_root: ?[]const u8) SessionsInUse
 metacodes-core.session_migrate.runStartupMigration: fn runStartupMigration( allocator: std.mem.Allocator, legacy_state_root: []const u8, target_sessions_root: []const u8, ) error{OutOfMemory}!StartupMigrationOutcome
 metacodes-core.session_migrate.runStartupMigrationWith: fn runStartupMigrationWith( allocator: std.mem.Allocator, legacy_state_root: []const u8, target_sessions_root: []const u8, options: StartupOptions, ) error{OutOfMemory}!StartupMigrationOutcome
+metacodes-core.session_migrate.readDivergedSessions: fn readDivergedSessions(allocator: std.mem.Allocator, target_sessions_root: []const u8) error{OutOfMemory}![]DivergedEntry
+metacodes-core.session_migrate.divergedLegacyPath: fn divergedLegacyPath(allocator: std.mem.Allocator, target_sessions_root: []const u8, session_id: []const u8) error{OutOfMemory}!?[]u8
 metacodes-core.session_migrate.Unmoved: enum
 metacodes-core.session_migrate.Unmoved.some
 metacodes-core.session_migrate.Unmoved.none

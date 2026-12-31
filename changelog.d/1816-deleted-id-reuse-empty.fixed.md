@@ -1,0 +1,1 @@
+- Reusing a deleted session ID (such as `-p --session <deleted_id>` or host `new_session_id`) and closing without saving any conversation content no longer clears `.deleted-sessions/<id>`; the deletion marker is removed only when a non-empty conversation is actually persisted and is restored if that write fails. (#1816)

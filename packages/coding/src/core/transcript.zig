@@ -98,6 +98,28 @@ pub fn formatUnsupportedDiagnostic(allocator: std.mem.Allocator, info: FormatInf
     );
 }
 
+pub fn transcriptTooLargeDiagnostic(allocator: std.mem.Allocator, session_dir: []const u8, byte_size: u64) error{OutOfMemory}![]u8 {
+    const mib_whole = byte_size / (1024 * 1024);
+    const mib_tenths = ((byte_size % (1024 * 1024)) * 10) / (1024 * 1024);
+    const limit_mib = MAX_TRANSCRIPT_BYTES / (1024 * 1024);
+    return std.fmt.allocPrint(
+        allocator,
+        "transcript at '{s}/transcript.jsonl' is {d}.{d} MiB, exceeding the {d} MiB load limit; back up and trim older lines from transcript.jsonl (keeping complete JSONL lines) or start a new session to recover",
+        .{ session_dir, mib_whole, mib_tenths, limit_mib },
+    );
+}
+
+fn logTranscriptTooLarge(session_dir: []const u8, byte_size: u64) void {
+    const mib_whole = byte_size / (1024 * 1024);
+    const mib_tenths = ((byte_size % (1024 * 1024)) * 10) / (1024 * 1024);
+    const limit_mib = MAX_TRANSCRIPT_BYTES / (1024 * 1024);
+    log.warn(
+        "transcript",
+        "transcript at '{s}/transcript.jsonl' is {d}.{d} MiB, exceeding the {d} MiB load limit; back up and trim older lines from transcript.jsonl (keeping complete JSONL lines) or start a new session to recover",
+        .{ session_dir, mib_whole, mib_tenths, limit_mib },
+    );
+}
+
 /// Recovery must remain bounded even when a hand-edited or corrupted session
 /// contains an unbounded line. Normal sessions are far smaller; this is a
 /// fail-closed parser limit, not a prompt/output limit.
@@ -481,15 +503,11 @@ pub const Writer = struct {
         errdefer allocator.free(dir);
 
         try checkWritableFormat(dir, allocator);
-        var deletion: ForgottenDeletion = .{ .sessions_root = state_root.path, .id = sid };
-        errdefer deletion.remember(allocator);
-        if (!hasTranscriptFile(dir)) try deletion.forget();
         try util_fs.mkdirParents(dir);
 
         var held_lock = try session_lock.SessionLock.acquireWith(dir, lock_options);
         errdefer held_lock.release();
         const is_new = !hasTranscriptFile(dir);
-        if (is_new) try deletion.forget();
 
         log.info("transcript", "session dir={s}", .{dir});
         return .{
@@ -677,16 +695,30 @@ pub const Writer = struct {
             if (!self.needs_repair) taken_back.* = true;
             return err;
         };
+        const may_clear_deletion = self.flushed_count == 0 and conversation.messages.items.len > 0;
+        var deletion: ?ForgottenDeletion = if (may_clear_deletion) deletionFromDir(self.dir) else null;
+        var persisted = false;
+        errdefer if (!persisted) if (deletion) |*forgotten| forgotten.remember(self.allocator);
         if (self.needs_repair) {
+            if (deletion) |*forgotten| forgotten.forget() catch |err| {
+                taken_back.* = true;
+                return err;
+            };
             try self.rewriteAll(conversation);
+            persisted = true;
             self.needs_repair = false;
             self.seen_shrink_epoch = conversation.shrink_epoch;
         }
         if (self.seen_shrink_epoch != conversation.shrink_epoch) {
+            if (deletion) |*forgotten| forgotten.forget() catch |err| {
+                taken_back.* = true;
+                return err;
+            };
             self.rewriteAll(conversation) catch |err| {
                 taken_back.* = true;
                 return err;
             };
+            persisted = true;
             self.seen_shrink_epoch = conversation.shrink_epoch;
         }
         const meta_only = !replaces and self.flushed_count == conversation.messages.items.len and self.flushed_count > 0;
@@ -707,7 +739,14 @@ pub const Writer = struct {
             self.content = if (self.digest) |*digest| digest.with(conversation.compact_boundary, conversation.compact_summary) else null;
             return null;
         }
-        if (!replaces and !meta_only) try self.appendNew(conversation, taken_back);
+        if (!replaces and !meta_only) {
+            if (deletion) |*forgotten| forgotten.forget() catch |err| {
+                taken_back.* = true;
+                return err;
+            };
+            try self.appendNew(conversation, taken_back);
+            persisted = true;
+        }
 
         const meta_error: ?anyerror = stage_error orelse failureOf(installStagedMeta(self.dir));
         if (meta_error) |err| {
@@ -1374,6 +1413,9 @@ const MetaPersistence = struct {
     auto_title: []const u8 = "",
     custom_title: []const u8 = "",
     archived: bool = false,
+    custom_title_updated_at_ns: i128 = 0,
+    auto_title_updated_at_ns: i128 = 0,
+    archived_updated_at_ns: i128 = 0,
 
     fn deinit(self: MetaPersistence, allocator: std.mem.Allocator) void {
         if (self.creator_product.len > 0) allocator.free(self.creator_product);
@@ -1381,6 +1423,12 @@ const MetaPersistence = struct {
         if (self.custom_title.len > 0) allocator.free(self.custom_title);
     }
 };
+
+fn parsePositiveNsField(obj: std.json.ObjectMap, key: []const u8) i128 {
+    const v = obj.get(key) orelse return 0;
+    if (v != .integer or v.integer <= 0) return 0;
+    return v.integer;
+}
 
 fn extractPersistedMetaFields(bytes: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!MetaPersistence {
     const repaired = if (std.unicode.utf8ValidateSlice(bytes)) null else try utf8.repairInvalidUtf8(allocator, bytes);
@@ -1415,6 +1463,9 @@ fn extractPersistedMetaFields(bytes: []const u8, allocator: std.mem.Allocator) e
         .auto_title = auto_title,
         .custom_title = custom_title,
         .archived = archived,
+        .custom_title_updated_at_ns = parsePositiveNsField(obj, "custom_title_updated_at_ns"),
+        .auto_title_updated_at_ns = parsePositiveNsField(obj, "auto_title_updated_at_ns"),
+        .archived_updated_at_ns = parsePositiveNsField(obj, "archived_updated_at_ns"),
     };
 }
 
@@ -1461,10 +1512,17 @@ fn renderMeta(
     }
     try w.writeAll(",\"custom_title\":");
     try util_json.writeJsonString(w, persistence.custom_title);
-    try w.print(",\"archived\":{s},\"compact_boundary\":{d},\"compact_summary\":", .{
-        if (persistence.archived) "true" else "false",
-        fields.compact_boundary,
-    });
+    if (persistence.custom_title_updated_at_ns > 0) {
+        try w.print(",\"custom_title_updated_at_ns\":{d}", .{persistence.custom_title_updated_at_ns});
+    }
+    if (persistence.auto_title_updated_at_ns > 0) {
+        try w.print(",\"auto_title_updated_at_ns\":{d}", .{persistence.auto_title_updated_at_ns});
+    }
+    try w.print(",\"archived\":{s}", .{if (persistence.archived) "true" else "false"});
+    if (persistence.archived_updated_at_ns > 0) {
+        try w.print(",\"archived_updated_at_ns\":{d}", .{persistence.archived_updated_at_ns});
+    }
+    try w.print(",\"compact_boundary\":{d},\"compact_summary\":", .{fields.compact_boundary});
     if (fields.compact_summary) |summary| {
         try util_json.writeJsonString(w, summary);
     } else {
@@ -1689,11 +1747,20 @@ pub const Claim = struct {
         defer bytes.deinit(allocator);
         {
             defer _ = pfs.close(fd);
+            if (pfs.fileInfo(fd)) |info| {
+                if (info.is_regular and info.size > MAX_TRANSCRIPT_BYTES) {
+                    logTranscriptTooLarge(self.dir, info.size);
+                    return error.TranscriptTooLarge;
+                }
+            } else |_| {}
             var buf: [4096]u8 = undefined;
             while (true) {
                 const n = try readChunk(fd, &buf);
                 if (n == 0) break;
-                if (bytes.items.len > MAX_TRANSCRIPT_BYTES - n) return error.TranscriptTooLarge;
+                if (bytes.items.len > MAX_TRANSCRIPT_BYTES - n) {
+                    logTranscriptTooLarge(self.dir, @as(u64, bytes.items.len) + @as(u64, n));
+                    return error.TranscriptTooLarge;
+                }
                 try bytes.appendSlice(allocator, buf[0..n]);
             }
         }
@@ -1790,13 +1857,22 @@ pub const Claim = struct {
         const fd = openSessionFile(@ptrCast(path.ptr));
         if (fd < 0) return errnoOpenError();
         defer _ = pfs.close(fd);
+        if (pfs.fileInfo(fd)) |info| {
+            if (info.is_regular and info.size > MAX_TRANSCRIPT_BYTES) {
+                logTranscriptTooLarge(self.dir, info.size);
+                return error.TranscriptTooLarge;
+            }
+        } else |_| {}
         var bytes: std.ArrayList(u8) = .empty;
         errdefer bytes.deinit(self.allocator);
         var buf: [4096]u8 = undefined;
         while (true) {
             const n = try readChunk(fd, &buf);
             if (n == 0) return bytes.toOwnedSlice(self.allocator);
-            if (bytes.items.len > MAX_TRANSCRIPT_BYTES - n) return error.TranscriptTooLarge;
+            if (bytes.items.len > MAX_TRANSCRIPT_BYTES - n) {
+                logTranscriptTooLarge(self.dir, @as(u64, bytes.items.len) + @as(u64, n));
+                return error.TranscriptTooLarge;
+            }
             try bytes.appendSlice(self.allocator, buf[0..n]);
         }
     }
@@ -2190,13 +2266,23 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
         if (source_open) _ = pfs.close(fd);
     }
 
+    if (pfs.fileInfo(fd)) |info| {
+        if (info.is_regular and info.size > MAX_TRANSCRIPT_BYTES) {
+            logTranscriptTooLarge(session_dir, info.size);
+            return error.TranscriptTooLarge;
+        }
+    } else |_| {}
+
     var all = std.ArrayList(u8).empty;
     defer all.deinit(allocator);
     var buf: [4096]u8 = undefined;
     while (true) {
         const n = try readChunk(fd, &buf);
         if (n == 0) break;
-        if (all.items.len > MAX_TRANSCRIPT_BYTES - @as(usize, @intCast(n))) return error.TranscriptTooLarge;
+        if (all.items.len > MAX_TRANSCRIPT_BYTES - @as(usize, @intCast(n))) {
+            logTranscriptTooLarge(session_dir, @as(u64, all.items.len) + @as(u64, @intCast(n)));
+            return error.TranscriptTooLarge;
+        }
         try all.appendSlice(allocator, buf[0..@intCast(n)]);
     }
 
@@ -3173,7 +3259,10 @@ fn isKnownMetaKey(key: []const u8) bool {
         std.mem.eql(u8, key, "title_guess") or
         std.mem.eql(u8, key, "auto_title") or
         std.mem.eql(u8, key, "custom_title") or
+        std.mem.eql(u8, key, "custom_title_updated_at_ns") or
+        std.mem.eql(u8, key, "auto_title_updated_at_ns") or
         std.mem.eql(u8, key, "archived") or
+        std.mem.eql(u8, key, "archived_updated_at_ns") or
         std.mem.eql(u8, key, "compact_boundary") or
         std.mem.eql(u8, key, "compact_summary");
 }
@@ -3289,7 +3378,7 @@ pub fn readSessionMeta(session_dir: []const u8, allocator: std.mem.Allocator) !S
 
     const stored_title = if (title_v == .string) title_v.string else "";
     const rederived = if (context_blocks.isRenderedPrefix(stored_title) or std.mem.startsWith(u8, stored_title, SKILL_INVOCATION_LEAD))
-        try rederivedTitle(session_dir, allocator)
+        try cachedRederivedTitle(session_dir, stored_title, allocator)
     else
         null;
     const title_guess = if (rederived) |r| r else if (stored_title.len > 0) try allocator.dupe(u8, stored_title) else "";
@@ -3424,6 +3513,91 @@ const MetaPatch = union(enum) {
     set_auto_title_if_not_custom: []const u8,
 };
 
+const LEGACY_TITLE_CACHE_LEN: usize = 64;
+const LEGACY_TITLE_CACHE_MAX_DIR: usize = 512;
+
+const LegacyTitleCacheEntry = struct {
+    valid: bool = false,
+    dir_len: u16 = 0,
+    dir_buf: [LEGACY_TITLE_CACHE_MAX_DIR]u8 = undefined,
+    stored_hash: u64 = 0,
+    size: u64 = 0,
+    modified_ns: i128 = 0,
+    changed_ns: i128 = 0,
+    device: u64 = 0,
+    inode: u64 = 0,
+    title_len: u16 = 0,
+    title_buf: [MAX_CUSTOM_TITLE_BYTES]u8 = undefined,
+};
+
+var legacy_title_cache_mutex: sync.Mutex = .{};
+var legacy_title_cache: [LEGACY_TITLE_CACHE_LEN]LegacyTitleCacheEntry = [_]LegacyTitleCacheEntry{.{}} ** LEGACY_TITLE_CACHE_LEN;
+var legacy_title_cache_next: usize = 0;
+
+fn cachedRederivedTitle(session_dir: []const u8, stored_title: []const u8, allocator: std.mem.Allocator) !?[]u8 {
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&path_buf, "{s}/transcript.jsonl", .{session_dir}) catch return try rederivedTitle(session_dir, allocator);
+    const st = pfs.statNoFollowByHandle(path.ptr) catch return try rederivedTitle(session_dir, allocator);
+    if (st.kind != .regular) return null;
+    const stored_hash = std.hash.Wyhash.hash(0, stored_title);
+    if (try lookupLegacyTitleCache(allocator, session_dir, stored_hash, st)) |hit| return hit;
+    const derived = try rederivedTitle(session_dir, allocator);
+    if (derived) |title| storeLegacyTitleCache(session_dir, stored_hash, st, title);
+    return derived;
+}
+
+fn lookupLegacyTitleCache(
+    allocator: std.mem.Allocator,
+    session_dir: []const u8,
+    stored_hash: u64,
+    st: pfs.PathStat,
+) error{OutOfMemory}!?[]u8 {
+    if (session_dir.len > LEGACY_TITLE_CACHE_MAX_DIR) return null;
+    legacy_title_cache_mutex.lock();
+    defer legacy_title_cache_mutex.unlock();
+    for (&legacy_title_cache) |*entry| {
+        if (!entry.valid) continue;
+        if (entry.stored_hash != stored_hash or entry.size != st.size or entry.modified_ns != st.modified_ns or entry.changed_ns != st.changed_ns or entry.device != st.device or entry.inode != st.inode) continue;
+        if (entry.dir_len != session_dir.len) continue;
+        if (!std.mem.eql(u8, entry.dir_buf[0..entry.dir_len], session_dir)) continue;
+        return try allocator.dupe(u8, entry.title_buf[0..entry.title_len]);
+    }
+    return null;
+}
+
+fn storeLegacyTitleCache(
+    session_dir: []const u8,
+    stored_hash: u64,
+    st: pfs.PathStat,
+    title: []const u8,
+) void {
+    if (session_dir.len > LEGACY_TITLE_CACHE_MAX_DIR or title.len > MAX_CUSTOM_TITLE_BYTES) return;
+    legacy_title_cache_mutex.lock();
+    defer legacy_title_cache_mutex.unlock();
+    const idx = blk: {
+        for (&legacy_title_cache, 0..) |*entry, i| {
+            if (entry.valid and entry.dir_len == session_dir.len and std.mem.eql(u8, entry.dir_buf[0..entry.dir_len], session_dir)) break :blk i;
+        }
+        const slot = legacy_title_cache_next;
+        legacy_title_cache_next = (legacy_title_cache_next + 1) % LEGACY_TITLE_CACHE_LEN;
+        break :blk slot;
+    };
+    var entry: LegacyTitleCacheEntry = .{
+        .valid = true,
+        .dir_len = @intCast(session_dir.len),
+        .stored_hash = stored_hash,
+        .size = st.size,
+        .modified_ns = st.modified_ns,
+        .changed_ns = st.changed_ns,
+        .device = st.device,
+        .inode = st.inode,
+        .title_len = @intCast(title.len),
+    };
+    @memcpy(entry.dir_buf[0..session_dir.len], session_dir);
+    @memcpy(entry.title_buf[0..title.len], title);
+    legacy_title_cache[idx] = entry;
+}
+
 fn mapFileLockError(err: file_lock.LockError) MetaMutationError {
     return switch (err) {
         error.NoParentDir => error.NotFound,
@@ -3529,18 +3703,29 @@ fn applyMetaPatchUnderLocks(
         persistence.auto_title = if (obj.get("auto_title")) |v| (if (v == .string) v.string else "") else "";
         persistence.custom_title = if (obj.get("custom_title")) |v| (if (v == .string) v.string else "") else "";
         persistence.archived = if (obj.get("archived")) |v| (if (v == .bool) v.bool else false) else false;
+        persistence.custom_title_updated_at_ns = parsePositiveNsField(obj, "custom_title_updated_at_ns");
+        persistence.auto_title_updated_at_ns = parsePositiveNsField(obj, "auto_title_updated_at_ns");
+        persistence.archived_updated_at_ns = parsePositiveNsField(obj, "archived_updated_at_ns");
         preserved_extras = extractMetaExtrasJson(bytes, arena) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.InvalidMeta,
         };
     }
 
+    const patch_ns = util_time.nowWallNs();
     switch (patch) {
-        .rename => |new_title| persistence.custom_title = new_title,
-        .set_archived => |flag| persistence.archived = flag,
+        .rename => |new_title| {
+            persistence.custom_title = new_title;
+            persistence.custom_title_updated_at_ns = @max(patch_ns, persistence.custom_title_updated_at_ns + 1);
+        },
+        .set_archived => |flag| {
+            persistence.archived = flag;
+            persistence.archived_updated_at_ns = @max(patch_ns, persistence.archived_updated_at_ns + 1);
+        },
         .set_auto_title_if_not_custom => |new_auto| {
             if (persistence.custom_title.len > 0) return false;
             persistence.auto_title = new_auto;
+            persistence.auto_title_updated_at_ns = @max(patch_ns, persistence.auto_title_updated_at_ns + 1);
         },
     }
 
@@ -3719,6 +3904,35 @@ fn isDefaultUserMetaValue(value: std.json.Value) bool {
     };
 }
 
+fn userMetaTimestampKey(key: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, key, "custom_title")) return "custom_title_updated_at_ns";
+    if (std.mem.eql(u8, key, "archived")) return "archived_updated_at_ns";
+    if (std.mem.eql(u8, key, "auto_title")) return "auto_title_updated_at_ns";
+    return null;
+}
+
+fn isUserMetaTimestampKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "custom_title_updated_at_ns") or
+        std.mem.eql(u8, key, "archived_updated_at_ns") or
+        std.mem.eql(u8, key, "auto_title_updated_at_ns");
+}
+
+fn positiveTimestampNs(obj: std.json.ObjectMap, key: []const u8) ?i128 {
+    const v = obj.get(key) orelse return null;
+    if (v != .integer or v.integer <= 0) return null;
+    return v.integer;
+}
+
+fn putOptionalTimestamp(merged: *std.json.ObjectMap, arena: std.mem.Allocator, ts_key: []const u8, ts: ?i128) error{OutOfMemory}!void {
+    if (ts) |val| {
+        if (val > 0) {
+            try merged.put(arena, ts_key, .{ .integer = std.math.cast(i64, val) orelse return });
+            return;
+        }
+    }
+    _ = merged.swapRemove(ts_key);
+}
+
 pub fn mergeRefreshedMeta(
     allocator: std.mem.Allocator,
     legacy_bytes: []const u8,
@@ -3750,11 +3964,33 @@ pub fn mergeRefreshedMeta(
             if (!merged.contains(key)) try merged.put(arena, key, shared_value);
             continue;
         }
+        if (isUserMetaTimestampKey(key)) continue;
         if (keyIn(&user_meta_keys, key)) {
+            const ts_key = userMetaTimestampKey(key).?;
+            const legacy_ts = positiveTimestampNs(legacy.object, ts_key);
+            const shared_ts = positiveTimestampNs(shared.object, ts_key);
             const legacy_value = merged.get(key) orelse {
                 try merged.put(arena, key, shared_value);
+                if (shared_ts != null) try putOptionalTimestamp(&merged, arena, ts_key, shared_ts);
                 continue;
             };
+            if (legacy_ts != null or shared_ts != null) {
+                const l_ts = legacy_ts orelse 0;
+                const s_ts = shared_ts orelse 0;
+                if (jsonScalarEql(legacy_value, shared_value)) {
+                    try putOptionalTimestamp(&merged, arena, ts_key, @max(l_ts, s_ts));
+                    continue;
+                }
+                if (l_ts > s_ts) {
+                    try putOptionalTimestamp(&merged, arena, ts_key, legacy_ts);
+                    continue;
+                }
+                if (s_ts > l_ts) {
+                    try merged.put(arena, key, shared_value);
+                    try putOptionalTimestamp(&merged, arena, ts_key, shared_ts);
+                    continue;
+                }
+            }
             if (jsonScalarEql(legacy_value, shared_value)) continue;
             if (legacy_written_later and !(isDefaultUserMetaValue(legacy_value) and !isDefaultUserMetaValue(shared_value))) continue;
             try merged.put(arena, key, shared_value);
@@ -3821,6 +4057,16 @@ pub const ForgottenDeletion = struct {
             log.warn("transcript", "session {s} was not started over, and its deletion marker could not be put back: {s}", .{ self.id.asSlice(), @errorName(err) });
     }
 };
+
+fn deletionFromDir(dir: []const u8) ?ForgottenDeletion {
+    const id_slice = std.fs.path.basename(dir);
+    const id = SessionId.fromSlice(id_slice) orelse return null;
+    const project_dir = std.fs.path.dirname(dir) orelse return null;
+    const projects_dir = std.fs.path.dirname(project_dir) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(projects_dir), "projects")) return null;
+    const sessions_root = std.fs.path.dirname(projects_dir) orelse return null;
+    return .{ .sessions_root = sessions_root, .id = id };
+}
 
 fn recordedDeletion(sessions_root: []const u8, sid: []const u8) enum { none, named, unreadable } {
     if (sessions_root.len == 0 or SessionId.fromSlice(sid) == null) return .none;
@@ -7004,9 +7250,74 @@ test "a deleted session that could not be started over stays deleted" {
     defer freeSessionList(listed, a);
     try std.testing.expectEqual(@as(usize, 0), listed.len);
     try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(in_the_way.ptr));
+    {
+        var writer = try Writer.init(a, T.cwd, shared, "m", rig.sid);
+        defer writer.deinit();
+        try std.testing.expect(isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+    }
+    try std.testing.expect(isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+    const still_listed = try listSessionsMerged(T.cwd, shared, .{ .path = rig.legacy_root }, a);
+    defer freeSessionList(still_listed, a);
+    try std.testing.expectEqual(@as(usize, 0), still_listed.len);
+
     var writer = try Writer.init(a, T.cwd, shared, "m", rig.sid);
     defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    try std.testing.expect(isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+    try conv.appendText(.user, "started over");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
     try std.testing.expect(!isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+}
+
+test "a deleted session whose first flush fails stays deleted until a flush writes" {
+    const a = std.testing.allocator;
+    const T = TwoCopies;
+    var rig: T = undefined;
+    try rig.init(.{ T.first, T.plain }, .{ T.first, T.plain });
+    defer rig.deinit();
+    const shared: StateRoot = .{ .path = rig.shared_root };
+    var outcome = try deleteSessionEverywhere(a, shared, null, T.cwd, rig.sid);
+    defer outcome.deinit(a);
+    var writer = try Writer.init(a, T.cwd, shared, "m", rig.sid);
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "new conversation");
+
+    const blocking_transcript = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{rig.shared}, 0);
+    defer a.free(blocking_transcript);
+    try util_fs.mkdirParents(blocking_transcript);
+    try std.testing.expect(writer.flushWithOutcome(&conv) != .written);
+    try std.testing.expect(isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(blocking_transcript.ptr));
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    try std.testing.expect(!isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+}
+
+test "a deleted session whose marker cannot be removed refuses its first flush without writing a transcript" {
+    if (@import("builtin").os.tag == .windows or std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const T = TwoCopies;
+    var rig: T = undefined;
+    try rig.init(.{ T.first, T.plain }, .{ T.first, T.plain });
+    defer rig.deinit();
+    const shared: StateRoot = .{ .path = rig.shared_root };
+    var outcome = try deleteSessionEverywhere(a, shared, null, T.cwd, rig.sid);
+    defer outcome.deinit(a);
+    const markers = try std.fmt.allocPrintSentinel(a, "{s}/" ++ DELETED_MARKERS_DIR, .{rig.shared_root}, 0);
+    defer a.free(markers);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(markers.ptr, 0o500));
+    defer _ = pfs.chmod(markers.ptr, 0o700);
+    var writer = try Writer.init(a, T.cwd, shared, "m", rig.sid);
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "blocked");
+    try std.testing.expectEqual(FlushOutcome{ .failed = .io_error }, writer.flushWithOutcome(&conv));
+    try std.testing.expect(isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
+    try std.testing.expect(!hasTranscriptFile(rig.shared));
 }
 
 test "a full disk does not keep a session from being deleted: an empty marker says the same, and hides the original in another place" {

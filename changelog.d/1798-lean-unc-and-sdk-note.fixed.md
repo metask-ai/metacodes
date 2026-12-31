@@ -1,0 +1,2 @@
+- Skip Windows UNC (`\\server\share\`), verbatim UNC (`\\?\UNC\server\share\`), verbatim/device drive (`\\?\C:\`, `\\.\C:\`), and forward-slash equivalent root prefixes in `ensureDirOrReadOnly` when creating Lean install directories, matching `#1774` (#1798).
+- Update `doc/GETTING_STARTED.md` and `doc/API.md` so they no longer claim upgrades keep the AgentCore SDK under `<prefix>/sdk/agentcore/`, accurately distinguishing published-release `install.sh`, `install.sh --dev`, `install.ps1`, and `metacodes update` (with and without `--no-sdk`) (#1798).
