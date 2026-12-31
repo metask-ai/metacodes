@@ -311,6 +311,7 @@ pub const provider = struct {
     pub const ids = @import("metacodes-ai").provider.ids;
     pub const metask_catalog = @import("metacodes-ai").provider.metask_catalog;
     pub const metask_ledger = @import("metacodes-ai").provider.metask_ledger;
+    pub const model_family = @import("metacodes-ai").provider.model_family;
     pub const model_listing = @import("metacodes-ai").provider.model_listing;
     pub const oauth = @import("metacodes-ai").provider.oauth;
     pub const offer = @import("metacodes-ai").provider.offer;
