@@ -20,15 +20,8 @@ pub const KnownLimits = struct {
     max_output_tokens: ?u32 = null,
 };
 
-pub fn builtinProfileLimits(
-    vendor: ?vendor_mod.Vendor,
-    request_profile: ?vendor_mod.RequestProfile,
-    wire: profile_mod.Protocol.Wire,
-    model: []const u8,
-) KnownLimits {
-    if (request_profile) |route| if (!route.acceptsOutputLimit()) return .{};
-    const declared_vendor = vendor orelse return .{};
-    const profile: *const profile_mod.ProviderProfile = switch (declared_vendor) {
+fn profileFor(vendor: vendor_mod.Vendor) ?*const profile_mod.ProviderProfile {
+    return switch (vendor) {
         .openai => &provider_registry.openai.PROFILE,
         .gemini => &provider_registry.gemini.PROFILE,
         .deepseek => &provider_registry.deepseek.PROFILE,
@@ -37,8 +30,48 @@ pub fn builtinProfileLimits(
         .glm => &provider_registry.zai_coding_plan.PROFILE,
         .qwen => &provider_registry.qwen.PROFILE,
         .openrouter => &provider_registry.openrouter.PROFILE,
-        .claude, .mistral, .metask => return .{},
+        .claude, .mistral, .metask => null,
     };
+}
+
+fn hostOf(url: []const u8, buffer: []u8) ?[]const u8 {
+    const uri = std.Uri.parse(url) catch return null;
+    const component = uri.host orelse return null;
+    const host = component.toRaw(buffer) catch return null;
+    if (host.len == 0) return null;
+    if (host[host.len - 1] == '.') return host[0 .. host.len - 1];
+    return host;
+}
+
+fn channelHostIs(base_url: []const u8, host: []const u8) bool {
+    var buffer: [256]u8 = undefined;
+    const channel_host = hostOf(base_url, &buffer) orelse return false;
+    return std.ascii.eqlIgnoreCase(channel_host, host);
+}
+
+fn isOfficialEndpoint(vendor: vendor_mod.Vendor, endpoint: []const u8) bool {
+    var buffer: [256]u8 = undefined;
+    const host = hostOf(endpoint, &buffer) orelse return false;
+    if (profileFor(vendor)) |profile| for (profile.channels) |channel| {
+        if (channelHostIs(channel.base_url, host)) return true;
+    };
+    for (provider_registry.BUILTIN_PROFILES) |candidate| for (candidate.channels) |channel| for (channel.routes) |route| {
+        const declared = route.dialect orelse continue;
+        if (declared == vendor and channelHostIs(channel.base_url, host)) return true;
+    };
+    return false;
+}
+
+pub fn builtinProfileLimits(
+    vendor: ?vendor_mod.Vendor,
+    request_profile: ?vendor_mod.RequestProfile,
+    wire: profile_mod.Protocol.Wire,
+    model: []const u8,
+    endpoint: []const u8,
+) KnownLimits {
+    if (request_profile) |route| if (!route.acceptsOutputLimit()) return .{};
+    const declared_vendor = vendor orelse return .{};
+    const profile = profileFor(declared_vendor) orelse return .{};
     for (profile.models) |entry| {
         if (!model_name.eqlIgnoreCase(entry.request_model_id, model)) continue;
         if (entry.protocols.len > 0) {
@@ -52,9 +85,10 @@ pub fn builtinProfileLimits(
             if (!supports_protocol) return .{};
         }
         if (entry.limits.provenance.freshness != .known) return .{};
+        const listed_output = if ((entry.limits.max_output_tokens orelse 0) != 0) entry.limits.max_output_tokens else null;
         return .{
             .context_window = if ((entry.limits.context_window orelse 0) != 0) entry.limits.context_window else null,
-            .max_output_tokens = if ((entry.limits.max_output_tokens orelse 0) != 0) entry.limits.max_output_tokens else null,
+            .max_output_tokens = if (isOfficialEndpoint(declared_vendor, endpoint)) listed_output else null,
         };
     }
     return .{};
@@ -99,24 +133,60 @@ pub fn resolveOutputBudget(
 }
 
 test "builtinProfileLimits returns verified limits only for matching vendor and protocol" {
-    const gpt_resp = builtinProfileLimits(.openai, null, .openai_responses, "gpt-6-astra");
+    const gpt_resp = builtinProfileLimits(.openai, null, .openai_responses, "gpt-6-astra", "https://api.openai.com/v1");
     try std.testing.expectEqual(@as(?u32, 1_050_000), gpt_resp.context_window);
     try std.testing.expectEqual(@as(?u32, 128_000), gpt_resp.max_output_tokens);
 
-    const gpt_chat = builtinProfileLimits(.openai, null, .openai_chat, "gpt-6-astra");
+    const gpt_chat = builtinProfileLimits(.openai, null, .openai_chat, "gpt-6-astra", "https://api.openai.com/v1");
     try std.testing.expectEqual(@as(?u32, null), gpt_chat.context_window);
     try std.testing.expectEqual(@as(?u32, null), gpt_chat.max_output_tokens);
 
-    const codex = builtinProfileLimits(.openai, .chatgpt_codex, .openai_responses, "gpt-6-astra");
+    const codex = builtinProfileLimits(.openai, .chatgpt_codex, .openai_responses, "gpt-6-astra", "https://api.openai.com/v1");
     try std.testing.expectEqual(@as(?u32, null), codex.max_output_tokens);
 
-    const qwen = builtinProfileLimits(.qwen, null, .openai_chat, "qwen3.8-max");
+    const qwen = builtinProfileLimits(.qwen, null, .openai_chat, "qwen3.8-max", "https://dashscope.aliyuncs.com/compatible-mode/v1");
     try std.testing.expectEqual(@as(?u32, null), qwen.context_window);
     try std.testing.expectEqual(@as(?u32, null), qwen.max_output_tokens);
 
-    const gemini = builtinProfileLimits(.gemini, null, .gemini_generate_content, "gemini-4-argon");
+    const gemini = builtinProfileLimits(.gemini, null, .gemini_generate_content, "gemini-4-argon", "https://generativelanguage.googleapis.com");
     try std.testing.expectEqual(@as(?u32, 1_048_576), gemini.context_window);
     try std.testing.expectEqual(@as(?u32, 65_536), gemini.max_output_tokens);
+}
+
+test "builtinProfileLimits keeps the window for any endpoint and the output limit only for the official one" {
+    const official = builtinProfileLimits(.deepseek, null, .openai_chat, "deepseek-v4-pro", "https://api.deepseek.com");
+    try std.testing.expectEqual(@as(?u32, 1_048_576), official.context_window);
+    try std.testing.expectEqual(@as(?u32, 393_216), official.max_output_tokens);
+
+    const relayed = builtinProfileLimits(.deepseek, null, .openai_chat, "deepseek-v4-pro", "http://127.0.0.1:9/v1");
+    try std.testing.expectEqual(@as(?u32, 1_048_576), relayed.context_window);
+    try std.testing.expectEqual(@as(?u32, null), relayed.max_output_tokens);
+
+    const gemini_relayed = builtinProfileLimits(.gemini, null, .gemini_generate_content, "gemini-4-argon", "https://gateway.example");
+    try std.testing.expectEqual(@as(?u32, 1_048_576), gemini_relayed.context_window);
+    try std.testing.expectEqual(@as(?u32, null), gemini_relayed.max_output_tokens);
+}
+
+test "isOfficialEndpoint matches the profile endpoints by host name only" {
+    try std.testing.expect(isOfficialEndpoint(.deepseek, "https://api.deepseek.com"));
+    try std.testing.expect(isOfficialEndpoint(.deepseek, "https://api.deepseek.com/anthropic/v1/messages"));
+    try std.testing.expect(isOfficialEndpoint(.deepseek, "https://API.DeepSeek.COM./v1"));
+    try std.testing.expect(isOfficialEndpoint(.deepseek, "https://api.deepseek.com:443/v1"));
+    try std.testing.expect(isOfficialEndpoint(.gemini, "https://generativelanguage.googleapis.com/"));
+    try std.testing.expect(isOfficialEndpoint(.glm, "https://api.z.ai/api/coding/paas/v4"));
+    try std.testing.expect(isOfficialEndpoint(.glm, "https://open.bigmodel.cn/api/anthropic"));
+    try std.testing.expect(isOfficialEndpoint(.kimi, "https://api.kimi.com/coding/v1"));
+    try std.testing.expect(isOfficialEndpoint(.kimi, "https://api.moonshot.cn/v1"));
+
+    try std.testing.expect(!isOfficialEndpoint(.deepseek, "https://api.deepseek.com.evil.com"));
+    try std.testing.expect(!isOfficialEndpoint(.deepseek, "https://api.deepseek.com.evil.com./v1"));
+    try std.testing.expect(!isOfficialEndpoint(.deepseek, "https://evil.example/api.deepseek.com"));
+    try std.testing.expect(!isOfficialEndpoint(.deepseek, "https://api.deepseek.com@evil.example"));
+    try std.testing.expect(!isOfficialEndpoint(.deepseek, "http://127.0.0.1:9"));
+    try std.testing.expect(!isOfficialEndpoint(.deepseek, "https://api.moonshot.cn/v1"));
+    try std.testing.expect(!isOfficialEndpoint(.gemini, "https://api.deepseek.com"));
+    try std.testing.expect(!isOfficialEndpoint(.claude, "https://api.deepseek.com"));
+    try std.testing.expect(!isOfficialEndpoint(.deepseek, "not a url"));
 }
 
 test "resolveOutputBudget caps catalog and builtin limits at half the window and leaves unknown models unsent" {

@@ -30,7 +30,7 @@
 //!     inline_data part,issue #10;图像 **tool_result**(Read 工具)也已做——Gemini 3 系发
 //!     官方 multimodal functionResponse,旧世代发同级 inline_data part,见
 //!     serializeGeminiContent;图像输出/其它媒体仍未做。)
-//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明了 gemini 方言时,`--max-tokens` 和 run policy 的 max_tokens override 作为 `maxOutputTokens` 外发原值并作请求预算;未显式指定且无 Host 声明时,catalog 或已核实内置 profile 的输出上限按 `min(limit, window / 2)` 外发并作请求预算。没声明的路由、未知模型和 Host 声明只进本地预算,从不外发;context window 按 Host 声明 > ModelContext > catalog > 已核实内置 profile > 1M 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
+//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明了 gemini 方言时,`--max-tokens` 和 run policy 的 max_tokens override 作为 `maxOutputTokens` 外发原值并作请求预算;未显式指定且无 Host 声明时,catalog 的输出上限,或已核实内置 profile 的输出上限(后者只在请求地址是该厂商的官方端点时)按 `min(limit, window / 2)` 外发并作请求预算。没声明的路由、非官方端点上的内置型号、未知模型和 Host 声明只进本地预算,从不外发;context window 按 Host 声明 > ModelContext > catalog > 已核实内置 profile > 1M 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
 //!
 //! 取舍登记:keep_alive=false(每请求新连接)——牺牲真后端连接池(省 TLS 握手)换稳定性;
 //! 流式请求被长流独占,池化收益本就小,且当前 per-job client 用法几乎不复用连接。
@@ -296,7 +296,7 @@ pub const GeminiClient = struct {
         );
     }
     fn builtinLimitsFor(self: *const GeminiClient, model: []const u8, vendor: ?dialect_mod.Vendor) model_limits_mod.KnownLimits {
-        return model_limits_mod.builtinProfileLimits(vendor, self.declared_dialect.request_profile, .gemini_generate_content, model);
+        return model_limits_mod.builtinProfileLimits(vendor, self.declared_dialect.request_profile, .gemini_generate_content, model, self.base_url);
     }
     fn windowForWithBuiltin(self: *const GeminiClient, model: []const u8, builtin: model_limits_mod.KnownLimits) context_pressure.Window {
         return model_limits_mod.resolveWindow(

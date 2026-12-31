@@ -1,6 +1,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("test_core");
+const platform = @import("platform");
 
 const types = cc.types_mod;
 const Declaration = cc.api_dialect.DialectDeclaration;
@@ -393,6 +394,30 @@ test "L2 output limit: a server that holds an accurate window rejects once, and 
     try std.testing.expect(std.mem.indexOf(u8, retried.body(), "\"max_tokens\":100000") != null);
 }
 
+const Endpoint = union(enum) {
+    local,
+    url: []const u8,
+};
+
+const OfficialHost = struct {
+    var live_port: std.atomic.Value(u16) = .init(0);
+
+    fn install(port: u16) void {
+        live_port.store(port, .release);
+        platform.name_lookup.replaceSystemLookupForTest(resolve);
+    }
+
+    fn remove() void {
+        platform.name_lookup.replaceSystemLookupForTest(null);
+    }
+
+    fn resolve(_: std.Io.net.HostName, io: std.Io, answers: *platform.name_lookup.Answers, _: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
+        defer answers.close(io);
+        const address: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = live_port.load(.acquire) } };
+        answers.putOne(io, .{ .address = address }) catch return;
+    }
+};
+
 fn sendWithLimits(
     a: std.mem.Allocator,
     route: Route,
@@ -400,10 +425,30 @@ fn sendWithLimits(
     declarations: cc.image_capability.Declarations,
     model_override: ?[]const u8,
 ) !Sent {
+    return sendAt(a, route, .local, limits, declarations, model_override);
+}
+
+fn sendAt(
+    a: std.mem.Allocator,
+    route: Route,
+    endpoint: Endpoint,
+    limits: cc.api_model_limits.ModelLimitsSource,
+    declarations: cc.image_capability.Declarations,
+    model_override: ?[]const u8,
+) !Sent {
     var server = try harness.MockServer.startCassette(&.{route.sse()}, 0);
     defer server.stop();
-    const url = try server.urlOwned(a);
+    const url = switch (endpoint) {
+        .local => try server.urlOwned(a),
+        .url => |text| try a.dupe(u8, text),
+    };
     defer a.free(url);
+    const official = switch (endpoint) {
+        .local => false,
+        .url => true,
+    };
+    if (official) OfficialHost.install(server.port);
+    defer if (official) OfficialHost.remove();
     var owned = try cc.api_provider_factory.makeProviderWithOptions(a, route.kind, .{ .fixed = "key" }, route.model, url, route.protocol, .builtin(), .{
         .dialect = route.dialect,
         .limits = limits,
@@ -425,31 +470,96 @@ fn sendWithLimits(
     return .{ .body = try a.dupe(u8, request.body()), .budget = budget, .body_idle_limit_ms = idle_limit };
 }
 
-test "L2 output limit: known builtin models with no explicit limit emit and reserve their real limit and window" {
+test "L2 output limit: known builtin models with no explicit limit emit and reserve their real limit and window at their official endpoint" {
     const a = std.testing.allocator;
-    const Case = struct { route: Route, window: u32, output: u32, added: []const u8 };
+    const Case = struct { route: Route, url: []const u8, window: u32, output: u32, added: []const u8 };
     const cases = [_]Case{
-        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .deepseek }, .model = "deepseek-v4-pro" }, .window = 1_048_576, .output = 393_216, .added = ",\"max_tokens\":393216" },
-        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .kimi }, .model = "kimi-k3.1-pro" }, .window = 1_048_576, .output = 131_072, .added = ",\"max_completion_tokens\":131072" },
-        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .minimax }, .model = "MiniMax-M3" }, .window = 1_000_000, .output = 131_072, .added = ",\"max_completion_tokens\":131072" },
-        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .glm }, .model = "glm-5.3" }, .window = 1_000_000, .output = 128_000, .added = ",\"max_tokens\":128000" },
-        .{ .route = .{ .kind = .openai, .protocol = .responses, .dialect = .{ .model = .openai }, .model = "gpt-6-astra" }, .window = 1_050_000, .output = 128_000, .added = ",\"max_output_tokens\":128000" },
-        .{ .route = .{ .kind = .gemini, .dialect = .{ .route = .gemini }, .model = "gemini-4-argon" }, .window = 1_048_576, .output = 65_536, .added = ",\"generation_config\":{\"maxOutputTokens\":65536}" },
-        .{ .route = .{ .kind = .gemini, .dialect = .{ .route = .gemini }, .model = "gemini-3.8-flash" }, .window = 1_048_576, .output = 65_536, .added = ",\"generation_config\":{\"maxOutputTokens\":65536}" },
+        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .deepseek }, .model = "deepseek-v4-pro" }, .url = "http://api.deepseek.com", .window = 1_048_576, .output = 393_216, .added = ",\"max_tokens\":393216" },
+        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .kimi }, .model = "kimi-k3.1-pro" }, .url = "http://api.moonshot.cn/v1", .window = 1_048_576, .output = 131_072, .added = ",\"max_completion_tokens\":131072" },
+        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .minimax }, .model = "MiniMax-M3" }, .url = "http://api.minimax.cn/v1", .window = 1_000_000, .output = 131_072, .added = ",\"max_completion_tokens\":131072" },
+        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .glm }, .model = "glm-5.3" }, .url = "http://open.bigmodel.cn/api/coding/paas/v4", .window = 1_000_000, .output = 128_000, .added = ",\"max_tokens\":128000" },
+        .{ .route = .{ .kind = .openai, .protocol = .responses, .dialect = .{ .model = .openai }, .model = "gpt-6-astra" }, .url = "http://api.openai.com/v1", .window = 1_050_000, .output = 128_000, .added = ",\"max_output_tokens\":128000" },
+        .{ .route = .{ .kind = .gemini, .dialect = .{ .route = .gemini }, .model = "gemini-4-argon" }, .url = "http://generativelanguage.googleapis.com", .window = 1_048_576, .output = 65_536, .added = ",\"generation_config\":{\"maxOutputTokens\":65536}" },
+        .{ .route = .{ .kind = .gemini, .dialect = .{ .route = .gemini }, .model = "gemini-3.8-flash" }, .url = "http://generativelanguage.googleapis.com", .window = 1_048_576, .output = 65_536, .added = ",\"generation_config\":{\"maxOutputTokens\":65536}" },
     };
     for (cases) |case| {
         errdefer std.debug.print("model: {s}\n", .{case.route.model});
-        const sent = try sendWithLimits(a, case.route, .{}, .{}, null);
+        const sent = try sendAt(a, case.route, .{ .url = case.url }, .{}, .{}, null);
         defer a.free(sent.body);
         try std.testing.expectEqual(case.output, sent.budget);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sent.body, case.added));
-        var owned = try cc.api_provider_factory.makeProviderWithOptions(a, case.route.kind, .{ .fixed = "key" }, case.route.model, null, case.route.protocol, .builtin(), .{
+        var owned = try cc.api_provider_factory.makeProviderWithOptions(a, case.route.kind, .{ .fixed = "key" }, case.route.model, case.url, case.route.protocol, .builtin(), .{
             .dialect = case.route.dialect,
         });
         defer owned.deinit();
         try std.testing.expectEqual(case.window, owned.provider().maxInputTokens());
         try std.testing.expectEqual(case.output, owned.provider().outputReserveFor(null));
     }
+}
+
+test "L2 output limit: a builtin model behind another endpoint sends the 0.19.3 bytes on OpenAI Chat, OpenAI Responses, Gemini, and DeepSeek Chat" {
+    const a = std.testing.allocator;
+    const Case = struct { route: Route, url: []const u8, local_budget: u32, added: []const u8 };
+    const cases = [_]Case{
+        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .kimi }, .model = "kimi-k3.1-pro" }, .url = "http://api.moonshot.cn/v1", .local_budget = 4096, .added = ",\"max_completion_tokens\":131072" },
+        .{ .route = .{ .kind = .openai, .protocol = .responses, .dialect = .{ .model = .openai }, .model = "gpt-6-astra" }, .url = "http://api.openai.com/v1", .local_budget = 4096, .added = ",\"max_output_tokens\":128000" },
+        .{ .route = .{ .kind = .gemini, .dialect = .{ .route = .gemini }, .model = "gemini-4-argon" }, .url = "http://generativelanguage.googleapis.com", .local_budget = 8192, .added = ",\"generation_config\":{\"maxOutputTokens\":65536}" },
+        .{ .route = .{ .kind = .openai, .dialect = .{ .route = .deepseek }, .model = "deepseek-v4-pro" }, .url = "http://api.deepseek.com", .local_budget = 4096, .added = ",\"max_tokens\":393216" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("model: {s}\n", .{case.route.model});
+        const official = try sendAt(a, case.route, .{ .url = case.url }, .{}, .{}, null);
+        defer a.free(official.body);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, official.body, case.added));
+        const local = try sendAt(a, case.route, .local, .{}, .{}, null);
+        defer a.free(local.body);
+        try expectNoLimitField(local.body);
+        try std.testing.expectEqual(case.local_budget, local.budget);
+        const without_limit = try std.mem.replaceOwned(u8, a, official.body, case.added, "");
+        defer a.free(without_limit);
+        try std.testing.expectEqualStrings(local.body, without_limit);
+    }
+}
+
+test "L2 output limit: an endpoint that only looks like an official host sends no builtin limit, and official spellings do" {
+    const a = std.testing.allocator;
+    const route = Route{ .kind = .openai, .dialect = .{ .route = .deepseek }, .model = "deepseek-v4-pro" };
+    const official = [_][]const u8{
+        "http://api.deepseek.com",
+        "http://API.DeepSeek.COM./",
+        "http://api.deepseek.com:443/v1",
+    };
+    for (official) |url| {
+        errdefer std.debug.print("url: {s}\n", .{url});
+        const sent = try sendAt(a, route, .{ .url = url }, .{}, .{}, null);
+        defer a.free(sent.body);
+        try std.testing.expectEqual(@as(u32, 393_216), sent.budget);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sent.body, ",\"max_tokens\":393216"));
+    }
+    const look_alike = [_][]const u8{
+        "http://api.deepseek.com.evil.com",
+        "http://api.deepseek.com.evil.com./v1",
+        "http://evil-api.deepseek.com",
+        "http://api.deepseek.co",
+        "http://my-gateway.example/v1",
+    };
+    for (look_alike) |url| {
+        errdefer std.debug.print("url: {s}\n", .{url});
+        const sent = try sendAt(a, route, .{ .url = url }, .{}, .{}, null);
+        defer a.free(sent.body);
+        try expectNoLimitField(sent.body);
+        try std.testing.expectEqual(@as(u32, 4096), sent.budget);
+    }
+}
+
+test "L2 output limit: an explicit limit on an official endpoint is sent as given and is the budget" {
+    const a = std.testing.allocator;
+    const route = Route{ .kind = .openai, .dialect = .{ .route = .deepseek }, .model = "deepseek-v4-pro" };
+    const sent = try sendAt(a, route, .{ .url = "http://api.deepseek.com" }, .{ .max_tokens_override = 1234 }, .{}, null);
+    defer a.free(sent.body);
+    try std.testing.expectEqual(@as(u32, 1234), sent.budget);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sent.body, ",\"max_tokens\":1234"));
+    try std.testing.expect(std.mem.indexOf(u8, sent.body, "393216") == null);
 }
 
 test "L2 output limit: catalog limits emit min(output, window / 2) and update window on OpenAI Chat, Responses, and Gemini" {
