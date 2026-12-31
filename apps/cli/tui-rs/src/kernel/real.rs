@@ -3137,9 +3137,9 @@ impl Kernel for RealKernel {
                 if let Some(prev) = self.0.take()
                     && let Err(why) = std::env::set_current_dir(&prev)
                 {
-                    (self.1)(KernelMsg::Warning(crate::l10n::resume_folder_not_restored(
-                        &prev.display().to_string(),
-                        &why.to_string(),
+                    (self.1)(KernelMsg::Warning(format!(
+                        "The working directory could not be set back to {}: {why}",
+                        crate::app::sessions::shown(&prev.display().to_string())
                     )));
                 }
             }
