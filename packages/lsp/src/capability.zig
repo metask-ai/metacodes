@@ -51,7 +51,7 @@ pub const Unavailable = struct {
     /// `buf` 建议 `WHY_BUF` 字节;不够时退回不含 detail 的静态串(绝不截断出半截单词)。
     pub fn why(self: Unavailable, buf: []u8) []const u8 {
         return switch (self.reason) {
-            .lsp_disabled => "language server integration is not available in this context (it is on by default in the main session; --no-lsp turns it off)",
+            .lsp_disabled => "language server integration is not available in this context (on by default; only headless -p mode accepts --no-lsp to turn it off)",
             .no_server_for_language => "no language server is registered for this file type",
             .server_not_installed => std.fmt.bufPrint(
                 buf,
@@ -128,6 +128,8 @@ test "why: lsp_disabled 说清'默认是开的' + 关它的开关名" {
     // 默认翻转后措辞必须跟着翻:引导用户去掉 --no-lsp,而不是再加一个已经默认开的 --lsp。
     try testing.expect(std.mem.indexOf(u8, s, "--no-lsp") != null);
     try testing.expect(std.mem.indexOf(u8, s, "on by default") != null);
+    try testing.expect(std.mem.indexOf(u8, s, "-p") != null);
+    try testing.expect(std.mem.indexOf(u8, s, "only headless -p mode accepts --no-lsp") != null);
 }
 
 test "actionability: 能装的排在没得治的前面(混合候选文件时的取舍)" {
