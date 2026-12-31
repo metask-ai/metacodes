@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { isUint8Array } = require('node:util/types');
+const { isMainThread } = require('node:worker_threads');
 
 const ABI_REVISION = 39;
 const AUTO_TITLE_DEFAULT = 0;
@@ -732,7 +733,7 @@ class Runtime {
     };
     this._handle = coreCall('runtime.create', this._native.runtimeCreate, this.tools, this.hostTools.map(descriptor),
       dispatch, preview, processSettings, {
-        servers: mcpServers(servers), mcpCatalogLimits, processPlugins: sources,
+        worker: !isMainThread, servers: mcpServers(servers), mcpCatalogLimits, processPlugins: sources,
         hostStreamTools: this.hostStreamTools.map(descriptor),
         enableTeams: enableTeams ? 1n : 0n,
         progressUpdates: progressUpdates ? 1n : 0n,
