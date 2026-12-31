@@ -1356,6 +1356,16 @@ unchanged by these selections and AgentCore Sessions do not implicitly inherit C
 the executable belongs to up to date from CloudBase, the default release base for every
 install; a development install is replaced by the release (doc/UPDATE_DESIGN.md §15).
 `--release-base` names another base for one run and is not recorded.
+- **AgentCore SDK:** whenever the installer runs without an SDK, it receives
+  `--no-sdk` and removes an earlier `<prefix>/sdk/agentcore/` unless a link or
+  running process still uses it. That happens during `metacodes update` when
+  the release carries no SDK, during `scripts/install.sh` when no SDK is
+  supplied (published releases download a matching SDK when the release carries
+  one unless `--no-sdk` is passed; `--dev` requires `--with-sdk` or `--sdk`;
+  local archives require `--sdk`), and during `scripts/install.ps1` when `-Sdk`
+  is absent. Passing `--no-sdk` to `metacodes update` keeps the installed SDK
+  as it is ([GETTING_STARTED.md](GETTING_STARTED.md),
+  [INSTALL_DESIGN.md](INSTALL_DESIGN.md#4-installer)).
 - **Lean component:** a downloaded Lean kernel that matches the new version's
   pin is kept. The new version's is downloaded when the install had a
   downloaded one or any project on the machine has active project rules

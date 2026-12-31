@@ -4124,11 +4124,33 @@ fn choosing_the_session_that_is_already_open_keeps_its_wakeup() {
 #[test]
 fn release_failed_hides_raw_engine_error_names_while_preserving_readable_words() {
     assert_eq!(
+        share_text::release_failed("disk full: ENOSPC"),
+        "Not released: disk full."
+    );
+    assert!(!share_text::release_failed("\u{202E}disk is full").contains('\u{202E}'));
+    assert!(!share_text::release_failed("\u{202E}CoreError: ReleaseFailed").contains("CoreError"));
+    assert_eq!(
         share_text::release_failed("CoreError: ReleaseFailed"),
         "Not released: could not hand over this session; try again in a moment."
     );
     assert_eq!(
+        share_text::release_failed("CoreError: core error: ReleaseFailed"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
         share_text::release_failed("InvalidState: SessionOpen"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("InvalidState: invalid state: SessionOpen"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("InternalError: FooBar"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("CoreError: core error: OutOfMemory"),
         "Not released: could not hand over this session; try again in a moment."
     );
     assert_eq!(

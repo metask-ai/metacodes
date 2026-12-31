@@ -149,6 +149,7 @@ pub fn buildCurlArgv(
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{
         curl_path,
+        "-q",
         "-f",
         "-sS",
         "--max-redirs",
@@ -440,20 +441,18 @@ test "buildCurlArgv passes -g and -- before url and enforces required tree_stop"
         .max_bytes = 1024,
     });
     try testing.expect(argv.len >= 4);
+    try testing.expectEqualStrings("-q", argv[1]);
     try testing.expectEqualStrings("--", argv[argv.len - 2]);
     try testing.expectEqualStrings(target_url, argv[argv.len - 1]);
 
     var has_globoff = false;
-    var has_disable_curlrc = false;
     var proto_value: ?[]const u8 = null;
     for (argv, 0..) |arg, i| {
-        if (std.mem.eql(u8, arg, "-q")) has_disable_curlrc = true;
         if (std.mem.eql(u8, arg, "-g")) has_globoff = true;
         if (std.mem.eql(u8, arg, "--proto") and i + 1 < argv.len) proto_value = argv[i + 1];
     }
-    try testing.expect(!has_disable_curlrc);
     try testing.expect(has_globoff);
-    try testing.expectEqualStrings("=https", proto_value.?);
+    try testing.expectEqualStrings("=https", proto_value orelse return error.TestUnexpectedResult);
 
     const bridge: ProgressBridge = .{
         .io = testing.io,
@@ -464,6 +463,7 @@ test "buildCurlArgv passes -g and -- before url and enforces required tree_stop"
     };
     const cap_opts = buildCaptureOpts(5000, .{ .max_bytes = 1024 }, &bridge);
     try testing.expectEqual(platform.process.TreeStop.required, cap_opts.tree_stop);
+    try testing.expect(cap_opts.inherit_env);
 }
 
 test "mapCaptureError distinguishes every capture error from CurlUnavailable" {

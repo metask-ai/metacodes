@@ -409,7 +409,9 @@ pub fn run(
     if (run_options.learning_turn) |*learning| learning.task_hint = task_hint_env orelse "";
     run_options.obligations = obligation_runtime;
     run_options.cost_budget_usd = cost_budget_usd;
-    run_options.model_error_out = model_error_out;
+    var local_model_error: ?@import("metacodes-internal").api.model_error.Detail = null;
+    const detail_slot = model_error_out orelse &local_model_error;
+    run_options.model_error_out = detail_slot;
     // Lesson headers name the run by its journal id (stable for the Run).
     run_options.learning_turn = learning_turn_mod.labelled(run_options.learning_turn, run_control);
     // 输出语义账本:最终结果由 core 定性并组装。取代旧的 lastAssistantText 猜测——那个只看
@@ -611,6 +613,7 @@ pub fn run(
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
         printIntegrityNotice(allocator, &integrity_report);
         printStopNotice(result, abort_reason);
+        if (result.stop_reason == .api_error) printApiErrorNotice(detail_slot.*);
     }
     // stdout carries the answer (or the result line); the stall notice goes to
     // stderr, where a person running the command still sees it.
@@ -899,6 +902,8 @@ pub fn resumeSuspended(
     const cost_budget_env = try platform_paths.envUtf8(allocator, "METACODES_COST_BUDGET");
     defer if (cost_budget_env) |raw| allocator.free(raw);
     resume_options.cost_budget_usd = if (cost_budget_env) |raw| parseCostBudgetUsd(raw) else null;
+    var local_model_error: ?@import("metacodes-internal").api.model_error.Detail = null;
+    resume_options.model_error_out = &local_model_error;
     if (resume_options.learning_turn) |*learning| learning.task_hint = task_hint_env orelse "";
     var integrity_report = test_integrity_mod.Report.init(allocator);
     defer integrity_report.deinit();
@@ -950,6 +955,7 @@ pub fn resumeSuspended(
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
         printIntegrityNotice(allocator, &integrity_report);
         printStopNotice(result, abort_reason);
+        if (result.stop_reason == .api_error) printApiErrorNotice(local_model_error);
     }
     if (result.stall) |report| printStallNotice(allocator, report);
     return runExitCode(result.stop_reason, abort_reason);
@@ -1656,6 +1662,80 @@ fn printStopNotice(result: agent_loop.RunResult, abort_reason: AbortReason) void
     }
     var buf: [STOP_NOTICE_BUF_LEN]u8 = undefined;
     if (runStopNotice(&buf, result.stop_reason, abort_reason, result.continuations)) |notice| std.debug.print("{s}\n", .{notice});
+}
+
+const API_ERROR_NOTICE_BUF_LEN = 1280;
+
+pub fn formatApiErrorNotice(buf: []u8, detail: @import("metacodes-internal").api.model_error.Detail) ?[]const u8 {
+    const show = switch (detail.category) {
+        .stream_interrupted, .connection => true,
+        .timeout => detail.http_status == null,
+        else => false,
+    };
+    if (!show) return null;
+    const view = detail.view();
+    const attempt_word = if (view.attempts == 1) "attempt" else "attempts";
+    const msg = if (view.message.len > 0) view.message else "The model request failed without further detail.";
+    return std.fmt.bufPrint(
+        buf,
+        "error: stopped (api_error, {s}, {d} {s}): {s}",
+        .{ @tagName(view.category), view.attempts, attempt_word, msg },
+    ) catch std.fmt.bufPrint(
+        buf,
+        "error: stopped (api_error, {s}, {d} {s})",
+        .{ @tagName(view.category), view.attempts, attempt_word },
+    ) catch null;
+}
+
+fn printApiErrorNotice(detail_opt: ?@import("metacodes-internal").api.model_error.Detail) void {
+    const detail = detail_opt orelse return;
+    var buf: [API_ERROR_NOTICE_BUF_LEN]u8 = undefined;
+    if (formatApiErrorNotice(&buf, detail)) |notice| std.debug.print("{s}\n", .{notice});
+}
+
+test "formatApiErrorNotice renders readable cause and attempt count for stream drops and connection failures" {
+    const model_error = @import("metacodes-internal").api.model_error;
+    var buf: [API_ERROR_NOTICE_BUF_LEN]u8 = undefined;
+
+    var capture = model_error.Capture{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
+
+    model_error.noteAttempt();
+    model_error.noteResponseHead(200, "req_1", null, "");
+    model_error.noteStreamReadError(error.RequestFailed);
+    var detail: model_error.Detail = .{};
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings(
+        "error: stopped (api_error, stream_interrupted, 1 attempt): The connection dropped while the response was streaming.",
+        formatApiErrorNotice(&buf, detail).?,
+    );
+
+    model_error.noteAttempt();
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings(
+        "error: stopped (api_error, stream_interrupted, 2 attempts): The connection dropped while the response was streaming.",
+        formatApiErrorNotice(&buf, detail).?,
+    );
+
+    model_error.noteTransportFailure(.connection, .retryable, "Could not reach the model endpoint: ConnectionRefused.");
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings(
+        "error: stopped (api_error, connection, 2 attempts): Could not reach the model endpoint: ConnectionRefused.",
+        formatApiErrorNotice(&buf, detail).?,
+    );
+
+    model_error.noteTransportFailure(.timeout, .retryable, "No response head within 30000 ms.");
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings(
+        "error: stopped (api_error, timeout, 2 attempts): No response head within 30000 ms.",
+        formatApiErrorNotice(&buf, detail).?,
+    );
+
+    model_error.noteResponseHead(529, "req_529", null, "");
+    model_error.noteHttpFailure(529, "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}");
+    capture.finish(&detail);
+    try std.testing.expect(formatApiErrorNotice(&buf, detail) == null);
 }
 
 const AbortReason = @import("metacodes-internal").util.abort.Reason;

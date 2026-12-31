@@ -954,8 +954,28 @@ pub fn choose_again() -> Vec<Effect> {
 }
 
 pub fn unlisted_line(why: &str) -> String {
-    let why = load_failure::in_words(why);
-    format!("{UNLISTED}{}.", why.trim_end_matches('.'))
+    if let Some(problem) = Problem::of(why) {
+        return format!("{UNLISTED}{}.", problem.says().trim_end_matches('.'));
+    }
+    let cleaned = load_failure::in_words(why);
+    let stripped = cleaned
+        .strip_prefix("listSessions failed: ")
+        .or_else(|| cleaned.strip_prefix("list_sessions failed: "))
+        .unwrap_or(&cleaned);
+    let stripped = super::share_text::strip_engine_prefixes(stripped)
+        .trim()
+        .trim_end_matches('.');
+    if stripped == "Unsupported" {
+        return format!("{UNLISTED}Unsupported.");
+    }
+    match super::share_text::readable_part(stripped) {
+        Some(readable)
+            if !readable.contains("listSessions") && !readable.contains("list_sessions") =>
+        {
+            format!("{UNLISTED}{readable}.")
+        }
+        _ => format!("{UNLISTED}please try again."),
+    }
 }
 
 pub fn unlisted(state: &mut UiState, why: &str) -> Vec<Effect> {
@@ -1452,6 +1472,9 @@ pub fn resumed(
         state.transcript.push(CellKind::ResultWarn, &text);
     }
     fx.push(Effect::Kernel(Ask::GoalRefresh {
+        epoch: state.session_epoch,
+    }));
+    fx.push(Effect::Kernel(Ask::RouteRefresh {
         epoch: state.session_epoch,
     }));
     fx.push(super::reports::ask(

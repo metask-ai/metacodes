@@ -1839,6 +1839,243 @@ fn signing_out_of_metask_moves_the_session_to_the_env_provider_or_leaves_it_unbo
 }
 
 #[test]
+fn adopt_metask_sign_out_keeps_flag_and_env_routes_and_unbinds_already_cleared_metask_session() {
+    use metacodes_tui::kernel::MetaskSignOut;
+    use metacodes_tui::kernel::SIGNED_OUT_UNBOUND;
+    use metacodes_tui::route::credentials::AuthPrecedence;
+    locked(|| {
+        let mut flag_boot = Boot::new();
+        let origin = flag_boot.provider.origin();
+        flag_boot.flags = Flags {
+            provider: Some("metask".into()),
+            model: Some("flag-model".into()),
+            api_key: Some(Secret::new("sk-flag-1111")),
+            base_url: Some(origin),
+            ..Flags::default()
+        };
+        let mut flag_session = flag_boot.start();
+        assert_eq!(
+            flag_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Kept
+        );
+        assert_eq!(flag_session.kernel().session_info().unbound, None);
+        assert_eq!(
+            flag_session
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .provider,
+            "metask"
+        );
+
+        let mut metask_env_boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        metask_env_boot.flags.provider = Some("metask".into());
+        metask_env_boot.flags.model = Some("session-model".into());
+        let mut metask_env_session = metask_env_boot.start();
+        assert_eq!(
+            metask_env_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Kept
+        );
+        assert_eq!(metask_env_session.kernel().session_info().unbound, None);
+        let metask_env_route = metask_env_session.kernel().route_summary().expect("route");
+        assert_eq!(metask_env_route.provider, "metask");
+        assert_eq!(metask_env_route.model, "session-model");
+        assert_eq!(metask_env_route.origin, Origin::Metask);
+
+        let mut signed_in_with_env =
+            metask_key_and_sign_in(Some(AuthPrecedence::OAuthFirst)).start();
+        assert_eq!(
+            signed_in_with_env
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .origin,
+            Origin::MetaskSignIn
+        );
+        let _ = std::fs::remove_file(
+            signed_in_with_env
+                .boot
+                .sandbox
+                .state
+                .join("oauth/metask.json"),
+        );
+        let after_env_switch = signed_in_with_env.kernel().adopt_metask_sign_out();
+        assert!(
+            matches!(after_env_switch, MetaskSignOut::Switched(_)),
+            "{after_env_switch:?}"
+        );
+        assert_eq!(signed_in_with_env.kernel().session_info().unbound, None);
+        let switched_route = signed_in_with_env.kernel().route_summary().expect("route");
+        assert_eq!(switched_route.provider, "metask");
+        assert_eq!(switched_route.model, "session-model");
+        assert_eq!(switched_route.origin, Origin::Metask);
+        let (head, body) = signed_in_with_env.first_request();
+        assert!(carries(&head, "sk-shell-metask-2222"));
+        assert!(leaks(&head, &body, "sk-shell-metask-2222").is_empty());
+
+        let mut metask_dotenv_boot = Boot::new()
+            .aimed_at_mock()
+            .file(".env", "METASK_API_KEY=sk-dotenv-metask-3333\n");
+        metask_dotenv_boot.flags.provider = Some("metask".into());
+        metask_dotenv_boot.flags.model = Some("session-model".into());
+        let mut metask_dotenv_session = metask_dotenv_boot.start();
+        assert_eq!(
+            metask_dotenv_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Kept
+        );
+        assert_eq!(metask_dotenv_session.kernel().session_info().unbound, None);
+        let metask_dotenv_route = metask_dotenv_session
+            .kernel()
+            .route_summary()
+            .expect("route");
+        assert_eq!(metask_dotenv_route.provider, "metask");
+        assert_eq!(metask_dotenv_route.model, "session-model");
+        assert_eq!(metask_dotenv_route.origin, Origin::Metask);
+
+        let signed_in_dotenv_base = Boot::new();
+        let dotenv_gateway = signed_in_dotenv_base.provider.origin();
+        let dotenv_expires = metacodes_tui::route::start::now_seconds() + 3600;
+        let mut signed_in_dotenv_boot = signed_in_dotenv_base
+            .aimed_at_mock()
+            .file(".env", "METASK_API_KEY=sk-dotenv-metask-4444\n")
+            .file(
+                "oauth/metask.json",
+                &json!({
+                    "schema_version": 1,
+                    "access_token": "tok-session-8888",
+                    "refresh_token": "refresh",
+                    "expires_at": dotenv_expires,
+                    "gateway_url": dotenv_gateway,
+                })
+                .to_string(),
+            );
+        signed_in_dotenv_boot.flags.provider = Some("metask".into());
+        signed_in_dotenv_boot.flags.model = Some("session-model".into());
+        signed_in_dotenv_boot.flags.auth_precedence = Some(AuthPrecedence::OAuthFirst);
+        let mut signed_in_with_dotenv = signed_in_dotenv_boot.start();
+        assert_eq!(
+            signed_in_with_dotenv
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .origin,
+            Origin::MetaskSignIn
+        );
+        let _ = std::fs::remove_file(
+            signed_in_with_dotenv
+                .boot
+                .sandbox
+                .state
+                .join("oauth/metask.json"),
+        );
+        let after_dotenv_switch = signed_in_with_dotenv.kernel().adopt_metask_sign_out();
+        assert!(
+            matches!(after_dotenv_switch, MetaskSignOut::Switched(_)),
+            "{after_dotenv_switch:?}"
+        );
+        assert_eq!(signed_in_with_dotenv.kernel().session_info().unbound, None);
+        let dotenv_switched_route = signed_in_with_dotenv
+            .kernel()
+            .route_summary()
+            .expect("route");
+        assert_eq!(dotenv_switched_route.provider, "metask");
+        assert_eq!(dotenv_switched_route.model, "session-model");
+        assert_eq!(dotenv_switched_route.origin, Origin::Metask);
+        let (dotenv_head, dotenv_body) = signed_in_with_dotenv.first_request();
+        assert!(carries(&dotenv_head, "sk-dotenv-metask-4444"));
+        assert!(leaks(&dotenv_head, &dotenv_body, "sk-dotenv-metask-4444").is_empty());
+
+        let blank_env_gateway = MockProvider::start(vec![]);
+        let mut blank_env_boot = Boot::new()
+            .env("METASK_API_KEY", "   \t ")
+            .file(
+                "oauth/metask.json",
+                &signed_in_to(&blank_env_gateway).to_string(),
+            )
+            .file(
+                "auth.json",
+                &json!({"selected_model": "session-model", "reasoning_effort": "low"}).to_string(),
+            );
+        blank_env_boot.flags.auth_precedence = Some(AuthPrecedence::OAuthFirst);
+        let mut blank_env_session = blank_env_boot.start();
+        assert_eq!(
+            blank_env_session
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .origin,
+            Origin::MetaskSignIn
+        );
+        let _ = std::fs::remove_file(
+            blank_env_session
+                .boot
+                .sandbox
+                .state
+                .join("oauth/metask.json"),
+        );
+        let _ = std::fs::remove_file(blank_env_session.boot.sandbox.state.join("auth.json"));
+        assert_eq!(
+            blank_env_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Unbound(SIGNED_OUT_UNBOUND.into())
+        );
+        assert_eq!(blank_env_session.kernel().route_summary(), None);
+        assert_eq!(
+            blank_env_session.kernel().session_info().unbound.as_deref(),
+            Some(SIGNED_OUT_UNBOUND)
+        );
+
+        let mut env_session = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .start();
+        assert_eq!(
+            env_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Kept
+        );
+        assert_eq!(env_session.kernel().session_info().unbound, None);
+        assert_eq!(
+            env_session
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .provider,
+            "deepseek"
+        );
+
+        let gateway = MockProvider::start(vec![]);
+        let mut stored_session = Boot::new()
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "session-model", "reasoning_effort": "low"}).to_string(),
+            )
+            .start();
+        assert_eq!(
+            stored_session
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .provider,
+            "metask"
+        );
+        let _ = std::fs::remove_file(stored_session.boot.sandbox.state.join("oauth/metask.json"));
+        let _ = std::fs::remove_file(stored_session.boot.sandbox.state.join("auth.json"));
+        assert_eq!(
+            stored_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Unbound(SIGNED_OUT_UNBOUND.into())
+        );
+        assert_eq!(stored_session.kernel().route_summary(), None);
+        assert_eq!(
+            stored_session.kernel().session_info().unbound.as_deref(),
+            Some(SIGNED_OUT_UNBOUND)
+        );
+    });
+}
+
+#[test]
 fn a_session_left_unbound_by_a_logout_refuses_runs_and_sends_nothing() {
     use metacodes_tui::kernel::real::UNBOUND_REFUSAL;
     locked(|| {
@@ -4665,5 +4902,381 @@ fn a_move_whose_offer_cannot_be_bound_yet_is_tried_again() {
         write(&oauth, &stored);
         assert!(s.kernel().run_finished(), "the move is tried again");
         expect_moved_turn(&mut s, "tok-session-8888", "after the retry");
+    });
+}
+
+fn drive_retired_refresh(s: &mut Started, state: &mut metacodes_tui::app::UiState) {
+    let ask = s.kernel().refresh_offers().expect("refresh offers");
+    state.offers_awaited = metacodes_tui::app::gateway_list::Awaited::Answer(ask);
+    let msg = s
+        .inbox
+        .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed { .. }));
+    let mut queue = std::collections::VecDeque::from(metacodes_tui::app::dispatch(
+        state,
+        metacodes_tui::app::Event::Kernel(msg),
+        state.clock,
+    ));
+    while let Some(effect) = queue.pop_front() {
+        if let metacodes_tui::app::Effect::Kernel(ask) = effect {
+            let ev = metacodes_tui::app::calls::perform(s.kernel(), ask);
+            for next in metacodes_tui::app::dispatch(state, ev, state.clock) {
+                queue.push_back(next);
+            }
+        }
+    }
+}
+
+fn transcript_texts(state: &metacodes_tui::app::UiState) -> Vec<String> {
+    state
+        .transcript
+        .cells()
+        .iter()
+        .map(|cell| cell.text.to_string())
+        .collect()
+}
+
+fn ui_state_for_started(s: &mut Started) -> metacodes_tui::app::UiState {
+    let info = s.kernel().session_info();
+    let mut state = metacodes_tui::app::UiState::new(info, 100, 30);
+    state.state_root = Some(s.boot.sandbox.state.clone());
+    if let Some(route) = s.kernel().route_summary() {
+        state.route_provider = Some(route.provider_name.clone());
+        state.route_endpoint = Some(route.endpoint.clone());
+        state.credential_label = Some(route.origin.label().to_string());
+        state.metask_sign_in = route.origin == Origin::MetaskSignIn;
+        state.effort = route.effort.clone();
+        state.route_model = Some(metacodes_tui::app::model_picker::ModelKey::new(
+            route.provider,
+            route.model,
+        ));
+    }
+    state.start_model_source = s.kernel().start_model_source();
+    state.has_endpoint_override = s.kernel().has_endpoint_override();
+    state
+}
+
+#[test]
+fn retired_metask_session_auth_model_switches_on_background_offers_refresh_and_writes_back_auth_json()
+ {
+    locked(|| {
+        let live_models = json!({
+            "object": "list",
+            "data": [{
+                "id": "DeepSeek-V4.1-Flash-1214",
+                "display_name": "DeepSeek V4.1 Flash 1214",
+                "capabilities": {
+                    "reasoning": {
+                        "supported": true,
+                        "translated": true,
+                        "efforts": ["low", "medium", "high"],
+                        "default_effort": "medium"
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let mut boot = Boot::new();
+        boot.provider = MockProvider::start(vec![Step::Json(live_models), Step::Text("ok".into())]);
+        let signed = signed_in_to(&boot.provider).to_string();
+        let mut s = boot
+            .file("oauth/metask.json", &signed)
+            .file(
+                "auth.json",
+                &json!({
+                    "selected_model": "DeepSeek-V4.1-Flash-1017",
+                    "reasoning_effort": "xhigh",
+                    "extra_keep": true
+                })
+                .to_string(),
+            )
+            .start();
+
+        assert_eq!(model_list_requests(&s.boot.provider), 0);
+        let route_before = s.kernel().route_summary().expect("route before");
+        assert_eq!(route_before.model, "DeepSeek-V4.1-Flash-1017");
+        assert_eq!(route_before.origin, Origin::MetaskSignIn);
+        assert!(matches!(
+            s.kernel().start_model_source(),
+            Some(metacodes_tui::route::start::StartModelSource::StoredAuth { .. })
+        ));
+
+        let mut state = ui_state_for_started(&mut s);
+        drive_retired_refresh(&mut s, &mut state);
+
+        let route_after = s.kernel().route_summary().expect("route after");
+        assert_eq!(route_after.model, "DeepSeek-V4.1-Flash-1214");
+        assert_eq!(route_after.effort.as_deref(), Some("medium"));
+        let auth_after: Value = serde_json::from_str(
+            &std::fs::read_to_string(s.boot.sandbox.state.join("auth.json")).expect("read auth"),
+        )
+        .expect("parse auth");
+        assert_eq!(auth_after["selected_model"], "DeepSeek-V4.1-Flash-1214");
+        assert_eq!(auth_after["reasoning_effort"], "medium");
+        assert_eq!(auth_after["extra_keep"], true);
+        assert!(
+            state
+                .transcript
+                .cells()
+                .iter()
+                .any(|c| c.text.contains("DeepSeek-V4.1-Flash-1017")
+                    && c.text.contains("DeepSeek-V4.1-Flash-1214"))
+        );
+        let (_head, body) = s.first_request();
+        assert_eq!(body["model"], "DeepSeek-V4.1-Flash-1214");
+    });
+}
+
+#[test]
+fn retired_metask_session_global_selection_switches_on_background_offers_refresh_and_writes_back_config_json()
+ {
+    locked(|| {
+        let old_models = json!({
+            "object": "list",
+            "data": [{
+                "id": "DeepSeek-V4.1-Flash-1017",
+                "display_name": "DeepSeek V4.1 Flash 1017",
+                "capabilities": {
+                    "reasoning": {
+                        "supported": true,
+                        "translated": true,
+                        "efforts": ["low", "medium", "high", "xhigh"],
+                        "default_effort": "medium"
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let new_models = json!({
+            "object": "list",
+            "data": [{
+                "id": "DeepSeek-V4.1-Flash-1214",
+                "display_name": "DeepSeek V4.1 Flash 1214",
+                "capabilities": {
+                    "reasoning": {
+                        "supported": true,
+                        "translated": true,
+                        "efforts": ["low", "medium", "high"],
+                        "default_effort": "medium"
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let mut seed_boot = Boot::new();
+        seed_boot.provider = MockProvider::start(vec![
+            Step::Json(old_models),
+            Step::Json(new_models),
+            Step::Text("ok".into()),
+        ]);
+        let signed = signed_in_to(&seed_boot.provider).to_string();
+
+        let mut seed = seed_boot
+            .file("oauth/metask.json", &signed)
+            .file(
+                "auth.json",
+                &json!({"selected_model": "DeepSeek-V4.1-Flash-1017"}).to_string(),
+            )
+            .start();
+        let _ = refresh(&mut seed);
+        seed.kernel()
+            .call(&Call::Json(
+                Slot::ProviderSetDefault,
+                json!({"provider": "metask", "model": "DeepSeek-V4.1-Flash-1017", "effort": "xhigh"})
+                    .to_string(),
+            ))
+            .expect("set global default");
+        let old_offer_id =
+            metacodes_tui::route::config_store::global_selection_offer_id(&seed.boot.sandbox.state)
+                .expect("old offer id");
+        let Started {
+            boot: kept_boot,
+            kernel: seed_kernel,
+            inbox: seed_inbox,
+        } = seed;
+        drop(seed_kernel);
+        drop(seed_inbox);
+        let saved_state = kept_boot.sandbox.state.clone();
+        let kept_files: Vec<(std::path::PathBuf, String)> =
+            ["config.json", "auth.json", "oauth/metask.json"]
+                .iter()
+                .map(|name| {
+                    let path = saved_state.join(name);
+                    let text = std::fs::read_to_string(&path).expect(name);
+                    (path, text)
+                })
+                .collect();
+        forget_the_gateway_list_this_process_holds();
+        for (path, text) in &kept_files {
+            write(path, text);
+        }
+
+        let saved_workspace = kept_boot.sandbox.workspace.clone();
+        let input = StartInput {
+            state_root: saved_state.clone(),
+            cwd: saved_workspace.clone(),
+            flags: Flags::default(),
+            env: Env::from_pairs(Vec::<(String, String)>::new()),
+            now: metacodes_tui::route::start::now_seconds(),
+        };
+        let config = RealConfig::startup(saved_state.clone(), saved_workspace.clone(), input);
+        let (sink, inbox) = kernel_support::channel_sink();
+        let mut s = Started {
+            boot: kept_boot,
+            kernel: RealKernel::start(config, sink),
+            inbox,
+        };
+
+        assert_eq!(model_list_requests(&s.boot.provider), 1);
+        let route_before = s.kernel().route_summary().expect("route before");
+        assert_eq!(route_before.model, "DeepSeek-V4.1-Flash-1017");
+        assert!(matches!(
+            s.kernel().start_model_source(),
+            Some(metacodes_tui::route::start::StartModelSource::StoredGlobal { .. })
+        ));
+
+        let mut state = ui_state_for_started(&mut s);
+        drive_retired_refresh(&mut s, &mut state);
+
+        let route_after = s.kernel().route_summary().expect("route after");
+        assert_eq!(route_after.model, "DeepSeek-V4.1-Flash-1214");
+        assert_eq!(route_after.effort.as_deref(), Some("medium"));
+        let new_offer_id =
+            metacodes_tui::route::config_store::global_selection_offer_id(&saved_state)
+                .expect("new offer id");
+        assert_ne!(new_offer_id, old_offer_id);
+        let (_head, body) = s.first_request();
+        assert_eq!(body["model"], "DeepSeek-V4.1-Flash-1214");
+    });
+}
+
+fn kernel_reports_a_truncated_metask_list(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let parts: Vec<u32> = core.split('.').filter_map(|s| s.parse().ok()).collect();
+    matches!(parts.as_slice(), [maj, min, pat] if (*maj, *min, *pat) >= (0, 24, 1))
+}
+
+fn bundle_takes_a_truncated_list_as_complete() -> bool {
+    let version = metacodes_tui::kernel::real::BUNDLE_VERSION;
+    if kernel_reports_a_truncated_metask_list(version) {
+        return false;
+    }
+    kernel_support::record_skip(
+        kernel_support::SkipKind::Version,
+        &format!(
+            "AgentCore {version} predates telling a truncated Metask model list from a complete one"
+        ),
+    );
+    true
+}
+
+#[test]
+fn a_truncated_metask_list_is_told_apart_from_agentcore_0_24_1_on() {
+    assert!(!kernel_reports_a_truncated_metask_list("0.23.0"));
+    assert!(!kernel_reports_a_truncated_metask_list("0.24.0"));
+    assert!(kernel_reports_a_truncated_metask_list(
+        "0.24.1-dev+5df6693bcbfa"
+    ));
+    assert!(kernel_reports_a_truncated_metask_list("0.25.0"));
+}
+
+#[test]
+fn retired_metask_session_truncated_refresh_does_not_replace_stored_model() {
+    if bundle_takes_a_truncated_list_as_complete() {
+        return;
+    }
+    locked(|| {
+        let page_one = json!({
+            "object": "list",
+            "data": [{ "id": "DeepSeek-V4.1-Flash-1214" }],
+            "has_more": true,
+            "last_id": "DeepSeek-V4.1-Flash-1214"
+        })
+        .to_string();
+        let gateway = MockProvider::start(vec![
+            Step::Json(page_one),
+            Step::Status(500, "internal error".into()),
+        ]);
+        let mut s = Boot::new()
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "DeepSeek-V4.1-Flash-1017"}).to_string(),
+            )
+            .start();
+
+        let mut state = ui_state_for_started(&mut s);
+        drive_retired_refresh(&mut s, &mut state);
+
+        let route_after = s.kernel().route_summary().expect("route after");
+        assert_eq!(route_after.model, "DeepSeek-V4.1-Flash-1017");
+        let auth_after: Value = serde_json::from_str(
+            &std::fs::read_to_string(s.boot.sandbox.state.join("auth.json")).expect("read auth"),
+        )
+        .expect("parse auth");
+        assert_eq!(auth_after["selected_model"], "DeepSeek-V4.1-Flash-1017");
+    });
+}
+
+#[test]
+fn retired_metask_session_custom_base_url_never_replaces_warns_or_writes_back() {
+    locked(|| {
+        let gw_a_models = json!({
+            "object": "list",
+            "data": [{ "id": "DeepSeek-V4.1-Flash-1214" }]
+        })
+        .to_string();
+        let gw_a = MockProvider::start(vec![Step::Json(gw_a_models.clone())]);
+        let gw_b = MockProvider::start(vec![Step::Text("ok".into())]);
+        let mut boot = Boot::new();
+        boot.flags.base_url = Some(gw_b.origin());
+        let mut s = boot
+            .file("oauth/metask.json", &signed_in_to(&gw_a).to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "DeepSeek-V4.1-Flash-1017"}).to_string(),
+            )
+            .start();
+
+        assert!(s.kernel().has_endpoint_override());
+        assert!(s.kernel().start_model_source().is_none());
+        let mut state = ui_state_for_started(&mut s);
+        let shown = transcript_texts(&state);
+        drive_retired_refresh(&mut s, &mut state);
+
+        let route_after = s.kernel().route_summary().expect("route after");
+        assert_eq!(route_after.model, "DeepSeek-V4.1-Flash-1017");
+        assert_eq!(transcript_texts(&state), shown);
+        let auth_after: Value = serde_json::from_str(
+            &std::fs::read_to_string(s.boot.sandbox.state.join("auth.json")).expect("read auth"),
+        )
+        .expect("parse auth");
+        assert_eq!(auth_after["selected_model"], "DeepSeek-V4.1-Flash-1017");
+
+        let gw_a_env = MockProvider::start(vec![Step::Json(gw_a_models)]);
+        let gw_b_env = MockProvider::start(vec![Step::Text("ok".into())]);
+        let mut s_env = Boot::new()
+            .env("METACODES_BASE_URL", &gw_b_env.origin())
+            .file("oauth/metask.json", &signed_in_to(&gw_a_env).to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "DeepSeek-V4.1-Flash-1017"}).to_string(),
+            )
+            .start();
+
+        assert!(s_env.kernel().has_endpoint_override());
+        assert!(s_env.kernel().start_model_source().is_none());
+        let mut state_env = ui_state_for_started(&mut s_env);
+        let shown = transcript_texts(&state_env);
+        drive_retired_refresh(&mut s_env, &mut state_env);
+
+        let route_env_after = s_env.kernel().route_summary().expect("route env after");
+        assert_eq!(route_env_after.model, "DeepSeek-V4.1-Flash-1017");
+        assert_eq!(transcript_texts(&state_env), shown);
+        let auth_env_after: Value = serde_json::from_str(
+            &std::fs::read_to_string(s_env.boot.sandbox.state.join("auth.json"))
+                .expect("read auth"),
+        )
+        .expect("parse auth");
+        assert_eq!(auth_env_after["selected_model"], "DeepSeek-V4.1-Flash-1017");
     });
 }

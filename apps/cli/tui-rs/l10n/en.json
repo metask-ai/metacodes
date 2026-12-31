@@ -390,6 +390,20 @@
   "picker.level_none": "No reasoning; fastest replies, lowest cost",
   "picker.level_on": "Enable thinking before answering",
   "picker.level_xhigh": "Extended reasoning for hard problems",
+  "picker.list_above": "{count} more above",
+  "picker.list_all": "{count} total, all listed",
+  "picker.list_below": "{count} more below",
+  "picker.list_below_folded": "{below} more below, {folded} folded",
+  "picker.list_folded": "{shown} listed, {hidden} folded",
+  "picker.list_folded_below": "{count} folded below",
+  "picker.list_routes_above": {
+    "one": "{n} more route above",
+    "other": "{n} more routes above"
+  },
+  "picker.list_routes_below": {
+    "one": "{n} more route below",
+    "other": "{n} more routes below"
+  },
   "picker.loading": "loading models",
   "picker.loading_title": " (loading)",
   "picker.matches": {
@@ -496,6 +510,7 @@
   "route.dir_unreadable_short": "No model is chosen for this directory: {config} cannot be read ({why}), so no preset can be looked up, and global_default is off",
   "route.edit_env": "  Or use your own provider key: edit {path}{template}, then restart\n",
   "route.env_template": " (template: .env.example)",
+  "route.explicit_model_unlisted": "{model} is not in Metask's current model list. Continuing with it as requested; use /model to choose another.",
   "route.how_to": "  How to: {url}\n",
   "route.login_metask": "  Sign in to Metask:            /login\n",
   "route.login_metask_explicit": "  Sign in to Metask:            /login metask\n",
@@ -514,6 +529,8 @@
   "route.preset_unavailable_short": "the preset {name} cannot be used ({why})",
   "route.put_vars_env": "  Put {vars} in your shell, or in {path}{template}, then restart\n",
   "route.put_vars_shell": "  Put {vars} in your shell, then restart\n",
+  "route.retired_no_replacement": "{model} is retired. Use /model to choose another.",
+  "route.retired_replaced": "{old} is retired; switched to {new}. Use /model to choose another.",
   "route.signed_out": "No model is set up: you signed out of Metask.\n",
   "route.signed_out_short": "you signed out of Metask",
   "route.store_key": "  Or store a key for it:        /login {id}\n",

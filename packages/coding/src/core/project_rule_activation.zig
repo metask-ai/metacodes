@@ -600,7 +600,7 @@ fn probeProjectsForActiveRules(io: std.Io, allocator: std.mem.Allocator, root: [
 
 fn probeProjectsDirForActiveRules(io: std.Io, allocator: std.mem.Allocator, projects: []const u8) error{OutOfMemory}!Probe {
     var dir = std.Io.Dir.cwd().openDir(io, projects, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return .absent,
+        error.FileNotFound, error.NotDir => return probePathAncestry(projects),
         else => return .unknown,
     };
     defer dir.close(io);
@@ -621,6 +621,33 @@ fn probeProjectsDirForActiveRules(io: std.Io, allocator: std.mem.Allocator, proj
 
 const Probe = enum { absent, present, unknown };
 
+fn isAncestryRoot(prefix: []const u8, windows_style: bool) bool {
+    if (windows_style) return prefix.len <= windowsVolumeLen(prefix);
+    return std.mem.eql(u8, prefix, "/");
+}
+
+fn probePathAncestry(path: []const u8) Probe {
+    const pfs = @import("platform").fs;
+    const windows_style = @import("builtin").os.tag == .windows;
+    if (path.len == 0) return .absent;
+    var current: ?[]const u8 = trimRepoDir(path, windows_style);
+    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var resolved_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    while (current) |prefix| : (current = parentRepoDir(prefix, windows_style)) {
+        if (isAncestryRoot(prefix, windows_style)) break;
+        const prefix_z = std.fmt.bufPrintZ(&buf, "{s}", .{prefix}) catch return .unknown;
+        if (pfs.isSymlink(prefix_z.ptr)) {
+            if (pfs.finalPathAnyVolume(prefix_z.ptr, &resolved_buf) == null) return .unknown;
+            continue;
+        }
+        switch (pfs.presence(prefix_z.ptr)) {
+            .present, .absent => {},
+            .unknown => return .unknown,
+        }
+    }
+    return .absent;
+}
+
 fn probeActive(directory: []const u8) Probe {
     const pfs = @import("platform").fs;
     var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -629,7 +656,7 @@ fn probeActive(directory: []const u8) Probe {
     if (pfs.isSymlink(path_z)) return .present;
     return switch (pfs.presence(path_z)) {
         .present => .present,
-        .absent => .absent,
+        .absent => probePathAncestry(directory),
         .unknown => .unknown,
     };
 }
@@ -673,6 +700,8 @@ fn windowsVolumeLen(path: []const u8) usize {
         index = 4;
         if (path.len >= index + 4 and std.ascii.eqlIgnoreCase(path[index .. index + 3], "UNC") and isRepoSep(path[index + 3], true))
             return skipWindowsComponents(path, index + 4, 2);
+        if (path.len >= index + 7 and std.ascii.eqlIgnoreCase(path[index .. index + 7], "Volume{"))
+            return skipWindowsComponents(path, index, 1);
     } else if (path.len >= 2 and isRepoSep(path[0], true) and isRepoSep(path[1], true)) {
         return skipWindowsComponents(path, 2, 2);
     }
@@ -1980,6 +2009,93 @@ test "lookupActiveRules does not block when an ancestor of cwd is unreadable and
     try std.testing.expect(unreadable == .unavailable);
 }
 
+test "lookupActiveRules treats dangling symlinks along rule directories as unavailable while keeping non-rule setups unblocked" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const pfs = @import("platform").fs;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const repo = try std.fmt.allocPrintSentinel(arena, "{s}/repo", .{base}, 0);
+    const sub = try std.fmt.allocPrint(arena, "{s}/sub", .{repo});
+    const sessions_root = try std.fmt.allocPrint(arena, "{s}/sessions", .{base});
+    const missing_target = try std.fmt.allocPrintSentinel(arena, "{s}/unmounted-volume", .{base}, 0);
+    try @import("metacodes-base").util.fs.mkdirParents(try std.fmt.allocPrint(arena, "{s}/.git", .{repo}));
+    try @import("metacodes-base").util.fs.mkdirParents(sub);
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234621") orelse return error.TestUnexpectedResult;
+    const session_dir = try transcript.sessionDir(arena, .{ .path = sessions_root }, sub, sid);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(repo.ptr, 0o600));
+    defer _ = pfs.chmod(repo.ptr, 0o755);
+
+    const absent_state = try std.fmt.allocPrint(arena, "{s}/absent-state", .{base});
+    var absent_res = try lookupActiveRules(allocator, testLookup(session_dir, absent_state, sub));
+    defer absent_res.deinit(allocator);
+    try std.testing.expect(absent_res == .none);
+
+    const real_mount = try std.fmt.allocPrintSentinel(arena, "{s}/mounted-state", .{base}, 0);
+    try @import("metacodes-base").util.fs.mkdirParents(real_mount);
+    const healthy_link = try std.fmt.allocPrintSentinel(arena, "{s}/healthy-state-link", .{base}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(real_mount.ptr, healthy_link.ptr));
+    var healthy_res = try lookupActiveRules(allocator, testLookup(session_dir, healthy_link, sub));
+    defer healthy_res.deinit(allocator);
+    try std.testing.expect(healthy_res == .none);
+
+    const ancestor_link = try std.fmt.allocPrintSentinel(arena, "{s}/dangling-ancestor", .{base}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(missing_target.ptr, ancestor_link.ptr));
+    const nested_state = try std.fmt.allocPrint(arena, "{s}/state", .{ancestor_link});
+    var anc_res = try lookupActiveRules(allocator, testLookup(session_dir, nested_state, sub));
+    defer anc_res.deinit(allocator);
+    try std.testing.expect(anc_res == .unavailable);
+
+    const state_link = try std.fmt.allocPrintSentinel(arena, "{s}/dangling-state", .{base}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(missing_target.ptr, state_link.ptr));
+    var state_res = try lookupActiveRules(allocator, testLookup(session_dir, state_link, sub));
+    defer state_res.deinit(allocator);
+    try std.testing.expect(state_res == .unavailable);
+
+    const state_proj_dangling = try std.fmt.allocPrint(arena, "{s}/state-proj-dangling", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(state_proj_dangling);
+    const proj_link = try std.fmt.allocPrintSentinel(arena, "{s}/projects", .{state_proj_dangling}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(missing_target.ptr, proj_link.ptr));
+    var proj_res = try lookupActiveRules(allocator, testLookup(session_dir, state_proj_dangling, sub));
+    defer proj_res.deinit(allocator);
+    try std.testing.expect(proj_res == .unavailable);
+
+    const state_entry_dangling = try std.fmt.allocPrint(arena, "{s}/state-entry-dangling", .{base});
+    const entry_projects = try std.fmt.allocPrint(arena, "{s}/projects", .{state_entry_dangling});
+    try @import("metacodes-base").util.fs.mkdirParents(entry_projects);
+    const entry_link = try std.fmt.allocPrintSentinel(arena, "{s}/0123456789abcdef", .{entry_projects}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(missing_target.ptr, entry_link.ptr));
+    var entry_res = try lookupActiveRules(allocator, testLookup(session_dir, state_entry_dangling, sub));
+    defer entry_res.deinit(allocator);
+    try std.testing.expect(entry_res == .unavailable);
+
+    const state_rules_dangling = try std.fmt.allocPrint(arena, "{s}/state-rules-dangling", .{base});
+    const rules_parent = try std.fmt.allocPrint(arena, "{s}/projects/0123456789abcdef", .{state_rules_dangling});
+    try @import("metacodes-base").util.fs.mkdirParents(rules_parent);
+    const rules_link = try std.fmt.allocPrintSentinel(arena, "{s}/project-rules", .{rules_parent}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(missing_target.ptr, rules_link.ptr));
+    var rules_res = try lookupActiveRules(allocator, testLookup(session_dir, state_rules_dangling, sub));
+    defer rules_res.deinit(allocator);
+    try std.testing.expect(rules_res == .unavailable);
+
+    const session_parent = std.fs.path.dirname(session_dir) orelse return error.TestUnexpectedResult;
+    const beside_link = try std.fmt.allocPrintSentinel(arena, "{s}/project-rules", .{session_parent}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(missing_target.ptr, beside_link.ptr));
+    defer pfs.unlinkPath(beside_link.ptr) catch {};
+    var beside_res = try lookupActiveRules(allocator, testLookup(session_dir, absent_state, sub));
+    defer beside_res.deinit(allocator);
+    try std.testing.expect(beside_res == .unavailable);
+}
+
 test "lookupActiveRules enforces the first active rules and reports a later candidate it cannot look up" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     if (std.c.geteuid() == 0) return error.SkipZigTest;
@@ -2037,4 +2153,39 @@ test "the repository-root walk spells each .git probe with the platform separato
     try expectRepoMarkers("C:\\repo\\sub", true, &.{ "C:\\repo\\sub\\.git", "C:\\repo\\.git", "C:\\.git" });
     try expectRepoMarkers("C:/repo", true, &.{ "C:/repo\\.git", "C:\\.git" });
     try expectRepoMarkers("/repo/sub/", false, &.{ "/repo/sub/.git", "/repo/.git", "/.git" });
+}
+
+fn expectAncestryPrefixes(start: []const u8, windows_style: bool, expected: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var prefixes: std.ArrayList([]const u8) = .empty;
+    var current: ?[]const u8 = trimRepoDir(start, windows_style);
+    while (current) |prefix| : (current = parentRepoDir(prefix, windows_style)) {
+        if (isAncestryRoot(prefix, windows_style)) break;
+        try prefixes.append(arena, prefix);
+        try std.testing.expect(prefixes.items.len <= expected.len);
+    }
+    try std.testing.expectEqual(expected.len, prefixes.items.len);
+    for (expected, prefixes.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "probePathAncestry prefix walk stops at POSIX root and Windows drive, UNC, and volume GUID roots" {
+    const vol = "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}";
+    try std.testing.expectEqual(@as(usize, 2), windowsVolumeLen("C:\\foo\\bar"));
+    try std.testing.expectEqual(@as(usize, 2), windowsVolumeLen("c:/foo"));
+    try std.testing.expectEqual(@as(usize, 6), windowsVolumeLen("\\\\?\\C:\\foo"));
+    try std.testing.expectEqual(@as(usize, 14), windowsVolumeLen("\\\\server\\share\\foo"));
+    try std.testing.expectEqual(@as(usize, 20), windowsVolumeLen("\\\\?\\UNC\\server\\share\\foo"));
+    try std.testing.expectEqual(vol.len, windowsVolumeLen(vol ++ "\\foo\\bar"));
+
+    try expectAncestryPrefixes("C:\\foo\\bar", true, &.{ "C:\\foo\\bar", "C:\\foo" });
+    try expectAncestryPrefixes("c:/foo", true, &.{"c:/foo"});
+    try expectAncestryPrefixes("\\\\?\\C:\\foo", true, &.{"\\\\?\\C:\\foo"});
+    try expectAncestryPrefixes("\\\\server\\share\\foo", true, &.{"\\\\server\\share\\foo"});
+    try expectAncestryPrefixes("\\\\?\\UNC\\server\\share\\foo", true, &.{"\\\\?\\UNC\\server\\share\\foo"});
+    try expectAncestryPrefixes(vol ++ "\\foo\\bar", true, &.{ vol ++ "\\foo\\bar", vol ++ "\\foo" });
+    try expectAncestryPrefixes(vol ++ "\\", true, &.{});
+    try expectAncestryPrefixes("/foo/bar", false, &.{ "/foo/bar", "/foo" });
+    try expectAncestryPrefixes("/", false, &.{});
 }

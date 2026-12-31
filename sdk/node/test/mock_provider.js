@@ -109,12 +109,13 @@ async function startMockProvider(script) {
   const server = http.createServer((request, response) => {
     const chunks = [];
     request.on('data', (chunk) => chunks.push(chunk));
-    request.on('end', () => {
+    request.on('end', async () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       requests.push(body);
       authorizations.push(request.headers.authorization || '');
       const index = requests.length;
-      const step = steps.shift() || ['text', 'script exhausted'];
+      const next = steps.shift() || ['text', 'script exhausted'];
+      const step = typeof next === 'function' ? await next(body) : next;
       if (step[0] === 'hold') {
         response.setTimeout(5000, () => response.destroy());
         step[1]();

@@ -43140,6 +43140,30 @@ test "L2 rev 38 restore: a deleted session that a failed restore could not start
     try std.testing.expect(!core.transcript.isSessionDeleted(fixture.settings.root, rig.id));
 }
 
+test "L2 rev 38 new_session_id: reusing a deleted session id and closing empty keeps the deletion marker until a run persists" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    const markers = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, core.transcript.DELETED_MARKERS_DIR });
+    try abiWriteFile(fixture.arena(), markers, rig.id, "");
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.expectOpen(.{ .fresh = true }, &session);
+    try std.testing.expect(core.transcript.isSessionDeleted(fixture.settings.root, rig.id));
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expect(core.transcript.isSessionDeleted(fixture.settings.root, rig.id));
+
+    try rig.expectOpen(.{ .fresh = true }, &session);
+    try std.testing.expect(core.transcript.isSessionDeleted(fixture.settings.root, rig.id));
+    try rig.run(session, "first persisted turn");
+    try std.testing.expect(!core.transcript.isSessionDeleted(fixture.settings.root, rig.id));
+}
+
 test "L2 rev 38 restore: content changed elsewhere supersedes the checkpoint, and a rename does not" {
     var fixture: AuthFixture = undefined;
     try fixture.init();

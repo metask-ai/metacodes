@@ -130,6 +130,20 @@ pub fn loadCatalogForRoute(a: std.mem.Allocator, root: []const u8, base_url: ?[]
     return catalog;
 }
 
+pub fn hasRememberedSession(root: []const u8, gateway: []const u8) bool {
+    if (hasRememberedFor(root, .session, gateway)) return true;
+    return metask_listing_mod.hasRemembered(root, .{ .session = .{ .gateway = gateway, .bearer = "" } });
+}
+
+fn hasRememberedFor(root: []const u8, route: ListingRoute, gateway: []const u8) bool {
+    _ = metask_mutex.lock();
+    defer _ = metask_mutex.unlock();
+    const listing = metask_listing orelse return false;
+    return std.mem.eql(u8, listing.root, root) and
+        std.mem.eql(u8, listing.gateway, gateway) and
+        listing.route.eql(route);
+}
+
 pub fn rememberMetask(root: []const u8, gateway: []const u8, body: []const u8) void {
     metask_listing_mod.rememberInMemory(root, .{ .session = .{ .gateway = gateway, .bearer = "" } }, body);
     remember(root, .session, gateway, body);
@@ -221,9 +235,9 @@ pub fn build(failure: *Failure, root: []const u8, listing: Listing) Error!Built 
     _ = openrouter_catalog.adoptKept(host, allocator, root);
     const outcome: Refresh = switch (listing) {
         .remembered => |refresh| remembered: {
-            const outcome: Refresh = if (refresh) refreshSession(root) else .not_asked;
+            if (refresh) break :remembered refreshSession(host, root);
             _ = adoptRemembered(host, root, null, null) or adoptKeptSession(host, root);
-            break :remembered outcome;
+            break :remembered .not_asked;
         },
         .session => |refresh| listSession(host, root, refresh),
         .key => |key| listKey(host, root, key),
@@ -232,26 +246,65 @@ pub fn build(failure: *Failure, root: []const u8, listing: Listing) Error!Built 
 }
 
 pub const SessionFetch = union(enum) {
-    listed: struct { gateway: []u8, body: []u8 },
+    listed: struct { gateway: []u8, body: []u8, complete: bool = true },
     not_signed_in,
     cancelled,
     failed: struct { err: anyerror, reason: []const u8 },
 };
 
 const SessionListed = union(enum) {
-    listed: struct { gateway: []u8, body: []u8 },
+    listed: struct { gateway: []u8, body: []u8, complete: bool = true },
     outcome: Refresh,
 };
 
-fn refreshSession(root: []const u8) Refresh {
+const incomplete_listing_reason = "the model list was incomplete";
+
+fn adoptTruncated(
+    host: *provider_host.Host,
+    root: []const u8,
+    listing_route: ListingRoute,
+    route: metask_listing_mod.Route,
+    gateway: []const u8,
+    truncated_body: []const u8,
+) Refresh {
+    if (adoptRemembered(host, root, listing_route, gateway)) {
+        return .{ .failed = incomplete_listing_reason };
+    }
+    if (metask_listing_mod.rememberedCopy(allocator, root, route)) |prev| {
+        defer allocator.free(prev);
+        if (adoptListed(host, root, listing_route, gateway, prev)) {
+            return .{ .failed = incomplete_listing_reason };
+        }
+    }
+    if (metask_listing_mod.kept(allocator, root, route)) |prev| {
+        defer allocator.free(prev);
+        if (adoptListed(host, root, listing_route, gateway, prev)) {
+            return .{ .failed = incomplete_listing_reason };
+        }
+    }
+    if (host.ingestMetask(gateway, truncated_body, listing_route.wires())) |_| {
+        return .{ .failed = incomplete_listing_reason };
+    } else |_| {
+        return .{ .failed = "the answer was not a model list" };
+    }
+}
+
+fn refreshSession(host: *provider_host.Host, root: []const u8) Refresh {
     return switch (fetchSession(root)) {
         .listed => |listed| {
             defer allocator.free(listed.gateway);
             defer allocator.free(listed.body);
-            remember(root, .session, listed.gateway, listed.body);
-            return .listed;
+            if (listed.complete) {
+                if (adoptListed(host, root, .session, listed.gateway, listed.body)) return .listed;
+                _ = adoptRemembered(host, root, null, null) or adoptKeptSession(host, root);
+                return .{ .failed = "the answer was not a model list" };
+            }
+            return adoptTruncated(host, root, .session, .{ .session = .{ .gateway = listed.gateway, .bearer = "" } }, listed.gateway, listed.body);
         },
-        .outcome => |outcome| outcome,
+        .outcome => |outcome| {
+            _ = adoptRemembered(host, root, null, null) or adoptKeptSession(host, root);
+            return outcome;
+        },
     };
 }
 
@@ -279,8 +332,9 @@ pub fn fetchLoadedSession(session: *provider_oauth.Session, abort_signal: ?*cons
     const gateway = allocator.dupe(u8, stored) catch
         return .{ .failed = .{ .err = error.OutOfMemory, .reason = "out of memory" } };
     const route: metask_listing_mod.Route = .{ .session = .{ .gateway = gateway, .bearer = bearer } };
-    const body = switch (metask_listing_mod.fetch(allocator, io, route, metask_listing_mod.LISTING_DEADLINE_MS)) {
-        .body => |body| body,
+    const body, const complete = switch (metask_listing_mod.fetch(allocator, io, route, metask_listing_mod.LISTING_DEADLINE_MS)) {
+        .body => |body| .{ body, true },
+        .truncated => |body| .{ body, false },
         .refused => {
             allocator.free(gateway);
             if (abort_signal) |sig| if (sig.isAborted()) return .cancelled;
@@ -307,7 +361,7 @@ pub fn fetchLoadedSession(session: *provider_oauth.Session, abort_signal: ?*cons
         allocator.free(body);
         return .cancelled;
     };
-    return .{ .listed = .{ .gateway = gateway, .body = body } };
+    return .{ .listed = .{ .gateway = gateway, .body = body, .complete = complete } };
 }
 
 fn fetchSession(root: []const u8) SessionListed {
@@ -319,8 +373,10 @@ fn fetchSession(root: []const u8) SessionListed {
     if (!loaded or session.tokens == null) return .{ .outcome = .not_signed_in };
     return switch (fetchLoadedSession(&session, null)) {
         .listed => |listed| blk: {
-            metask_listing_mod.keep(allocator, root, .{ .session = .{ .gateway = listed.gateway, .bearer = "" } }, listed.body);
-            break :blk .{ .listed = .{ .gateway = listed.gateway, .body = listed.body } };
+            if (listed.complete) {
+                metask_listing_mod.keep(allocator, root, .{ .session = .{ .gateway = listed.gateway, .bearer = "" } }, listed.body);
+            }
+            break :blk .{ .listed = .{ .gateway = listed.gateway, .body = listed.body, .complete = listed.complete } };
         },
         .not_signed_in => .{ .outcome = .not_signed_in },
         .cancelled => .{ .outcome = .{ .failed = "the model list request was cancelled" } },
@@ -334,8 +390,12 @@ fn listSession(host: *provider_host.Host, root: []const u8, refresh: bool) Refre
         .listed => |listed| {
             defer allocator.free(listed.gateway);
             defer allocator.free(listed.body);
-            if (adoptListed(host, root, .session, listed.gateway, listed.body)) return .listed;
-            outcome = .{ .failed = "the answer was not a model list" };
+            if (listed.complete) {
+                if (adoptListed(host, root, .session, listed.gateway, listed.body)) return .listed;
+                outcome = .{ .failed = "the answer was not a model list" };
+            } else {
+                return adoptTruncated(host, root, .session, .{ .session = .{ .gateway = listed.gateway, .bearer = "" } }, listed.gateway, listed.body);
+            }
         },
         .outcome => |failed| {
             if (failed == .not_signed_in) {
@@ -380,6 +440,10 @@ fn listKey(host: *provider_host.Host, root: []const u8, key: KeyListing) Refresh
             }
             outcome = .{ .failed = "the answer was not a model list" };
         },
+        .truncated => |body| {
+            defer allocator.free(body);
+            return adoptTruncated(host, root, remembered_route, route, gateway, body);
+        },
         .refused => outcome = .{ .failed = "the Metask key was refused" },
         .failed => |reason| outcome = .{ .failed = reason },
     };
@@ -398,4 +462,95 @@ fn ingests(gateway: []const u8, body: []const u8, wires: provider_host.Host.Meta
     defer probe.destroy();
     probe.ingestMetask(gateway, body, wires) catch return false;
     return true;
+}
+
+test "truncated multi-page session refresh reports failed instead of listed and preserves kept cache" {
+    const testing = std.testing;
+    const net = platform.net;
+    const Server = struct {
+        listener: net.Socket,
+        answers: []const []const u8,
+
+        fn run(self: *@This()) void {
+            for (self.answers) |reply| {
+                const conn = net.acceptConn(self.listener) orelse return;
+                defer net.closeSocket(conn);
+                var req_buf: [2048]u8 = undefined;
+                var total: usize = 0;
+                while (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") == null and total < req_buf.len) {
+                    const n = net.recv(conn, req_buf[total..]);
+                    if (n < 0 and net.lastSocketFailure() == .interrupted) continue;
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                }
+                var sent: usize = 0;
+                while (sent < reply.len) {
+                    const n = net.send(conn, reply[sent..]);
+                    if (n < 0 and net.lastSocketFailure() == .interrupted) continue;
+                    if (n <= 0) break;
+                    sent += @intCast(n);
+                }
+            }
+        }
+    };
+
+    forgetMetask();
+    defer forgetMetask();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    const bound = try net.listenLoopback(0, 4);
+    defer net.closeSocket(bound.sock);
+    const page_one = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\"}],\"has_more\":true,\"last_id\":\"glm-5\"}";
+    const ok_one = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ page_one.len, page_one });
+    const fail_two = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    var server = Server{ .listener = bound.sock, .answers = &.{ ok_one, fail_two } };
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    defer thread.join();
+
+    var gw_buf: [64]u8 = undefined;
+    const gw = try std.fmt.bufPrint(&gw_buf, "http://127.0.0.1:{d}", .{bound.port});
+    const token_json = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"access_token\":\"at-trunc\",\"refresh_token\":\"rt-trunc\",\"token_type\":\"bearer\",\"expires_in\":3600,\"gateway_url\":\"{s}\",\"models_url\":\"{s}/v1/models\"}}",
+        .{ gw, gw },
+    );
+    defer testing.allocator.free(token_json);
+    try ai.api.provider_login.importTokenResponse(testing.allocator, root, Slug.lit("metask"), token_json, null, null);
+
+    const old_kept = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\"},{\"id\":\"glm-5-air\"}]}";
+    metask_listing_mod.keep(testing.allocator, root, .{ .session = .{ .gateway = gw, .bearer = "" } }, old_kept);
+    forgetMetask();
+
+    var failure = Failure{ .status = 0, .message = "" };
+    const built = try build(&failure, root, .{ .session = true });
+    defer built.host.destroy();
+    switch (built.refresh) {
+        .failed => |reason| try testing.expectEqualStrings(incomplete_listing_reason, reason),
+        else => return error.TestUnexpectedResult,
+    }
+    const kept_after = metask_listing_mod.kept(testing.allocator, root, .{ .session = .{ .gateway = gw, .bearer = "" } }) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(kept_after);
+    try testing.expectEqualStrings(old_kept, kept_after);
+    var adopted_air = false;
+    for (built.host.kernel.catalogSnapshot().items()) |*offer| {
+        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, "glm-5-air")) {
+            adopted_air = true;
+            break;
+        }
+    }
+    try testing.expect(adopted_air);
+    const second = try build(&failure, root, .{ .remembered = false });
+    defer second.host.destroy();
+    var remembered_air = false;
+    for (second.host.kernel.catalogSnapshot().items()) |*offer| {
+        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, "glm-5-air")) {
+            remembered_air = true;
+            break;
+        }
+    }
+    try testing.expect(remembered_air);
 }

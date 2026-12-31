@@ -586,15 +586,39 @@ pub fn freeDiskBytes(path_z: [*:0]const u8) ?u64 {
         var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
         const wide = toWide(path, &wbuf) catch return null;
         var available: u64 = 0;
-        if (GetDiskFreeSpaceExW(wide.ptr, &available, null, null) == 0) return null;
-        return available;
+        var total: u64 = 0;
+        if (GetDiskFreeSpaceExW(wide.ptr, &available, &total, null) == 0) return null;
+        return freeBytesFromTotals(available, total);
+    } else if (builtin.os.tag == .linux) {
+        const statfs_c = @cImport(@cInclude("sys/statfs.h"));
+        var st: statfs_c.struct_statfs = undefined;
+        if (statfs_c.statfs(path_z, &st) != 0) return null;
+        return freeBytesFromFsStat(&st);
+    } else {
+        const statvfs_c = @cImport(@cInclude("sys/statvfs.h"));
+        var st: statvfs_c.struct_statvfs = undefined;
+        if (statvfs_c.statvfs(path_z, &st) != 0) return null;
+        return freeBytesFromFsStat(&st);
     }
-    const statvfs_c = @cImport(@cInclude("sys/statvfs.h"));
-    var st: statvfs_c.struct_statvfs = undefined;
-    if (statvfs_c.statvfs(path_z, &st) != 0) return null;
+}
+
+fn freeBytesFromFsStat(st: anytype) ?u64 {
     const avail: u64 = std.math.cast(u64, st.f_bavail) orelse return null;
-    const block: u64 = std.math.cast(u64, st.f_frsize) orelse return null;
-    return std.math.mul(u64, avail, block) catch null;
+    const total_blocks: u64 = std.math.cast(u64, st.f_blocks) orelse return null;
+    const frsize: u64 = std.math.cast(u64, st.f_frsize) orelse return null;
+    const bsize: u64 = std.math.cast(u64, st.f_bsize) orelse return null;
+    return freeBytesFromStatvfs(avail, total_blocks, frsize, bsize);
+}
+
+fn freeBytesFromTotals(available: u64, total: u64) ?u64 {
+    if (total == 0) return null;
+    return available;
+}
+
+fn freeBytesFromStatvfs(avail_blocks: u64, total_blocks: u64, frsize: u64, bsize: u64) ?u64 {
+    const unit = if (frsize != 0) frsize else bsize;
+    if (unit == 0 or total_blocks == 0) return null;
+    return std.math.mul(u64, avail_blocks, unit) catch null;
 }
 
 pub const StatInfo = struct { mtime_ns: i128, size: u64 };
@@ -3420,3 +3444,34 @@ extern "advapi32" fn IsWellKnownSid(sid: *anyopaque, kind: u32) callconv(.winapi
 extern "advapi32" fn OpenProcessToken(process: std.os.windows.HANDLE, access: u32, token: *std.os.windows.HANDLE) callconv(.winapi) c_int;
 extern "advapi32" fn GetTokenInformation(token: std.os.windows.HANDLE, class: u32, info: *anyopaque, length: u32, needed: *u32) callconv(.winapi) c_int;
 extern "advapi32" fn EqualSid(a: *anyopaque, b: *anyopaque) callconv(.winapi) c_int;
+
+test "freeBytesFromStatvfs and freeBytesFromTotals treat zero block size or zero total as unknown while reporting full disks" {
+    try std.testing.expectEqual(@as(?u64, 200 * 4096), freeBytesFromStatvfs(200, 1000, 0, 4096));
+    try std.testing.expectEqual(@as(?u64, 50 * 1024), freeBytesFromStatvfs(50, 1000, 1024, 4096));
+    try std.testing.expectEqual(@as(?u64, null), freeBytesFromStatvfs(200, 1000, 0, 0));
+    try std.testing.expectEqual(@as(?u64, null), freeBytesFromStatvfs(0, 0, 4096, 4096));
+    try std.testing.expectEqual(@as(?u64, 0), freeBytesFromStatvfs(0, 1000, 4096, 4096));
+    try std.testing.expectEqual(@as(?u64, 0), freeBytesFromStatvfs(0, 1000, 0, 4096));
+    try std.testing.expectEqual(@as(?u64, null), freeBytesFromStatvfs(std.math.maxInt(u64), 1000, 4096, 4096));
+    try std.testing.expectEqual(@as(?u64, null), freeBytesFromTotals(0, 0));
+    try std.testing.expectEqual(@as(?u64, 0), freeBytesFromTotals(0, 4096));
+    try std.testing.expectEqual(@as(?u64, 1234), freeBytesFromTotals(1234, 4096));
+}
+
+test "freeBytesFromFsStat handles signed glibc statfs, unsigned musl statfs, and darwin statvfs field types" {
+    const GlibcStatfs = struct { f_bavail: u64, f_blocks: u64, f_frsize: i64, f_bsize: i64 };
+    const MuslStatfs = struct { f_bavail: u64, f_blocks: u64, f_frsize: u64, f_bsize: u64 };
+    const DarwinStatvfs = struct { f_bavail: u32, f_blocks: u32, f_frsize: u64, f_bsize: u64 };
+
+    const glibc_ok: GlibcStatfs = .{ .f_bavail = 200, .f_blocks = 1000, .f_frsize = 0, .f_bsize = 4096 };
+    const glibc_neg_frsize: GlibcStatfs = .{ .f_bavail = 200, .f_blocks = 1000, .f_frsize = -1, .f_bsize = 4096 };
+    const glibc_neg_bsize: GlibcStatfs = .{ .f_bavail = 200, .f_blocks = 1000, .f_frsize = 4096, .f_bsize = -1 };
+    const musl_ok: MuslStatfs = .{ .f_bavail = 50, .f_blocks = 1000, .f_frsize = 1024, .f_bsize = 4096 };
+    const darwin_ok: DarwinStatvfs = .{ .f_bavail = 300, .f_blocks = 2000, .f_frsize = 4096, .f_bsize = 1048576 };
+
+    try std.testing.expectEqual(@as(?u64, 200 * 4096), freeBytesFromFsStat(&glibc_ok));
+    try std.testing.expectEqual(@as(?u64, null), freeBytesFromFsStat(&glibc_neg_frsize));
+    try std.testing.expectEqual(@as(?u64, null), freeBytesFromFsStat(&glibc_neg_bsize));
+    try std.testing.expectEqual(@as(?u64, 50 * 1024), freeBytesFromFsStat(&musl_ok));
+    try std.testing.expectEqual(@as(?u64, 300 * 4096), freeBytesFromFsStat(&darwin_ok));
+}

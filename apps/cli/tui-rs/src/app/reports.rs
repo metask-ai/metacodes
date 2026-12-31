@@ -57,6 +57,8 @@ pub enum Purpose {
     MetaskChatBound(String),
     MetaskChatDefault(String),
     Rebound(String),
+    RetiredModelRebound(super::retired_model::PendingSwitch),
+    RetiredDefaultSaved,
     LoggedOut(String),
     MetaskSignedOut,
     LogoutVariables(String),
@@ -1372,8 +1374,9 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 } else {
                     out.push(state)
                 };
-                let default_cleared = v["default_cleared"].as_bool().unwrap_or(false);
-                if provider == "metask" && (removed_any || default_cleared) {
+                if provider == "metask" {
+                    super::retired_model::cancel_pending(state);
+                    state.retired_notices_shown.clear();
                     fx.push(Effect::Kernel(super::calls::Ask::Rebind {
                         purpose: Purpose::MetaskSignedOut,
                         provider: provider.clone(),
@@ -1421,18 +1424,52 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::MetaskSubmitted => super::metask::submitted(state, json),
         Purpose::MetaskPolled => super::metask::polled(state, json),
         Purpose::MetaskCancelled => Vec::new(),
-        Purpose::MetaskStored => super::metask::stored(state, json),
-        Purpose::MetaskChosen => super::metask::chosen(state, json),
-        Purpose::MetaskChosenBound(model) => super::metask::chosen_bound(state, model, json),
-        Purpose::MetaskBound => super::metask::bound(state, json),
+        Purpose::MetaskStored => {
+            super::retired_model::cancel_pending(state);
+            super::metask::stored(state, json)
+        }
+        Purpose::MetaskChosen => {
+            super::retired_model::cancel_pending(state);
+            super::metask::chosen(state, json)
+        }
+        Purpose::MetaskChosenBound(model) => {
+            super::retired_model::cancel_pending(state);
+            super::metask::chosen_bound(state, model, json)
+        }
+        Purpose::MetaskBound => {
+            super::retired_model::cancel_pending(state);
+            super::metask::bound(state, json)
+        }
         Purpose::MetaskRolledBack(why) => super::metask::rolled_back(state, &why, json),
         Purpose::MetaskCompleted => super::metask::completed(state, json),
-        Purpose::MetaskStoredChat => super::metask::stored_chat(state, json),
-        Purpose::MetaskChatBound(answer) => super::metask::chat_bound(state, answer, json),
+        Purpose::MetaskStoredChat => {
+            super::retired_model::cancel_pending(state);
+            super::metask::stored_chat(state, json)
+        }
+        Purpose::MetaskChatBound(answer) => {
+            super::retired_model::cancel_pending(state);
+            super::metask::chat_bound(state, answer, json)
+        }
         Purpose::MetaskChatDefault(answer) => super::metask::chat_default(state, answer, json),
-        Purpose::Rebound(provider) => super::login_flow::rebound(state, &provider, json),
+        Purpose::Rebound(provider) => {
+            super::retired_model::cancel_pending(state);
+            let mut fx = super::login_flow::rebound(state, &provider, json);
+            if provider == crate::route::start::METASK
+                && super::retired_model::rearm_for_metask_account(state)
+            {
+                fx.push(Effect::RefreshOffers);
+            }
+            fx
+        }
+        Purpose::RetiredModelRebound(pending) => {
+            super::retired_model::on_rebound(state, pending, json)
+        }
+        Purpose::RetiredDefaultSaved => Vec::new(),
         Purpose::LoggedOut(provider) => logged_out(state, &provider, json),
-        Purpose::MetaskSignedOut => metask_signed_out(state, json),
+        Purpose::MetaskSignedOut => {
+            super::retired_model::cancel_pending(state);
+            metask_signed_out(state, json)
+        }
         Purpose::LogoutVariables(provider) => {
             let Ok(json) = json else {
                 return Vec::new();
@@ -1571,6 +1608,7 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
 fn logged_out(state: &mut UiState, provider: &str, outcome: Result<String, String>) -> Vec<Effect> {
     match outcome {
         Ok(json) if !json.is_empty() => {
+            super::retired_model::cancel_pending(state);
             let reload = adopt_route(state, &json);
             adopt_fallback_remembered_effort(state);
             vec![reload, Effect::Redraw]

@@ -3208,9 +3208,26 @@ const AbiSession = struct {
     fn catchUpTranscript(self: *AbiSession, claim: *core.transcript.Claim, plan: core.transcript.CatchUp, writer: *core.transcript.Writer) !void {
         var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
-        writer.follow(try claim.catchUp(plan, self.transcript_model, lease.conversation));
+        var deletion: ?core.transcript.ForgottenDeletion = if (plan.write != .nothing and lease.conversation.len() > 0)
+            deletionForSessionDir(writer.dir, self.core_session.session_id)
+        else
+            null;
+        var persisted = false;
+        errdefer if (!persisted) if (deletion) |*forgotten| forgotten.remember(allocator);
+        if (deletion) |*forgotten| try forgotten.forget();
+        const saved = try claim.catchUp(plan, self.transcript_model, lease.conversation);
+        persisted = true;
+        writer.follow(saved);
         writer.markFlushed(lease.conversation);
         self.last_transcript_outcome = if (plan.write == .nothing) .none else .written;
+    }
+
+    fn deletionForSessionDir(dir: []const u8, id: core.session_id.SessionId) ?core.transcript.ForgottenDeletion {
+        const project_dir = std.fs.path.dirname(dir) orelse return null;
+        const projects_dir = std.fs.path.dirname(project_dir) orelse return null;
+        if (!std.mem.eql(u8, std.fs.path.basename(projects_dir), "projects")) return null;
+        const sessions_root = std.fs.path.dirname(projects_dir) orelse return null;
+        return .{ .sessions_root = sessions_root, .id = id };
     }
 
     fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript, session_cwd: []const u8, writer_product: []const u8, sync_gate: bool) !core.transcript.Writer {
@@ -9171,7 +9188,8 @@ fn buildAbiSession(
             var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
             const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.PathTooLong;
             if (pfs.exists(file.ptr)) return error.TranscriptExists;
-            try deletion.?.forget();
+            deletion.?.remember(allocator);
+            deletion = null;
             new_dir = null;
             var writer = core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, 0, held_lock);
             writer.follow(.absent);
@@ -9284,7 +9302,7 @@ fn restoreCheckpointReporting(
             supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
             return error.CheckpointSuperseded;
         }
-        const starts_over = decoded.content_id != null and decoded.content_id.? == .none and !core.transcript.hasTranscriptFile(dir);
+        const starts_over = decoded.content_id != null and decoded.content_id.? == .none and !core.transcript.hasTranscriptFile(dir) and decoded.conversation.len() > 0 and !config.sync_gate;
         if (starts_over) try deletion.?.forget();
         core.util_fs.mkdirParents(dir) catch return error.TranscriptBindingFailed;
         const own_requests = runtime.handoffs.snapshot();
@@ -9329,7 +9347,7 @@ fn restoreCheckpointReporting(
             };
             return error.CheckpointSuperseded;
         };
-        if (inspected == .absent and decoded.content_id != null and decoded.content_id.? == .none) try deletion.?.forget();
+        if (inspected == .absent and decoded.content_id != null and decoded.content_id.? == .none and decoded.conversation.len() > 0 and !config.sync_gate) try deletion.?.forget();
         restored_transcript = .{
             .session_lock = &session_lock,
             .claim = &claim.?,
@@ -22233,4 +22251,8 @@ test "parseSchema synthesizes items for host array schemas recursively" {
     try std.testing.expect(props.get("opt").?.object.get("items") != null);
     try std.testing.expect(props.get("trap").?.object.get("items") == null);
     try std.testing.expect(props.get("enum_trap").?.object.get("items") == null);
+}
+
+test {
+    std.testing.refAllDecls(offer_catalog);
 }

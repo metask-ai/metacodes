@@ -688,6 +688,8 @@ pub fn prepare_state<K: Kernel>(
         }
         state.route_model = Some(key);
     }
+    state.start_model_source = kernel.start_model_source();
+    state.has_endpoint_override = kernel.has_endpoint_override();
     if let Ok(json) = kernel.model_offers() {
         super::reports::adopt_offers(&mut state, &json);
         let reconcile = super::reports::reconcile_current_offer(&mut state);

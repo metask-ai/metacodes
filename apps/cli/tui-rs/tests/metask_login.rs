@@ -530,7 +530,6 @@ fn models_only_chat_serves_are_offered_and_a_chosen_one_becomes_the_session_and_
         .json
         .insert(Slot::ProviderSetDefault, Ok("{}".into()));
     key(&mut d, KeyCode::Down);
-    key(&mut d, KeyCode::Down);
     key(&mut d, KeyCode::Right);
     key(&mut d, KeyCode::Enter);
     assert_eq!(

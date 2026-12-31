@@ -1,2 +1,1 @@
-- `/logout` when no Metask sign-in is stored no longer clears the active model or route, and signing out of Metask keeps an explicit `--api-key` route (#1791).
-- Unclosed bracketed pastes (`ESC[200~` without `ESC[201~`) flush after an idle pause and yield immediately on Ctrl+C instead of swallowing later input (#1791).
+- Signing out of Metask unbinds sessions without another configured key while keeping explicit `--api-key`, `METASK_API_KEY`, and non-Metask CLI or environment routes active (#1791).

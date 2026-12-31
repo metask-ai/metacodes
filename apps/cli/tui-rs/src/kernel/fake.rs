@@ -417,6 +417,7 @@ pub struct FakeKernel {
     pub unbound: Option<String>,
     pub rebinds: Vec<(String, Option<String>, Option<String>)>,
     pub route: Option<crate::route::RouteSummary>,
+    pub start_model_source: Option<crate::route::start::StartModelSource>,
     pub refuse_rebind: Option<String>,
     pub refuse_adopt: Option<String>,
     next_input_id: u64,
@@ -552,6 +553,7 @@ impl FakeKernel {
             unbound: None,
             rebinds: Vec::new(),
             route: None,
+            start_model_source: None,
             refuse_rebind: None,
             refuse_adopt: None,
             next_input_id: 1,
@@ -1718,6 +1720,10 @@ impl Kernel for FakeKernel {
 
     fn route_summary(&self) -> Option<crate::route::RouteSummary> {
         self.route.clone()
+    }
+
+    fn start_model_source(&self) -> Option<crate::route::start::StartModelSource> {
+        self.start_model_source.clone()
     }
 
     fn select_offer(&mut self, commit: &crate::app::model_picker::Commit) -> Result<(), String> {

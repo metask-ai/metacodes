@@ -418,28 +418,63 @@ pub fn unsaved_detail(category: &str) -> String {
     )
 }
 
+const ENGINE_PREFIXES: [&str; 9] = [
+    "CoreError: ",
+    "InvalidState: ",
+    "InvalidArgument: ",
+    "InternalError: ",
+    "LogicalSessionConflict: ",
+    "core error: ",
+    "invalid state: ",
+    "invalid argument: ",
+    "internal error: ",
+];
+
+pub(super) fn strip_engine_prefixes(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim();
+        let next = ENGINE_PREFIXES
+            .iter()
+            .find_map(|prefix| trimmed.strip_prefix(prefix));
+        match next {
+            Some(rest) => text = rest,
+            None => return trimmed,
+        }
+    }
+}
+
+pub(super) fn is_internal_token(text: &str) -> bool {
+    text.is_empty()
+        || (!text.contains(' ')
+            && text.bytes().any(|b| b.is_ascii_uppercase())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')))
+}
+
+pub(super) fn readable_part(mut text: &str) -> Option<&str> {
+    loop {
+        text = text.trim().trim_end_matches('.');
+        if is_internal_token(text) {
+            return None;
+        }
+        match text.rsplit_once(": ") {
+            Some((head, tail)) if is_internal_token(tail.trim()) => text = head,
+            _ => return Some(text),
+        }
+    }
+}
+
 pub fn release_failed(why: &str) -> String {
     if let Some(problem) = super::load_failure::Problem::of(why) {
         return format!("Not released: {}.", problem.says().trim_end_matches('.'));
     }
-    let cleaned = super::sessions::shown(why);
-    let stripped = cleaned
-        .strip_prefix("CoreError: ")
-        .or_else(|| cleaned.strip_prefix("InvalidState: "))
-        .or_else(|| cleaned.strip_prefix("InvalidArgument: "))
-        .unwrap_or(&cleaned)
-        .trim()
-        .trim_end_matches('.');
-    let looks_internal = stripped.is_empty()
-        || (!stripped.contains(' ')
-            && stripped.bytes().any(|b| b.is_ascii_uppercase())
-            && stripped
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    if looks_internal {
-        "Not released: could not hand over this session; try again in a moment.".to_string()
-    } else {
-        format!("Not released: {stripped}.")
+    let cleaned = super::load_failure::in_words(why);
+    match readable_part(strip_engine_prefixes(&cleaned)) {
+        Some(readable) => format!("Not released: {readable}."),
+        None => {
+            "Not released: could not hand over this session; try again in a moment.".to_string()
+        }
     }
 }
 
