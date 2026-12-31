@@ -214,6 +214,7 @@ pub fn ConnectRetryFor(comptime module: []const u8) type {
 
         /// `retry_base_ms` 0 = `RETRY_BASE_MS` (tests pass a small value).
         pub fn init(max_retries: u32, retry_base_ms: u64, reporter: ?RetryReporter, abort: ?*const AbortSignal) Self {
+            clearProxyDiagnosis();
             return .{
                 .max_attempts = max_retries,
                 .base_ms = if (retry_base_ms > 0) retry_base_ms else RETRY_BASE_MS,
@@ -246,9 +247,16 @@ pub fn ConnectRetryFor(comptime module: []const u8) type {
             }
             const delay = retry_after_ms orelse retryDelayMs(self.failed, self.base_ms);
             try backOffBeforeRetry(self.reporter, self.failed, max_attempts, delay, self.abort, @errorName(any_err));
+            clearProxyDiagnosis();
             model_error.nextSendIs(.transient_retry);
         }
     };
+}
+
+fn clearProxyDiagnosis() void {
+    if (!last_error.holdsProxyDiagnosis()) return;
+    last_error.clear();
+    model_error.clearFailure();
 }
 
 /// The diagnostics of a request the connect retry gave up on after `attempts`.
@@ -2885,4 +2893,27 @@ test "getModelsList shares one monotonic deadline across continuation pages" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"m-1\"") != null);
     try std.testing.expect(srv.requests.load(.acquire) <= 2);
     try std.testing.expect(elapsed_ms < 1_500);
+}
+
+test "a proxy diagnosis from an earlier attempt does not hide the last attempt's failure" {
+    last_error.clear();
+    noteProxyUnreachable("HTTP_PROXY", error.ConnectionRefused);
+    var retry = ConnectRetryFor("client").init(2, 1, null, null);
+    try retry.afterFailure(error.TransientNetwork, null);
+    try std.testing.expectError(error.TlsInitializationFailed, retry.afterFailure(error.TlsInitializationFailed, null));
+    var buf: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
+    const said = last_error.take(&buf) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, said, "TlsInitializationFailed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "Proxy") == null);
+}
+
+test "a request that starts after a proxy failure reports its own failure" {
+    last_error.clear();
+    noteProxyUnreachable("HTTP_PROXY", error.ConnectionRefused);
+    var retry = ConnectRetryFor("client").init(1, 1, null, null);
+    try std.testing.expectError(error.RequestFailed, retry.afterFailure(error.RequestFailed, null));
+    var buf: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
+    const said = last_error.take(&buf) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, said, "RequestFailed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "Proxy") == null);
 }

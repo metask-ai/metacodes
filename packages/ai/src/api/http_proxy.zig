@@ -645,18 +645,6 @@ fn envValueOwned(allocator: std.mem.Allocator, name: []const u8) error{OutOfMemo
     return value;
 }
 
-fn firstEnvOwned(allocator: std.mem.Allocator, names: []const []const u8) error{OutOfMemory}!?[]u8 {
-    for (names) |name| {
-        const value = (try platform_paths.envOwned(allocator, name)) orelse continue;
-        if (std.mem.trim(u8, value, " \t\r\n").len == 0) {
-            allocator.free(value);
-            continue;
-        }
-        return value;
-    }
-    return null;
-}
-
 test "shouldBypassNoProxy matches exact, domain suffix, leading dot, wildcard, port, and IPv6" {
     try std.testing.expect(shouldBypassNoProxy("example.com", 443, "example.com"));
     try std.testing.expect(shouldBypassNoProxy("api.example.com", 443, "example.com"));
@@ -950,6 +938,17 @@ test "NO_PROXY CIDR entries bypass the proxy for IPv4 and IPv6 literals" {
     defer client.deinit();
     try expectDirectWithProxyPresent(&client, &.{ "http://203.0.113.9/x", "http://[2001:db8::1]/x" });
     try expectProxiedWithProxyPresent(&client, &.{ "http://203.0.114.1/x", "http://[2001:db9::1]/x" });
+}
+
+test "CIDR boundary entries and bracketed IPv6 with a port" {
+    try std.testing.expect(shouldBypassNoProxy("198.51.100.7", 443, "0.0.0.0/0"));
+    try std.testing.expect(shouldBypassNoProxy("2001:db8::5", 443, "::/0"));
+    try std.testing.expect(shouldBypassNoProxy("203.0.113.9", 443, "203.0.113.9/32"));
+    try std.testing.expect(!shouldBypassNoProxy("203.0.113.10", 443, "203.0.113.9/32"));
+    try std.testing.expect(shouldBypassNoProxy("2001:db8::1", 443, "2001:db8::1/128"));
+    try std.testing.expect(!shouldBypassNoProxy("2001:db8::2", 443, "2001:db8::1/128"));
+    try std.testing.expect(shouldBypassNoProxy("2001:db8::1", 443, "[2001:db8::1]:443"));
+    try std.testing.expect(!shouldBypassNoProxy("2001:db8::1", 8443, "[2001:db8::1]:443"));
 }
 
 test "a malformed CIDR entry is skipped and does not bypass other hosts" {

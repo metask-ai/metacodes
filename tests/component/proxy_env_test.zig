@@ -261,7 +261,7 @@ test "L2 proxy: a TLS handshake that fails through the proxy keeps the TLS attem
     var io_runtime = platform.signal.threadedIo(arena, .{});
     defer io_runtime.deinit();
 
-    var proxy = try harness.MockServer.start(MESSAGE_BODY, 0);
+    var proxy = try harness.MockServer.startRepeatingStatus(MESSAGE_BODY, "HTTP/1.1 200 OK", "");
     defer proxy.stop();
     clearProxyEnv();
     defer clearProxyEnv();
@@ -296,4 +296,68 @@ test "L2 proxy: a SOCKS5 HTTP_PROXY falls through to a usable ALL_PROXY" {
     try std.testing.expectEqual(@as(usize, 1), proxy.requestCount());
     const raw = proxy.lastRequest().?.raw;
     try std.testing.expect(std.mem.startsWith(u8, raw, "POST http://api.example.test/v1/messages HTTP/1.1\r\n"));
+}
+
+const CancelRun = struct {
+    client: *cc.client_mod.Client,
+    url: []const u8,
+    abort: *cc.util_abort.AbortSignal,
+    finished: std.atomic.Value(bool) = .init(false),
+    succeeded: std.atomic.Value(bool) = .init(false),
+};
+
+fn cancelRunMain(run: *CancelRun) void {
+    const handle = run.client.provider().sendStreamRetry(&MESSAGES, null, null, run.abort, null, null, 3, 1, null, "");
+    if (handle) |response| {
+        var opened = response;
+        opened.deinit();
+        run.succeeded.store(true, .release);
+    } else |_| run.succeeded.store(false, .release);
+    run.finished.store(true, .release);
+}
+
+test "L2 proxy: a user cancel reaches a proxy that accepts and never answers CONNECT, and the same client sends again" {
+    var io_runtime = platform.signal.threadedIo(std.heap.page_allocator, .{});
+    defer io_runtime.deinit();
+
+    var proxy = try harness.MockServer.startCassetteSilent(&[_][]const u8{MESSAGE_BODY}, 0, 0);
+    defer proxy.stop();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    var env_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer env_arena_state.deinit();
+    try setProxyEnv(env_arena_state.allocator(), "HTTPS_PROXY", try std.fmt.allocPrint(env_arena_state.allocator(), "http://127.0.0.1:{d}", .{proxy.port}));
+
+    const client = try std.heap.page_allocator.create(cc.client_mod.Client);
+    client.* = cc.client_mod.Client.initWithBaseUrl(std.heap.page_allocator, io_runtime.io(), "proxy-test-key", "claude-sonnet-4-20250514", TLS_TARGET_URL);
+    defer {
+        client.deinit();
+        std.heap.page_allocator.destroy(client);
+    }
+    const abort = try std.heap.page_allocator.create(cc.util_abort.AbortSignal);
+    abort.* = cc.util_abort.AbortSignal.init();
+    const run = try std.heap.page_allocator.create(CancelRun);
+    run.* = .{ .client = client, .url = TLS_TARGET_URL, .abort = abort };
+    const thread = try std.Thread.spawn(.{}, cancelRunMain, .{run});
+
+    platform.sync.sleepMs(300);
+    abort.abort(.user_interrupt);
+
+    var waited_ms: u32 = 0;
+    while (!run.finished.load(.acquire) and waited_ms < 5_000) : (waited_ms += 20) platform.sync.sleepMs(20);
+    if (!run.finished.load(.acquire)) return error.CancelDidNotReturnWithinFiveSeconds;
+    thread.join();
+    try std.testing.expect(!run.succeeded.load(.acquire));
+    std.heap.page_allocator.destroy(run);
+    std.heap.page_allocator.destroy(abort);
+
+    var fresh = cc.util_abort.AbortSignal.init();
+    const again = client.provider().sendStreamRetry(&MESSAGES, null, null, &fresh, null, null, 1, 1, null, "");
+    if (again) |response| {
+        var opened = response;
+        opened.deinit();
+    } else |_| {}
+    try std.testing.expect(proxy.requestCount() >= 2);
+    const second = proxy.requestAt(1).?.raw;
+    try std.testing.expect(std.mem.startsWith(u8, second, "CONNECT api.example.test:443 HTTP/1.1\r\n"));
 }
