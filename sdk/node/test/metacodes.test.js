@@ -5,6 +5,7 @@
 
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { createHash, randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -1520,6 +1521,344 @@ function toolResults(request) {
     .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
     .filter((block) => block.type === 'tool_result');
 }
+
+test('Host stream writes reach ReadArtifact intact and ordinary Host tools keep their handlers', { skip, timeout: TIMEOUT }, async (t) => {
+  const expected = 'abc123'.repeat(16000);
+  const reads = [[], []];
+  const provider = await withProvider(t, [
+    ['tool', 'Stream', { id: 'large' }], ['echo'], ['tools', reads[0]], ['text', 'first half'],
+    ['tools', reads[1]], ['text', 'second half'],
+    ['tool', 'Plain', {}], ['echo'],
+  ]);
+  const writes = [];
+  let call;
+  const stream = {
+    name: 'Stream',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+    async handler(args, context) {
+      call = { args, context };
+      const { sink } = context;
+      writes.push(sink.write(new Uint8Array()));
+      for (let offset = 0; offset < expected.length; offset += 2048) {
+        const bytes = Buffer.from(expected.slice(offset, offset + 2048));
+        writes.push(sink.write(bytes));
+        bytes.fill(0);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      return { status: 'ok', media: 'text_utf8' };
+    },
+  };
+  const plain = metacodes.tool({ name: 'Plain', handler: () => 'plain answer' });
+  const { session } = open(t, { tools: [], hostTools: [plain], hostStreamTools: [stream] }, provider,
+    workspace(t), { permissionMode: 'full_access' });
+  const answer = await session.run('large');
+  assert.deepEqual(call.args, { id: 'large' });
+  assert.equal(call.context.runId, answer.runId);
+  assert.equal(call.context.sessionId, session.describe().session_id);
+  assert.equal(call.context.jobId, null);
+  assert.equal(call.context.sink.maxBytes, 134217728n);
+  assert.throws(() => call.context.sink.write('late'), TypeError);
+  assert.equal(call.context.sink.write(Buffer.from('late')), 'closed');
+  assert.ok(provider.requests[0].tools.some(({ name }) => name === 'ReadArtifact'));
+  assert.deepEqual(new Set(writes), new Set(['ok']));
+  const receipt = JSON.parse(answer.text.slice('saw: '.length));
+  assert.equal(receipt.projection, 'artifact');
+  assert.equal(receipt.original_bytes, expected.length);
+  assert.equal(receipt.sha256, createHash('sha256').update(expected).digest('hex'));
+  assert.ok(answer.text.length < expected.length);
+  const parts = [];
+  for (const batch of reads) {
+    let offset = parts.at(-1)?.next_offset ?? 0;
+    for (let i = 0; i < 3; i++, offset += 16000) {
+      batch.push(['ReadArtifact', { artifact_id: receipt.artifact_id, offset, limit: 16000 }]);
+    }
+    await session.run('read next three chunks');
+    parts.push(...toolResults(provider.requests.at(-1)).slice(-batch.length).map(({ content }) => JSON.parse(content)));
+  }
+  assert.equal(parts.at(-1).next_offset, null);
+  assert.equal(parts.map(({ data }) => data).join(''), expected);
+  assert.match((await session.run('plain')).text, /plain answer/);
+});
+
+test('Host streams commit small JSON and binary results as artifacts', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Stream', {}], ['text', 'json'], ['tool', 'Stream', {}], ['text', 'binary']]);
+  const receipts = [];
+  const stream = { name: 'Stream', handler(args, { sink }) {
+    const json = receipts.length === 0;
+    sink.write(json ? Buffer.from('{}') : Uint8Array.of(0, 1, 2));
+    return { status: 'ok', media: json ? 'json' : 'binary' };
+  } };
+  const { session } = open(t, { tools: [], hostStreamTools: [stream] }, provider, workspace(t), {
+    permissionMode: 'full_access',
+    onEvent(event) {
+      if (event.tool_result) receipts.push(JSON.parse(event.tool_result.content));
+    },
+  });
+  await session.run('json');
+  await session.run('binary');
+  assert.deepEqual(receipts.map(({ projection, media_type, original_bytes }) => [projection, media_type, original_bytes]), [
+    ['artifact', 'application/json', 2], ['artifact', 'application/octet-stream', 3],
+  ]);
+});
+
+test('Host stream failures discard every partial byte and report the failure to the model', { skip, timeout: TIMEOUT }, async (t) => {
+  const partial = Buffer.from('uncommitted bytes');
+  const artifact_id = 'sha256:' + createHash('sha256').update(partial).digest('hex');
+  for (const [result, reason] of [
+    [() => { throw new metacodes.ToolError('broken stream'); }, /broken stream/],
+    [async () => ({ status: 'failed', detail: 'failed stream' }), /failed stream/],
+    [() => ({ status: 'rejected', detail: 'declined stream' }), /declined stream/],
+    [() => ({ status: 'ok' }), /media/],
+    [() => ({ status: 'ok', media: 'json', detail: 'illegal' }), /detail/],
+  ]) {
+    const provider = await withProvider(t, [
+      ['tool', 'Stream', {}], ['echo'], ['tool', 'ReadArtifact', { artifact_id, offset: 0, limit: 100 }], ['echo'],
+    ]);
+    let written;
+    const stream = { name: 'Stream', handler(args, { sink }) {
+      written = sink.write(partial);
+      return result();
+    } };
+    const { session } = open(t, { tools: [], hostStreamTools: [stream] }, provider, workspace(t), { permissionMode: 'full_access' });
+    assert.match((await session.run('fail')).text, reason);
+    assert.equal(written, 'ok');
+    assert.equal(toolResults(provider.requests[1])[0].is_error, true);
+    assert.match((await session.run('read back')).text, /ArtifactNotFound/);
+  }
+});
+
+test('a fatal Host stream failure ends the Run and closes the sink', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Stream', {}]]);
+  let saved;
+  const stream = { name: 'Stream', handler(args, { sink }) {
+    saved = sink;
+    sink.write(Uint8Array.of(1));
+    return { status: 'fatal' };
+  } };
+  const { session } = open(t, { tools: [], hostStreamTools: [stream] }, provider, workspace(t), { permissionMode: 'full_access' });
+  await assert.rejects(session.run('fail'), coreError('CALLBACK_FAILED'));
+  assert.equal(provider.requests.length, 1);
+  assert.equal(saved.write(Uint8Array.of(2)), 'closed');
+});
+
+test('Host stream writes report the latched size failure even if the handler returns success', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Stream', {}], ['echo']]);
+  const writes = [];
+  const stream = { name: 'Stream', handler(args, { sink }) {
+    writes.push(sink.write(new Uint8Array(Number(sink.maxBytes) + 1)), sink.write(Uint8Array.of(1)));
+    return { status: 'ok', media: 'binary' };
+  } };
+  const { session } = open(t, { tools: [], hostStreamTools: [stream] }, provider, workspace(t), { permissionMode: 'full_access' });
+  assert.match((await session.run('overflow')).text, /ArtifactTooLarge/);
+  assert.deepEqual(writes, ['too_large', 'too_large']);
+});
+
+test('aborting a Run releases a waiting Host stream independently of background streams', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['tool', 'hold', {}]]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: ['Task'], hostStreamTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const run = session.run('delegate');
+  await called(2);
+  const foreground = calls.find(({ context }) => context.jobId === null);
+  const background = calls.find(({ context }) => context.jobId !== null);
+  const chunk = Buffer.from('partial');
+  assert.equal(foreground.context.sink.write(chunk), 'ok');
+  assert.equal(background.context.sink.write(chunk), 'ok');
+  await abortedWithoutHandler(session, run);
+  assert.equal(foreground.context.signal.aborted, true);
+  assert.ok(['closed', 'aborted'].includes(foreground.context.sink.write(chunk)));
+  assert.equal(background.context.signal.aborted, false);
+  assert.equal(background.context.sink.write(chunk), 'ok');
+  await session.stopBackgroundWorkAsync();
+  assert.equal(background.context.signal.aborted, true);
+  session.close();
+  for (const { context, resolve } of calls) {
+    assert.equal(context.sink.write(chunk), 'closed');
+    resolve({ status: 'ok', media: 'text_utf8' });
+  }
+});
+
+test('a background sub-agent can finish a Host stream after its parent Run returns', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['echo']]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: ['Task'], hostStreamTools: [hold] }, provider, workspace(t), { permissionMode: 'auto' });
+  const result = await session.run('delegate', { maxTurns: 1 });
+  await called();
+  const [{ context, resolve }] = calls;
+  assert.equal(context.runId, result.runId);
+  assert.equal(context.sink.write(Buffer.from('child reply')), 'ok');
+  resolve({ status: 'ok', media: 'text_utf8' });
+  const job = await waitForAgentJob(session);
+  assert.equal(context.jobId, job.id);
+  assert.equal(job.status, 'done');
+  assert.match(JSON.stringify(toolResults(provider.requests[2])), /child reply/);
+});
+
+function processPackage(root) {
+  const manifest = path.join(root, '.metacodes-plugin');
+  fs.mkdirSync(manifest);
+  const protocol = { schema: 'metacodes.plugin-process/v1', protocol_major: 1, plugin_id: 'acme.review', plugin_version: '1.0.0' };
+  const handshake = {
+    ...protocol, operation: 'handshake', capabilities: ['host_tool'], cancellation: 'terminate_process_group',
+    limits: { max_request_frame_bytes: 2048, max_response_bytes: 65536 },
+    tools: [{ name: 'Echo', description: 'Echo input', input_schema: {
+      type: 'object', properties: { text: { type: 'string' } }, required: ['text'],
+    } }],
+  };
+  const result = { ...protocol, operation: 'call_result', tool: 'Echo', status: 'ok', content: 'plugin answer' };
+  const script = `#!/bin/sh
+if [ "$1" = handshake ]; then
+  : > handshake.marker
+  body='${JSON.stringify(handshake)}'
+else
+  body='${JSON.stringify(result)}'
+fi
+printf 'Content-Length: %s\\r\\n\\r\\n%s' "\${#body}" "$body"
+`;
+  fs.writeFileSync(path.join(root, 'plugin.sh'), script, { mode: 0o700 });
+  fs.writeFileSync(path.join(manifest, 'plugin.json'), JSON.stringify({
+    schema_version: 1, id: protocol.plugin_id, version: protocol.plugin_version, capabilities: handshake.capabilities,
+  }));
+  fs.writeFileSync(path.join(manifest, 'process.json'), JSON.stringify({
+    schema_version: 1, protocol_major: 1, entrypoint: 'plugin.sh', sha256: createHash('sha256').update(script).digest('hex'),
+    handshake_timeout_ms: 10000, call_timeout_ms: 10000, max_response_bytes: 65536,
+  }));
+  return { root, layer: 'project' };
+}
+
+test('process plugins handshake at construction and require Session selection', { skip, timeout: TIMEOUT }, async (t) => {
+  const root = workspace(t);
+  const source = processPackage(root);
+  const options = { tools: [], processPlugins: [source] };
+  if (process.platform === 'win32') {
+    assert.throws(() => new metacodes.Runtime(options),
+      (error) => coreError('INVALID_ARGUMENT')(error) && /ProcessPluginsUnsupported/.test(error.diagnostic));
+    return;
+  }
+  assert.throws(() => new metacodes.Runtime({ processPlugins: [{ ...source, root: workspace(t) }] }),
+    (error) => coreError('INVALID_ARGUMENT')(error) && /PackageManifestMissing/.test(error.diagnostic));
+  const name = 'acme_dreview__Echo';
+  const provider = await withProvider(t, [['text', 'no tools'], ['tool', name, { text: 'hello' }], ['echo']]);
+  const { runtime, session } = open(t, options, provider, root);
+  assert.ok(fs.existsSync(path.join(root, 'handshake.marker')));
+  await session.run('no selection');
+  assert.ok(!provider.requests[0].tools?.some((tool) => tool.name === name));
+  const selected = runtime.session('mock-model', {
+    apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root, tools: [name], onUiRequest: (request) => request.allowOnce(),
+  });
+  assert.match((await selected.run('call plugin')).text, /plugin answer/);
+  assert.ok(provider.requests[1].tools.some((tool) => tool.name === name));
+});
+
+test('team tools are opt-in and the Host drives spawning, mailbox delivery and restore', { skip, timeout: TIMEOUT }, async (t) => {
+  const teamName = 'crew-' + randomBytes(6).toString('hex');
+  const provider = await withProvider(t, [
+    ['tool', 'TeamCreate', { name: teamName }], ['tool', 'SpawnTeammate', { name: 'solver', prompt: 'fix the parser' }],
+    ['text', 'delegated'], ['tool', 'SendMessage', { to: 'team-lead', message: 'fixed the parser', summary: 'done' }],
+    ['text', 'idle'],
+  ]);
+  const root = workspace(t);
+  const base = { apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root, workspaceHome: root, permissionMode: 'full_access' };
+  const tools = ['TeamCreate', 'SpawnTeammate'];
+  for (const options of [{}, { enableTeams: false }]) {
+    const disabled = new metacodes.Runtime({ tools: [], ...options });
+    assert.throws(() => disabled.session('mock-model', { ...base, tools }), coreError('INVALID_ARGUMENT'));
+    disabled.close();
+  }
+  for (const name of [...tools, 'TeamDelete', 'SendMessage']) {
+    assert.throws(() => new metacodes.Runtime({ enableTeams: true, tools: [name] }), /unknown built-in tools/);
+  }
+  const { runtime, session: lead } = open(t, { tools: [], enableTeams: true }, provider, root, {
+    ...base, team: { role: 'lead' }, tools,
+  });
+  assert.deepEqual(lead.describeTeam(), { team: null });
+  assert.deepEqual(lead.pollTeam(), { input: null });
+  const send = () => lead.deliverMessage({ to: 'solver', text: 'please rebase' });
+  for (const pending of [send, () => lead.readInbox(), () => lead.takeSpawn()]) {
+    assert.throws(pending, (error) => coreError('INVALID_STATE')(error) && error.refusal.error === 'no_team');
+  }
+  const run = lead.run('delegate');
+  for (const operation of [() => lead.describeTeam(), () => lead.pollTeam(), send, () => lead.readInbox(), () => lead.takeSpawn()]) {
+    assert.throws(operation, coreError('BUSY'));
+  }
+  assert.equal((await run).text, 'delegated');
+  const { team } = lead.describeTeam();
+  assert.equal(team.name, teamName);
+  assert.equal(team.role, 'lead');
+  const { spawn } = lead.takeSpawn({});
+  assert.deepEqual(team.pending_spawns, [spawn]);
+  assert.deepEqual(spawn, { name: 'solver', prompt: 'fix the parser', agent_type: null, effort: null, model: null });
+  assert.deepEqual(lead.takeSpawn(), { spawn: null });
+  assert.deepEqual(lead.describeTeam().team.pending_spawns, []);
+  assert.throws(send, (error) => coreError('INVALID_ARGUMENT')(error) && error.refusal.error === 'unknown_recipient');
+  const memberLease = randomBytes(12).toString('hex');
+  const memberOptions = {
+    ...base, tools: ['SendMessage'],
+    team: { role: 'member', teamName, memberName: spawn.name, leadSessionId: lead.describe().session_id, memberLease },
+  };
+  const member = runtime.session('mock-model', memberOptions);
+  assert.deepEqual(send(), { to: 'solver', delivered: 1 });
+  assert.match(member.pollTeam().input, /please rebase/);
+  await member.run(spawn.prompt);
+  const inbox = lead.readInbox({});
+  assert.equal(inbox.owner, 'team-lead');
+  assert.equal(inbox.messages.length, 1);
+  const [message] = inbox.messages;
+  assert.equal(message.from, 'solver');
+  assert.equal(message.text, 'fixed the parser');
+  assert.equal(message.lease_id, memberLease);
+  assert.equal(message.session_id, memberOptions.team.leadSessionId);
+  assert.deepEqual(lead.readInbox(), inbox);
+  assert.match(lead.pollTeam().input, /fixed the parser/);
+  assert.deepEqual(lead.pollTeam(), { input: null });
+  assert.deepEqual(lead.readInbox().messages, []);
+  const checkpoint = member.exportState().data;
+  member.close();
+  const restored = runtime.restoreSession({ ...memberOptions, checkpoint });
+  assert.equal(restored.describeTeam().team.role, 'member');
+  assert.equal(restored.describeTeam().team.members[0].lease_id, memberLease);
+  assert.deepEqual(send(), { to: 'solver', delivered: 1 });
+  assert.match(restored.pollTeam().input, /please rebase/);
+});
+
+test('plugin, team and progress options preserve type and core errors', { skip }, (t) => {
+  for (const invalid of [
+    { hostStreamTools: {} }, { hostStreamTools: [{ name: 'Stream' }] }, { processPlugins: [null] },
+    { processPlugins: [{ layer: 'project', root: 1 }] },
+  ]) assert.throws(() => new metacodes.Runtime(invalid), TypeError);
+  for (const value of [0, 1, 0n, 1n, 2n, 'true', null, {}]) {
+    assert.throws(() => new metacodes.Runtime({ enableTeams: value }), TypeError);
+    assert.throws(() => new metacodes.Runtime({ progressUpdates: value }), TypeError);
+  }
+  const runtime = new metacodes.Runtime({ enableTeams: true });
+  t.after(() => runtime.close());
+  const options = { apiKey: 'test-key', workspace: workspace(t) };
+  assert.throws(() => runtime.session('mock-model', { ...options, team: { role: 'lead', teamName: 1 } }), TypeError);
+  assert.throws(() => runtime.session('mock-model', { ...options, team: { role: 'member' } }), coreError('INVALID_ARGUMENT'));
+  const session = runtime.session('mock-model', options);
+  assert.throws(() => session.deliverMessage(null), TypeError);
+  assert.throws(() => session.takeSpawn(''), TypeError);
+  assert.throws(() => session.readInbox([]), TypeError);
+});
+
+test('progressUpdates enables reminders after three silent tool rounds', { skip, timeout: TIMEOUT }, async (t) => {
+  const slow = metacodes.tool({ name: 'Slow', handler: () => new Promise((resolve) => setTimeout(resolve, 3500, 'done')) });
+  const cases = [];
+  for (const options of [{}, { progressUpdates: false }, { progressUpdates: true }]) {
+    const provider = await withProvider(t, [
+      ['tool', 'Slow', {}], ['tool', 'Slow', {}], ['tool', 'Slow', {}], ['text', 'done'],
+    ]);
+    const { session } = open(t, { tools: [], hostTools: [slow], ...options }, provider,
+      workspace(t), { permissionMode: 'full_access' });
+    cases.push({ session, provider, enabled: options.progressUpdates });
+  }
+  await Promise.all(cases.map(({ session }) => session.run('work')));
+  for (const { provider, enabled } of cases) {
+    assert.doesNotMatch(JSON.stringify(provider.requests.slice(0, 3)), /\[progress update\]/);
+    if (enabled) assert.match(JSON.stringify(provider.requests[3]), /\[progress update\]/);
+    else assert.doesNotMatch(JSON.stringify(provider.requests[3]), /\[progress update\]/);
+  }
+});
 
 function mcpFixture(namespace = 'local', binding = 1, overrides = {}) {
   const opened = [], closed = [], notified = [], calls = [];
@@ -3085,6 +3424,60 @@ test('checkpoint limits distinguish type and range errors on export and restore'
       assert.throws(() => apply({ chunkBytes }), RangeError);
     }
   }
+});
+
+test('Runtime prices, layout, signal policy, telemetry and product settings hold for the process', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { startMockProvider } = require(path.join(process.env.TEST_SDK, 'test', 'mock_provider'));
+    for (const key of Object.keys(process.env)) if (/^OTEL_/i.test(key)) delete process.env[key];
+    process.env.METACODES_SPANS = 'on';
+    const price = {
+      model: 'mock-model', inputPerMtok: 1000000.25, outputPerMtok: 1.125, cacheReadPerMtok: 0.25, cacheWritePerMtok: 0.75,
+    };
+    const settings = {
+      stateDir: 'state', sessionsDir: 'saved', modelPrices: [price], installLayout: 'release', signalPolicy: 'sigpipe_ignored',
+      telemetry: 'on', kgServiceExecutable: process.execPath, writerProduct: 'node-test',
+    };
+    const create = (change) => new Runtime({ settings: { ...settings, ...change } });
+    for (const invalid of [
+      { modelPrices: {} }, { modelPrices: [null] }, { modelPrices: [{ ...price, inputPerMtok: 2n }] },
+      { writerProduct: 42 }, { kgServiceExecutable: false }, { signalPolicy: 1 }, { installLayout: [] }, { telemetry: true },
+    ]) assert.throws(() => create(invalid), TypeError);
+    for (const invalid of [
+      { modelPrices: [{ ...price, cacheWritePerMtok: -1 }] }, { modelPrices: [{ ...price, outputPerMtok: NaN }] },
+      { writerProduct: 'a'.repeat(129) }, { kgServiceExecutable: 'relative' },
+    ]) assert.throws(() => create(invalid), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+    create().close();
+    const changes = [
+      { installLayout: 'development' }, { signalPolicy: 'default' }, { telemetry: 'off' },
+      { kgServiceExecutable: '' }, { writerProduct: 'changed' }, { modelPrices: [] },
+    ];
+    for (const field of ['inputPerMtok', 'outputPerMtok', 'cacheReadPerMtok', 'cacheWritePerMtok']) {
+      changes.push({ modelPrices: [{ ...price, [field]: price[field] + 0.125 }] });
+    }
+    for (const change of changes) assert.throws(() => create(change), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+    const runtime = create();
+    (async () => {
+      const provider = await startMockProvider([['tool', 'Read', { file_path: 'missing' }], ['text', 'done']]);
+      try {
+        const session = runtime.session('mock-model', {
+          apiKey: 'test-key', baseUrl: provider.baseUrl, persistTranscript: true, autoTitle: false, permissionMode: 'full_access',
+        });
+        session.setRunPolicy({ cost_budget_usd: 1 });
+        assert.equal((await session.run('read')).stopReason, 'budget');
+        const id = session.describe().session_id;
+        session.close();
+        const projects = path.resolve('saved', 'projects');
+        const directory = path.join(projects, fs.readdirSync(projects)[0], id);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'meta.json'))).writer_product, 'node-test');
+        assert.ok(fs.statSync(path.join(directory, 'spans.jsonl')).size > 0);
+      } finally {
+        runtime.close();
+        await provider.close();
+      }
+    })();`);
 });
 
 test('stateDir and the log settings of the first Runtime hold for the process', { skip, timeout: TIMEOUT }, (t) => {

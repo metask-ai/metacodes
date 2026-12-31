@@ -1,0 +1,1 @@
+- AgentCore sessions can continue and export checkpoints after tool results contain invalid UTF-8. Published streams with invalid bytes keep their artifact ID for lossless recovery through `ReadArtifact`. Valid UTF-8 streams that fit the result and turn budgets still reach the model byte for byte.

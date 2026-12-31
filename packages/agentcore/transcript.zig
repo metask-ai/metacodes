@@ -271,10 +271,11 @@ fn unsupportedImportRefused(arena: std.mem.Allocator, failure: *Failure, request
         transcript.readFormatInfo(dir, arena) catch .{ .format_version = transcript.FORMAT_VERSION + 1 }
     else
         .{ .format_version = transcript.FORMAT_VERSION + 1 };
-    const msg = transcript.formatUnsupportedDiagnostic(arena, info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
+    const owned_msg = transcript.formatUnsupportedDiagnostic(allocator, info) catch null;
+    const msg = owned_msg orelse "saved session uses a newer format version than this build supports; upgrade before continuing";
     const fmt_ver = std.fmt.allocPrint(arena, "{d}", .{info.format_version}) catch "2";
     const max_ver = std.fmt.allocPrint(arena, "{d}", .{transcript.FORMAT_VERSION}) catch "1";
-    return provider.reject(
+    const err = provider.reject(
         failure,
         wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
         msg,
@@ -288,6 +289,8 @@ fn unsupportedImportRefused(arena: std.mem.Allocator, failure: *Failure, request
             .{ .key = "kernel_version", .value = info.kernel_version },
         },
     );
+    failure.owned_message = owned_msg;
+    return err;
 }
 
 fn mutationRoots(root: transcript.StateRoot) session_migrate.MutationRoots {
@@ -2040,4 +2043,65 @@ test "single copy without folder.json stays readable and deletable after cwd del
     const del_json = try deleteSession(runtime, del_req, &failure);
     defer allocator.free(del_json);
     try std.testing.expect(std.mem.indexOf(u8, del_json, "\"deleted\":true") != null);
+}
+
+test "importSession keeps unsupported format refusal message owned after returning" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const work_dir = try std.fs.path.join(a, &.{ base, "work" });
+    defer a.free(work_dir);
+    const state_dir = try std.fs.path.join(a, &.{ base, "state" });
+    defer a.free(state_dir);
+    const bundle_dir = try std.fs.path.join(a, &.{ base, "bundle" });
+    defer a.free(bundle_dir);
+
+    const util_fs = @import("metacodes-base").util.fs;
+    try util_fs.mkdirParents(work_dir);
+    try util_fs.mkdirParents(state_dir);
+    try util_fs.mkdirParents(bundle_dir);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "bundle/transcript.jsonl",
+        .data = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hello\"}]}\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "bundle/meta.json",
+        .data = "{\"format_version\":99,\"writer_product\":\"future-client\",\"kernel_version\":\"9.9.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1}\n",
+    });
+    const transcript_path = try std.fs.path.join(a, &.{ bundle_dir, "transcript.jsonl" });
+    defer a.free(transcript_path);
+
+    state_root_mod.resetForTest();
+    defer state_root_mod.resetForTest();
+    try state_root_mod.setFlagOverride(state_dir);
+    try state_root_mod.setSessionsFlagOverride(state_dir);
+
+    const request = try std.json.Stringify.valueAlloc(a, .{
+        .cwd = work_dir,
+        .source = session_bundle.source_name,
+        .path = transcript_path,
+    }, .{});
+    defer a.free(request);
+
+    var copies: session_copies.ActiveCopies = .{};
+    var failure: Failure = .{ .status = 0, .message = "" };
+    try std.testing.expectError(error.Refused, importSession(&copies, request, &failure));
+    defer if (failure.result) |res| allocator.free(res);
+    defer if (failure.owned_message) |msg| allocator.free(msg);
+
+    try std.testing.expectEqual(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, failure.status);
+    const owned = failure.owned_message orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@intFromPtr(owned.ptr), @intFromPtr(failure.message.ptr));
+    try std.testing.expectEqual(owned.len, failure.message.len);
+    try std.testing.expect(std.mem.indexOf(u8, failure.message, "format_version 99") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failure.message, "future-client") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failure.message, "9.9.0") != null);
+
+    const result_json = failure.result orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, result_json, "\"unsupported_transcript_format\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result_json, "\"format_version\":\"99\"") != null);
 }

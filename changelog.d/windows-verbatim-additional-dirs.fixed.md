@@ -1,1 +1,0 @@
-- Match write targets spelled as Windows verbatim drive paths (`\?\C:\...`) against the working and added directories, so writing inside an added directory no longer asks for permission.

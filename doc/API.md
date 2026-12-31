@@ -107,9 +107,18 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 
 Node's `new Runtime()` takes `settings` (`RuntimeConfigV1.settings`) with the
 process-wide `RuntimeSettingsV1` fields `stateDir`, `sessionsDir`, `logLevel`,
-`logModules`, `logFile` and `logStderr`; the first Runtime that gives any of
-them decides them for the process. `sessionsDir` is also taken beside
-`settings`.
+`logModules`, `logFile`, `logStderr`, `modelPrices`, `installLayout`,
+`signalPolicy`, `telemetry`, `kgServiceExecutable` and `writerProduct`.
+Each price entry names a `model` and four rates in USD per million tokens
+as JavaScript numbers (`inputPerMtok`, `outputPerMtok`, `cacheReadPerMtok`
+and `cacheWritePerMtok`). Pass settings on the first Runtime. A later
+Runtime can repeat or omit them. Different settings fail with
+`INVALID_ARGUMENT` and leave the applied values intact. `sessionsDir` is
+also taken beside `settings`. See the [Node settings example](../sdk/node/README.md#state-directory-and-logging).
+
+`new Runtime({ progressUpdates: true })` enables the progress reminder
+after silent tool rounds. The default is `false`. This changes model requests
+and the model's progress notes appear as commentary.
 
 Node's `runtime.session()` takes `savedSessionId`
 (`SessionCreateConfigV1.saved_session_id`) to open a saved session and go on
@@ -138,6 +147,34 @@ Run options include `timeContext` (`system`, `utc_offset` or `off`) and
 `runtime.restoreSession({ checkpoint, limits })` accept checkpoint size and
 count limits. See the [Node examples](../sdk/node/README.md#manual-compaction)
 and [built-in tool selection](../sdk/node/README.md#built-in-tools).
+
+Node hosts can register [streaming tools](../sdk/node/README.md#streaming-host-tools)
+with `new Runtime({ hostStreamTools })`. The handler writes `Uint8Array`
+chunks through `context.sink.write()`. Each write returns the status from
+the ABI callback thread. Return `{ status: 'ok', media: 'text_utf8' }`
+(or use `json` or `binary`) without detail to commit an artifact. The model
+can recover large results with `ReadArtifact`. Errors and cancellation
+discard partial data.
+
+On macOS and Linux, `new Runtime({ processPlugins: [{ root, layer: 'project' }] })`
+waits synchronously for the process handshake. Select namespaced tools
+on the Session, for example `tools: ['acme_dreview__Echo']` for `Echo`
+from `acme.review`. On Windows, a nonempty list fails at creation.
+See [Node process plugins](../sdk/node/README.md#process-plugins).
+
+For [host-scheduled teams](../sdk/node/README.md#host-scheduled-teams), use
+`new Runtime({ enableTeams: true })`. The default is `false`.
+Select `TeamCreate`, `TeamDelete`, `SpawnTeammate` and `SendMessage` only in
+the Session's `tools`. Pass
+`team: { role: 'lead' }` or the member identity to `runtime.session()`
+and supply it again to `runtime.restoreSession()`. A member can rejoin
+the team. A restored lead must call `TeamCreate` again, even with the same
+`teamName`. Reusing the name overwrites the team file and clears the roster.
+
+While idle, `session.describeTeam()` lists members and requests, `takeSpawn()`
+consumes one pending request, `deliverMessage({ to, text })` sends mail,
+`readInbox()` previews it and `pollTeam()` consumes the next model input.
+All five return the ABI's JSON and throw `BUSY` during a Run.
 
 Node hosts can register MCP servers with
 `new Runtime({ mcpServers, mcpCatalogLimits })`. Each server supplies

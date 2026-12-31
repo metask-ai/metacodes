@@ -1,1 +1,0 @@
-- External SIGUSR1 and SIGUSR2 now use the interactive terminal's graceful exit path, restoring terminal settings even during startup and stopping active tools before the process exits with the received signal.

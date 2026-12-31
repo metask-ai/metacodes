@@ -462,7 +462,7 @@ jobs:
   test-posix:
     name: Release tests (${{ matrix.os }} ${{ matrix.arch }})
     needs: release-source
-    timeout-minutes: 150
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:

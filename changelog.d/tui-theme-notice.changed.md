@@ -1,1 +1,0 @@
-- Suppress the startup `theme is ignored` notice in `metacodes-tui` for `config.json` values other than `mono` and `monochrome`; `mono`/`monochrome` and `permission_mode` notices are unchanged.

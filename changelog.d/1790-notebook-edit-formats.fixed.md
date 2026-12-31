@@ -1,1 +1,0 @@
-- Edit Jupyter notebooks by byte-range replacement in NotebookEdit so untouched cells, top-level fields, key order, indentation, line endings, scientific notation, duplicate keys, UTF-8 BOM headers, and trailing newline state stay unchanged, and accept 0-based cell positions when no cell has an id (omitting id on insert for nbformat 4.4 and earlier).

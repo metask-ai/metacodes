@@ -431,6 +431,7 @@ existing_launcher() { # <prefix> <dir>
   found=""
   for candidate in "$2"/*; do
     [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
+    [ "$(basename "$candidate")" != "metacode" ] || continue
     grep -qF '# metacodes launcher written by `metacodes install`' "$candidate" 2>/dev/null || continue
     grep -qF "'$target'" "$candidate" || continue
     [ -z "$found" ] || return 0 # several: let the default stand
@@ -604,6 +605,107 @@ $cpd_hits
 EOF
 }
 
+json_string_field() {
+  awk -v key="$2" '
+    { text = text $0 "\n" }
+    END {
+      pat = "\"" key "\"[ \t\r\n]*:[ \t\r\n]*\"[^\"]*\""
+      if (match(text, pat)) {
+        s = substr(text, RSTART, RLENGTH)
+        sub("^\"[^\"]*\"[ \t\r\n]*:[ \t\r\n]*\"", "", s)
+        sub(/"$/, "", s)
+        print s
+      }
+    }' "$1" 2>/dev/null || true
+}
+
+cleanup_metacode_alias_dir() {
+  cma_phys=$1
+  cma_dir=$2
+  [ -d "$cma_dir" ] || return 0
+  cma_alias="$cma_dir/metacode"
+  cma_absent=0
+  if [ -f "$cma_alias" ] && [ ! -L "$cma_alias" ]; then
+    if grep -qF '# metacodes launcher written by `metacodes install`' "$cma_alias" 2>/dev/null &&
+       grep -qF "'$cma_phys/bin/metacodes'" "$cma_alias" 2>/dev/null; then
+      rm -f "$cma_alias"
+      note "removed the alias $cma_alias"
+      cma_absent=1
+    else
+      note "left $cma_alias alone: it is not this install's alias"
+    fi
+  elif [ -e "$cma_alias" ] || [ -L "$cma_alias" ]; then
+    note "left $cma_alias alone: it is not this install's alias"
+  else
+    cma_absent=1
+  fi
+  [ "$cma_absent" = 1 ] || return 0
+
+  cma_legacy="$cma_dir/metacode-legacy"
+  cma_data="${METACODE_DATA_DIR:-${HOME:+$HOME/.metacode}}"
+  cma_record="$cma_data/install.json"
+  cma_proven=0
+  cma_old_ver=""
+  if [ -n "$cma_data" ] && [ -f "$cma_record" ] && [ ! -L "$cma_record" ]; then
+    cma_size=$(wc -c < "$cma_record" 2>/dev/null || echo 999999)
+    if [ "$cma_size" -le 65536 ]; then
+      cma_old_source=$(json_string_field "$cma_record" source)
+      cma_old_dir=$(json_string_field "$cma_record" install_dir)
+      cma_old_ver=$(json_string_field "$cma_record" installed_version)
+      case "$cma_old_dir" in /*) ;; *) cma_old_dir="" ;; esac
+      case "$cma_old_ver" in ""|.|..|*..*|*/*|*\\*) cma_old_ver="" ;; esac
+      if [ "$cma_old_source" = "website-install-script" ] && [ -n "$cma_old_dir" ] && [ -n "$cma_old_ver" ]; then
+        cma_old_phys=$(cd "$cma_old_dir" 2>/dev/null && pwd -P || true)
+        cma_dir_phys=$(cd "$cma_dir" 2>/dev/null && pwd -P || true)
+        if [ -n "$cma_old_phys" ] && [ "$cma_old_phys" = "$cma_dir_phys" ]; then
+          cma_proven=1
+        fi
+      fi
+    fi
+  fi
+
+  if [ "$cma_proven" = 1 ]; then
+    cma_needle="\"format\":\"metacode-distribution-identity-v1\",\"product_version\":\"$cma_old_ver\""
+    for cma_cand in "$cma_legacy" "$cma_dir/metacode-legacy-$cma_old_ver"; do
+      [ -f "$cma_cand" ] && [ ! -L "$cma_cand" ] || continue
+      if LC_ALL=C grep -a -q -F "$cma_needle" "$cma_cand" 2>/dev/null; then
+        if ln "$cma_cand" "$cma_alias" 2>/dev/null && rm -f "$cma_cand"; then
+          note "restored $cma_alias from $cma_cand"
+          return 0
+        else
+          note "could not restore $cma_alias from $cma_cand; the previous MetaCode CLI remains at $cma_cand"
+        fi
+      fi
+    done
+    return 0
+  fi
+
+  if [ -f "$cma_legacy" ] && [ ! -L "$cma_legacy" ]; then
+    note "left $cma_legacy in place (no MetaCode CLI install record proves it); remove it yourself if you no longer need it"
+  fi
+}
+
+cleanup_metacode_alias() {
+  cma_root=$1
+  cma_link=$2
+  cma_name=$3
+  cma_done=""
+  if [ -n "$cma_link" ] && [ "$cma_name" = "metacodes" ]; then
+    cleanup_metacode_alias_dir "$cma_root" "$cma_link"
+    cma_done=$(cd "$cma_link" 2>/dev/null && pwd -P || printf '%s' "$cma_link")
+  fi
+  if [ -n "${HOME:-}" ]; then
+    cma_default_prefix=$(resolve_physical_strict "$HOME/.local/opt/metacodes" 2>/dev/null || true)
+    if [ -n "$cma_default_prefix" ] && [ "$cma_root" = "$cma_default_prefix" ]; then
+      cma_default_bin="$HOME/.local/bin"
+      cma_default_bin_phys=$(cd "$cma_default_bin" 2>/dev/null && pwd -P || printf '%s' "$cma_default_bin")
+      if [ "$cma_default_bin_phys" != "$cma_done" ]; then
+        cleanup_metacode_alias_dir "$cma_root" "$cma_default_bin"
+      fi
+    fi
+  fi
+}
+
 uninstall() {
   [ -d "$prefix" ] || die "nothing is installed at $prefix"
   record="$prefix/etc/metacodes/install.json"
@@ -720,6 +822,7 @@ uninstall() {
       note "left $launcher alone: it is not this install's launcher"
     fi
   fi
+  cleanup_metacode_alias "$phys" "$link" "$link_name"
   rm -rf "$phys"
   if [ "$outside_state" = 1 ]; then
     note "removed $phys; its state root $recorded is outside it and kept"
@@ -904,6 +1007,8 @@ main() {
   fi
   if [ -n "$link" ]; then
     set -- "$@" --link "$link" --link-name "$link_name"
+  else
+    case "$unit_help" in *--no-alias*) set -- "$@" --no-alias ;; esac
   fi
   [ -n "$force" ] && set -- "$@" --force
   # Only a unit that knows the option gets it; an earlier one rejects it as
