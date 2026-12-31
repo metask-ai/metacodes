@@ -33,10 +33,7 @@ pub fn update_selected_model_if_matches(
     );
     match new_effort.filter(|s| !s.is_empty()) {
         Some(effort) => {
-            doc.insert(
-                "reasoning_effort".into(),
-                Value::String(effort.to_string()),
-            );
+            doc.insert("reasoning_effort".into(), Value::String(effort.to_string()));
         }
         None => {
             doc.remove("reasoning_effort");
@@ -73,8 +70,7 @@ mod tests {
         )
         .expect("cas mismatch ok");
         assert!(!mismatch);
-        let unchanged: Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let unchanged: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(unchanged["selected_model"], "DeepSeek-V4.1-Flash-1017");
         assert_eq!(unchanged["reasoning_effort"], "xhigh");
 
@@ -107,8 +103,7 @@ mod tests {
         )
         .expect("clear effort ok");
         assert!(cleared);
-        let after_clear: Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let after_clear: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(after_clear["selected_model"], "DeepSeek-V4.1-Flash-0105");
         assert!(after_clear.get("reasoning_effort").is_none());
         assert_eq!(after_clear["custom_flag"], true);
@@ -135,9 +130,13 @@ mod tests {
         )
         .expect("symlink update");
         assert!(updated);
-        assert!(fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink());
-        let after: Value =
-            serde_json::from_str(&fs::read_to_string(&real_path).unwrap()).unwrap();
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let after: Value = serde_json::from_str(&fs::read_to_string(&real_path).unwrap()).unwrap();
         assert_eq!(after["selected_model"], "claude-haiku-4-5");
         assert_eq!(after["keep"], 1);
     }

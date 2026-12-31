@@ -1067,7 +1067,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         }
         if (config.serve_port) |port| {
             if (app.sandboxPtr() != null) std.debug.print("{s}\n", .{sandbox_settings.not_used_here});
-            platform_term.exitProcess(runService(ui, app, &config, api_key, port));
+            platform_term.exitProcess(runService(ui, app, &config, api_key, port, init_options));
         }
     }
 
@@ -1187,14 +1187,20 @@ fn headlessSetupFailure(err: anyerror) []const u8 {
     return @errorName(err);
 }
 
-fn runService(ui: launch.Frontend.Terminal, app: *app_mod.App, config: *const types.Config, api_key: []const u8, port: u16) u8 {
+fn runService(ui: launch.Frontend.Terminal, app: *app_mod.App, config: *const types.Config, api_key: []const u8, port: u16, init_options: app_mod.App.InitOptions) u8 {
     const log = @import("metacodes-base").util.log;
     var version_buffer: [version_info.MAX_VERSION_LEN]u8 = undefined;
     const version = version_info.fullVersion(&version_buffer, VERSION, version_info.BuildInfo.fromOptions(build_options));
     const surface = web_surface.fromConfig(config, port, version);
     if (config.serve_port != null and (config.serve_sessions != null or config.uds_path != null)) {
         const initial = config.serve_sessions orelse 1;
-        const pool = app_mod.SessionFactory.takePool(std.heap.c_allocator, .{ .config = config.*, .api_key = api_key }, app, initial > 0) catch |err| {
+        const pool = app_mod.SessionFactory.takePool(std.heap.c_allocator, .{
+            .config = config.*,
+            .api_key = api_key,
+            .metask_custom_base_url = init_options.metask_custom_base_url,
+            .check_retired_stored_global = init_options.check_retired_stored_global,
+            .cli_reasoning_effort_explicit = init_options.cli_reasoning_effort_explicit,
+        }, app, initial > 0) catch |err| {
             log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
             return 1;
         };

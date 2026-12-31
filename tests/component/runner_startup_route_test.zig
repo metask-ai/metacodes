@@ -2067,7 +2067,7 @@ test "runner -p retired model: stored auth.json switches to same family with eff
     const live_models =
         "{\"object\":\"list\",\"data\":[{" ++
         "\"id\":\"DeepSeek-V4.1-Flash-1214\"," ++
-        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}" ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}" ++
         "}]}";
     var gateway = try harness.MockServer.startCassette(&.{ live_models, ANTHROPIC_SSE }, 0);
     defer gateway.stop();

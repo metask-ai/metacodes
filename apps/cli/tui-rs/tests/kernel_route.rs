@@ -4905,10 +4905,7 @@ fn a_move_whose_offer_cannot_be_bound_yet_is_tried_again() {
     });
 }
 
-fn drive_retired_refresh(
-    s: &mut Started,
-    state: &mut metacodes_tui::app::UiState,
-) {
+fn drive_retired_refresh(s: &mut Started, state: &mut metacodes_tui::app::UiState) {
     let ask = s.kernel().refresh_offers().expect("refresh offers");
     state.offers_awaited = metacodes_tui::app::gateway_list::Awaited::Answer(ask);
     let msg = s
@@ -4927,6 +4924,15 @@ fn drive_retired_refresh(
             }
         }
     }
+}
+
+fn transcript_texts(state: &metacodes_tui::app::UiState) -> Vec<String> {
+    state
+        .transcript
+        .cells()
+        .iter()
+        .map(|cell| cell.text.to_string())
+        .collect()
 }
 
 fn ui_state_for_started(s: &mut Started) -> metacodes_tui::app::UiState {
@@ -4950,7 +4956,8 @@ fn ui_state_for_started(s: &mut Started) -> metacodes_tui::app::UiState {
 }
 
 #[test]
-fn retired_metask_session_auth_model_switches_on_background_offers_refresh_and_writes_back_auth_json() {
+fn retired_metask_session_auth_model_switches_on_background_offers_refresh_and_writes_back_auth_json()
+ {
     locked(|| {
         let live_models = json!({
             "object": "list",
@@ -4960,6 +4967,7 @@ fn retired_metask_session_auth_model_switches_on_background_offers_refresh_and_w
                 "capabilities": {
                     "reasoning": {
                         "supported": true,
+                        "translated": true,
                         "efforts": ["low", "medium", "high"],
                         "default_effort": "medium"
                     }
@@ -4968,10 +4976,7 @@ fn retired_metask_session_auth_model_switches_on_background_offers_refresh_and_w
         })
         .to_string();
         let mut boot = Boot::new();
-        boot.provider = MockProvider::start(vec![
-            Step::Json(live_models),
-            Step::Text("ok".into()),
-        ]);
+        boot.provider = MockProvider::start(vec![Step::Json(live_models), Step::Text("ok".into())]);
         let signed = signed_in_to(&boot.provider).to_string();
         let mut s = boot
             .file("oauth/metask.json", &signed)
@@ -5008,19 +5013,22 @@ fn retired_metask_session_auth_model_switches_on_background_offers_refresh_and_w
         assert_eq!(auth_after["selected_model"], "DeepSeek-V4.1-Flash-1214");
         assert_eq!(auth_after["reasoning_effort"], "medium");
         assert_eq!(auth_after["extra_keep"], true);
-        assert!(state
-            .transcript
-            .cells()
-            .iter()
-            .any(|c| c.text.contains("DeepSeek-V4.1-Flash-1017")
-                && c.text.contains("DeepSeek-V4.1-Flash-1214")));
+        assert!(
+            state
+                .transcript
+                .cells()
+                .iter()
+                .any(|c| c.text.contains("DeepSeek-V4.1-Flash-1017")
+                    && c.text.contains("DeepSeek-V4.1-Flash-1214"))
+        );
         let (_head, body) = s.first_request();
         assert_eq!(body["model"], "DeepSeek-V4.1-Flash-1214");
     });
 }
 
 #[test]
-fn retired_metask_session_global_selection_switches_on_background_offers_refresh_and_writes_back_config_json() {
+fn retired_metask_session_global_selection_switches_on_background_offers_refresh_and_writes_back_config_json()
+ {
     locked(|| {
         let old_models = json!({
             "object": "list",
@@ -5030,6 +5038,7 @@ fn retired_metask_session_global_selection_switches_on_background_offers_refresh
                 "capabilities": {
                     "reasoning": {
                         "supported": true,
+                        "translated": true,
                         "efforts": ["low", "medium", "high", "xhigh"],
                         "default_effort": "medium"
                     }
@@ -5045,6 +5054,7 @@ fn retired_metask_session_global_selection_switches_on_background_offers_refresh
                 "capabilities": {
                     "reasoning": {
                         "supported": true,
+                        "translated": true,
                         "efforts": ["low", "medium", "high"],
                         "default_effort": "medium"
                     }
@@ -5085,15 +5095,27 @@ fn retired_metask_session_global_selection_switches_on_background_offers_refresh
         } = seed;
         drop(seed_kernel);
         drop(seed_inbox);
-        forget_the_gateway_list_this_process_holds();
-
         let saved_state = kept_boot.sandbox.state.clone();
+        let kept_files: Vec<(std::path::PathBuf, String)> =
+            ["config.json", "auth.json", "oauth/metask.json"]
+                .iter()
+                .map(|name| {
+                    let path = saved_state.join(name);
+                    let text = std::fs::read_to_string(&path).expect(name);
+                    (path, text)
+                })
+                .collect();
+        forget_the_gateway_list_this_process_holds();
+        for (path, text) in &kept_files {
+            write(path, text);
+        }
+
         let saved_workspace = kept_boot.sandbox.workspace.clone();
         let input = StartInput {
             state_root: saved_state.clone(),
             cwd: saved_workspace.clone(),
             flags: Flags::default(),
-            env: Env::from_pairs(Vec::new()),
+            env: Env::from_pairs(Vec::<(String, String)>::new()),
             now: metacodes_tui::route::start::now_seconds(),
         };
         let config = RealConfig::startup(saved_state.clone(), saved_workspace.clone(), input);
@@ -5185,11 +5207,12 @@ fn retired_metask_session_custom_base_url_never_replaces_warns_or_writes_back() 
         assert!(s.kernel().has_endpoint_override());
         assert!(s.kernel().start_model_source().is_none());
         let mut state = ui_state_for_started(&mut s);
+        let shown = transcript_texts(&state);
         drive_retired_refresh(&mut s, &mut state);
 
         let route_after = s.kernel().route_summary().expect("route after");
         assert_eq!(route_after.model, "DeepSeek-V4.1-Flash-1017");
-        assert!(state.transcript.cells().is_empty());
+        assert_eq!(transcript_texts(&state), shown);
         let auth_after: Value = serde_json::from_str(
             &std::fs::read_to_string(s.boot.sandbox.state.join("auth.json")).expect("read auth"),
         )
@@ -5210,11 +5233,12 @@ fn retired_metask_session_custom_base_url_never_replaces_warns_or_writes_back() 
         assert!(s_env.kernel().has_endpoint_override());
         assert!(s_env.kernel().start_model_source().is_none());
         let mut state_env = ui_state_for_started(&mut s_env);
+        let shown = transcript_texts(&state_env);
         drive_retired_refresh(&mut s_env, &mut state_env);
 
         let route_env_after = s_env.kernel().route_summary().expect("route env after");
         assert_eq!(route_env_after.model, "DeepSeek-V4.1-Flash-1017");
-        assert!(state_env.transcript.cells().is_empty());
+        assert_eq!(transcript_texts(&state_env), shown);
         let auth_env_after: Value = serde_json::from_str(
             &std::fs::read_to_string(s_env.boot.sandbox.state.join("auth.json"))
                 .expect("read auth"),

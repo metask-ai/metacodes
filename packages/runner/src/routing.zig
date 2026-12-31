@@ -1884,7 +1884,7 @@ test "evaluateMetaskModel handles same-family replacement, effort preserve/fallb
     const live_with_effort =
         "{\"object\":\"list\",\"data\":[{" ++
         "\"id\":\"DeepSeek-V4.1-Flash-1214\"," ++
-        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}" ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}" ++
         "},{" ++
         "\"id\":\"claude-haiku-4-5\"" ++
         "},{" ++
@@ -1971,7 +1971,7 @@ test "lookInMetask resolves retired global_selection via kept cache and ignores 
     const old_kept = "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1017\"}]}";
     const live_replaced =
         "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"," ++
-        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}]}";
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}]}";
     const live_no_family = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5.4\"}]}";
     const page_one_trunc = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5.4\"}],\"has_more\":true,\"last_id\":\"glm-5.4\"}";
 
@@ -1985,6 +1985,9 @@ test "lookInMetask resolves retired global_selection via kept cache and ignores 
     var server = Server{ .listener = bound.sock, .answers = &.{ ok_replaced, ok_no_family, ok_trunc, err_500 } };
     const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
     defer thread.join();
+    errdefer for (server.answers) |_| {
+        if (net.connectLoopback(bound.port)) |conn| net.closeSocket(conn) else |_| {}
+    };
 
     const gw = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{bound.port});
     const token_json = try std.fmt.allocPrint(

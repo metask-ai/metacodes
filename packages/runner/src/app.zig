@@ -406,11 +406,22 @@ pub const SessionFactory = struct {
     pub const Source = struct {
         config: types.Config,
         api_key: []const u8,
+        metask_custom_base_url: bool = false,
+        check_retired_stored_global: bool = false,
+        cli_reasoning_effort_explicit: bool = false,
     };
 
     config: types.Config,
     api_key: []const u8,
     first: ?*App = null,
+    sync_mutex: sync.Mutex = .{},
+    retired_model_owned: ?[]u8 = null,
+    retired_base_url_owned: ?[]u8 = null,
+    retired_web_search_url_owned: ?[]u8 = null,
+    retired_web_search_model_owned: ?[]u8 = null,
+    metask_custom_base_url: bool = false,
+    check_retired_stored_global: bool = false,
+    cli_reasoning_effort_explicit: bool = false,
 
     pub fn take(gpa: std.mem.Allocator, source: Source, first: ?*App, keep_first: bool) !SessionFactory {
         if (first) |app| app.detachSigintAbort();
@@ -430,17 +441,76 @@ pub const SessionFactory = struct {
 
     pub fn init(gpa: std.mem.Allocator, source: Source, first: ?*const App) !SessionFactory {
         var config = source.config;
-        config.state_root = try gpa.dupe(u8, if (first) |app| app.stateRoot() else config.state_root);
-        errdefer gpa.free(config.state_root);
-        const sessions = if (first) |app| app.sessionsRoot() else if (config.sessions_root.len > 0) config.sessions_root else config.state_root;
-        config.sessions_root = try gpa.dupe(u8, sessions);
+        const state_root = try gpa.dupe(u8, if (first) |app| app.stateRoot() else config.state_root);
+        errdefer gpa.free(state_root);
+        const sessions = if (first) |app| app.sessionsRoot() else if (config.sessions_root.len > 0) config.sessions_root else state_root;
+        const sessions_root = try gpa.dupe(u8, sessions);
+        errdefer gpa.free(sessions_root);
+        config.state_root = state_root;
+        config.sessions_root = sessions_root;
         config.session_id = null;
         config.resume_session = null;
-        return .{ .config = config, .api_key = source.api_key };
+        var factory: SessionFactory = .{
+            .config = config,
+            .api_key = source.api_key,
+            .metask_custom_base_url = source.metask_custom_base_url,
+            .check_retired_stored_global = source.check_retired_stored_global,
+            .cli_reasoning_effort_explicit = source.cli_reasoning_effort_explicit,
+        };
+        if (first) |app| {
+            if (app.retired_built_in_global_switched) {
+                try factory.adoptRetiredSwitchLocked(gpa, app);
+            }
+            if (app.retired_built_in_global_checked) {
+                factory.check_retired_stored_global = false;
+            }
+        }
+        return factory;
+    }
+
+    fn adoptRetiredSwitchLocked(self: *SessionFactory, gpa: std.mem.Allocator, app: *const App) std.mem.Allocator.Error!void {
+        if (self.retired_model_owned != null) return;
+        const owned_model = try gpa.dupe(u8, app.activeModel());
+        errdefer gpa.free(owned_model);
+        const owned_base_url: ?[]u8 = if (app.config.base_url) |url| try gpa.dupe(u8, url) else null;
+        errdefer if (owned_base_url) |url| gpa.free(url);
+        var owned_ws_url: ?[]u8 = null;
+        errdefer if (owned_ws_url) |url| gpa.free(url);
+        var owned_ws_model: ?[]u8 = null;
+        errdefer if (owned_ws_model) |model| gpa.free(model);
+        var next_web_search = app.config.web_search;
+        if (next_web_search) |*ws| {
+            const url = try gpa.dupe(u8, ws.url);
+            owned_ws_url = url;
+            const model = try gpa.dupe(u8, ws.model);
+            owned_ws_model = model;
+            ws.url = url;
+            ws.model = model;
+        }
+        self.retired_model_owned = owned_model;
+        self.retired_base_url_owned = owned_base_url;
+        self.retired_web_search_url_owned = owned_ws_url;
+        self.retired_web_search_model_owned = owned_ws_model;
+        self.config.model = owned_model;
+        self.config.reasoning_effort = app.config.reasoning_effort;
+        self.config.provider_kind = app.config.provider_kind;
+        self.config.openai_protocol = app.config.openai_protocol;
+        self.config.auth_scheme = app.config.auth_scheme;
+        self.config.dialect = app.config.dialect;
+        self.config.base_url = owned_base_url;
+        self.config.web_search = next_web_search;
+    }
+
+    fn freeRetiredOwned(self: *const SessionFactory, gpa: std.mem.Allocator) void {
+        if (self.retired_model_owned) |m| gpa.free(m);
+        if (self.retired_base_url_owned) |url| gpa.free(url);
+        if (self.retired_web_search_url_owned) |url| gpa.free(url);
+        if (self.retired_web_search_model_owned) |m| gpa.free(m);
     }
 
     pub fn deinit(self: *const SessionFactory, gpa: std.mem.Allocator) void {
         if (self.first) |app| app.deinit();
+        self.freeRetiredOwned(gpa);
         gpa.free(self.config.sessions_root);
         gpa.free(self.config.state_root);
     }
@@ -500,15 +570,42 @@ pub const SessionFactory = struct {
         return saved;
     }
 
-    pub fn open(self: *const SessionFactory, gpa: std.mem.Allocator, io: std.Io, id: *const Id, restore: bool) !*App {
+    pub fn open(self: *SessionFactory, gpa: std.mem.Allocator, io: std.Io, id: *const Id, restore: bool) !*App {
+        self.sync_mutex.lock();
         var config = self.config;
+        const check_retired = self.check_retired_stored_global;
+        const metask_custom_base_url = self.metask_custom_base_url;
+        const cli_reasoning_effort_explicit = self.cli_reasoning_effort_explicit;
+        self.sync_mutex.unlock();
+
         config.session_id = id.asSlice();
         if (restore) config.resume_session = .{ .query = id.asSlice() };
-        const app = try App.init(gpa, io, config, self.api_key);
+        const app = try App.initWithOptions(gpa, io, config, self.api_key, .{
+            .metask_custom_base_url = metask_custom_base_url,
+            .check_retired_stored_global = check_retired,
+            .cli_reasoning_effort_explicit = cli_reasoning_effort_explicit,
+        });
         if (app.transcript_meta_error) |err| if (err == error.MigrationLockBusy) {
             app.deinit();
             return error.MigrationLockBusy;
         };
+        if (check_retired and app.retired_built_in_global_checked) {
+            const adopt_err: ?std.mem.Allocator.Error = blk: {
+                self.sync_mutex.lock();
+                defer self.sync_mutex.unlock();
+                if (self.check_retired_stored_global) {
+                    if (app.retired_built_in_global_switched) {
+                        self.adoptRetiredSwitchLocked(gpa, app) catch |err| break :blk err;
+                    }
+                    self.check_retired_stored_global = false;
+                }
+                break :blk null;
+            };
+            if (adopt_err) |err| {
+                app.deinit();
+                return err;
+            }
+        }
         return app;
     }
 };
@@ -651,6 +748,8 @@ pub const App = struct {
     metask_listed_beside: bool = false,
     metask_live_listing_complete: bool = false,
     metask_custom_base_url: bool = false,
+    retired_built_in_global_checked: bool = false,
+    retired_built_in_global_switched: bool = false,
     metask_live_gateway: ?[]u8 = null,
     metask_live_previous_kept: ?[]u8 = null,
     startup_warned_model: ?[]const u8 = null,
@@ -1594,6 +1693,7 @@ pub const App = struct {
             .teammate_args = .{ .ctx = app, .appendFn = appendTeammateArgs, .handedKeyFn = handedTeammateKey },
         };
 
+        errdefer if (app.model_switch_owned) |m| allocator.free(m);
         if (options.check_retired_stored_global and app.metask_live_listing_complete) {
             if (app.providerHost()) |host| {
                 app.applyRetiredBuiltInGlobalSelection(host, options.cli_reasoning_effort_explicit);
@@ -4556,7 +4656,9 @@ pub const App = struct {
         const scratch = scratch_state.allocator();
         const old_model = app.config.model;
         switch (routing_mod.evaluateMetaskModelOnProfile(scratch, profile, old_model, app.config.reasoning_effort)) {
-            .listed => {},
+            .listed => {
+                app.retired_built_in_global_checked = true;
+            },
             .replaced => |rep| {
                 const wanted_protocol = if (app.config.provider_kind == .openai) "openai_chat" else "anthropic_messages";
                 var next = selectMetaskPinnedSelection(host, rep.model, wanted_protocol) orelse return;
@@ -4573,6 +4675,8 @@ pub const App = struct {
                         app.applyCommittedReasoning(accepted.selection, !cli_reasoning_effort_explicit);
                         std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model or --provider/--model to choose another.\n", .{ old_model, rep.model });
                         app.startup_warned_model = old_model;
+                        app.retired_built_in_global_checked = true;
+                        app.retired_built_in_global_switched = true;
                     },
                     .rejected, .conflict => {},
                 }
@@ -4580,6 +4684,7 @@ pub const App = struct {
             .retired_no_replacement => {
                 std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model or --provider/--model to choose another.\n", .{old_model});
                 app.startup_warned_model = old_model;
+                app.retired_built_in_global_checked = true;
             },
         }
     }
@@ -8736,7 +8841,7 @@ test "restoreSessionSelection replaces retired Metask session model without alte
     const old_kept = "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1017\"}]}";
     const live_with_family =
         "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"," ++
-        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}," ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}," ++
         "{\"id\":\"glm-5\"}]}";
     const live_no_reasoning = "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"},{\"id\":\"glm-5\"}]}";
     const live_without_family = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5.4\"}]}";
@@ -8768,6 +8873,13 @@ test "restoreSessionSelection replaces retired Metask session model without alte
     defer sel_store.deinit();
     _ = try provider_config_store.setSessionSelection(&sel_store, pinned, null, null);
 
+    const prev_kg_autostart = try platform_paths.envOwnedZ(a, "METACODES_KG_AUTOSTART");
+    defer {
+        platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", if (prev_kg_autostart) |p| @as([]const u8, p) else null) catch {};
+        if (prev_kg_autostart) |p| a.free(p);
+    }
+    try platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", "0");
+
     var io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
     defer io_rt.deinit();
 
@@ -8781,7 +8893,6 @@ test "restoreSessionSelection replaces retired Metask session model without alte
         .model = "glm-5",
         .model_explicit = true,
         .mcp_connect = .disabled,
-        .kg_connect = .disabled,
         .lsp_enabled = false,
     };
     const app_ok = try App.initWithOptions(a, io_rt.io(), config, "at-resume-test", .{
@@ -8869,7 +8980,7 @@ test "initWithOptions switches retired built-in Metask global_selection after sw
     const gw = "http://127.0.0.1:9";
     const live_models =
         "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-4-20250929\"," ++
-        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}]}";
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}]}";
 
     var session = try provider_oauth_mod.Session.initHome(a, root, provider_ids_mod.Slug.lit("metask"));
     defer session.deinit();
@@ -8879,6 +8990,13 @@ test "initWithOptions switches retired built-in Metask global_selection after sw
         .expires_in_seconds = 3600,
         .gateway_url = gw,
     }, @import("metacodes-internal").util.time.nowUnix());
+
+    const prev_kg_autostart = try platform_paths.envOwnedZ(a, "METACODES_KG_AUTOSTART");
+    defer {
+        platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", if (prev_kg_autostart) |p| @as([]const u8, p) else null) catch {};
+        if (prev_kg_autostart) |p| a.free(p);
+    }
+    try platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", "0");
 
     var io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
     defer io_rt.deinit();
@@ -8894,7 +9012,6 @@ test "initWithOptions switches retired built-in Metask global_selection after sw
         .model_explicit = true,
         .reasoning_effort = .xhigh,
         .mcp_connect = .disabled,
-        .kg_connect = .disabled,
         .lsp_enabled = false,
     };
 

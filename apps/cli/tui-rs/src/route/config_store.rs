@@ -332,7 +332,10 @@ pub fn global_selection_effort(state_root: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn global_selection_revision_if_offer(state_root: &Path, expected_offer_id: &str) -> Option<u64> {
+pub fn global_selection_revision_if_offer(
+    state_root: &Path,
+    expected_offer_id: &str,
+) -> Option<u64> {
     let doc = load(state_root).ok()?;
     let target = doc.get("global_selection")?.get("target")?;
     if target.get("kind").and_then(Value::as_str) != Some("pinned_offer") {

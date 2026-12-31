@@ -1238,9 +1238,7 @@ pub fn completed(state: &mut UiState, outcome: Result<String, String>) -> Vec<Ef
     }
     fx.push(cancel);
     fx.push(Effect::LoadOffers);
-    if dialog.chosen_model().is_none()
-        && super::retired_model::rearm_for_metask_account(state)
-    {
+    if dialog.chosen_model().is_none() && super::retired_model::rearm_for_metask_account(state) {
         fx.push(Effect::RefreshOffers);
     }
     fx.push(super::reports::menu_rows_request());

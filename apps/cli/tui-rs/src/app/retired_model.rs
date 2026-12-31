@@ -31,9 +31,7 @@ pub struct PendingSwitch {
 }
 
 pub fn login_dialog_open(state: &UiState) -> bool {
-    state.metask_dialog.is_some()
-        || state.login_dialog.is_some()
-        || state.metask_kept.is_some()
+    state.metask_dialog.is_some() || state.login_dialog.is_some() || state.metask_kept.is_some()
 }
 
 pub fn cancel_pending(state: &mut UiState) {
@@ -322,7 +320,8 @@ pub fn on_rebound(
             let mut fx = vec![reload];
             match &pending.target {
                 WritebackTarget::Global { offer_id } => {
-                    let expected_revision = match (offer_id.as_deref(), state.state_root.as_deref()) {
+                    let expected_revision = match (offer_id.as_deref(), state.state_root.as_deref())
+                    {
                         (Some(expected), Some(root)) => {
                             config_store::global_selection_revision_if_offer(root, expected)
                         }
@@ -352,7 +351,10 @@ pub fn on_rebound(
                     );
                 }
             }
-            if state.retired_notices_shown.insert(pending.old_model.clone()) {
+            if state
+                .retired_notices_shown
+                .insert(pending.old_model.clone())
+            {
                 state.transcript.push(
                     CellKind::ResultWarn,
                     &crate::l10n::route_retired_replaced(&pending.old_model, &pending.new_model),
@@ -483,7 +485,11 @@ mod tests {
             Some("xhigh"),
         );
 
-        let listed = offers_json(&[("DeepSeek-V4.1-Flash-1214", &["low", "medium", "high"], Some("medium"))]);
+        let listed = offers_json(&[(
+            "DeepSeek-V4.1-Flash-1214",
+            &["low", "medium", "high"],
+            Some("medium"),
+        )]);
         let ask = OffersAsk(1);
         state.offers_awaited = crate::app::gateway_list::Awaited::Answer(ask);
         let fx = step(
@@ -536,7 +542,10 @@ mod tests {
             .transcript
             .cells()
             .iter()
-            .filter(|c| c.text.contains("DeepSeek-V4.1-Flash-1017"))
+            .filter(|c| {
+                c.text.contains("DeepSeek-V4.1-Flash-1017")
+                    && c.text.contains("DeepSeek-V4.1-Flash-1214")
+            })
             .count();
         assert_eq!(warn_count, 1);
 
@@ -570,7 +579,10 @@ mod tests {
             .transcript
             .cells()
             .iter()
-            .filter(|c| c.text.contains("DeepSeek-V4.1-Flash-1017"))
+            .filter(|c| {
+                c.text.contains("DeepSeek-V4.1-Flash-1017")
+                    && c.text.contains("DeepSeek-V4.1-Flash-1214")
+            })
             .count();
         assert_eq!(warn_count_after, 1);
     }
@@ -605,7 +617,10 @@ mod tests {
                 listed: Ok(listed.clone()),
             }),
         );
-        assert!(!fx.iter().any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))));
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
+        );
         assert!(state.pending_retired_switch.is_some());
 
         let end_fx = step(
@@ -647,9 +662,11 @@ mod tests {
                 None,
             ))),
         );
-        assert!(!end_fx_b
-            .iter()
-            .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))));
+        assert!(
+            !end_fx_b
+                .iter()
+                .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
+        );
     }
 
     #[test]
@@ -675,14 +692,16 @@ mod tests {
                     listed: Ok(listed.clone()),
                 }),
             );
-            assert!(!fx.iter().any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))));
+            assert!(
+                !fx.iter()
+                    .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
+            );
             assert!(state.info.unbound.is_none());
             assert_eq!(state.info.model, "glm-5.3");
-            assert!(state
-                .transcript
-                .cells()
-                .iter()
-                .any(|c| c.text.contains("glm-5.3 is retired. Use /model to choose another.")));
+            assert!(state.transcript.cells().iter().any(|c| {
+                c.text
+                    .contains("glm-5.3 is retired. Use /model to choose another.")
+            }));
         });
 
         crate::l10n::with(Lang::ZhCn, || {
@@ -704,11 +723,13 @@ mod tests {
                     listed: Ok(listed.clone()),
                 }),
             );
-            assert!(state
-                .transcript
-                .cells()
-                .iter()
-                .any(|c| c.text.contains("glm-5.3 已下线，请用 /model 重新选。")));
+            assert!(
+                state
+                    .transcript
+                    .cells()
+                    .iter()
+                    .any(|c| c.text.contains("glm-5.3 已下线，请用 /model 重新选。"))
+            );
 
             let mut explicit = make_state(
                 "glm-5.3",
@@ -726,13 +747,18 @@ mod tests {
                     listed: Ok(listed.clone()),
                 }),
             );
-            assert!(!fx2.iter().any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))));
+            assert!(
+                !fx2.iter()
+                    .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
+            );
             assert_eq!(explicit.info.model, "glm-5.3");
-            assert!(explicit
-                .transcript
-                .cells()
-                .iter()
-                .any(|c| c.text.contains("glm-5.3 不在 Metask 当前的模型列表中")));
+            assert!(
+                explicit
+                    .transcript
+                    .cells()
+                    .iter()
+                    .any(|c| c.text.contains("glm-5.3 不在 Metask 当前的模型列表中"))
+            );
         });
     }
 
@@ -854,7 +880,10 @@ mod tests {
                 listed: Ok(listed.clone()),
             }),
         );
-        assert!(!fx1.iter().any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))));
+        assert!(
+            !fx1.iter()
+                .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
+        );
 
         let mut incomplete = make_state(
             "DeepSeek-V4.1-Flash-1017",
@@ -889,7 +918,10 @@ mod tests {
                 listed: Ok(failed_json),
             }),
         );
-        assert!(!fx2.iter().any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))));
+        assert!(
+            !fx2.iter()
+                .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
+        );
         assert!(incomplete.start_model_source.is_some());
 
         let mut key_only = make_state(
@@ -911,7 +943,10 @@ mod tests {
                 listed: Ok(listed),
             }),
         );
-        assert!(!fx3.iter().any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))));
+        assert!(
+            !fx3.iter()
+                .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
+        );
     }
 
     #[test]
@@ -930,6 +965,7 @@ mod tests {
             }),
             None,
         );
+        let mismatch_shown = mismatch.transcript.cells().len();
         mismatch.route_endpoint = Some("https://gw-b.invalid/v1/messages".into());
         let listed_a = offers_json_at(
             "https://gw-a.invalid/v1/messages",
@@ -944,8 +980,11 @@ mod tests {
                 listed: Ok(listed_a),
             }),
         );
-        assert!(!fx1.iter().any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))));
-        assert!(mismatch.transcript.cells().is_empty());
+        assert!(
+            !fx1.iter()
+                .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
+        );
+        assert_eq!(mismatch.transcript.cells().len(), mismatch_shown);
         assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), before);
 
         let mut overridden = make_state(
@@ -957,6 +996,7 @@ mod tests {
             }),
             None,
         );
+        let overridden_shown = overridden.transcript.cells().len();
         overridden.has_endpoint_override = true;
         let listed_same = offers_json(&[("DeepSeek-V4.1-Flash-1214", &[], None)]);
         let ask2 = OffersAsk(2);
@@ -968,8 +1008,11 @@ mod tests {
                 listed: Ok(listed_same),
             }),
         );
-        assert!(!fx2.iter().any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))));
-        assert!(overridden.transcript.cells().is_empty());
+        assert!(
+            !fx2.iter()
+                .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
+        );
+        assert_eq!(overridden.transcript.cells().len(), overridden_shown);
         assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), before);
     }
 
@@ -1069,7 +1112,10 @@ mod tests {
                 listed: Ok(listed),
             }),
         );
-        assert!(!fx.iter().any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))));
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
+        );
         assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), before);
 
         let mut logout_state = make_state(
@@ -1081,7 +1127,9 @@ mod tests {
             }),
             None,
         );
-        logout_state.retired_notices_shown.insert("old-model".into());
+        logout_state
+            .retired_notices_shown
+            .insert("old-model".into());
         logout_state.pending_retired_switch = Some(PendingSwitch {
             old_model: "DeepSeek-V4.1-Flash-1017".into(),
             new_model: "DeepSeek-V4.1-Flash-1214".into(),
@@ -1146,9 +1194,11 @@ mod tests {
                 ))),
             },
         );
-        assert!(rebound_fx
-            .iter()
-            .any(|e| matches!(e, Effect::RefreshOffers)));
+        assert!(
+            rebound_fx
+                .iter()
+                .any(|e| matches!(e, Effect::RefreshOffers))
+        );
         assert!(!state.user_switched_model);
         assert!(state.retired_notices_shown.is_empty());
         assert!(matches!(
@@ -1204,9 +1254,11 @@ mod tests {
                 result: Ok(Reply::Json("{}".to_string())),
             },
         );
-        assert!(completed_fx
-            .iter()
-            .any(|e| matches!(e, Effect::RefreshOffers)));
+        assert!(
+            completed_fx
+                .iter()
+                .any(|e| matches!(e, Effect::RefreshOffers))
+        );
         assert!(completed_state.metask_dialog.is_none());
         assert!(!completed_state.user_switched_model);
         assert!(completed_state.retired_notices_shown.is_empty());

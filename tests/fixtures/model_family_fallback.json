@@ -406,6 +406,14 @@
         { "id": "model-1024", "supports_chat": true }
       ],
       "expected": null
+    },
+    {
+      "name": "mmdd_same_month_earlier_day_rejected",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1005", "supports_chat": true }
+      ],
+      "expected": null
     }
   ],
   "effort_cases": [
