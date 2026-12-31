@@ -2666,6 +2666,7 @@ fn deferred_until_idle(state: &mut UiState) -> Vec<Effect> {
             state.pending_retired_switch = None;
         } else if !state.user_switched_model
             && let Some(pending) = state.pending_retired_switch.take()
+            && retired_model::session_uses(state, &pending.old_model)
         {
             fx.push(retired_model::dispatch_rebind(pending));
         }

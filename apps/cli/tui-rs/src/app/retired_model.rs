@@ -121,6 +121,22 @@ pub fn rearm_for_metask_account(state: &mut UiState) -> bool {
     true
 }
 
+pub fn session_uses(state: &UiState, model: &str) -> bool {
+    let current = state.current_model_key();
+    current
+        .as_ref()
+        .map_or(state.info.model.as_str(), |key| key.model.as_str())
+        .eq_ignore_ascii_case(model)
+}
+
+fn source_model(source: &StartModelSource) -> &str {
+    match source {
+        StartModelSource::Explicit { model }
+        | StartModelSource::StoredGlobal { model, .. }
+        | StartModelSource::StoredAuth { model, .. } => model,
+    }
+}
+
 fn offers_match_route_gateway(state: &UiState, json: &str) -> bool {
     let Some(route_ep) = state.route_endpoint.as_deref().filter(|s| !s.is_empty()) else {
         return false;
@@ -174,6 +190,9 @@ pub fn on_offers_refreshed(state: &mut UiState, json: &str) -> Vec<Effect> {
     let Some(source) = state.start_model_source.clone() else {
         return Vec::new();
     };
+    if !session_uses(state, source_model(&source)) {
+        return Vec::new();
+    }
     if !offers_match_route_gateway(state, json) {
         return Vec::new();
     }
@@ -947,6 +966,44 @@ mod tests {
             !fx3.iter()
                 .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
         );
+    }
+
+    #[test]
+    fn a_session_resumed_on_its_own_model_keeps_it_when_the_stored_default_is_retired() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_path = dir.path().join("auth.json");
+        let before = r#"{"selected_model":"DeepSeek-V4.1-Flash-1017"}"#;
+        std::fs::write(&auth_path, before).unwrap();
+        let mut state = make_state(
+            "glm-5.4",
+            Some(StartModelSource::StoredAuth {
+                model: "DeepSeek-V4.1-Flash-1017".into(),
+                effort: None,
+                auth_path: auth_path.clone(),
+            }),
+            None,
+        );
+        state.route_model = Some(model_picker::ModelKey::new(METASK, "glm-5.4"));
+        let shown = state.transcript.cells().len();
+        let ask = OffersAsk(1);
+        state.offers_awaited = crate::app::gateway_list::Awaited::Answer(ask);
+        let fx = step(
+            &mut state,
+            Event::Kernel(KernelMsg::OffersRefreshed {
+                ask,
+                listed: Ok(offers_json(&[
+                    ("DeepSeek-V4.1-Flash-1214", &[], None),
+                    ("glm-5.4", &[], None),
+                ])),
+            }),
+        );
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. })))
+        );
+        assert_eq!(state.info.model, "glm-5.4");
+        assert_eq!(state.transcript.cells().len(), shown);
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), before);
     }
 
     #[test]
