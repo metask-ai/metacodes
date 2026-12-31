@@ -127,6 +127,7 @@ const model_listing_mod = @import("model_listing.zig");
 const route_strings_mod = @import("app/route_strings.zig");
 pub const route_state_mod = @import("app/route_state.zig");
 pub const metask_session_list_mod = @import("app/metask_session_list.zig");
+const routing_mod = @import("routing.zig");
 pub const metask_listing_mod = @import("metacodes-internal").api.metask_listing;
 const sign_out_mod = @import("app/sign_out.zig");
 const presets_mod = @import("app/presets.zig");
@@ -405,11 +406,22 @@ pub const SessionFactory = struct {
     pub const Source = struct {
         config: types.Config,
         api_key: []const u8,
+        metask_custom_base_url: bool = false,
+        check_retired_stored_global: bool = false,
+        cli_reasoning_effort_explicit: bool = false,
     };
 
     config: types.Config,
     api_key: []const u8,
     first: ?*App = null,
+    sync_mutex: sync.Mutex = .{},
+    retired_model_owned: ?[]u8 = null,
+    retired_base_url_owned: ?[]u8 = null,
+    retired_web_search_url_owned: ?[]u8 = null,
+    retired_web_search_model_owned: ?[]u8 = null,
+    metask_custom_base_url: bool = false,
+    check_retired_stored_global: bool = false,
+    cli_reasoning_effort_explicit: bool = false,
 
     pub fn take(gpa: std.mem.Allocator, source: Source, first: ?*App, keep_first: bool) !SessionFactory {
         if (first) |app| app.detachSigintAbort();
@@ -429,17 +441,76 @@ pub const SessionFactory = struct {
 
     pub fn init(gpa: std.mem.Allocator, source: Source, first: ?*const App) !SessionFactory {
         var config = source.config;
-        config.state_root = try gpa.dupe(u8, if (first) |app| app.stateRoot() else config.state_root);
-        errdefer gpa.free(config.state_root);
-        const sessions = if (first) |app| app.sessionsRoot() else if (config.sessions_root.len > 0) config.sessions_root else config.state_root;
-        config.sessions_root = try gpa.dupe(u8, sessions);
+        const state_root = try gpa.dupe(u8, if (first) |app| app.stateRoot() else config.state_root);
+        errdefer gpa.free(state_root);
+        const sessions = if (first) |app| app.sessionsRoot() else if (config.sessions_root.len > 0) config.sessions_root else state_root;
+        const sessions_root = try gpa.dupe(u8, sessions);
+        errdefer gpa.free(sessions_root);
+        config.state_root = state_root;
+        config.sessions_root = sessions_root;
         config.session_id = null;
         config.resume_session = null;
-        return .{ .config = config, .api_key = source.api_key };
+        var factory: SessionFactory = .{
+            .config = config,
+            .api_key = source.api_key,
+            .metask_custom_base_url = source.metask_custom_base_url,
+            .check_retired_stored_global = source.check_retired_stored_global,
+            .cli_reasoning_effort_explicit = source.cli_reasoning_effort_explicit,
+        };
+        if (first) |app| {
+            if (app.retired_built_in_global_switched) {
+                try factory.adoptRetiredSwitchLocked(gpa, app);
+            }
+            if (app.retired_built_in_global_checked) {
+                factory.check_retired_stored_global = false;
+            }
+        }
+        return factory;
+    }
+
+    fn adoptRetiredSwitchLocked(self: *SessionFactory, gpa: std.mem.Allocator, app: *const App) std.mem.Allocator.Error!void {
+        if (self.retired_model_owned != null) return;
+        const owned_model = try gpa.dupe(u8, app.activeModel());
+        errdefer gpa.free(owned_model);
+        const owned_base_url: ?[]u8 = if (app.config.base_url) |url| try gpa.dupe(u8, url) else null;
+        errdefer if (owned_base_url) |url| gpa.free(url);
+        var owned_ws_url: ?[]u8 = null;
+        errdefer if (owned_ws_url) |url| gpa.free(url);
+        var owned_ws_model: ?[]u8 = null;
+        errdefer if (owned_ws_model) |model| gpa.free(model);
+        var next_web_search = app.config.web_search;
+        if (next_web_search) |*ws| {
+            const url = try gpa.dupe(u8, ws.url);
+            owned_ws_url = url;
+            const model = try gpa.dupe(u8, ws.model);
+            owned_ws_model = model;
+            ws.url = url;
+            ws.model = model;
+        }
+        self.retired_model_owned = owned_model;
+        self.retired_base_url_owned = owned_base_url;
+        self.retired_web_search_url_owned = owned_ws_url;
+        self.retired_web_search_model_owned = owned_ws_model;
+        self.config.model = owned_model;
+        self.config.reasoning_effort = app.config.reasoning_effort;
+        self.config.provider_kind = app.config.provider_kind;
+        self.config.openai_protocol = app.config.openai_protocol;
+        self.config.auth_scheme = app.config.auth_scheme;
+        self.config.dialect = app.config.dialect;
+        self.config.base_url = owned_base_url;
+        self.config.web_search = next_web_search;
+    }
+
+    fn freeRetiredOwned(self: *const SessionFactory, gpa: std.mem.Allocator) void {
+        if (self.retired_model_owned) |m| gpa.free(m);
+        if (self.retired_base_url_owned) |url| gpa.free(url);
+        if (self.retired_web_search_url_owned) |url| gpa.free(url);
+        if (self.retired_web_search_model_owned) |m| gpa.free(m);
     }
 
     pub fn deinit(self: *const SessionFactory, gpa: std.mem.Allocator) void {
         if (self.first) |app| app.deinit();
+        self.freeRetiredOwned(gpa);
         gpa.free(self.config.sessions_root);
         gpa.free(self.config.state_root);
     }
@@ -499,15 +570,42 @@ pub const SessionFactory = struct {
         return saved;
     }
 
-    pub fn open(self: *const SessionFactory, gpa: std.mem.Allocator, io: std.Io, id: *const Id, restore: bool) !*App {
+    pub fn open(self: *SessionFactory, gpa: std.mem.Allocator, io: std.Io, id: *const Id, restore: bool) !*App {
+        self.sync_mutex.lock();
         var config = self.config;
+        const check_retired = self.check_retired_stored_global;
+        const metask_custom_base_url = self.metask_custom_base_url;
+        const cli_reasoning_effort_explicit = self.cli_reasoning_effort_explicit;
+        self.sync_mutex.unlock();
+
         config.session_id = id.asSlice();
         if (restore) config.resume_session = .{ .query = id.asSlice() };
-        const app = try App.init(gpa, io, config, self.api_key);
+        const app = try App.initWithOptions(gpa, io, config, self.api_key, .{
+            .metask_custom_base_url = metask_custom_base_url,
+            .check_retired_stored_global = check_retired,
+            .cli_reasoning_effort_explicit = cli_reasoning_effort_explicit,
+        });
         if (app.transcript_meta_error) |err| if (err == error.MigrationLockBusy) {
             app.deinit();
             return error.MigrationLockBusy;
         };
+        if (check_retired and app.retired_built_in_global_checked) {
+            const adopt_err: ?std.mem.Allocator.Error = blk: {
+                self.sync_mutex.lock();
+                defer self.sync_mutex.unlock();
+                if (self.check_retired_stored_global) {
+                    if (app.retired_built_in_global_switched) {
+                        self.adoptRetiredSwitchLocked(gpa, app) catch |err| break :blk err;
+                    }
+                    self.check_retired_stored_global = false;
+                }
+                break :blk null;
+            };
+            if (adopt_err) |err| {
+                app.deinit();
+                return err;
+            }
+        }
         return app;
     }
 };
@@ -648,6 +746,13 @@ pub const App = struct {
     openrouter_retry_pause_ms: u32 = 2000,
     metask_session_list: metask_session_list_mod.Schedule = .{},
     metask_listed_beside: bool = false,
+    metask_live_listing_complete: bool = false,
+    metask_custom_base_url: bool = false,
+    retired_built_in_global_checked: bool = false,
+    retired_built_in_global_switched: bool = false,
+    metask_live_gateway: ?[]u8 = null,
+    metask_live_previous_kept: ?[]u8 = null,
+    startup_warned_model: ?[]const u8 = null,
     /// The REPL hosts this App: catalogs may refresh in the background
     /// (`InitOptions.models_cache`).
     background_catalogs: bool = false,
@@ -974,7 +1079,7 @@ pub const App = struct {
     /// What a host settles before `App.init` instead of leaving it to init.
     pub const MetaskStartListing = union(enum) {
         not_needed,
-        live: struct { body: []const u8, at_ms: i64 },
+        live: struct { body: []const u8, at_ms: i64, complete: bool = true, previous_kept: ?[]const u8 = null },
         kept: []const u8,
         failed: []const u8,
     };
@@ -1002,6 +1107,10 @@ pub const App = struct {
         command_name: []const u8 = "",
         command_line_base_url: ?[]const u8 = null,
         handed_key: ?[]const u8 = null,
+        startup_warned_model: ?[]const u8 = null,
+        metask_custom_base_url: bool = false,
+        check_retired_stored_global: bool = false,
+        cli_reasoning_effort_explicit: bool = false,
     };
 
     pub const LocalRoute = presets_mod.LocalRoute;
@@ -1082,6 +1191,8 @@ pub const App = struct {
             .command_name = options.command_name,
             .openrouter_background = options.models_cache and !@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE"),
             .metask_session_list = .{ .background = options.models_cache and !@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE") },
+            .startup_warned_model = options.startup_warned_model,
+            .metask_custom_base_url = options.metask_custom_base_url,
             // 本会话身份(路由 + transcript 目录)。`--session <id>` 显式指定(subprocess resume 复用
             // 挂起 session 的目录,task#20);否则 gen 新的。非法/非 24-char id 回退 gen。
             .session_id = if (config.session_id) |s|
@@ -1327,6 +1438,8 @@ pub const App = struct {
         // fields as unknown rather than inheriting the historical static
         // inventory.
         errdefer app.metask_session_list.deinit(allocator);
+        errdefer if (app.metask_live_gateway) |gw| allocator.free(gw);
+        errdefer if (app.metask_live_previous_kept) |kept_body| allocator.free(kept_body);
         if (config.metask_oauth_selected) if (config.provider_profile) |profile_name| if (std.ascii.eqlIgnoreCase(profile_name, "metask")) metask_catalog: {
             if (app.oauth_session) |*session| if (session.tokens) |tokens| {
                 var gateway_buffer: [1024]u8 = undefined;
@@ -1344,8 +1457,15 @@ pub const App = struct {
                     .kept => |body| body,
                     .not_needed, .failed => null,
                 };
+                const prior_kept_before_fetch = if (options.metask_start_listing == .not_needed) metask_listing_mod.kept(app.allocator, app.stateRoot(), session_route) else null;
+                defer if (prior_kept_before_fetch) |body| app.allocator.free(body);
+                var fetched_complete = false;
                 const fetched: ?[]u8 = if (options.metask_start_listing != .not_needed) null else switch (metask_listing_mod.fetch(app.allocator, provider_io.io(), session_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
-                    .body => |body| body,
+                    .body => |body| blk: {
+                        fetched_complete = true;
+                        break :blk body;
+                    },
+                    .truncated => |body| body,
                     .refused => blk: {
                         @import("metacodes-internal").util.log.warn("catalog", "Metask /v1/models fetch failed: the sign-in was refused", .{});
                         break :blk null;
@@ -1356,24 +1476,62 @@ pub const App = struct {
                     },
                 };
                 defer if (fetched) |body| app.allocator.free(body);
-                const kept_list = if (fetched == null and handed == null and options.metask_start_listing == .not_needed) metask_listing_mod.kept(app.allocator, app.stateRoot(), session_route) else null;
-                defer if (kept_list) |body| app.allocator.free(body);
+                const truncated_live = (fetched != null and !fetched_complete) or
+                    (options.metask_start_listing == .live and !options.metask_start_listing.live.complete);
+                const remembered_fallback = if (truncated_live) metask_listing_mod.rememberedCopy(app.allocator, app.stateRoot(), session_route) else null;
+                defer if (remembered_fallback) |body| app.allocator.free(body);
+                const disk_kept_fallback = if (truncated_live and remembered_fallback == null and prior_kept_before_fetch == null)
+                    metask_listing_mod.kept(app.allocator, app.stateRoot(), session_route)
+                else
+                    null;
+                defer if (disk_kept_fallback) |body| app.allocator.free(body);
+                const kept_list: ?[]const u8 = prior_kept_before_fetch orelse disk_kept_fallback;
                 const now_ms = @import("metacodes-internal").util.time.nowMs();
                 app.metask_session_list.missedAtStart(now_ms);
-                const listing = fetched orelse handed orelse kept_list orelse break :metask_catalog;
+                const fallback_complete: ?[]const u8 = if (truncated_live) (remembered_fallback orelse kept_list) else null;
+                const live_or_kept = fetched orelse handed orelse kept_list orelse break :metask_catalog;
+                const gateway_owned = !options.metask_custom_base_url and
+                    routing_mod.sessionGatewayMatches(session, gateway) and
+                    (if (config.base_url) |base_url| routing_mod.requestGatewayMatches(base_url, gateway) else true);
                 const host = app.providerHost() catch |err| {
                     @import("metacodes-internal").util.log.warn("catalog", "Metask provider host unavailable: {s}", .{@errorName(err)});
                     break :metask_catalog;
                 };
-                if (host.ingestMetask(gateway, listing, .messages_and_chat)) |_| {
-                    if (fetched != null) {
-                        metask_listing_mod.keep(app.allocator, app.stateRoot(), session_route, listing);
+                var active_listing: []const u8 = live_or_kept;
+                if (truncated_live) {
+                    var adopted_fallback = false;
+                    if (fallback_complete) |prev| {
+                        if (host.ingestMetask(gateway, prev, .messages_and_chat)) |_| {
+                            active_listing = prev;
+                            metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, prev);
+                            @import("metacodes-internal").util.log.warn("catalog", "Metask's model list is the one kept from an earlier answer", .{});
+                            adopted_fallback = true;
+                        } else |_| {}
+                    }
+                    if (!adopted_fallback) {
+                        if (host.ingestMetask(gateway, live_or_kept, .messages_and_chat)) |_| {} else |err| {
+                            @import("metacodes-internal").util.log.warn("catalog", "Metask model ingestion failed: {s}", .{@errorName(err)});
+                        }
+                    }
+                } else if (host.ingestMetask(gateway, live_or_kept, .messages_and_chat)) |_| {
+                    if (fetched != null and fetched_complete) {
+                        metask_listing_mod.keep(app.allocator, app.stateRoot(), session_route, live_or_kept);
                         app.metask_session_list.listedAt(now_ms);
-                    } else if (options.metask_start_listing == .live) {
-                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, listing);
+                        if (gateway_owned) {
+                            app.metask_live_listing_complete = true;
+                            app.metask_live_gateway = app.allocator.dupe(u8, gateway) catch null;
+                            app.metask_live_previous_kept = if (prior_kept_before_fetch) |b| app.allocator.dupe(u8, b) catch null else null;
+                        }
+                    } else if (options.metask_start_listing == .live and options.metask_start_listing.live.complete) {
+                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, live_or_kept);
                         app.metask_session_list.listedAt(options.metask_start_listing.live.at_ms);
+                        if (gateway_owned) {
+                            app.metask_live_listing_complete = true;
+                            app.metask_live_gateway = app.allocator.dupe(u8, gateway) catch null;
+                            app.metask_live_previous_kept = if (options.metask_start_listing.live.previous_kept) |b| app.allocator.dupe(u8, b) catch null else null;
+                        }
                     } else {
-                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, listing);
+                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, live_or_kept);
                         @import("metacodes-internal").util.log.warn("catalog", "Metask's model list is the one kept from an earlier answer", .{});
                     }
                 } else |err| {
@@ -1384,7 +1542,7 @@ pub const App = struct {
                 // dynamic profile replacement so picker/turn-boundary
                 // state points at the new offer generation.
                 app.seedStartupSelection(host);
-                app.api_client.catalog.loadFromModelsListJson(listing) catch |err| {
+                app.api_client.catalog.loadFromModelsListJson(active_listing) catch |err| {
                     @import("metacodes-internal").util.log.debug("catalog", "Metask client catalog parse failed: {s}", .{@errorName(err)});
                 };
                 app.syncClientCatalogs();
@@ -1534,6 +1692,13 @@ pub const App = struct {
             .out_of_process = config.teammate_out_of_process, // SW6:--teammate-mode process
             .teammate_args = .{ .ctx = app, .appendFn = appendTeammateArgs, .handedKeyFn = handedTeammateKey },
         };
+
+        errdefer if (app.model_switch_owned) |m| allocator.free(m);
+        if (options.check_retired_stored_global and app.metask_live_listing_complete) {
+            if (app.providerHost()) |host| {
+                app.applyRetiredBuiltInGlobalSelection(host, options.cli_reasoning_effort_explicit);
+            } else |_| {}
+        }
 
         // LSP 服务(默认开,`--no-lsp` 关)。**建 Service ≠ 起 language server**:这里只装一个
         // 惰性管理器 + idle reaper 线程;真正 spawn 要等某个文件同时满足"有注册 server + 二进制
@@ -2965,6 +3130,8 @@ pub const App = struct {
         if (app.models_refresh) |refresh| refresh.release();
         if (app.openrouter_refresh) |refresh| refresh.release();
         app.metask_session_list.deinit(app.allocator);
+        if (app.metask_live_gateway) |gw| app.allocator.free(gw);
+        if (app.metask_live_previous_kept) |kept_body| app.allocator.free(kept_body);
         if (app.metask_key_route) |*route| route.deinit(app.allocator);
         for (&app.parked_login_workers) |*slot| if (slot.*) |worker| {
             worker.cancel();
@@ -3311,10 +3478,17 @@ pub const App = struct {
             .failed => return,
             .not_needed => null,
         };
+        const handed_complete = switch (start_listing) {
+            .live => |live| live.complete,
+            else => true,
+        };
         if (handed) |body| {
             app.adoptStartModels(body);
             if (messages_url) |url| if (api_key.len > 0) {
-                metask_listing_mod.rememberInMemory(app.stateRoot(), .{ .key = .{ .messages_url = url, .api_key = api_key } }, body);
+                const route: metask_listing_mod.Route = .{ .key = .{ .messages_url = url, .api_key = api_key } };
+                if (handed_complete) {
+                    metask_listing_mod.rememberInMemory(app.stateRoot(), route, body);
+                }
             };
             app.syncClientCatalogs();
             return;
@@ -3336,11 +3510,32 @@ pub const App = struct {
             }
         }
         const deadline_ms = if (use_cache) metask_listing_mod.LISTING_DEADLINE_MS else client_mod.STARTUP_PROBE_TIMEOUT_MS;
-        const body = switch (metask_listing_mod.fetch(app.allocator, io, key_route, deadline_ms)) {
-            .body => |b| b,
+        const body, const complete = switch (metask_listing_mod.fetch(app.allocator, io, key_route, deadline_ms)) {
+            .body => |b| .{ b, true },
+            .truncated => |b| .{ b, false },
             .refused, .failed => return,
         };
         defer app.allocator.free(body);
+        if (!complete) {
+            if (metask_listing_mod.rememberedCopy(app.allocator, app.stateRoot(), key_route)) |prev| {
+                defer app.allocator.free(prev);
+                if (app.api_client.catalog.loadFromModelsListJson(prev)) |_| {
+                    app.syncClientCatalogs();
+                    return;
+                } else |_| {}
+            }
+            if (metask_listing_mod.kept(app.allocator, app.stateRoot(), key_route)) |prev| {
+                defer app.allocator.free(prev);
+                if (app.api_client.catalog.loadFromModelsListJson(prev)) |_| {
+                    metask_listing_mod.rememberInMemory(app.stateRoot(), key_route, prev);
+                    app.syncClientCatalogs();
+                    return;
+                } else |_| {}
+            }
+            app.api_client.catalog.loadFromModelsListJson(body) catch return;
+            app.syncClientCatalogs();
+            return;
+        }
         app.api_client.catalog.loadFromModelsListJson(body) catch return;
         if (use_cache) {
             metask_listing_mod.keep(app.allocator, app.stateRoot(), key_route, body);
@@ -4429,9 +4624,117 @@ pub const App = struct {
                 try app.bindOrRevert(host, accepted);
                 return true;
             },
-            // A stored session route that no longer resolves is reported by the
-            // caller, not silently replaced with a different vendor.
-            .rejected, .conflict => return error.SessionSelectionUnavailable,
+            .rejected, .conflict => return app.restoreRetiredSessionSelection(host, selection),
+        }
+    }
+
+    fn selectMetaskPinnedSelection(
+        host: *provider_host_mod.Host,
+        model_id: []const u8,
+        preferred_protocol: []const u8,
+    ) ?provider_selection_mod.RuntimeSelection {
+        const catalog = host.kernel.catalogSnapshot();
+        var fallback: ?provider_selection_mod.RuntimeSelection = null;
+        for (catalog.items()) |*offer| {
+            if (!offer.provider_id.eqlText("metask") or !std.mem.eql(u8, offer.request_model_id, model_id)) continue;
+            const pinned = provider_selection_mod.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .session);
+            if (std.mem.eql(u8, offer.protocol, preferred_protocol)) return pinned;
+            if (fallback == null) fallback = pinned;
+        }
+        return fallback;
+    }
+
+    fn applyRetiredBuiltInGlobalSelection(
+        app: *App,
+        host: *provider_host_mod.Host,
+        cli_reasoning_effort_explicit: bool,
+    ) void {
+        if (!app.config.metask_oauth_selected or !app.metask_live_listing_complete or app.metask_custom_base_url) return;
+        const profile = host.metaskProfile() orelse return;
+        var scratch_state = std.heap.ArenaAllocator.init(app.allocator);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const old_model = app.config.model;
+        switch (routing_mod.evaluateMetaskModelOnProfile(scratch, profile, old_model, app.config.reasoning_effort)) {
+            .listed => {
+                app.retired_built_in_global_checked = true;
+            },
+            .replaced => |rep| {
+                const wanted_protocol = if (app.config.provider_kind == .openai) "openai_chat" else "anthropic_messages";
+                var next = selectMetaskPinnedSelection(host, rep.model, wanted_protocol) orelse return;
+                if (!cli_reasoning_effort_explicit) {
+                    if (rep.effort) |eff| {
+                        if (@import("metacodes-internal").provider.controls.Value.fromText(eff.name())) |val| {
+                            next.controls.set("reasoning_effort", val) catch {};
+                        } else |_| {}
+                    }
+                }
+                switch (host.kernel.selectionCommit(.{}, next, .session)) {
+                    .committed => |accepted| {
+                        app.bindOrRevert(host, accepted) catch return;
+                        app.applyCommittedReasoning(accepted.selection, !cli_reasoning_effort_explicit);
+                        std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model or --provider/--model to choose another.\n", .{ old_model, rep.model });
+                        app.startup_warned_model = old_model;
+                        app.retired_built_in_global_checked = true;
+                        app.retired_built_in_global_switched = true;
+                    },
+                    .rejected, .conflict => {},
+                }
+            },
+            .retired_no_replacement => {
+                std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model or --provider/--model to choose another.\n", .{old_model});
+                app.startup_warned_model = old_model;
+                app.retired_built_in_global_checked = true;
+            },
+        }
+    }
+
+    fn restoreRetiredSessionSelection(
+        app: *App,
+        host: *provider_host_mod.Host,
+        selection: provider_selection_mod.RuntimeSelection,
+    ) !bool {
+        if (!app.config.metask_oauth_selected or !app.metask_live_listing_complete or app.metask_custom_base_url) {
+            return error.SessionSelectionUnavailable;
+        }
+        const gateway = app.metask_live_gateway orelse return error.SessionSelectionUnavailable;
+        if (!routing_mod.sessionGatewayMatches(if (app.oauth_session) |*s| s else null, gateway)) {
+            return error.SessionSelectionUnavailable;
+        }
+        var scratch_state = std.heap.ArenaAllocator.init(app.allocator);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const decoded = routing_mod.decodeStoredMetaskSelection(scratch, gateway, app.metask_live_previous_kept, selection) orelse
+            return error.SessionSelectionUnavailable;
+        const profile = host.metaskProfile() orelse return error.SessionSelectionUnavailable;
+        const already_warned = if (app.startup_warned_model) |w| std.mem.eql(u8, w, decoded.model) else false;
+        switch (routing_mod.evaluateMetaskModelOnProfile(scratch, profile, decoded.model, decoded.effort)) {
+            .replaced => |rep| {
+                var next = selectMetaskPinnedSelection(host, rep.model, decoded.protocol) orelse return error.SessionSelectionUnavailable;
+                if (rep.effort) |eff| {
+                    if (@import("metacodes-internal").provider.controls.Value.fromText(eff.name())) |val| {
+                        next.controls.set("reasoning_effort", val) catch {};
+                    } else |_| {}
+                }
+                switch (host.kernel.selectionCommit(.{}, next, .session)) {
+                    .committed => |accepted| {
+                        try app.bindOrRevert(host, accepted);
+                        app.applyCommittedReasoning(accepted.selection, true);
+                        if (!already_warned) {
+                            std.debug.print("warning: session model {s} is retired; switched to {s} for this resumed session.\n", .{ decoded.model, rep.model });
+                        }
+                        return true;
+                    },
+                    .rejected, .conflict => return error.SessionSelectionUnavailable,
+                }
+            },
+            .retired_no_replacement => {
+                if (!already_warned) {
+                    std.debug.print("warning: session model {s} is retired; keeping the current default model.\n", .{decoded.model});
+                }
+                return error.SessionSelectionUnavailable;
+            },
+            .listed => return error.SessionSelectionUnavailable,
         }
     }
 
@@ -8522,4 +8825,217 @@ test "loadPermissionRules refuses config.json nested 300 levels deep" {
     app.allocator = a;
     app.config = .{ .state_root = root };
     try std.testing.expectError(error.JsonNestingTooDeep, app.loadPermissionRules());
+}
+
+test "restoreSessionSelection replaces retired Metask session model without altering global config and falls back when no family exists" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "session-dir");
+    const session_dir = try std.fs.path.join(a, &.{ root, "session-dir" });
+    defer a.free(session_dir);
+
+    const gw = "http://127.0.0.1:9";
+    const old_kept = "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1017\"}]}";
+    const live_with_family =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"," ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}," ++
+        "{\"id\":\"glm-5\"}]}";
+    const live_no_reasoning = "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"},{\"id\":\"glm-5\"}]}";
+    const live_without_family = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5.4\"}]}";
+
+    const auth_before = "{\"selected_model\":\"glm-5\",\"reasoning_effort\":\"low\"}\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = auth_before });
+    const config_before = "{\"schema_version\":1}\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = config_before });
+
+    var session = try provider_oauth_mod.Session.initHome(a, root, provider_ids_mod.Slug.lit("metask"));
+    defer session.deinit();
+    try session.importOutcome(.{
+        .access_token = "at-resume-test",
+        .refresh_token = "rt-resume-test",
+        .expires_in_seconds = 3600,
+        .gateway_url = gw,
+    }, @import("metacodes-internal").util.time.nowUnix());
+
+    const seed_host = try provider_host_mod.Host.create(a);
+    defer seed_host.destroy();
+    try seed_host.ingestMetask(gw, old_kept, .messages_and_chat);
+    const old_offer = for (seed_host.kernel.catalogSnapshot().items()) |*offer| {
+        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, "DeepSeek-V4.1-Flash-1017")) break offer;
+    } else return error.TestUnexpectedResult;
+    var pinned = provider_selection_mod.RuntimeSelection.pinned(old_offer.offer_id, old_offer.offer_revision, .session);
+    try pinned.controls.set("reasoning_effort", try @import("metacodes-internal").provider.controls.Value.fromText("xhigh"));
+
+    var sel_store = try provider_config_store.Store.initSessionFile(a, session_dir);
+    defer sel_store.deinit();
+    _ = try provider_config_store.setSessionSelection(&sel_store, pinned, null, null);
+
+    const prev_kg_autostart = try platform_paths.envOwnedZ(a, "METACODES_KG_AUTOSTART");
+    defer {
+        platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", if (prev_kg_autostart) |p| @as([]const u8, p) else null) catch {};
+        if (prev_kg_autostart) |p| a.free(p);
+    }
+    try platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", "0");
+
+    var io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+
+    var config = types.Config{
+        .state_root = root,
+        .sessions_root = root,
+        .provider_profile = "metask",
+        .resolved_provider_id = "metask",
+        .metask_oauth_selected = true,
+        .base_url = gw ++ "/v1/messages",
+        .model = "glm-5",
+        .model_explicit = true,
+        .mcp_connect = .disabled,
+        .lsp_enabled = false,
+    };
+    const app_ok = try App.initWithOptions(a, io_rt.io(), config, "at-resume-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_with_family, .at_ms = 1, .complete = true, .previous_kept = old_kept } },
+    });
+    defer app_ok.deinit();
+    try app_ok.setSessionSelectionDir(session_dir);
+    try std.testing.expect(try app_ok.restoreSessionSelection());
+    try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", app_ok.activeModel());
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), app_ok.config.reasoning_effort);
+
+    const auth_after = try tmp.dir.readFileAlloc(std.testing.io, "auth.json", a, .limited(4096));
+    defer a.free(auth_after);
+    try std.testing.expectEqualStrings(auth_before, auth_after);
+    const config_after = try tmp.dir.readFileAlloc(std.testing.io, "config.json", a, .limited(4096));
+    defer a.free(config_after);
+    try std.testing.expectEqualStrings(config_before, config_after);
+
+    var config_no_reason = config;
+    config_no_reason.reasoning_effort = .high;
+    const app_no_reason = try App.initWithOptions(a, io_rt.io(), config_no_reason, "at-resume-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_no_reasoning, .at_ms = 1, .complete = true, .previous_kept = old_kept } },
+    });
+    defer app_no_reason.deinit();
+    try app_no_reason.setSessionSelectionDir(session_dir);
+    try std.testing.expect(try app_no_reason.restoreSessionSelection());
+    try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", app_no_reason.activeModel());
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), app_no_reason.config.reasoning_effort);
+
+    config.model = "glm-5.4";
+    const app_none = try App.initWithOptions(a, io_rt.io(), config, "at-resume-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_without_family, .at_ms = 1, .complete = true, .previous_kept = old_kept } },
+    });
+    defer app_none.deinit();
+    try app_none.setSessionSelectionDir(session_dir);
+    try std.testing.expectError(error.SessionSelectionUnavailable, app_none.restoreSessionSelection());
+    try std.testing.expectEqualStrings("glm-5.4", app_none.activeModel());
+
+    var config_custom = config;
+    config_custom.model = "glm-5";
+    const app_custom = try App.initWithOptions(a, io_rt.io(), config_custom, "at-resume-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_with_family, .at_ms = 1, .complete = true, .previous_kept = old_kept } },
+        .metask_custom_base_url = true,
+    });
+    defer app_custom.deinit();
+    try app_custom.setSessionSelectionDir(session_dir);
+    try std.testing.expectError(error.SessionSelectionUnavailable, app_custom.restoreSessionSelection());
+    try std.testing.expectEqualStrings("glm-5", app_custom.activeModel());
+
+    const dual_old_kept =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1017\"," ++
+        "\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true},\"chat_completions\":{\"supported\":true}}}}]}";
+    const dual_live =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"," ++
+        "\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true},\"chat_completions\":{\"supported\":true}}}},{\"id\":\"glm-5\"}]}";
+    const chat_seed_host = try provider_host_mod.Host.create(a);
+    defer chat_seed_host.destroy();
+    try chat_seed_host.ingestMetask(gw, dual_old_kept, .messages_and_chat);
+    const old_chat_offer = for (chat_seed_host.kernel.catalogSnapshot().items()) |*offer| {
+        if (offer.provider_id.eqlText("metask") and
+            std.mem.eql(u8, offer.request_model_id, "DeepSeek-V4.1-Flash-1017") and
+            std.mem.eql(u8, offer.protocol, "openai_chat")) break offer;
+    } else return error.TestUnexpectedResult;
+    const pinned_chat = provider_selection_mod.RuntimeSelection.pinned(old_chat_offer.offer_id, old_chat_offer.offer_revision, .session);
+    _ = try provider_config_store.setSessionSelection(&sel_store, pinned_chat, null, null);
+    var config_chat = config;
+    config_chat.model = "glm-5";
+    const app_chat = try App.initWithOptions(a, io_rt.io(), config_chat, "at-resume-test", .{
+        .metask_start_listing = .{ .live = .{ .body = dual_live, .at_ms = 1, .complete = true, .previous_kept = dual_old_kept } },
+    });
+    defer app_chat.deinit();
+    try app_chat.setSessionSelectionDir(session_dir);
+    try std.testing.expect(try app_chat.restoreSessionSelection());
+    try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", app_chat.activeModel());
+    try std.testing.expectEqual(types.ProviderKind.openai, app_chat.config.provider_kind);
+}
+
+test "initWithOptions switches retired built-in Metask global_selection after swarm and transcript init" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const gw = "http://127.0.0.1:9";
+    const live_models =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-4-20250929\"," ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}]}";
+
+    var session = try provider_oauth_mod.Session.initHome(a, root, provider_ids_mod.Slug.lit("metask"));
+    defer session.deinit();
+    try session.importOutcome(.{
+        .access_token = "at-builtin-test",
+        .refresh_token = "rt-builtin-test",
+        .expires_in_seconds = 3600,
+        .gateway_url = gw,
+    }, @import("metacodes-internal").util.time.nowUnix());
+
+    const prev_kg_autostart = try platform_paths.envOwnedZ(a, "METACODES_KG_AUTOSTART");
+    defer {
+        platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", if (prev_kg_autostart) |p| @as([]const u8, p) else null) catch {};
+        if (prev_kg_autostart) |p| a.free(p);
+    }
+    try platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", "0");
+
+    var io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+
+    const base_cfg = types.Config{
+        .state_root = root,
+        .sessions_root = root,
+        .provider_profile = "metask",
+        .resolved_provider_id = "metask",
+        .metask_oauth_selected = true,
+        .base_url = gw ++ "/v1/messages",
+        .model = "claude-sonnet-4-20250514",
+        .model_explicit = true,
+        .reasoning_effort = .xhigh,
+        .mcp_connect = .disabled,
+        .lsp_enabled = false,
+    };
+
+    const app = try App.initWithOptions(a, io_rt.io(), base_cfg, "at-builtin-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_models, .at_ms = 1, .complete = true, .previous_kept = null } },
+        .check_retired_stored_global = true,
+        .cli_reasoning_effort_explicit = false,
+    });
+    defer app.deinit();
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250929", app.activeModel());
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250929", app.swarm.model);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), app.config.reasoning_effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), app.api_client.reasoning_effort);
+    try std.testing.expect(app.transcript_conflict == null);
+
+    const app_cli_effort = try App.initWithOptions(a, io_rt.io(), base_cfg, "at-builtin-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_models, .at_ms = 1, .complete = true, .previous_kept = null } },
+        .check_retired_stored_global = true,
+        .cli_reasoning_effort_explicit = true,
+    });
+    defer app_cli_effort.deinit();
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250929", app_cli_effort.activeModel());
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250929", app_cli_effort.swarm.model);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .xhigh), app_cli_effort.config.reasoning_effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .xhigh), app_cli_effort.api_client.reasoning_effort);
+    try std.testing.expect(app_cli_effort.transcript_conflict == null);
 }

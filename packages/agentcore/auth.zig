@@ -584,7 +584,9 @@ const StoredFetchCtx = struct {
                     allocator.free(listed.body);
                     return worker.settleCancelled();
                 }
-                offer_catalog.keepAndRememberSession(self.root, listed.gateway, listed.body);
+                if (listed.complete) {
+                    offer_catalog.keepAndRememberSession(self.root, listed.gateway, listed.body);
+                }
                 worker.finishStoredLocked(listed.gateway, listed.body);
             },
             .cancelled => worker.settleCancelled(),

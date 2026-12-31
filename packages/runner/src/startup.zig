@@ -374,7 +374,11 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // A file that simply fed the environment would put its
     // METACODES_PROVIDER in level 1, above a stored default and a sign-in.
     const channel_named = config.provider_channel != null or config.provider_offer != null;
+    const cli_reasoning_effort_explicit = config.reasoning_effort != null;
     const inputs = routing.prepareStartup(allocator, &config, &local_config, .run);
+    var model_source: routing.ModelSource = if (config.model_explicit) .explicit else .unset;
+    var retired_warns: routing.ModelWarnDedupe = .{};
+    var startup_warned_model: ?[]const u8 = null;
     const preset_facts = inputs.presets;
     const local_metask_key = inputs.local_metask_key;
     var startup_facts = startupFacts(allocator, config, &local_config, local_metask_key, &preset_facts);
@@ -385,11 +389,30 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .io = init.io,
         .gpa = init.gpa,
         .session = &startup_metask,
+        .allow_retired_fallback = config.base_url == null,
     } else null;
     const stops_unbound = !(config.dump_prompt or config.dump_plugins) and !(interactive_tui and platform_term.isatty(0));
     var stored_list: ?MetaskList = null;
+    var retired_global_replacement: ?routing.RetiredReplacement = null;
+    var retired_global_unreplaced: ?routing.RetiredUnreplaced = null;
     if (startup_facts.stored_default == .unresolved) if (lookUpStoredDefault(allocator, config, metask_search)) |stored| switch (stored.lookup) {
         .found => |list| stored_list = list,
+        .retired_replaced => |rep| {
+            retired_global_replacement = rep;
+            stored_list = rep.list;
+            if (!interactive_tui and retired_warns.first(allocator, rep.old_model)) {
+                std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model or --provider/--model to choose another.\n", .{ rep.old_model, rep.new_model });
+                startup_warned_model = rep.old_model;
+            }
+        },
+        .retired_unreplaced => |unrep| {
+            retired_global_unreplaced = unrep;
+            stored_list = unrep.list;
+            if (!interactive_tui and retired_warns.first(allocator, unrep.old_model)) {
+                std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model or --provider/--model to choose another.\n", .{unrep.old_model});
+                startup_warned_model = unrep.old_model;
+            }
+        },
         .missing => |missing| {
             const unavailable: StoredDefault.Unavailable = .{ .pin = stored.pin, .why = missing.why, .sign_in_again = missing.sign_in_again };
             if (stops_unbound) failUnavailableDefault(allocator, unavailable, stored.config_path, metask_search != null);
@@ -430,6 +453,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 if (!config.model_explicit) if (local_config.get(state_env_mod.model_variable)) |model| {
                     config.model = model;
                     config.model_explicit = true;
+                    model_source = .explicit;
                 };
                 log.info("config", "provider {s} from {s}", .{ chosen.name, local_config.path });
             },
@@ -441,6 +465,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const preset_notice = presetNotice(allocator, config, &preset_facts, startup_order.unknownPresets(startup_facts, startup_decision), local_config.path);
     const preset_outcome = applyDecidedPreset(&config, allocator, &local_config, &preset_facts, startup_decision, metask_search);
     const preset_applied = preset_outcome == .applied;
+    if (preset_applied and model_source == .unset) model_source = .preset;
     const preset_unavailable: ?UnavailablePreset = switch (preset_outcome) {
         .unavailable => |unavailable| unavailable,
         else => null,
@@ -452,16 +477,15 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     }
     if (metask_session_sign_in) {
         config.provider_profile = "metask";
-        // The model and reasoning level the sign-in chose (`auth.json`): the
-        // route below is resolved for that model, and decides it from there.
-        applyStoredLoginSelection(allocator, &config) catch |err| {
+        if (routing.applyStoredLoginSelectionSource(allocator, &config) catch |err| blk: {
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
-        };
+            break :blk false;
+        }) model_source = .stored_login;
     }
     const headless_sign_in_unchosen = unchosen: {
         if (!(stops_unbound and !config.model_explicit and !preset_applied and !metask_legacy_requested and startup_facts.metask_session and
             std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask"))) break :unchosen false;
-        applyStoredLoginSelection(allocator, &config) catch {};
+        if (routing.applyStoredLoginSelectionSource(allocator, &config) catch false) model_source = .stored_login;
         break :unchosen !config.model_explicit;
     };
     const requested_base_url = config.base_url;
@@ -476,6 +500,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // Whether level 4 decided the route: a stored Metask default then also
     // takes the browser sign-in's key (`browserSignInKey`).
     var stored_default_applied = false;
+    var metask_start_listing: app_mod.App.MetaskStartListing = .not_needed;
     const start_key = routing.StartKey.at(startup_decision);
     var pending_model: ?provider_ids_mod.Slug = null;
     if (config.provider_profile) |profile_name| {
@@ -496,16 +521,44 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         // An offer id names its own provider; requiring `--provider` beside it
         // would make a copied offer id unusable on its own.
         applyProviderRoute(&config, allocator, null);
+        model_source = .explicit;
+    } else if (stored_default.consulted() and retired_global_replacement != null) {
+        if (retired_global_replacement) |rep| {
+            config.provider_profile = "metask";
+            config.model = rep.new_model;
+            config.model_explicit = true;
+            if (!cli_reasoning_effort_explicit) config.reasoning_effort = rep.effort;
+            if (config.base_url == null) config.base_url = rep.list.gateway;
+            bindPendingModel(&config, allocator, start_key, .{ .gateway = rep.list.gateway, .body = rep.list.body, .wires = .messages_and_chat });
+            stored_default_applied = true;
+            model_source = .stored_default;
+            metask_start_listing = .{ .live = .{ .body = rep.list.body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = true, .previous_kept = rep.list.previous_kept } };
+        }
+    } else if (stored_default.consulted() and retired_global_unreplaced != null) {
+        if (retired_global_unreplaced) |unrep| {
+            config.provider_profile = "metask";
+            config.model = unrep.old_model;
+            config.model_explicit = true;
+            if (!cli_reasoning_effort_explicit) config.reasoning_effort = unrep.effort;
+            if (config.base_url == null) config.base_url = unrep.list.gateway;
+            bindPendingModel(&config, allocator, start_key, null);
+            stored_default_applied = true;
+            model_source = .stored_default;
+            metask_start_listing = .{ .live = .{ .body = unrep.list.body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = true, .previous_kept = unrep.list.previous_kept } };
+        }
     } else if (stored_default.consulted() and applyStoredSelection(&config, allocator, stored_list)) {
         stored_default_applied = true;
+        model_source = .stored_default;
     } else {
         config.provider_kind = inferProviderKind(config.model);
     }
 
     const saved_selection = stored_default_applied or preset_applied;
     if (stored_default_applied and requested_base_url != null and selectedProfileIsMetask(config)) {
-        config.base_url = routing.providerBaseUrl(allocator, "metask", requested_base_url.?);
-        applyProviderRoute(&config, allocator, "metask");
+        if (requested_base_url) |base_url| {
+            config.base_url = routing.providerBaseUrl(allocator, "metask", base_url);
+            applyProviderRoute(&config, allocator, "metask");
+        }
     } else if (pending_model == null and infer_metask_gateway and startup_metask == null and std.ascii.eqlIgnoreCase(config.resolved_provider_id orelse "", "metask")) {
         const session = try loadStartupMetask(&startup_metask, init.gpa, config.state_root);
         if (session.tokens != null) if (try startupMetaskGateway(allocator, session)) |gateway| {
@@ -762,11 +815,11 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // applying it to another provider's route would silently replace the
     // selected model.
     if (metask_scope and !saved_selection and startup_decision != .directory_unchosen) {
-        applyStoredLoginSelection(allocator, &config) catch |err| {
+        if (routing.applyStoredLoginSelectionSource(allocator, &config) catch |err| blk: {
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
-        };
+            break :blk false;
+        }) model_source = .stored_login;
     }
-    var metask_start_listing: app_mod.App.MetaskStartListing = .not_needed;
     if (pending_model) |provider| if (unbound == null and !introspection_only) {
         const start_secret: ?[]const u8 = if (provider_secret) |secret| secret else if (resolved_credential) |credential| credential.bearer_token else null;
         const lists_at_start = !config.model_explicit or config.metask_oauth_selected or metask_legacy_explicit;
@@ -774,7 +827,48 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             const start_deadline_ms = if (config.model_explicit) client_mod.STARTUP_PROBE_TIMEOUT_MS else metask_listing.LISTING_DEADLINE_MS;
             const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, start_secret.?, !config.model_explicit or !config.metask_oauth_selected, start_deadline_ms);
             metask_start_listing = listed.handed;
-            if (headless_sign_in_unchosen) chooseListedDefault(&config, allocator, listed);
+            if (headless_sign_in_unchosen) {
+                chooseListedDefault(&config, allocator, listed);
+                model_source = .listed_default;
+            }
+            const metask_gateway_owned = requested_base_url == null and
+                routing.sessionGatewayMatches(if (startup_metask) |*session| session else null, listed.gateway) and
+                (if (config.base_url) |base| routing.requestGatewayMatches(base, listed.gateway) else true);
+            if (config.metask_oauth_selected and config.model_explicit and metask_gateway_owned) switch (listed.handed) {
+                .live => |live| if (live.complete) {
+                    if (model_source == .stored_login) {
+                        switch (routing.evaluateMetaskModel(allocator, listed.gateway, live.body, listed.wires, config.model, config.reasoning_effort)) {
+                            .listed => {},
+                            .replaced => |rep| {
+                                const old_model = config.model;
+                                config.model = rep.model;
+                                if (!cli_reasoning_effort_explicit) config.reasoning_effort = rep.effort;
+                                if (!interactive_tui and retired_warns.first(allocator, old_model)) {
+                                    std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model or --provider/--model to choose another.\n", .{ old_model, rep.model });
+                                    startup_warned_model = old_model;
+                                }
+                            },
+                            .retired_no_replacement => {
+                                if (!interactive_tui and retired_warns.first(allocator, config.model)) {
+                                    std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model or --provider/--model to choose another.\n", .{config.model});
+                                    startup_warned_model = config.model;
+                                }
+                            },
+                        }
+                    } else if (model_source.isExplicit()) {
+                        switch (routing.evaluateMetaskModel(allocator, listed.gateway, live.body, listed.wires, config.model, null)) {
+                            .listed => {},
+                            .replaced, .retired_no_replacement => {
+                                if (!interactive_tui and retired_warns.first(allocator, config.model)) {
+                                    std.debug.print("warning: model {s} is not in Metask's current model list; continuing with it as requested.\n", .{config.model});
+                                    startup_warned_model = config.model;
+                                }
+                            },
+                        }
+                    }
+                },
+                else => {},
+            };
             switch (listed.handed) {
                 .live => |live| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }),
                 .kept => |body| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }),
@@ -898,6 +992,10 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .command_name = invokedCommand(allocator),
         .command_line_base_url = if (baseUrlFollowsFlag(config.base_url, command_line_base_url)) command_line_base_url else null,
         .handed_key = if (start_key_from_flag and unbound == null) api_key else null,
+        .startup_warned_model = startup_warned_model,
+        .metask_custom_base_url = requested_base_url != null,
+        .check_retired_stored_global = stored_default_applied and !interactive_tui and requested_base_url == null and retired_global_replacement == null and retired_global_unreplaced == null and selectedProfileIsMetask(config),
+        .cli_reasoning_effort_explicit = cli_reasoning_effort_explicit,
     };
     const interactive = if (interactive_tui) terminal else null;
     if (interactive) |ui| ui.beforeApp(ui.ctx, gpa, allocator, config.state_root, config.no_theme, quiet_stderr);
@@ -969,7 +1067,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         }
         if (config.serve_port) |port| {
             if (app.sandboxPtr() != null) std.debug.print("{s}\n", .{sandbox_settings.not_used_here});
-            platform_term.exitProcess(runService(ui, app, &config, api_key, port));
+            platform_term.exitProcess(runService(ui, app, &config, api_key, port, init_options));
         }
     }
 
@@ -1089,14 +1187,20 @@ fn headlessSetupFailure(err: anyerror) []const u8 {
     return @errorName(err);
 }
 
-fn runService(ui: launch.Frontend.Terminal, app: *app_mod.App, config: *const types.Config, api_key: []const u8, port: u16) u8 {
+fn runService(ui: launch.Frontend.Terminal, app: *app_mod.App, config: *const types.Config, api_key: []const u8, port: u16, init_options: app_mod.App.InitOptions) u8 {
     const log = @import("metacodes-base").util.log;
     var version_buffer: [version_info.MAX_VERSION_LEN]u8 = undefined;
     const version = version_info.fullVersion(&version_buffer, VERSION, version_info.BuildInfo.fromOptions(build_options));
     const surface = web_surface.fromConfig(config, port, version);
     if (config.serve_port != null and (config.serve_sessions != null or config.uds_path != null)) {
         const initial = config.serve_sessions orelse 1;
-        const pool = app_mod.SessionFactory.takePool(std.heap.c_allocator, .{ .config = config.*, .api_key = api_key }, app, initial > 0) catch |err| {
+        const pool = app_mod.SessionFactory.takePool(std.heap.c_allocator, .{
+            .config = config.*,
+            .api_key = api_key,
+            .metask_custom_base_url = init_options.metask_custom_base_url,
+            .check_retired_stored_global = init_options.check_retired_stored_global,
+            .cli_reasoning_effort_explicit = init_options.cli_reasoning_effort_explicit,
+        }, app, initial > 0) catch |err| {
             log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
             return 1;
         };
@@ -1350,7 +1454,6 @@ pub const localSignInKey = routing.localSignInKey;
 pub const nonEmptyEnv = routing.nonEmptyEnv;
 pub const applyStartupOutcome = routing.applyStartupOutcome;
 pub const inferProviderKind = routing.inferProviderKind;
-const applyStoredLoginSelection = routing.applyStoredLoginSelection;
 const resolveMetaskBearer = routing.resolveMetaskBearer;
 pub const checkProviders = routing.checkProviders;
 
@@ -1870,8 +1973,14 @@ fn listMetaskAtStart(
     var why: []const u8 = listing_not_kept;
     if (!honors_no_probe or !platform_paths.envIsPresent("METACODES_NO_PROBE")) switch (metask_listing.fetch(allocator, io, route, deadline_ms)) {
         .body => |body| if (listingIngests(allocator, gateway, body, wires)) {
+            const previous_kept = metask_listing.kept(allocator, config.state_root, route);
             metask_listing.keep(allocator, config.state_root, route, body);
-            return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs() } }, .gateway = gateway, .wires = wires };
+            return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = true, .previous_kept = previous_kept } }, .gateway = gateway, .wires = wires };
+        } else {
+            why = "its answer was not a model list";
+        },
+        .truncated => |body| if (listingIngests(allocator, gateway, body, wires)) {
+            return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = false, .previous_kept = null } }, .gateway = gateway, .wires = wires };
         } else {
             why = "its answer was not a model list";
         },

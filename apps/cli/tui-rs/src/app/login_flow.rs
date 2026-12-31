@@ -61,6 +61,7 @@ pub fn open(state: &mut UiState, args: &LoginArgs, json: &str) -> Vec<Effect> {
         Some(index) => dialog.start_at(index),
         None => Action::Redraw,
     };
+    state.pending_retired_switch = None;
     state.login_dialog = Some(dialog);
     let mut fx = apply(state, action);
     fx.push(Effect::Redraw);
