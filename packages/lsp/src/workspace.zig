@@ -21,8 +21,8 @@ pub fn findGitWorktreeWith(
     start: []const u8,
     out_buf: []u8,
 ) ?[]const u8 {
-    var dir = util_path.trimTrailingSepsFor(style, start);
-    if (dir.len == 0) return null;
+    var fold_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var dir = util_path.foldPathLexicalFor(style, start, &fold_buf) orelse return null;
     var level: usize = 0;
     while (level < MAX_WALK) : (level += 1) {
         var gbuf: [std.fs.max_path_bytes + 8]u8 = undefined;
@@ -45,10 +45,13 @@ pub fn resolveWorkspaceForFileWith(
     cwd: ?[]const u8,
     out_buf: []u8,
 ) Resolved {
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const folded_file = util_path.foldPathLexicalFor(style, file_path, &file_buf) orelse
+        return .{ .root = null, .gated_in = false };
     if (cwd) |c| {
         var cwd_git_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (findGitWorktreeWith(style, probe, probe_ctx, c, &cwd_git_buf)) |cwd_root| {
-            if (isInsideWorkspaceFor(style, file_path, cwd_root)) {
+            if (isInsideWorkspaceFor(style, folded_file, cwd_root)) {
                 if (cwd_root.len <= out_buf.len) {
                     @memcpy(out_buf[0..cwd_root.len], cwd_root);
                     return .{ .root = out_buf[0..cwd_root.len], .gated_in = true };
@@ -56,8 +59,10 @@ pub fn resolveWorkspaceForFileWith(
             }
         }
     }
-    if (findGitWorktreeWith(style, probe, probe_ctx, util_path.dirnameFor(style, file_path) orelse file_path, out_buf)) |root| {
-        return .{ .root = root, .gated_in = true };
+    if (findGitWorktreeWith(style, probe, probe_ctx, util_path.dirnameFor(style, folded_file) orelse folded_file, out_buf)) |root| {
+        if (isInsideWorkspaceFor(style, folded_file, root)) {
+            return .{ .root = root, .gated_in = true };
+        }
     }
     return .{ .root = null, .gated_in = false };
 }
@@ -76,8 +81,8 @@ pub fn nearestRootWith(
     ceiling: ?[]const u8,
     out_buf: []u8,
 ) ?[]const u8 {
-    var dir = util_path.trimTrailingSepsFor(style, start);
-    if (dir.len == 0) return null;
+    var fold_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var dir = util_path.foldPathLexicalFor(style, start, &fold_buf) orelse return null;
     var level: usize = 0;
     while (level < MAX_WALK) : (level += 1) {
         for (excludes) |ex| {
@@ -326,4 +331,35 @@ test "resolveWorkspaceForFileWith: Windows mixed-slash file inside backslash cwd
     const res = resolveWorkspaceForFileWith(.windows, FakeWalkFs.probe, &fs, "C:/MyProj/src/main.zig", "C:\\MyProj\\src", &buf);
     try testing.expect(res.gated_in);
     try testing.expectEqualStrings("C:\\MyProj", res.root orelse return error.TestUnexpectedResult);
+}
+
+test "resolveWorkspaceForFileWith: dotdot escape cannot fall back into repo on POSIX (intentional POSIX change) or Windows" {
+    const a = testing.allocator;
+    var buf: [512]u8 = undefined;
+
+    var win_fs = FakeWalkFs.init(a, &.{"C:\\Repo\\.git"});
+    defer win_fs.deinit();
+    const win_escape = resolveWorkspaceForFileWith(.windows, FakeWalkFs.probe, &win_fs, "C:\\Repo\\..\\outside\\a.zig", "C:\\Repo", &buf);
+    try testing.expect(!win_escape.gated_in);
+    try testing.expect(win_escape.root == null);
+
+    const win_verb_escape = resolveWorkspaceForFileWith(.windows, FakeWalkFs.probe, &win_fs, "\\\\?\\C:\\Repo\\..\\outside\\a.zig", "C:\\Repo", &buf);
+    try testing.expect(!win_verb_escape.gated_in);
+
+    const win_inside = resolveWorkspaceForFileWith(.windows, FakeWalkFs.probe, &win_fs, "C:\\Repo\\a\\..\\b.zig", "C:\\Repo", &buf);
+    try testing.expect(win_inside.gated_in);
+    try testing.expectEqualStrings("C:\\Repo", win_inside.root orelse return error.TestUnexpectedResult);
+
+    const win_drive_rel = resolveWorkspaceForFileWith(.windows, FakeWalkFs.probe, &win_fs, "C:foo\\a.zig", "C:\\Repo", &buf);
+    try testing.expect(!win_drive_rel.gated_in);
+
+    var posix_fs = FakeWalkFs.init(a, &.{"/repo/.git"});
+    defer posix_fs.deinit();
+    const posix_escape = resolveWorkspaceForFileWith(.posix, FakeWalkFs.probe, &posix_fs, "/repo/../outside/a.zig", "/repo", &buf);
+    try testing.expect(!posix_escape.gated_in);
+    try testing.expect(posix_escape.root == null);
+
+    const posix_inside = resolveWorkspaceForFileWith(.posix, FakeWalkFs.probe, &posix_fs, "/repo/a/../b.zig", "/repo", &buf);
+    try testing.expect(posix_inside.gated_in);
+    try testing.expectEqualStrings("/repo", posix_inside.root orelse return error.TestUnexpectedResult);
 }

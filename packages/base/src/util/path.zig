@@ -453,12 +453,15 @@ fn parseUncAfter(path: []const u8, start: usize) WindowsRoot {
 
 fn parseWindowsRoot(path: []const u8) WindowsRoot {
     if (path.len == 0) return .invalid;
-    if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and isSep(path[2])) {
-        return .{ .drive = .{
-            .letter = std.ascii.toUpper(path[0]),
-            .root_end = 3,
-            .body_start = skipWinSeps(path, 3),
-        } };
+    if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') {
+        if (path.len >= 3 and isSep(path[2])) {
+            return .{ .drive = .{
+                .letter = std.ascii.toUpper(path[0]),
+                .root_end = 3,
+                .body_start = skipWinSeps(path, 3),
+            } };
+        }
+        return .invalid;
     }
     if (path.len >= 2 and isSep(path[0]) and isSep(path[1])) {
         if (path.len >= 3 and (path[2] == '?' or path[2] == '.')) {
@@ -603,12 +606,187 @@ pub fn dirnameFor(style: PathStyle, path: []const u8) ?[]const u8 {
 }
 
 pub fn joinChildFor(style: PathStyle, dir: []const u8, child: []const u8, out_buf: []u8) ?[:0]const u8 {
-    if (dir.len == 0) return null;
+    if (dir.len == 0 or child.len == 0) return null;
+    if (style == .posix) {
+        if (child[0] == '/') return null;
+    } else {
+        if (parseWindowsRoot(dir) == .invalid) return null;
+        if (parseWindowsRoot(child) != .relative) return null;
+    }
     if (isStyleSep(style, dir[dir.len - 1])) {
         return std.fmt.bufPrintZ(out_buf, "{s}{s}", .{ dir, child }) catch null;
     }
     const sep_char: u8 = if (style == .windows) '\\' else '/';
     return std.fmt.bufPrintZ(out_buf, "{s}{c}{s}", .{ dir, sep_char, child }) catch null;
+}
+
+const MAX_FOLD_SEGMENTS = 128;
+
+fn foldSegments(style: PathStyle, body: []const u8, out: *[MAX_FOLD_SEGMENTS][]const u8) ?usize {
+    var len: usize = 0;
+    if (style == .posix) {
+        var it = std.mem.tokenizeScalar(u8, body, '/');
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, ".")) continue;
+            if (std.mem.eql(u8, seg, "..")) {
+                if (len == 0) return null;
+                len -= 1;
+                continue;
+            }
+            if (len >= out.len) return null;
+            out[len] = seg;
+            len += 1;
+        }
+        return len;
+    }
+    var it = std.mem.tokenizeAny(u8, body, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (len == 0) return null;
+            len -= 1;
+            continue;
+        }
+        if (len >= out.len) return null;
+        out[len] = seg;
+        len += 1;
+    }
+    return len;
+}
+
+fn hasDotSegment(style: PathStyle, body: []const u8) bool {
+    if (style == .posix) {
+        var it = std.mem.tokenizeScalar(u8, body, '/');
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return true;
+        }
+        return false;
+    }
+    var it = std.mem.tokenizeAny(u8, body, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return true;
+    }
+    return false;
+}
+
+pub fn foldPathLexicalFor(style: PathStyle, path: []const u8, out_buf: []u8) ?[]const u8 {
+    if (path.len == 0) return null;
+    if (style == .posix) {
+        const is_abs = path[0] == '/';
+        const body = if (is_abs) path[1..] else path;
+        if (!hasDotSegment(.posix, body)) {
+            const trimmed = trimTrailingSepsFor(.posix, path);
+            if (trimmed.len > out_buf.len) return null;
+            @memcpy(out_buf[0..trimmed.len], trimmed);
+            return out_buf[0..trimmed.len];
+        }
+        var segs: [MAX_FOLD_SEGMENTS][]const u8 = undefined;
+        const count = foldSegments(.posix, body, &segs) orelse return null;
+        var pos: usize = 0;
+        if (is_abs) {
+            if (pos >= out_buf.len) return null;
+            out_buf[pos] = '/';
+            pos += 1;
+        }
+        for (segs[0..count], 0..) |seg, i| {
+            if (i > 0) {
+                if (pos >= out_buf.len) return null;
+                out_buf[pos] = '/';
+                pos += 1;
+            }
+            if (pos + seg.len > out_buf.len) return null;
+            @memcpy(out_buf[pos..][0..seg.len], seg);
+            pos += seg.len;
+        }
+        if (pos == 0) {
+            if (out_buf.len == 0) return null;
+            out_buf[0] = '.';
+            pos = 1;
+        }
+        return out_buf[0..pos];
+    }
+    const root = parseWindowsRoot(path);
+    if (root == .invalid) return null;
+    const body = path[windowsBodyStart(root)..];
+    if (!hasDotSegment(.windows, body)) {
+        const trimmed = trimTrailingSepsFor(.windows, path);
+        if (trimmed.len > out_buf.len) return null;
+        @memcpy(out_buf[0..trimmed.len], trimmed);
+        return out_buf[0..trimmed.len];
+    }
+    var segs: [MAX_FOLD_SEGMENTS][]const u8 = undefined;
+    const count = foldSegments(.windows, body, &segs) orelse return null;
+    const root_end = windowsRootEnd(root);
+    if (root_end > out_buf.len) return null;
+    @memcpy(out_buf[0..root_end], path[0..root_end]);
+    var pos: usize = root_end;
+    for (segs[0..count], 0..) |seg, i| {
+        const need_sep = i > 0 or (pos > 0 and !isSep(out_buf[pos - 1]));
+        if (need_sep) {
+            if (pos >= out_buf.len) return null;
+            out_buf[pos] = '\\';
+            pos += 1;
+        }
+        if (pos + seg.len > out_buf.len) return null;
+        @memcpy(out_buf[pos..][0..seg.len], seg);
+        pos += seg.len;
+    }
+    if (pos == 0) {
+        if (out_buf.len == 0) return null;
+        out_buf[0] = '.';
+        pos = 1;
+    }
+    return out_buf[0..pos];
+}
+
+pub fn resolveAbsoluteFor(style: PathStyle, cwd: []const u8, file_path: []const u8, out_buf: []u8) ?[]const u8 {
+    if (file_path.len == 0) return null;
+    if (isAbsoluteFor(style, file_path)) {
+        if (file_path.len > out_buf.len) return null;
+        @memcpy(out_buf[0..file_path.len], file_path);
+        return out_buf[0..file_path.len];
+    }
+    if (style == .posix) {
+        const joined = joinChildFor(.posix, cwd, file_path, out_buf) orelse return null;
+        return joined[0..joined.len];
+    }
+    switch (parseWindowsRoot(file_path)) {
+        .drive, .unc, .device => unreachable,
+        .invalid => return null,
+        .rooted => |r| {
+            const cwd_root = parseWindowsRoot(cwd);
+            switch (cwd_root) {
+                .drive, .unc, .device => {
+                    const root_end = windowsRootEnd(cwd_root);
+                    if (root_end > out_buf.len) return null;
+                    @memcpy(out_buf[0..root_end], cwd[0..root_end]);
+                    var pos: usize = root_end;
+                    if (cwd_root == .drive and pos > 0 and out_buf[pos - 1] == '/') {
+                        out_buf[pos - 1] = '\\';
+                    }
+                    const tail = file_path[r.body_start..];
+                    if (tail.len > 0) {
+                        if (pos > 0 and !isSep(out_buf[pos - 1])) {
+                            if (pos >= out_buf.len) return null;
+                            out_buf[pos] = '\\';
+                            pos += 1;
+                        }
+                        if (pos + tail.len > out_buf.len) return null;
+                        for (tail, out_buf[pos..][0..tail.len]) |c, *dst| {
+                            dst.* = if (c == '/') '\\' else c;
+                        }
+                        pos += tail.len;
+                    }
+                    return out_buf[0..pos];
+                },
+                .rooted, .relative, .invalid => return null,
+            }
+        },
+        .relative => {
+            const joined = joinChildFor(.windows, cwd, file_path, out_buf) orelse return null;
+            return joined[0..joined.len];
+        },
+    }
 }
 
 fn segmentEqual(style: PathStyle, a: []const u8, b: []const u8) bool {
@@ -620,14 +798,16 @@ fn segmentEqual(style: PathStyle, a: []const u8, b: []const u8) bool {
 
 pub fn isWithinFor(style: PathStyle, path: []const u8, root: []const u8) bool {
     if (path.len == 0 or root.len == 0) return false;
+    var path_segs: [MAX_FOLD_SEGMENTS][]const u8 = undefined;
+    var root_segs: [MAX_FOLD_SEGMENTS][]const u8 = undefined;
     if (style == .posix) {
         const path_abs = path[0] == '/';
         const root_abs = root[0] == '/';
         if (path_abs != root_abs) return false;
-        var path_it = std.mem.tokenizeScalar(u8, path, '/');
-        var root_it = std.mem.tokenizeScalar(u8, root, '/');
-        while (root_it.next()) |rseg| {
-            const pseg = path_it.next() orelse return false;
+        const p_len = foldSegments(.posix, if (path_abs) path[1..] else path, &path_segs) orelse return false;
+        const r_len = foldSegments(.posix, if (root_abs) root[1..] else root, &root_segs) orelse return false;
+        if (p_len < r_len) return false;
+        for (root_segs[0..r_len], path_segs[0..r_len]) |rseg, pseg| {
             if (!std.mem.eql(u8, pseg, rseg)) return false;
         }
         return true;
@@ -635,10 +815,10 @@ pub fn isWithinFor(style: PathStyle, path: []const u8, root: []const u8) bool {
     const pr = parseWindowsRoot(path);
     const rr = parseWindowsRoot(root);
     if (!windowsRootsEqual(pr, rr)) return false;
-    var path_it = std.mem.tokenizeAny(u8, path[windowsBodyStart(pr)..], "/\\");
-    var root_it = std.mem.tokenizeAny(u8, root[windowsBodyStart(rr)..], "/\\");
-    while (root_it.next()) |rseg| {
-        const pseg = path_it.next() orelse return false;
+    const p_len = foldSegments(.windows, path[windowsBodyStart(pr)..], &path_segs) orelse return false;
+    const r_len = foldSegments(.windows, root[windowsBodyStart(rr)..], &root_segs) orelse return false;
+    if (p_len < r_len) return false;
+    for (root_segs[0..r_len], path_segs[0..r_len]) |rseg, pseg| {
         if (!segmentEqual(.windows, pseg, rseg)) return false;
     }
     return true;
@@ -646,30 +826,30 @@ pub fn isWithinFor(style: PathStyle, path: []const u8, root: []const u8) bool {
 
 pub fn samePathFor(style: PathStyle, a: []const u8, b: []const u8) bool {
     if (a.len == 0 or b.len == 0) return false;
+    var a_segs: [MAX_FOLD_SEGMENTS][]const u8 = undefined;
+    var b_segs: [MAX_FOLD_SEGMENTS][]const u8 = undefined;
     if (style == .posix) {
-        if ((a[0] == '/') != (b[0] == '/')) return false;
-        var a_it = std.mem.tokenizeScalar(u8, a, '/');
-        var b_it = std.mem.tokenizeScalar(u8, b, '/');
-        while (true) {
-            const aseg = a_it.next();
-            const bseg = b_it.next();
-            const a_val = aseg orelse return bseg == null;
-            const b_val = bseg orelse return false;
-            if (!std.mem.eql(u8, a_val, b_val)) return false;
+        const a_abs = a[0] == '/';
+        const b_abs = b[0] == '/';
+        if (a_abs != b_abs) return false;
+        const a_len = foldSegments(.posix, if (a_abs) a[1..] else a, &a_segs) orelse return false;
+        const b_len = foldSegments(.posix, if (b_abs) b[1..] else b, &b_segs) orelse return false;
+        if (a_len != b_len) return false;
+        for (a_segs[0..a_len], b_segs[0..b_len]) |aseg, bseg| {
+            if (!std.mem.eql(u8, aseg, bseg)) return false;
         }
+        return true;
     }
     const ar = parseWindowsRoot(a);
     const br = parseWindowsRoot(b);
     if (!windowsRootsEqual(ar, br)) return false;
-    var a_it = std.mem.tokenizeAny(u8, a[windowsBodyStart(ar)..], "/\\");
-    var b_it = std.mem.tokenizeAny(u8, b[windowsBodyStart(br)..], "/\\");
-    while (true) {
-        const aseg = a_it.next();
-        const bseg = b_it.next();
-        const a_val = aseg orelse return bseg == null;
-        const b_val = bseg orelse return false;
-        if (!segmentEqual(.windows, a_val, b_val)) return false;
+    const a_len = foldSegments(.windows, a[windowsBodyStart(ar)..], &a_segs) orelse return false;
+    const b_len = foldSegments(.windows, b[windowsBodyStart(br)..], &b_segs) orelse return false;
+    if (a_len != b_len) return false;
+    for (a_segs[0..a_len], b_segs[0..b_len]) |aseg, bseg| {
+        if (!segmentEqual(.windows, aseg, bseg)) return false;
     }
+    return true;
 }
 
 test "dirnameFor and joinChildFor: Windows drive, UNC, mixed slashes, and verbatim roots" {
@@ -707,6 +887,40 @@ test "isWithinFor and samePathFor: Windows ASCII case-folding only, no non-ASCII
     try testing.expect(samePathFor(.windows, "C:/Proj\\", "\\\\?\\c:\\proj"));
     try testing.expect(samePathFor(.windows, "\\\\?\\UNC\\SRV\\Share\\", "\\\\srv\\share"));
     try testing.expect(!samePathFor(.posix, "/Proj", "/proj"));
+}
+
+test "isWithinFor and samePathFor: lexical dotdot folding on POSIX (intentional POSIX change) and Windows" {
+    try testing.expect(isWithinFor(.posix, "/repo/a/../b.zig", "/repo"));
+    try testing.expect(isWithinFor(.posix, "/repo/./a/../b.zig", "/repo"));
+    try testing.expect(!isWithinFor(.posix, "/repo/../outside/a.zig", "/repo"));
+    try testing.expect(!isWithinFor(.posix, "/../repo/a.zig", "/repo"));
+    try testing.expect(!isWithinFor(.posix, "/../a.zig", "/"));
+    try testing.expect(isWithinFor(.windows, "C:\\repo\\a\\..\\b.zig", "C:\\repo"));
+    try testing.expect(isWithinFor(.windows, "\\\\?\\C:\\repo\\a\\..\\b.zig", "C:\\repo"));
+    try testing.expect(!isWithinFor(.windows, "C:\\repo\\..\\outside\\a.zig", "C:\\repo"));
+    try testing.expect(!isWithinFor(.windows, "\\\\?\\C:\\repo\\..\\outside\\a.zig", "C:\\repo"));
+    try testing.expect(!isWithinFor(.windows, "C:\\..\\repo\\a.zig", "C:\\repo"));
+    try testing.expect(!isWithinFor(.windows, "\\\\srv\\share\\repo\\..\\outside\\a.zig", "\\\\srv\\share\\repo"));
+    try testing.expect(!isWithinFor(.windows, "\\\\srv\\share\\..\\share\\a.zig", "\\\\srv\\share"));
+    try testing.expect(samePathFor(.posix, "/repo/a/..", "/repo"));
+    try testing.expect(!samePathFor(.posix, "/../repo", "/repo"));
+    try testing.expect(samePathFor(.windows, "C:\\repo\\a\\..", "\\\\?\\c:\\repo"));
+    try testing.expect(!samePathFor(.windows, "C:\\repo\\..", "C:\\repo"));
+}
+
+test "Windows drive-relative paths C:foo and D:foo are invalid while POSIX keeps them relative" {
+    var buf: [256]u8 = undefined;
+    try testing.expect(!isAbsoluteFor(.windows, "C:foo"));
+    try testing.expect(!isAbsoluteFor(.windows, "D:foo.zig"));
+    try testing.expect(!isAbsoluteFor(.windows, "C:"));
+    try testing.expect(!isWithinFor(.windows, "C:foo\\a.zig", "C:foo"));
+    try testing.expect(!isWithinFor(.windows, "C:foo", "C:\\repo"));
+    try testing.expect(!samePathFor(.windows, "C:foo", "C:foo"));
+    try testing.expect(dirnameFor(.windows, "C:foo\\bar") == null);
+    try testing.expect(joinChildFor(.windows, "C:\\repo", "D:foo.zig", &buf) == null);
+    try testing.expect(joinChildFor(.windows, "C:\\repo", "C:", &buf) == null);
+    try testing.expect(joinChildFor(.windows, "C:\\repo", "\\outside\\a.zig", &buf) == null);
+    try testing.expect(isWithinFor(.posix, "C:foo/a.zig", "C:foo"));
 }
 
 test "foldLexicalForPlatform: Windows verbatim drive path unwraps while volume, device, and UNC stay un-unwrapped" {

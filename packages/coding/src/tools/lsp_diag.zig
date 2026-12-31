@@ -12,18 +12,17 @@ const util_json = @import("metacodes-base").util.json;
 const util_path = @import("metacodes-base").util.path;
 
 pub fn absPathFor(style: util_path.PathStyle, cwd: []const u8, file_path: []const u8, buf: []u8) ?[]const u8 {
-    if (util_path.isAbsoluteFor(style, file_path)) {
+    return util_path.resolveAbsoluteFor(style, cwd, file_path, buf);
+}
+
+pub fn absPath(ctx: *const ToolContext, file_path: []const u8, buf: []u8) ?[]const u8 {
+    if (util_path.isAbsoluteFor(util_path.host_style, file_path)) {
         if (file_path.len > buf.len) return null;
         @memcpy(buf[0..file_path.len], file_path);
         return buf[0..file_path.len];
     }
-    const joined = util_path.joinChildFor(style, cwd, file_path, buf) orelse return null;
-    return joined[0..joined.len];
-}
-
-pub fn absPath(ctx: *const ToolContext, file_path: []const u8, buf: []u8) ?[]const u8 {
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse "";
+    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return null;
     return absPathFor(util_path.host_style, cwd, file_path, buf);
 }
 
@@ -68,4 +67,26 @@ test "absPathFor: Windows backslash cwd joins cleanly without trailing-slash dup
     try std.testing.expectEqualStrings("\\\\srv\\share\\a.zig", absPathFor(.windows, "C:\\proj", "\\\\srv\\share\\a.zig", &buf) orelse return error.TestUnexpectedResult);
     try std.testing.expectEqualStrings("/proj/src/a.zig", absPathFor(.posix, "/proj", "src/a.zig", &buf) orelse return error.TestUnexpectedResult);
     try std.testing.expectEqualStrings("/a.zig", absPathFor(.posix, "/", "a.zig", &buf) orelse return error.TestUnexpectedResult);
+}
+
+test "absPathFor: Windows root-relative anchors to cwd drive and drive-relative is rejected" {
+    var buf: [512]u8 = undefined;
+    const rooted_bs = absPathFor(.windows, "C:\\repo\\sub", "\\outside\\a.zig", &buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("C:\\outside\\a.zig", rooted_bs);
+    try std.testing.expect(!util_path.isWithinFor(.windows, rooted_bs, "C:\\repo"));
+
+    const rooted_fs = absPathFor(.windows, "C:\\repo", "/outside/a.zig", &buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("C:\\outside\\a.zig", rooted_fs);
+    try std.testing.expect(!util_path.isWithinFor(.windows, rooted_fs, "C:\\repo"));
+
+    const rooted_verb = absPathFor(.windows, "\\\\?\\C:\\repo", "/outside/a.zig", &buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\\\\?\\C:\\outside\\a.zig", rooted_verb);
+
+    const rooted_unc = absPathFor(.windows, "\\\\srv\\share\\repo", "\\outside\\a.zig", &buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\\\\srv\\share\\outside\\a.zig", rooted_unc);
+
+    try std.testing.expect(absPathFor(.windows, "rel", "\\outside\\a.zig", &buf) == null);
+    try std.testing.expect(absPathFor(.windows, "C:\\repo", "C:foo.zig", &buf) == null);
+    try std.testing.expect(absPathFor(.windows, "C:\\repo", "D:foo.zig", &buf) == null);
+    try std.testing.expect(absPathFor(.windows, "C:\\repo", "C:", &buf) == null);
 }
