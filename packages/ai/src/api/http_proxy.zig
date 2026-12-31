@@ -708,6 +708,13 @@ fn clearProxyEnv() void {
     for (PROXY_ENV_NAMES) |name| platform_paths.unsetEnv(name);
 }
 
+const ENV_NAMES_IGNORE_CASE = @import("builtin").os.tag == .windows;
+
+fn expectVariable(expected: []const u8, actual: []const u8) !void {
+    if (ENV_NAMES_IGNORE_CASE and std.ascii.eqlIgnoreCase(expected, actual)) return;
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
 fn openFor(client: *std.http.Client, target: []const u8, diag: *Diagnostic) Error!?*ProxiedClient {
     return openClient(client, std.Uri.parse(target) catch unreachable, diag);
 }
@@ -738,7 +745,7 @@ test "an https target uses HTTPS_PROXY while plain http goes direct when ALL_PRO
     const tls = (try openFor(&client, "https://api.example.test/v1/messages", &diag)).?;
     defer releaseClient(tls);
     try std.testing.expectEqual(@as(u16, 8443), tls.proxy.port);
-    try std.testing.expectEqualStrings("HTTPS_PROXY", tls.variable);
+    try expectVariable("HTTPS_PROXY", tls.variable);
     try std.testing.expect((try openFor(&client, "http://api.example.test/v1/messages", &diag)) == null);
 }
 
@@ -755,7 +762,7 @@ test "the first unsupported proxy variable is skipped for a usable later one" {
     const plain = (try openFor(&client, "http://api.example.test/v1/messages", &diag)).?;
     defer releaseClient(plain);
     try std.testing.expectEqual(@as(u16, 9000), plain.proxy.port);
-    try std.testing.expectEqualStrings("ALL_PROXY", plain.variable);
+    try expectVariable("ALL_PROXY", plain.variable);
 }
 
 test "loopback targets go direct even when a proxy is set" {
@@ -794,7 +801,7 @@ test "an http proxy named by HTTP_PROXY is used and reported by its variable" {
     const proxied = (try openFor(&client, "http://api.example.test/v1/messages", &diag)).?;
     defer releaseClient(proxied);
     try std.testing.expectEqual(@as(u16, 8888), proxied.proxy.port);
-    try std.testing.expectEqualStrings("HTTP_PROXY", proxied.variable);
+    try expectVariable("HTTP_PROXY", proxied.variable);
 }
 
 test "lowercase proxy variable names are read" {
@@ -809,7 +816,7 @@ test "lowercase proxy variable names are read" {
     const proxied = (try openFor(&client, "http://api.example.test/v1/messages", &diag)).?;
     defer releaseClient(proxied);
     try std.testing.expectEqual(@as(u16, 8889), proxied.proxy.port);
-    try std.testing.expectEqualStrings("http_proxy", proxied.variable);
+    try expectVariable("http_proxy", proxied.variable);
 }
 
 test "an invalid proxy address is an error naming its variable, not a direct connection" {
@@ -822,7 +829,7 @@ test "an invalid proxy address is an error naming its variable, not a direct con
     defer client.deinit();
     var diag: Diagnostic = .{};
     try std.testing.expectError(error.InvalidProxyUrl, openFor(&client, "http://api.example.test/v1/messages", &diag));
-    try std.testing.expectEqualStrings("HTTP_PROXY", diag.variable);
+    try expectVariable("HTTP_PROXY", diag.variable);
 }
 
 test "parseProxySpec judges the type before reading the address" {
@@ -967,6 +974,7 @@ test "trailing dots and IPv6 spellings match NO_PROXY entries" {
 }
 
 test "no_proxy and NO_PROXY are both read and either one bypasses" {
+    if (ENV_NAMES_IGNORE_CASE) return error.SkipZigTest;
     clearProxyEnv();
     defer clearProxyEnv();
     platform_paths.setEnv("HTTPS_PROXY", "http://127.0.0.1:9");
@@ -981,6 +989,7 @@ test "no_proxy and NO_PROXY are both read and either one bypasses" {
 }
 
 test "a malformed lowercase proxy is skipped for a usable uppercase one" {
+    if (ENV_NAMES_IGNORE_CASE) return error.SkipZigTest;
     clearProxyEnv();
     defer clearProxyEnv();
     platform_paths.setEnv("http_proxy", "http://alice:u%ZZ@127.0.0.1:1");
@@ -993,10 +1002,11 @@ test "a malformed lowercase proxy is skipped for a usable uppercase one" {
     const proxied = (try openFor(&client, "http://api.example.test/v1/messages", &diag)).?;
     defer releaseClient(proxied);
     try std.testing.expectEqual(@as(u16, 8888), proxied.proxy.port);
-    try std.testing.expectEqualStrings("HTTP_PROXY", proxied.variable);
+    try expectVariable("HTTP_PROXY", proxied.variable);
 }
 
 test "when every usable variable is malformed the first malformed name is reported" {
+    if (ENV_NAMES_IGNORE_CASE) return error.SkipZigTest;
     clearProxyEnv();
     defer clearProxyEnv();
     platform_paths.setEnv("http_proxy", "socks5://127.0.0.1:1080");
@@ -1008,7 +1018,7 @@ test "when every usable variable is malformed the first malformed name is report
     defer client.deinit();
     var diag: Diagnostic = .{};
     try std.testing.expectError(error.InvalidProxyUrl, openFor(&client, "http://api.example.test/v1/messages", &diag));
-    try std.testing.expectEqualStrings("HTTP_PROXY", diag.variable);
+    try expectVariable("HTTP_PROXY", diag.variable);
 }
 
 test "a malformed HTTPS_PROXY falls through to a usable ALL_PROXY for https" {
@@ -1024,7 +1034,7 @@ test "a malformed HTTPS_PROXY falls through to a usable ALL_PROXY for https" {
     const proxied = (try openFor(&client, "https://api.example.test/v1/messages", &diag)).?;
     defer releaseClient(proxied);
     try std.testing.expectEqual(@as(u16, 9100), proxied.proxy.port);
-    try std.testing.expectEqualStrings("ALL_PROXY", proxied.variable);
+    try expectVariable("ALL_PROXY", proxied.variable);
 }
 
 test "a skipped unsupported variable does not use up the notice when a later one is used" {

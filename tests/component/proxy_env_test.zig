@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("test_core");
 const platform = @import("platform");
@@ -10,6 +11,8 @@ const MESSAGE_BODY = "{\"id\":\"msg_proxy\",\"type\":\"message\",\"role\":\"assi
 const MESSAGES = [_]cc.types_mod.ApiMessage{
     .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
 };
+
+const NOT_TLS = "x" ** 20_000;
 
 const PROXY_ENV_NAMES = [_][*:0]const u8{
     "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
@@ -44,6 +47,11 @@ fn sendOnce(arena: std.mem.Allocator, io: std.Io, url: []const u8) !bool {
 
 fn lastFailureSummary(buffer: *[cc.api_last_error.SUMMARY_BUF_LEN]u8) []const u8 {
     return cc.api_last_error.take(buffer) orelse "";
+}
+
+fn namesVariable(said: []const u8, name: []const u8) bool {
+    if (builtin.os.tag == .windows) return std.ascii.indexOfIgnoreCase(said, name) != null;
+    return std.mem.indexOf(u8, said, name) != null;
 }
 
 test "L2 proxy: a plain http request goes to HTTP_PROXY in absolute form" {
@@ -99,7 +107,7 @@ test "L2 proxy: a proxy that is not running fails the call and names HTTP_PROXY"
     try std.testing.expect(!(try sendOnce(arena, io_runtime.io(), TARGET_URL)));
     var summary: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
     const said = lastFailureSummary(&summary);
-    try std.testing.expect(std.mem.indexOf(u8, said, "HTTP_PROXY") != null);
+    try std.testing.expect(namesVariable(said, "HTTP_PROXY"));
     try std.testing.expect(std.mem.indexOf(u8, said, "proxy") != null or std.mem.indexOf(u8, said, "Proxy") != null);
 }
 
@@ -120,7 +128,7 @@ test "L2 proxy: an invalid HTTP_PROXY address fails before any byte is sent and 
     try std.testing.expectEqual(@as(usize, 0), proxy.requestCount());
     var summary: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
     const said = lastFailureSummary(&summary);
-    try std.testing.expect(std.mem.indexOf(u8, said, "HTTP_PROXY") != null);
+    try std.testing.expect(namesVariable(said, "HTTP_PROXY"));
     try std.testing.expect(std.mem.indexOf(u8, said, "hunter2") == null);
     try std.testing.expect(std.mem.indexOf(u8, said, "alice") == null);
 }
@@ -206,7 +214,7 @@ test "L2 proxy retry: an invalid HTTP_PROXY ends the retry loop naming the varia
         _ = lastFailureSummary(&summary);
         try std.testing.expect(!(try retryOnce(arena, io_runtime.io(), provider, baseUrlFor(provider))));
         const said = lastFailureSummary(&summary);
-        try std.testing.expect(std.mem.indexOf(u8, said, "HTTP_PROXY") != null);
+        try std.testing.expect(namesVariable(said, "HTTP_PROXY"));
         try std.testing.expect(std.mem.indexOf(u8, said, "hunter2") == null);
     }
     try std.testing.expectEqual(@as(usize, 0), proxy.requestCount());
@@ -229,7 +237,7 @@ test "L2 proxy retry: a proxy that is not running ends the retry loop as Proxy u
         try std.testing.expect(!(try retryOnce(arena, io_runtime.io(), provider, baseUrlFor(provider))));
         const said = lastFailureSummary(&summary);
         try std.testing.expect(std.mem.indexOf(u8, said, "Proxy unreachable") != null);
-        try std.testing.expect(std.mem.indexOf(u8, said, "HTTP_PROXY") != null);
+        try std.testing.expect(namesVariable(said, "HTTP_PROXY"));
     }
 }
 
@@ -261,7 +269,8 @@ test "L2 proxy: a TLS handshake that fails through the proxy keeps the TLS attem
     var io_runtime = platform.signal.threadedIo(arena, .{});
     defer io_runtime.deinit();
 
-    var proxy = try harness.MockServer.startRepeatingStatus(MESSAGE_BODY, "HTTP/1.1 200 OK", "");
+    var proxy = try harness.MockServer.startCassetteSilentFrom(&.{NOT_TLS}, 0);
+    proxy.silent_prefix_bytes = NOT_TLS.len;
     defer proxy.stop();
     clearProxyEnv();
     defer clearProxyEnv();
