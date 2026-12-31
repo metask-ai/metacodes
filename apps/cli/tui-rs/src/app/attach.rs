@@ -1242,6 +1242,7 @@ fn back_to_the_list(state: &mut UiState, target: &OpenTarget, why: &str) -> Vec<
 }
 
 const NOT_FOUND: &str = "session_not_found";
+const DELETED: &str = "this session was deleted in another app";
 
 fn looked(
     state: &mut UiState,
@@ -1251,7 +1252,7 @@ fn looked(
 ) -> Vec<Effect> {
     let seen = match seen {
         Ok(Some(seen)) => seen,
-        Ok(None) => return not_opened(state, &target, NOT_FOUND),
+        Ok(None) => return not_opened(state, &target, DELETED),
         Err(why) => return not_opened(state, &target, &why),
     };
     let handing = seen.request.as_ref().is_some_and(|r| !r.mine);
@@ -1289,7 +1290,7 @@ pub fn answered(state: &mut UiState, answer: Answer) -> Vec<Effect> {
             seen,
         } => match seen {
             Ok(Some(seen)) => view(state, target, seen, handing),
-            Ok(None) => not_opened(state, &target, NOT_FOUND),
+            Ok(None) => not_opened(state, &target, DELETED),
             Err(why) => not_opened(state, &target, &why),
         },
         Answer::Probed { session_id, seen } => {
@@ -3236,6 +3237,7 @@ pub fn needs_session(effect: &Effect) -> bool {
             | Ask::GoalRun(_)
             | Ask::GoalContinue
             | Ask::GoalRefresh { .. }
+            | Ask::RouteRefresh { .. }
             | Ask::Skill { .. }
             | Ask::TeamworkInterview(_)
             | Ask::Mode(_)

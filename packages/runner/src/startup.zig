@@ -337,7 +337,10 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
 
     var resumed_display_label: ?[]const u8 = null;
     if (config.resume_session) |resume_arg| {
-        const resolved = resolveResumeSession(allocator, config.sessions_root, resume_arg) catch platform_term.exitProcess(1);
+        const term = platform_paths.envUtf8(allocator, "TERM") catch null;
+        defer if (term) |t| allocator.free(t);
+        const can_fullscreen = interactive_tui and platform_term.isatty(0) and !(if (term) |t| std.mem.eql(u8, t, "dumb") else false);
+        const resolved = resolveResumeSession(allocator, config.sessions_root, resume_arg, can_fullscreen) catch platform_term.exitProcess(1);
         config.session_id = resolved.session_id;
         resumed_display_label = resolved.display_label;
     }
@@ -1730,10 +1733,21 @@ const ResolvedResume = struct {
     display_label: []const u8,
 };
 
+const pick_in_a_terminal = " Run --resume in a terminal to pick one.";
+
+fn trimPickHint(formatted: []const u8, can_fullscreen: bool) []const u8 {
+    if (can_fullscreen) return formatted;
+    if (std.mem.endsWith(u8, formatted, pick_in_a_terminal)) {
+        return formatted[0 .. formatted.len - pick_in_a_terminal.len];
+    }
+    return formatted;
+}
+
 fn resolveResumeSession(
     allocator: std.mem.Allocator,
     sessions_root_path: []const u8,
     resume_arg: types.ResumeArg,
+    can_fullscreen: bool,
 ) error{ResumeTargetNotFound}!ResolvedResume {
     if (sessions_root_path.len == 0) {
         std.debug.print("error: --resume: there is no state root, so no stored sessions (set METASK_HOME, --sessions-dir, HOME, or --state-dir)\n", .{});
@@ -1766,7 +1780,7 @@ fn resolveResumeSession(
         .one => |cand| cand,
         else => {
             const formatted = (session_query.formatResolveError(allocator, query_text, resolved) catch null) orelse "error: --resume: session resolution failed";
-            std.debug.print("{s}\n", .{formatted});
+            std.debug.print("{s}\n", .{trimPickHint(formatted, can_fullscreen)});
             return error.ResumeTargetNotFound;
         },
     };
@@ -2314,4 +2328,15 @@ test "resume and headless setup failure helpers explain full disk and missing di
     try std.testing.expect(std.mem.indexOf(u8, headlessSetupFailure(error.NoSpace), "disk space") != null);
     try std.testing.expect(std.mem.indexOf(u8, headlessSetupFailure(error.NoParentDir), "directory does not exist") != null);
     try std.testing.expectEqualStrings("OutOfMemory", headlessSetupFailure(error.OutOfMemory));
+}
+
+test "trimPickHint strips terminal picker advice when fullscreen is unavailable" {
+    const raw = "error: --resume: no session matching 'abc' (2 sessions in this directory). Run --resume in a terminal to pick one.";
+    try std.testing.expectEqualStrings(
+        "error: --resume: no session matching 'abc' (2 sessions in this directory).",
+        trimPickHint(raw, false),
+    );
+    try std.testing.expectEqualStrings(raw, trimPickHint(raw, true));
+    const other = "error: --resume: no saved sessions in this directory.";
+    try std.testing.expectEqualStrings(other, trimPickHint(other, false));
 }

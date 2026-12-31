@@ -1819,8 +1819,8 @@ fn classifyHttpStatus(status_code: u16) HttpDisposition {
         200 => .ok,
         401 => .{ .failure = .unauthorized },
         429 => .{ .failure = .rate_limited },
-        500 => .{ .failure = .server_error },
-        502 => .{ .failure = .bad_gateway },
+        408, 500, 507, 520 => .{ .failure = .server_error },
+        502, 504, 522, 524 => .{ .failure = .bad_gateway },
         503, 529 => .{ .failure = .service_unavailable },
         else => .{ .failure = .generic },
     };
@@ -1924,10 +1924,18 @@ test "HTTP status classification is total and preserves provider semantics" {
 
     const cases = [_]struct { code: u16, failure: HttpFailure }{
         .{ .code = 401, .failure = .unauthorized },
+        .{ .code = 408, .failure = .server_error },
+        .{ .code = 409, .failure = .generic },
         .{ .code = 429, .failure = .rate_limited },
         .{ .code = 500, .failure = .server_error },
+        .{ .code = 501, .failure = .generic },
         .{ .code = 502, .failure = .bad_gateway },
         .{ .code = 503, .failure = .service_unavailable },
+        .{ .code = 504, .failure = .bad_gateway },
+        .{ .code = 507, .failure = .server_error },
+        .{ .code = 520, .failure = .server_error },
+        .{ .code = 522, .failure = .bad_gateway },
+        .{ .code = 524, .failure = .bad_gateway },
         .{ .code = 529, .failure = .service_unavailable },
         .{ .code = 599, .failure = .generic },
     };
@@ -1936,9 +1944,88 @@ test "HTTP status classification is total and preserves provider semantics" {
         try std.testing.expectEqual(case.failure, disposition.failure);
     }
 
+    for ([_]u16{ 408, 429, 500, 502, 503, 504, 507, 520, 522, 524, 529 }) |status| {
+        try std.testing.expect(isRetriableError(httpFailureError(status, .{})));
+    }
+    for ([_]u16{ 400, 404, 409, 501 }) |status| {
+        try std.testing.expect(!isRetriableError(httpFailureError(status, .{})));
+    }
+
     try std.testing.expectEqual(error.Unauthorized, resolveHttpFailure(.unauthorized, .{ .context_window_exceeded = true }));
     try std.testing.expectEqual(error.ContextWindowExceeded, resolveHttpFailure(.generic, .{ .context_window_exceeded = true }));
     try std.testing.expectEqual(error.HttpError, resolveHttpFailure(.generic, .{}));
+}
+
+test "HTTP 409 business_conflict and 501 Not Implemented are not retried over the transport" {
+    const Server = struct {
+        listener: std.Io.net.Server,
+        status_line: []const u8,
+        body: []const u8,
+        requests: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
+            defer threaded.deinit();
+            const io = threaded.io();
+            var rbuf: [4096]u8 = undefined;
+            while (!self.stop.load(.acquire)) {
+                var stream = self.listener.accept(io) catch break;
+                defer stream.close(io);
+                if (self.stop.load(.acquire)) break;
+                var r = stream.reader(io, &rbuf);
+                _ = r.interface.peekByte() catch {};
+                _ = r.interface.discardDelimiterExclusive('\n') catch {};
+                _ = self.requests.fetchAdd(1, .acq_rel);
+                var wbuf: [1024]u8 = undefined;
+                var w = stream.writer(io, &wbuf);
+                w.interface.print(
+                    "{s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
+                    .{ self.status_line, self.body.len, self.body },
+                ) catch {};
+                w.interface.flush() catch {};
+            }
+        }
+    };
+
+    var io_rt = @import("platform").signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+    const cases = [_]struct { status_line: []const u8, body: []const u8 }{
+        .{ .status_line = "HTTP/1.1 409 Conflict", .body = "{\"error\":{\"code\":\"business_conflict\",\"message\":\"nope\"}}" },
+        .{ .status_line = "HTTP/1.1 501 Not Implemented", .body = "{\"error\":{\"message\":\"not implemented\"}}" },
+    };
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+    };
+    for (cases) |case| {
+        const loopback: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        var srv = Server{
+            .listener = try loopback.listen(io_rt.io(), .{}),
+            .status_line = case.status_line,
+            .body = case.body,
+        };
+        const port = srv.listener.socket.address.getPort();
+        srv.thread = try std.Thread.spawn(.{}, Server.run, .{&srv});
+        defer {
+            srv.stop.store(true, .release);
+            if (std.Io.net.IpAddress.connect(&.{ .ip4 = std.Io.net.Ip4Address.loopback(port) }, io_rt.io(), .{ .mode = .stream })) |stream| {
+                var s = stream;
+                s.close(io_rt.io());
+            } else |_| {}
+            srv.thread.join();
+            srv.listener.deinit(io_rt.io());
+        }
+        const base = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/v1/messages", .{port});
+        defer std.testing.allocator.free(base);
+        var client = Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), "sk-test", "claude-sonnet-4-6", base);
+        defer client.deinit();
+        try std.testing.expectError(
+            error.HttpError,
+            client.sendMessageStreamFullRetry(&msgs, null, null, null, null, null, 3, 1, null),
+        );
+        try std.testing.expectEqual(@as(usize, 1), srv.requests.load(.acquire));
+    }
 }
 
 test "a 401 whose code says the credential was revoked or is invalid is CredentialRejected; nothing else is" {

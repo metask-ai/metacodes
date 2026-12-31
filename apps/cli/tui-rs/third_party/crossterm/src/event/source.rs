@@ -25,6 +25,8 @@ pub(crate) trait EventSource: Sync + Send {
         false
     }
 
+    fn set_lone_esc_wait(&mut self, _wait: Duration) {}
+
     /// Returns a `Waker` allowing to wake/force the `try_read` method to return `Ok(None)`.
     #[cfg(feature = "event-stream")]
     fn waker(&self) -> Waker;

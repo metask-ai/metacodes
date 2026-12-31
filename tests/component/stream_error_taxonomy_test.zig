@@ -543,7 +543,7 @@ test "L2 stream errors ⑤: exhausted overload retries do not fall through to th
     try std.testing.expect(std.mem.startsWith(u8, detail, "API error frame (gave up after 2 attempts): "));
 }
 
-test "L2 stream errors ⑤: an overload after a tool call started is not re-sent, even under the headless Run allowance" {
+test "L2 stream errors ⑤: an overload after a tool call started before execution is re-sent" {
     const a = std.testing.allocator;
     const tool_then_overload = ANTHROPIC_START ++
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Glob\",\"input\":{}}}\n\n" ++
@@ -556,8 +556,8 @@ test "L2 stream errors ⑤: an overload after a tool call started is not re-sent
     clearLastError();
     var notices = RetryNotices{};
     const result = try anthropicRun(url, &notices, HEADLESS_STREAM_RETRIES, null);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, result.stop_reason);
-    try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
     clearLastError();
 }
 

@@ -821,6 +821,24 @@ fn normalizeForOverlapStrict(arena: std.mem.Allocator, path: []const u8, windows
     return copy[0..end];
 }
 
+fn isVolumeRootedSpelling(path: []const u8) bool {
+    return (path.len >= 11 and std.ascii.eqlIgnoreCase(path[0..11], "\\\\?\\Volume{")) or
+        (path.len >= 15 and std.ascii.eqlIgnoreCase(path[0..15], "\\\\?\\GLOBALROOT\\"));
+}
+
+fn normalizeResolvedPathStrict(arena: std.mem.Allocator, path: []const u8, windows_style: bool) error{ OutOfMemory, ContainsSharedSessions }![]const u8 {
+    if (windows_style and isVolumeRootedSpelling(path)) {
+        const copy = try arena.dupe(u8, path);
+        for (copy) |*ch| {
+            if (ch.* == '/') ch.* = '\\';
+        }
+        var end = copy.len;
+        while (end > 1 and copy[end - 1] == '\\') : (end -= 1) {}
+        return copy[0..end];
+    }
+    return normalizeForOverlapStrict(arena, path, windows_style);
+}
+
 fn resolvePhysicalStrict(arena: std.mem.Allocator, path: []const u8) error{ OutOfMemory, ContainsSharedSessions }![]const u8 {
     if (platform.fs.win32VerbatimForm(path) == .unsupported) return error.ContainsSharedSessions;
     const plain = try normalizeForOverlapStrict(arena, path, is_windows);
@@ -830,14 +848,18 @@ fn resolvePhysicalStrict(arena: std.mem.Allocator, path: []const u8) error{ OutO
         if (current.len >= std.fs.max_path_bytes) return error.ContainsSharedSessions;
         const cur_z = try arena.dupeZ(u8, current);
         var out: [std.fs.max_path_bytes + 1]u8 = undefined;
-        if (platform.fs.finalPath(cur_z.ptr, &out)) |resolved_ptr| {
-            var result = try normalizeForOverlapStrict(arena, std.mem.span(resolved_ptr), is_windows);
+        const resolved_opt: ?[]const u8 = if (platform.fs.finalPath(cur_z.ptr, &out)) |resolved_ptr|
+            std.mem.span(resolved_ptr)
+        else
+            platform.fs.finalPathAnyVolume(cur_z.ptr, &out);
+        if (resolved_opt) |resolved| {
+            var result = try normalizeResolvedPathStrict(arena, resolved, is_windows);
             var i = tail.items.len;
             while (i > 0) {
                 i -= 1;
                 result = try std.fs.path.join(arena, &.{ result, tail.items[i] });
             }
-            return try normalizeForOverlapStrict(arena, result, is_windows);
+            return try normalizeResolvedPathStrict(arena, result, is_windows);
         }
         if (platform.fs.pathKindNoFollow(cur_z.ptr) != .missing) return error.ContainsSharedSessions;
         const parent = std.fs.path.dirname(current) orelse return error.ContainsSharedSessions;
@@ -871,17 +893,36 @@ fn overlapsNormalizedPaths(arena: std.mem.Allocator, a: []const u8, b: []const u
         insideCanonicalIn(canon_a, canon_b, windows_style);
 }
 
+const PathNamespace = enum { posix, dos, unc, volume_guid, nt_globalroot };
+
+fn pathNamespace(path: []const u8, windows_style: bool) PathNamespace {
+    if (!windows_style) return .posix;
+    if (path.len >= 11 and std.ascii.eqlIgnoreCase(path[0..11], "\\\\?\\Volume{")) return .volume_guid;
+    if (path.len >= 15 and std.ascii.eqlIgnoreCase(path[0..15], "\\\\?\\GLOBALROOT\\")) return .nt_globalroot;
+    if (path.len >= 2 and path[0] == '\\' and path[1] == '\\') return .unc;
+    return .dos;
+}
+
+fn comparableNamespaces(a: []const u8, b: []const u8, windows_style: bool) bool {
+    const space_a = pathNamespace(a, windows_style);
+    const space_b = pathNamespace(b, windows_style);
+    if (space_a == space_b) return true;
+    return (space_a == .dos or space_a == .unc) and (space_b == .dos or space_b == .unc);
+}
+
+fn sameNamespaceOverlap(a: []const u8, b: []const u8, windows_style: bool) error{ContainsSharedSessions}!bool {
+    if (!comparableNamespaces(a, b, windows_style)) return error.ContainsSharedSessions;
+    return sameNameIn(a, b, windows_style) or
+        insideCanonicalIn(b, a, windows_style) or
+        insideCanonicalIn(a, b, windows_style);
+}
+
 fn overlapsSharedMetask(arena: std.mem.Allocator, path: []const u8, shared_homes: []const []const u8) error{ OutOfMemory, ContainsSharedSessions }!bool {
     const canon_path = try resolvePhysicalStrict(arena, path);
     for (shared_homes) |home| {
         if (home.len == 0) continue;
         const canon_home = try resolvePhysicalStrict(arena, home);
-        if (sameNameIn(canon_path, canon_home, is_windows) or
-            insideCanonicalIn(canon_home, canon_path, is_windows) or
-            insideCanonicalIn(canon_path, canon_home, is_windows))
-        {
-            return true;
-        }
+        if (try sameNamespaceOverlap(canon_path, canon_home, is_windows)) return true;
     }
     return false;
 }
@@ -908,6 +949,10 @@ fn guardInsideStateRoot(
             },
             else => return err,
         };
+        if (!comparableNamespaces(canon_root, canon_home, is_windows)) {
+            log.note("refused to remove {s}: could not compare volume namespaces with shared metask directory {s}", .{ recorded_root, home });
+            return error.ContainsSharedSessions;
+        }
         if (insideCanonicalIn(canon_root, canon_home, is_windows) and !sameNameIn(canon_root, canon_home, is_windows)) {
             log.note("refused to remove {s}: it contains the shared metask directory {s}", .{ recorded_root, home });
             return error.ContainsSharedSessions;
@@ -1248,6 +1293,24 @@ test "uninstall shared metask overlap handles Windows case, verbatim prefixes, a
     try std.testing.expect(try overlapsNormalizedPaths(arena, "\\\\?\\C:\\Users\\Dev\\.METASK", "c:/users/dev/.metask", true));
     try std.testing.expect(try overlapsNormalizedPaths(arena, "\\\\?\\UNC\\srv\\share\\METASK\\sub", "\\\\srv\\share\\metask", true));
     try std.testing.expect(!try overlapsNormalizedPaths(arena, "C:\\Users\\Dev\\.metask-other", "C:\\Users\\Dev\\.metask", true));
+
+    const ram_root = try normalizeResolvedPathStrict(arena, "\\\\?\\GLOBALROOT\\Device\\ImDisk0\\", true);
+    const ram_sub = try normalizeResolvedPathStrict(arena, "\\\\?\\GLOBALROOT\\Device\\ImDisk0/mc/", true);
+    const ram_sibling = try normalizeResolvedPathStrict(arena, "\\\\?\\GLOBALROOT\\Device\\ImDisk0-other", true);
+    try std.testing.expectEqualStrings("\\\\?\\GLOBALROOT\\Device\\ImDisk0", ram_root);
+    try std.testing.expectEqualStrings("\\\\?\\GLOBALROOT\\Device\\ImDisk0\\mc", ram_sub);
+    try std.testing.expect(insideCanonicalIn(ram_root, ram_sub, true));
+    try std.testing.expect(!insideCanonicalIn(ram_root, ram_sibling, true));
+    const vol_path = try normalizeResolvedPathStrict(arena, "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}/sub/", true);
+    try std.testing.expectEqualStrings("\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\sub", vol_path);
+    try std.testing.expect(try sameNamespaceOverlap(ram_root, ram_sub, true));
+    try std.testing.expect(!try sameNamespaceOverlap(ram_root, ram_sibling, true));
+    try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap("C:\\Users\\Dev\\.metask", vol_path, true));
+    try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap("C:\\Users\\Dev\\.metask", ram_sub, true));
+    try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap(vol_path, ram_sub, true));
+    try std.testing.expect(!try sameNamespaceOverlap("C:\\Users\\Dev\\.metask", "\\\\srv\\share\\metask", true));
+    try std.testing.expect(!try sameNamespaceOverlap("\\\\srv\\share\\metacodes", "C:\\Users\\Dev\\.metask", true));
+    try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap("\\\\srv\\share\\metacodes", vol_path, true));
 
     if (is_windows) {
         try std.testing.expect(try overlapsSharedMetask(arena, "\\\\?\\C:\\Users\\Dev\\.METASK", &.{"c:/users/dev/.metask"}));

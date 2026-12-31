@@ -33,6 +33,9 @@ pub enum Ask {
     GoalRefresh {
         epoch: u64,
     },
+    RouteRefresh {
+        epoch: u64,
+    },
     SessionTitle {
         epoch: u64,
         id: Option<String>,
@@ -80,6 +83,7 @@ impl Ask {
             Ask::GoalRun(_) => Call::Goal(GoalCall::Get),
             Ask::GoalContinue => Call::GoalContinue,
             Ask::GoalRefresh { .. } => Call::Goal(GoalCall::Get),
+            Ask::RouteRefresh { .. } => Call::Json(crate::kernel::Slot::Describe, "{}".into()),
             Ask::Skill { run, .. } => Call::RunSkill(run.clone()),
             Ask::TeamworkInterview(request) => Call::TeamworkInterview(request.clone()),
             Ask::Mode(_) | Ask::Rebind { .. } => {
@@ -117,6 +121,13 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
     if let Ask::SessionTitle { epoch, id } = ask {
         let title = super::sessions::current_title(kernel, id.as_deref());
         return Event::SessionTitle { epoch, title };
+    }
+    if let Ask::RouteRefresh { epoch } = ask {
+        let route = bound_route(&*kernel);
+        return Event::KernelReply {
+            ask: Ask::RouteRefresh { epoch },
+            result: Ok(Reply::Json(route)),
+        };
     }
     if matches!(ask, Ask::Rewind) {
         return Event::Rewound(super::oversize::rewind(kernel));
@@ -607,8 +618,49 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             }
             Vec::new()
         }
+        Ask::RouteRefresh { epoch } => {
+            if epoch == state.session_epoch
+                && let Ok(Reply::Json(json)) = outcome
+                && route_changed(state, &json)
+            {
+                let reload = super::reports::adopt_route(state, &json);
+                return vec![reload, Effect::Redraw];
+            }
+            Vec::new()
+        }
         Ask::SessionTitle { .. } => Vec::new(),
     }
+}
+
+fn route_changed(state: &UiState, json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    let model = v["model"].as_str();
+    let model_line = v["model_line"].as_str();
+    let offer = v["offer"].as_str();
+    let provider = v["provider"].as_str();
+    let route_model = match (
+        v["provider_id"].as_str().filter(|s| !s.is_empty()),
+        v["model_id"].as_str().filter(|s| !s.is_empty()),
+    ) {
+        (Some(p), Some(m)) => Some(super::model_picker::ModelKey::new(p, m)),
+        _ => None,
+    };
+    let endpoint = v["endpoint"].as_str();
+    let credential = v["credential"].as_str();
+    let effort = v["effort"].as_str().filter(|e| !e.is_empty());
+    if route_model.is_none() {
+        return false;
+    }
+    model.is_some_and(|m| m != state.info.model)
+        || model_line.is_some_and(|l| l != state.info.model_line)
+        || offer != state.offer_in_use.as_deref()
+        || provider != state.route_provider.as_deref()
+        || route_model != state.route_model
+        || endpoint != state.route_endpoint.as_deref()
+        || credential != state.credential_label.as_deref()
+        || effort != state.effort.as_deref()
 }
 
 pub fn push_spans(state: &mut UiState, rows: Vec<crate::text::markdown::Spans>) {

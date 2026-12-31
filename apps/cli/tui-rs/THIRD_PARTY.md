@@ -83,7 +83,12 @@ and `examples/README.md`, plus these patches:
   which ended Ctrl+R search and closed the transcript viewer and typed the
   rest of the sequence into the prompt. The tests in `mio.rs` cover the parser
   and the source; the split-key tests in `tests/terminal_e2e.rs` cover the TUI
-  end to end.
+  end to end. `crossterm::event::set_lone_esc_wait` lets the caller override
+  the default 100 ms wait (the TUI raises it to 500 ms under SSH so slow split
+  arrow keys join without delaying non-SSH Esc); covered by
+  `a_longer_lone_esc_wait_joins_a_slow_split_arrow_and_still_flushes_after_expiry`
+  in `mio.rs` and `a_slow_ssh_split_left_arrow_keeps_the_viewer_and_moves_the_cursor`
+  in `tests/terminal_e2e.rs`.
 - `src/event/source/unix/mio.rs` (`PASTE_START`, `in_bracketed_paste`): while
   buffering an incomplete bracketed paste (`ESC[200~` without `ESC[201~`), the
   `TTY_TOKEN` read loop breaks back to `Poll::poll` once `FIONREAD`
