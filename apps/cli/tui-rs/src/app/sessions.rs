@@ -756,17 +756,14 @@ pub fn unlisted_line(why: &str) -> String {
     if stripped == "Unsupported" {
         return format!("{UNLISTED}Unsupported.");
     }
-    let tail_internal = stripped
-        .rsplit_once(": ")
-        .is_some_and(|(_, tail)| super::share_text::is_internal_token(tail.trim()));
-    if stripped.contains("listSessions")
-        || stripped.contains("list_sessions")
-        || super::share_text::is_internal_token(stripped)
-        || tail_internal
-    {
-        return format!("{UNLISTED}please try again.");
+    match super::share_text::readable_part(stripped) {
+        Some(readable)
+            if !readable.contains("listSessions") && !readable.contains("list_sessions") =>
+        {
+            format!("{UNLISTED}{readable}.")
+        }
+        _ => format!("{UNLISTED}please try again."),
     }
-    format!("{UNLISTED}{stripped}.")
 }
 
 pub fn unlisted(state: &mut UiState, why: &str) -> Vec<Effect> {

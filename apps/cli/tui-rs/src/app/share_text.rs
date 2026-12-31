@@ -452,19 +452,29 @@ pub(super) fn is_internal_token(text: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')))
 }
 
+pub(super) fn readable_part(mut text: &str) -> Option<&str> {
+    loop {
+        text = text.trim().trim_end_matches('.');
+        if is_internal_token(text) {
+            return None;
+        }
+        match text.rsplit_once(": ") {
+            Some((head, tail)) if is_internal_token(tail.trim()) => text = head,
+            _ => return Some(text),
+        }
+    }
+}
+
 pub fn release_failed(why: &str) -> String {
     if let Some(problem) = super::load_failure::Problem::of(why) {
         return format!("Not released: {}.", problem.says().trim_end_matches('.'));
     }
-    let cleaned = super::sessions::shown(why);
-    let stripped = strip_engine_prefixes(&cleaned).trim().trim_end_matches('.');
-    let tail_internal = stripped
-        .rsplit_once(": ")
-        .is_some_and(|(_, tail)| is_internal_token(tail.trim()));
-    if is_internal_token(stripped) || tail_internal {
-        "Not released: could not hand over this session; try again in a moment.".to_string()
-    } else {
-        format!("Not released: {stripped}.")
+    let cleaned = super::load_failure::in_words(why);
+    match readable_part(strip_engine_prefixes(&cleaned)) {
+        Some(readable) => format!("Not released: {readable}."),
+        None => {
+            "Not released: could not hand over this session; try again in a moment.".to_string()
+        }
     }
 }
 
