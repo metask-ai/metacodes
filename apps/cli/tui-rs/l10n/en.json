@@ -390,6 +390,20 @@
   "picker.level_none": "No reasoning; fastest replies, lowest cost",
   "picker.level_on": "Enable thinking before answering",
   "picker.level_xhigh": "Extended reasoning for hard problems",
+  "picker.list_above": "{count} more above",
+  "picker.list_all": "{count} total, all listed",
+  "picker.list_below": "{count} more below",
+  "picker.list_below_folded": "{below} more below, {folded} folded",
+  "picker.list_folded": "{shown} listed, {hidden} folded",
+  "picker.list_folded_below": "{count} folded below",
+  "picker.list_routes_above": {
+    "one": "{n} more route above",
+    "other": "{n} more routes above"
+  },
+  "picker.list_routes_below": {
+    "one": "{n} more route below",
+    "other": "{n} more routes below"
+  },
   "picker.loading": "loading models",
   "picker.loading_title": " (loading)",
   "picker.matches": {

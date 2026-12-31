@@ -179,14 +179,15 @@ fn search_lines(
     let limit = cols.saturating_sub(1);
     let prefix_w = 2 + l10n::picker_search().width();
     let after_prefix = limit.saturating_sub(prefix_w);
-    let badge = if picker.status == Status::Ready && !picker.filter.is_empty() && after_prefix >= 16
-    {
-        let count = picker.match_count();
-        let text = l10n::picker_matches(count as u64);
-        (after_prefix >= text.width() + 4).then_some(text)
-    } else {
-        None
-    };
+    let badge =
+        if picker.status == Status::Ready && !picker.filter.trim().is_empty() && after_prefix >= 16
+        {
+            let count = picker.match_count();
+            let text = l10n::picker_matches(count as u64);
+            (after_prefix >= text.width() + 4).then_some(text)
+        } else {
+            None
+        };
     let avail = match &badge {
         Some(b) => after_prefix.saturating_sub(b.width() + 2),
         None => after_prefix,
@@ -1015,7 +1016,7 @@ const FEWEST_PAGE_ROWS: usize = 3;
 const MOST_PAGE_ROWS: usize = 18;
 
 fn fixed_rows(picker: &Picker, cols: usize, options: Options<'_>) -> usize {
-    let chrome = if shows_search(picker) { 4 } else { 0 };
+    let chrome = if shows_search(picker) { 5 } else { 0 };
     let keys = key_rows(picker, cols, picker.offers.len(), options);
     1 + chrome + control_rows(picker, cols) + keys
 }
@@ -1096,7 +1097,7 @@ fn empty_text(picker: &Picker, unicode: bool) -> String {
         Status::Ready if picker.filter.is_empty() && picker.none_configured() => {
             l10n::picker_no_providers(&picker.local_config.as_deref().unwrap_or(".env"))
         }
-        Status::Ready if picker.filter.is_empty() => l10n::picker_no_models().to_string(),
+        Status::Ready if picker.filter.trim().is_empty() => l10n::picker_no_models().to_string(),
         Status::Ready
             if picker.shown_list_note() == Some(crate::app::openrouter::ListNote::Downloading) =>
         {
@@ -1105,6 +1106,80 @@ fn empty_text(picker: &Picker, unicode: bool) -> String {
         Status::Ready if picker.gateway.asked() => crate::app::gateway_list::still_asking_text(),
         Status::Ready => l10n::picker_no_match().to_string(),
     }
+}
+
+fn count_models(rows: &[Row]) -> usize {
+    rows.iter()
+        .filter(|row| matches!(row, Row::Model { .. }))
+        .count()
+}
+
+fn count_routes(rows: &[Row]) -> usize {
+    rows.iter()
+        .filter(|row| matches!(row, Row::Route { .. }))
+        .count()
+}
+
+fn count_folded(rows: &[Row]) -> usize {
+    rows.iter()
+        .filter_map(|row| match row {
+            Row::More {
+                hidden,
+                open: false,
+                ..
+            } => Some(*hidden),
+            _ => None,
+        })
+        .sum()
+}
+
+fn list_status_line(visible: &[Row], first: usize, end: usize, cols: usize) -> Line<'static> {
+    let above_models = count_models(&visible[..first]);
+    let above_routes = count_routes(&visible[..first]);
+    let below_models = count_models(&visible[end..]);
+    let below_routes = count_routes(&visible[end..]);
+    let folded_below = count_folded(&visible[end..]);
+
+    let above_text = if above_models > 0 {
+        Some(l10n::picker_list_above(&above_models))
+    } else if above_routes > 0 {
+        Some(l10n::picker_list_routes_above(above_routes as u64))
+    } else {
+        None
+    };
+
+    let below_text = if below_models > 0 && folded_below > 0 {
+        Some(l10n::picker_list_below_folded(&below_models, &folded_below))
+    } else if below_models > 0 {
+        Some(l10n::picker_list_below(&below_models))
+    } else if folded_below > 0 {
+        Some(l10n::picker_list_folded_below(&folded_below))
+    } else if below_routes > 0 {
+        Some(l10n::picker_list_routes_below(below_routes as u64))
+    } else {
+        None
+    };
+
+    let text = match (above_text, below_text) {
+        (Some(above), Some(below)) => format!("{above} · {below}"),
+        (Some(above), None) => above,
+        (None, Some(below)) => below,
+        (None, None) => {
+            let total = count_models(visible);
+            let folded = count_folded(visible);
+            if folded > 0 {
+                l10n::picker_list_folded(&total, &folded)
+            } else if total > 0 {
+                l10n::picker_list_all(&total)
+            } else {
+                return Line::default();
+            }
+        }
+    };
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(clip(&text, cols.saturating_sub(3)), theme::dim()),
+    ])
 }
 
 pub fn lines_with(picker: &Picker, width: u16, options: Options<'_>) -> Vec<Line<'static>> {
@@ -1146,6 +1221,7 @@ pub fn lines_with(picker: &Picker, width: u16, options: Options<'_>) -> Vec<Line
         let list_pad = list_rows.saturating_sub(list.len());
         out.extend(list);
         out.extend(blank_lines(list_pad));
+        out.push(Line::default());
         out.push(rule_line(cols));
         out.extend(blank_lines(control_rows(picker, cols)));
         let keys = footer(picker, FooterKeys::Empty, cols, None, options);
@@ -1188,6 +1264,7 @@ pub fn lines_with(picker: &Picker, width: u16, options: Options<'_>) -> Vec<Line
     }
     let position = (total > 0).then_some((at_row, total));
     if has_chrome {
+        out.push(list_status_line(&visible, first, end, cols));
         out.push(rule_line(cols));
     }
     let controls = control_lines(picker, cols);
