@@ -6,13 +6,14 @@ expression: "overlay(&picker(cols, rows, \"d1\"))"
   搜索：
         ────────────────────────
 
+  metask
+     Claude Opus 4.6        200K
   deepseek
   >* DeepSeek V4 Pro        200K
      DeepSeek V4.1 Flash    200K
-  metask
-     Claude Opus 4.6        200K
+  共 3 个，已全部列出
   ─────────────────────────────────────────────────────────────────────────────
   推理强度  ◀     ◉────────────○───────────○──────────○   ▶
               [default]       low        high        max
             用模型默认的推理强度
-  ↑/↓ 移动 · enter 选择 · tab 换范围 · esc 取消 · ←/→ 推理强度              1/3
+  ↑/↓ 移动 · enter 选择 · tab 换范围 · esc 取消 · ←/→ 推理强度              2/3

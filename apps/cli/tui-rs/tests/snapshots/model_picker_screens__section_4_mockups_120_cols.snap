@@ -8,21 +8,22 @@ expression: all_120
 │  Search:                                                                                                               │
 │          ────────────────────────                                                                                      │
 │                                                                                                                        │
-│  openrouter                                                                                                            │
-│  >* DeepSeek V4.1 Flash        1M                                                                                      │
-│     Claude Sonnet 4.6        200K                                                                                      │
-│     All models · 44 more · enter to show                                                                               │
 │  metask                                                                                                                │
 │     HY-4 Flash               200K                                                                                      │
 │     通义千问 Qwen 3.5 Max      1M                                                                                      │
 │     MiMo V2.6 Pro            262K                                                                                      │
 │     Gemini 3.8 Flash           1M                                                                                      │
+│  openrouter                                                                                                            │
+│  >* DeepSeek V4.1 Flash        1M                                                                                      │
+│     Claude Sonnet 4.6        200K                                                                                      │
+│     All models · 44 more · enter to show                                                                               │
 │                                                                                                                        │
+│  6 listed, 44 folded                                                                                                   │
 │  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
 │  Effort    ◀   ●━━━━━━━━━━●━━━━━━━━━━━●━━━━━━━━━━◉   ▶                                                                 │
 │               off        low        high       [max]                                                                   │
 │            Maximum reasoning depth; slowest, highest cost · max costs more                                             │
-│  ↑/↓ navigate · enter select · tab scope · esc cancel · ←/→ effort                                                 1/7 │
+│  ↑/↓ navigate · enter select · tab scope · esc cancel · ←/→ effort                                                 5/7 │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
 === 4.1 8-Slot Stress (120 cols) ===
@@ -41,6 +42,7 @@ expression: all_120
 │     Claude Sonnet 4.6        200K                                                                                      │
 │                                                                                                                        │
 │                                                                                                                        │
+│  6 total, all listed                                                                                                   │
 │  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
 │  Effort    ◀     ●━━━━━━━━━━●━━━━━━━━━━●━━━━━━━━━━◉──────────○──────────○─────────○─────────○   ▶                      │
 │               default      off      minimal     [low]     medium      high      xhigh      max                         │
@@ -64,6 +66,7 @@ expression: all_120
 │     Claude Sonnet 4.6        200K                                                                                      │
 │                                                                                                                        │
 │                                                                                                                        │
+│  6 total, all listed                                                                                                   │
 │  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
 │  Thinking  ◀   ◉──────────────○  ▶                                                                                     │
 │              [off]           on                                                                                        │
@@ -87,6 +90,7 @@ expression: all_120
 │                                                                                                                        │
 │                                                                                                                        │
 │                                                                                                                        │
+│  1 total, all listed                                                                                                   │
 │  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
 │  Effort    not adjustable                                                                                              │
 │                                                                                                                        │
@@ -110,6 +114,7 @@ expression: all_120
 │                                                                                                                        │
 │                                                                                                                        │
 │                                                                                                                        │
+│                                                                                                                        │
 │  ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
 │                                                                                                                        │
 │                                                                                                                        │
@@ -124,6 +129,7 @@ expression: all_120
 │          ────────────────────────                                                                                      │
 │                                                                                                                        │
 │  loading models…                                                                                                       │
+│                                                                                                                        │
 │                                                                                                                        │
 │                                                                                                                        │
 │                                                                                                                        │
@@ -164,6 +170,7 @@ expression: all_120
 │  openrouter                                                                                                            │
 │     DeepSeek V4.1 Flash        1M                                                                                      │
 │     Claude Sonnet 4.6        200K                                                                                      │
+│  44 folded below                                                                                                       │
 │  --------------------------------------------------------------------------------------------------------------------- │
 │  Effort    <   *==========*===========@   >                                                                            │
 │               off        low       [high]                                                                              │

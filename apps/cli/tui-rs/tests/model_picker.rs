@@ -113,15 +113,13 @@ fn models_group_by_canonical_id_under_their_provider_with_the_one_in_use_first()
 #[test]
 fn the_cursor_skips_headings_and_lists_routes_only_for_the_model_it_is_on() {
     let mut p = picker(None);
-    assert_eq!(labels(&p)[1], "Gemini 3 x1");
+    assert_eq!(labels(&p)[1], "GLM-5 x2");
     assert_eq!(p.cursor, 1);
-    assert_eq!(p.on_key(Key::Down), Outcome::Redraw);
-    assert_eq!(p.on_key(Key::Down), Outcome::Redraw);
-    assert_eq!(labels(&p)[p.cursor], "GLM-5 x2");
     assert_eq!(labels(&p)[p.cursor + 1], "  - cn");
-    p.on_key(Key::Down);
+    assert_eq!(p.on_key(Key::Down), Outcome::Redraw);
     assert_eq!(labels(&p)[p.cursor], "  - cn");
-    p.on_key(Key::Down);
+    assert_eq!(p.on_key(Key::Down), Outcome::Redraw);
+    assert_eq!(labels(&p)[p.cursor], "  - global");
     p.on_key(Key::Down);
     assert_eq!(labels(&p)[p.cursor], "Claude Sonnet 5 x1");
     assert!(
@@ -130,15 +128,19 @@ fn the_cursor_skips_headings_and_lists_routes_only_for_the_model_it_is_on() {
         labels(&p)
     );
     p.on_key(Key::Down);
+    assert_eq!(labels(&p)[p.cursor], "Gemini 3 x1");
+    p.on_key(Key::Down);
+    assert_eq!(labels(&p)[p.cursor], "DeepSeek V4 x1");
+    p.on_key(Key::Down);
     assert_eq!(
         labels(&p)[p.cursor],
-        "Gemini 3 x1",
+        "GLM-5 x2",
         "the list wraps past the last row"
     );
     p.on_key(Key::End);
-    assert_eq!(labels(&p)[p.cursor], "Claude Sonnet 5 x1");
+    assert_eq!(labels(&p)[p.cursor], "DeepSeek V4 x1");
     p.on_key(Key::Home);
-    assert_eq!(labels(&p)[p.cursor], "Gemini 3 x1");
+    assert_eq!(labels(&p)[p.cursor], "GLM-5 x2");
 }
 
 #[test]
@@ -149,15 +151,8 @@ fn typing_filters_whole_matches_first_and_esc_clears_before_closing() {
     }
     assert_eq!(
         labels(&p),
-        vec![
-            "# metask",
-            "GLM-5 x2",
-            "  - cn",
-            "  - global",
-            "# openrouter",
-            "Gemini 3 x1"
-        ],
-        "google/gemini holds g, l, m in order and comes after the whole match"
+        vec!["# metask", "GLM-5 x2", "  - cn", "  - global"],
+        "scattered google/gemini match is dropped when whole matches exist"
     );
     p.on_key(Key::Backspace);
     p.on_key(Key::Backspace);
@@ -250,8 +245,8 @@ fn tab_cycles_the_scope_and_the_key_line_shows_it() {
     assert_eq!(
         lines.last().unwrap(),
         &format!(
-            "  ↑/↓ navigate · enter select · tab scope · esc cancel{}1/4",
-            " ".repeat(42)
+            "  ↑/↓ navigate · enter select · tab scope · esc cancel · ←/→ effort{}1/6",
+            " ".repeat(29)
         )
     );
     p.on_key(Key::CycleScope);
@@ -266,7 +261,7 @@ fn tab_cycles_the_scope_and_the_key_line_shows_it() {
     let narrow = text(&view::model_picker::lines(&p, 40, false));
     assert!(narrow[0].starts_with("  Model"), "{narrow:#?}");
     assert!(narrow[0].ends_with("apply to [this turn]"), "{narrow:#?}");
-    assert!(narrow.iter().any(|l| l.contains("1/4")), "{narrow:#?}");
+    assert!(narrow.iter().any(|l| l.contains("1/6")), "{narrow:#?}");
     assert!(narrow.iter().all(|l| l.width() < 40), "{narrow:#?}");
     p.on_key(Key::CycleScope);
     assert_eq!(p.scope, Scope::Session);
@@ -350,16 +345,20 @@ fn a_long_list_pages_and_says_where_the_cursor_is() {
     let lines = text(&view::model_picker::lines(&p, 80, false));
     let keys = lines.last().unwrap();
     assert!(
-        keys.starts_with("  ↑/↓ navigate · enter select · tab scope · esc cancel  "),
+        keys.starts_with("  ↑/↓ navigate · enter select · tab scope · esc cancel · ←/→ effort  "),
         "{lines:#?}"
     );
-    assert!(keys.ends_with(" 1/4"), "{keys}");
+    assert!(keys.ends_with(" 1/6"), "{keys}");
     assert_eq!(keys.chars().count(), 79);
     p.on_key(Key::PageDown);
-    assert_eq!(labels(&p)[p.cursor], "GLM-5 x2");
+    assert_eq!(labels(&p)[p.cursor], "Claude Sonnet 5 x1");
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    assert!(lines.last().unwrap().ends_with(" 2/4"), "{lines:#?}");
+    p.on_key(Key::PageDown);
+    assert_eq!(labels(&p)[p.cursor], "DeepSeek V4 x1");
     assert!(p.window_top > 0);
     let lines = text(&view::model_picker::lines(&p, 80, false));
-    assert!(lines.last().unwrap().ends_with(" 3/6"), "{lines:#?}");
+    assert!(lines.last().unwrap().ends_with(" 4/4"), "{lines:#?}");
 }
 
 fn sited(id: &str, provider: &str, channel: &str, region: &str, model: &str) -> String {
@@ -1251,43 +1250,17 @@ fn picker_keymap_routes_letters_and_modifiers_and_editing_chords() {
     assert_eq!(d.state.picker.as_ref().unwrap().filter, "");
     assert!(d.state.picker.is_some());
 
-    let first = d
-        .state
-        .picker
-        .as_ref()
-        .unwrap()
-        .focused_offer()
-        .unwrap()
-        .offer_id
-        .clone();
+    let first = d.state.picker.as_ref().unwrap().cursor;
     d.event(Event::Key(KeyEvent::new(
         KeyCode::Char('n'),
         KeyModifiers::CONTROL,
     )));
-    let second = d
-        .state
-        .picker
-        .as_ref()
-        .unwrap()
-        .focused_offer()
-        .unwrap()
-        .offer_id
-        .clone();
-    assert_ne!(first, second);
+    assert_eq!(d.state.picker.as_ref().unwrap().cursor, first + 1);
     d.event(Event::Key(KeyEvent::new(
         KeyCode::Char('p'),
         KeyModifiers::CONTROL,
     )));
-    assert_eq!(
-        d.state
-            .picker
-            .as_ref()
-            .unwrap()
-            .focused_offer()
-            .unwrap()
-            .offer_id,
-        first
-    );
+    assert_eq!(d.state.picker.as_ref().unwrap().cursor, first);
 
     assert_eq!(d.state.picker.as_ref().unwrap().scope, Scope::Session);
     d.event(Event::Key(KeyEvent::new(

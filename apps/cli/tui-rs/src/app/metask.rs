@@ -34,6 +34,7 @@ pub struct MetaskArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
     pub id: String,
+    pub display_name: String,
     pub max_input_tokens: Option<u64>,
     pub control: Option<Control>,
     pub chat_only: bool,
@@ -196,53 +197,102 @@ fn control_from_legacy_model(efforts: Vec<String>, vocabulary: &str) -> Option<C
     })
 }
 
+fn non_empty_str<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
+    entry[key].as_str().filter(|s| !s.is_empty())
+}
+
+fn catalog_entry_for<'a>(data: Option<&'a Vec<Value>>, id: &str) -> Option<(usize, &'a Value)> {
+    let entries = data?;
+    entries
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e["id"].as_str() == Some(id))
+        .or_else(|| {
+            entries
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e["id"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(id)))
+        })
+}
+
 pub fn parse_models(state: &Value) -> Vec<Model> {
     let listed = state["models_json"]
         .as_str()
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
         .unwrap_or(Value::Null);
     let data = listed["data"].as_array();
-    let mut models = served_on_messages(state, data);
-    for entry in data.into_iter().flatten() {
+    let mut keyed = served_on_messages(state, data);
+    let mut seq = keyed.len();
+    for (pos, entry) in data.into_iter().flatten().enumerate() {
         let Some(id) = entry["id"].as_str() else {
             continue;
         };
         let endpoints = &entry["capabilities"]["endpoints"];
         let chat = endpoints["chat_completions"]["supported"].as_bool() == Some(true);
         let messages = endpoints["messages"]["supported"].as_bool() == Some(true);
-        if !chat || messages || models.iter().any(|m| m.id == id) {
+        if !chat || messages || keyed.iter().any(|(_, _, m)| m.id == id) {
             continue;
         }
-        models.push(Model {
-            id: id.to_string(),
-            max_input_tokens: entry["max_input_tokens"].as_u64(),
-            control: control_from_gateway_reasoning(&entry["capabilities"]["reasoning"]),
-            chat_only: true,
-        });
+        let display_name = non_empty_str(entry, "display_name")
+            .and_then(super::model_picker::sanitize_display_name)
+            .unwrap_or_else(|| id.to_string());
+        keyed.push((
+            pos,
+            seq,
+            Model {
+                id: id.to_string(),
+                display_name,
+                max_input_tokens: entry["max_input_tokens"].as_u64(),
+                control: control_from_gateway_reasoning(&entry["capabilities"]["reasoning"]),
+                chat_only: true,
+            },
+        ));
+        seq += 1;
     }
+    keyed.sort_by_key(|(pos, original, _)| (*pos, *original));
+    let mut models: Vec<Model> = keyed.into_iter().map(|(_, _, m)| m).collect();
+    super::model_picker::sort_metask_by_vendor(&mut models, |m| m.id.clone());
+    disambiguate_display_names(&mut models);
     models
 }
 
-fn served_on_messages(state: &Value, data: Option<&Vec<Value>>) -> Vec<Model> {
+fn disambiguate_display_names(models: &mut [Model]) {
+    let mut duplicate = vec![false; models.len()];
+    for i in 0..models.len() {
+        for j in (i + 1)..models.len() {
+            if models[i].display_name == models[j].display_name && models[i].id != models[j].id {
+                duplicate[i] = true;
+                duplicate[j] = true;
+            }
+        }
+    }
+    for (model, is_dup) in models.iter_mut().zip(duplicate) {
+        if is_dup {
+            model.display_name = format!("{} ({})", model.display_name, model.id);
+        }
+    }
+}
+
+fn served_on_messages(state: &Value, data: Option<&Vec<Value>>) -> Vec<(usize, usize, Model)> {
     state["models"]
         .as_array()
         .map(|models| {
             models
                 .iter()
-                .filter_map(|m| {
+                .enumerate()
+                .filter_map(|(seq, m)| {
                     let id = m["id"].as_str()?.to_string();
-                    let catalog_entry = data.and_then(|entries| {
-                        entries
-                            .iter()
-                            .find(|e| e["id"].as_str() == Some(id.as_str()))
-                            .or_else(|| {
-                                entries.iter().find(|e| {
-                                    e["id"]
-                                        .as_str()
-                                        .is_some_and(|s| s.eq_ignore_ascii_case(&id))
-                                })
-                            })
-                    });
+                    let found = catalog_entry_for(data, &id);
+                    let pos = found.map_or(usize::MAX, |(idx, _)| idx);
+                    let catalog_entry = found.map(|(_, entry)| entry);
+                    let display_name = catalog_entry
+                        .and_then(|entry| non_empty_str(entry, "display_name"))
+                        .and_then(super::model_picker::sanitize_display_name)
+                        .or_else(|| {
+                            non_empty_str(m, "display_name")
+                                .and_then(super::model_picker::sanitize_display_name)
+                        })
+                        .unwrap_or_else(|| id.clone());
                     let control = match catalog_entry {
                         Some(entry) => {
                             control_from_gateway_reasoning(&entry["capabilities"]["reasoning"])
@@ -260,12 +310,17 @@ fn served_on_messages(state: &Value, data: Option<&Vec<Value>>) -> Vec<Model> {
                             control_from_legacy_model(efforts, vocabulary)
                         }
                     };
-                    Some(Model {
-                        id,
-                        max_input_tokens: m["max_input_tokens"].as_u64(),
-                        control,
-                        chat_only: false,
-                    })
+                    Some((
+                        pos,
+                        seq,
+                        Model {
+                            id,
+                            display_name,
+                            max_input_tokens: m["max_input_tokens"].as_u64(),
+                            control,
+                            chat_only: false,
+                        },
+                    ))
                 })
                 .collect()
         })
@@ -282,7 +337,7 @@ fn offers_from_models(models: &[Model]) -> Vec<Offer> {
             provider: String::new(),
             channel: String::new(),
             model: model.id.clone(),
-            display_name: model.id.clone(),
+            display_name: model.display_name.clone(),
             canonical: None,
             protocol: String::new(),
             region: None,
