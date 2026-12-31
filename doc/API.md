@@ -638,9 +638,10 @@ variables. `web_fetch`, `metacodes update` and the installer download through
 - A variable that names another type (`socks5://`, `socks5h://`, `socks4://`,
   `https://`) or holds a malformed address is skipped in favour of the next
   variable. When no variable holds a usable proxy, a skipped unsupported type
-  connects directly, and the first such skip in a process writes one log line
-  that names the variable. A malformed address fails the request with a
-  configuration error that names the first malformed variable.
+  connects directly, and the first such skip in a process writes one line that
+  names the variable to the log at the `warn` level. The default log level does
+  not show it; `METACODES_LOG=warn` does. A malformed address fails the request
+  with a configuration error that names the first malformed variable.
 - These connect directly without a proxy: `localhost`, `*.localhost`, and
   literal IP addresses in `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
   `192.168.0.0/16`, `169.254.0.0/16`, `0.0.0.0`, `::1`, `::`, `fc00::/7`,
@@ -2118,7 +2119,7 @@ with placeholder text (an image *tool result* that cannot be sent becomes an
 explicit placeholder; see below). The same declaration can carry the model's
 input window and output limit (`Declaration.max_input_tokens` and
 `max_tokens`, or `ModelProfileV1` over the ABI); they outrank
-`models.toml`, the catalog (read on the Messages route only), the built-in
+`models.toml`, the catalog (the provider's model listing: the CLI reads it at startup on the Messages route and on the Metask chat route; a custom OpenAI-compatible or Gemini route does not fetch `/v1/models` at startup, so its listing is not used), the built-in
 profile limits and the defaults. The built-in profile limits (window and output
 limit) apply only at that provider's official endpoint; at any other endpoint
 (a `base_url` override, a gateway, a local model, a custom route) they are not

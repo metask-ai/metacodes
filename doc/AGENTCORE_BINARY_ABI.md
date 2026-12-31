@@ -1538,7 +1538,7 @@ provider request. The context is measured as the CLI measures it: the input the
 last response reported, plus an estimate of every message after it. The
 window is the one the Host declares for the model (`ModelProfileV1.max_input_tokens`,
 see "Model token limits"), then the model's in `<state root>/models.toml` (the
-CLI's table), then, on the Messages route, the provider's listing, then, at
+CLI's table), then the provider's listing where the Host loads one (the Metask session routes), then, at
 the provider's official endpoint only, the built-in profile's window (OpenAI-compatible
 and Gemini routes), then the route's default (200000 on Messages); a Runtime reads that table once, at
 creation.
@@ -1893,12 +1893,12 @@ Where each limit comes from depends on the route, strongest first:
 
 | Route | Window | Output limit |
 |---|---|---|
-| Messages (`PROVIDER_ANTHROPIC`) | Host declaration, `models.toml`, the provider's `/v1/models` listing, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the listing, the built-in table (at most half the window except for the run policy's value) |
+| Messages (`PROVIDER_ANTHROPIC`) | Host declaration, `models.toml`, the provider's `/v1/models` listing (Metask session routes only, see below), 200000 | run policy `request_overrides.max_tokens`, Host declaration, the listing (Metask session routes only), the built-in table (at most half the window except for the run policy's value) |
 | Bedrock | Host declaration, `models.toml`, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the built-in table |
-| OpenAI-compatible | Host declaration, `models.toml`, the built-in profile at its official endpoint, 128000 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, the provider's listing and the built-in profile at its official endpoint (sent only when known), 4096 |
+| OpenAI-compatible | Host declaration, `models.toml`, the built-in profile at its official endpoint, 128000 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, the built-in profile at its official endpoint (sent only when known), 4096 |
 | Gemini | Host declaration, `models.toml`, the built-in profile at its official endpoint, 1048576 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, the built-in profile at its official endpoint (sent only when known), 8192 |
 
-Only the Messages route reads a provider listing, as before this revision.
+In the ABI only the Metask session routes read a provider listing (`loadMetaskCatalogForSession`); the other routes get a listing only from the Host declaration.
 On the Messages and Bedrock routes the output limit is also the request's
 `max_tokens`. On an OpenAI-compatible or Gemini route a Host declaration is
 only the output the local checks reserve inside the window and is never sent.
