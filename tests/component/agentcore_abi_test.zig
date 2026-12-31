@@ -44911,6 +44911,12 @@ test "L2 parallel host tools emit tool_result before slower sibling finishes (#1
     try std.testing.expect(pos_fast < pos_err);
 }
 
+fn hostFolder(arena: std.mem.Allocator, canonical: []const u8) ![]const u8 {
+    const spelled = try arena.dupe(u8, canonical);
+    if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, spelled, '/', '\\');
+    return spelled;
+}
+
 test "L2 transcript: list_sessions scope all lists across folders, verifies folder.json, enforces archived/deleted/limit/modified_after_ms and matches fixture" {
     var fixture: AuthFixture = undefined;
     try fixture.init();
@@ -44977,12 +44983,12 @@ test "L2 transcript: list_sessions scope all lists across folders, verifies fold
             saw_a = true;
             try std.testing.expectEqual(true, item.object.get("in_current_folder").?.bool);
             try std.testing.expectEqualStrings("recorded", item.object.get("folder_source").?.string);
-            try std.testing.expectEqualStrings(canon_a, item.object.get("folder").?.string);
+            try std.testing.expectEqualStrings(try hostFolder(arena, canon_a), item.object.get("folder").?.string);
         } else if (std.mem.eql(u8, sid, sid_b.asSlice())) {
             saw_b = true;
             try std.testing.expectEqual(false, item.object.get("in_current_folder").?.bool);
             try std.testing.expectEqualStrings("recorded", item.object.get("folder_source").?.string);
-            try std.testing.expectEqualStrings(canon_b, item.object.get("folder").?.string);
+            try std.testing.expectEqualStrings(try hostFolder(arena, canon_b), item.object.get("folder").?.string);
         }
     }
     try std.testing.expect(saw_a and saw_b);
@@ -45079,6 +45085,6 @@ test "L2 transcript: list_sessions scope all identifies MetaWork 0.3.12 automati
     try std.testing.expectEqual(@as(usize, 1), sessions.len);
     try std.testing.expectEqualStrings(sid.asSlice(), sessions[0].object.get("session_id").?.string);
     try std.testing.expectEqualStrings("metawork_automatic", sessions[0].object.get("folder_source").?.string);
-    try std.testing.expectEqualStrings(canon_ws, sessions[0].object.get("folder").?.string);
+    try std.testing.expectEqualStrings(try hostFolder(arena, canon_ws), sessions[0].object.get("folder").?.string);
     try std.testing.expectEqual(false, sessions[0].object.get("in_current_folder").?.bool);
 }

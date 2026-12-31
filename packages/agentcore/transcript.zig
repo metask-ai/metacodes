@@ -436,7 +436,7 @@ pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
     const capped = if (truncated) listed[0..limit] else listed;
     var out = Writer.init();
     defer out.deinit();
-    writeListedAll(&out, project_dir, capped, truncated, all.unreadable_folders) catch return auth.outOfMemory(failure);
+    writeListedAll(&out, arena, project_dir, capped, truncated, all.unreadable_folders) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
@@ -1096,8 +1096,16 @@ fn writeListed(out: *Writer, project_dir: []const u8, sessions: []const session_
     try out.raw("]}");
 }
 
+fn hostFolderSpelling(arena: std.mem.Allocator, folder: []const u8, windows: bool) error{OutOfMemory}![]const u8 {
+    if (!windows) return folder;
+    const spelled = try arena.dupe(u8, folder);
+    std.mem.replaceScalar(u8, spelled, '/', '\\');
+    return spelled;
+}
+
 fn writeListedAll(
     out: *Writer,
+    arena: std.mem.Allocator,
     project_dir: []const u8,
     sessions: []const session_query.ListedSession,
     truncated: bool,
@@ -1111,7 +1119,8 @@ fn writeListedAll(
         try out.raw("{");
         try writeSessionFields(out, item.entry, item.display_label, item.title_source);
         try out.raw(",\"folder\":");
-        try out.optionalString(item.entry.folder);
+        const folder = if (item.entry.folder) |path| try hostFolderSpelling(arena, path, @import("builtin").os.tag == .windows) else null;
+        try out.optionalString(folder);
         try out.raw(",\"folder_source\":");
         try out.string(@tagName(item.entry.folder_source));
         try out.raw(",\"in_current_folder\":");
@@ -2104,4 +2113,13 @@ test "importSession keeps unsupported format refusal message owned after returni
     const result_json = failure.result orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.indexOf(u8, result_json, "\"unsupported_transcript_format\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result_json, "\"format_version\":\"99\"") != null);
+}
+
+test "listSessions spells a folder the way the host system writes paths" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("C:\\Users\\dev\\repo", try hostFolderSpelling(arena, "C:/Users/dev/repo", true));
+    try std.testing.expectEqualStrings("\\\\server\\share\\repo", try hostFolderSpelling(arena, "//server/share/repo", true));
+    try std.testing.expectEqualStrings("/home/dev/a\\b", try hostFolderSpelling(arena, "/home/dev/a\\b", false));
 }
