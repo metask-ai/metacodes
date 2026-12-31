@@ -49,6 +49,11 @@ function permissionModeCode(name) {
 }
 const LOG_LEVELS = { from_environment: 0, debug: 1, info: 2, warn: 3, error: 4 };
 const LOG_STDERR = { allowed: 0, suppressed: 1 };
+const INSTALL_LAYOUTS = { development: 0, release: 1 };
+const SIGNAL_POLICIES = { default: 0, sigpipe_ignored: 1 };
+const TELEMETRY = { off: 0, on: 1 };
+const PLUGIN_LAYERS = { builtin: 1, personal: 2, project: 3, session: 4, managed: 5 };
+const TEAM_ROLES = { lead: 1, member: 2 };
 const PROMPT_OPS = { add: 1, replace: 2, remove: 3 };
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const RUN_JOURNAL_MODES = { ephemeral: 0, durable_workspace: 1 };
@@ -59,7 +64,7 @@ const GOAL_ACTIONS = { pause: 1, activate: 2, complete: 3, block: 4 };
 const COMPACT_OUTCOMES = { 1: 'compacted', 2: 'no_change', 3: 'degraded', 4: 'aborted' };
 const OPENAI_PROTOCOL_RESPONSES = 1;
 const RESTORE_OPTIONS = [
-  'durableBudget', 'runJournalMode', 'limits', 'skillCatalog', 'skillPolicy', 'mcpSelection',
+  'durableBudget', 'runJournalMode', 'limits', 'skillCatalog', 'skillPolicy', 'mcpSelection', 'team',
   'provider', 'apiKey', 'baseUrl', 'workspace', 'workspaceHome',
   'diagnosticEvents', 'extendedEvents', 'backgroundHostTools', 'hasPendingInput', 'tools', 'permissionMode',
   'shell', 'openaiProtocol', 'allow', 'ask', 'deny', 'modelCapabilities', 'webSearch', 'onEvent', 'onUiRequest',
@@ -95,6 +100,8 @@ const RUN_INPUT_GOAL_CONTINUATION = 4;
 const RUN_INPUT_CONTINUE_HISTORY = 5;
 const HOST_OK = 0;
 const HOST_FAILED = 1;
+const HOST_STATUS = { ok: HOST_OK, failed: HOST_FAILED, rejected: 2, fatal: 3 };
+const HOST_MEDIA = { text_utf8: 1, json: 2, binary: 3 };
 const UI_ANSWERED = 0;
 const UI_UNAVAILABLE = 1;
 const UI_CANCELLED = 3;
@@ -189,18 +196,21 @@ function copyCapabilities(entries) {
 
 function runtimeSettings(settings, runtimeSessionsDir) {
   if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) throw new TypeError('settings must be an object');
-  const { stateDir, sessionsDir = runtimeSessionsDir, logLevel, logModules, logFile, logStderr, ...rest } = settings;
+  const { stateDir, sessionsDir = runtimeSessionsDir, logLevel, logModules, logFile, logStderr,
+    modelPrices, installLayout, signalPolicy, telemetry, kgServiceExecutable, writerProduct, ...rest } = settings;
   const [unknown] = Object.keys(rest);
   if (unknown !== undefined) throw new TypeError(`settings has no field ${unknown}`);
   if (runtimeSessionsDir !== undefined && runtimeSessionsDir !== sessionsDir) throw new TypeError('sessionsDir and settings.sessionsDir differ');
-  const strings = { stateDir, sessionsDir, logModules, logFile };
+  const strings = { stateDir, sessionsDir, logModules, logFile, kgServiceExecutable, writerProduct };
   for (const [name, value] of Object.entries(strings)) {
     if (value !== undefined && typeof value !== 'string') throw new TypeError(`${name} must be a string`);
   }
   for (const [name, value, codes] of [['logLevel', logLevel, LOG_LEVELS], ['logStderr', logStderr, LOG_STDERR]]) {
     if (value !== undefined && !Object.hasOwn(codes, value)) throw new Error(`${name} must be one of ${Object.keys(codes).join(', ')}`);
   }
-  if (!Object.values(strings).some(Boolean) && logLevel === undefined && logStderr === undefined) return null;
+  if (!Object.values(strings).some(Boolean) &&
+      [logLevel, logStderr, modelPrices, installLayout, signalPolicy, telemetry].every((value) => value === undefined)) return null;
+  if (modelPrices !== undefined && !Array.isArray(modelPrices)) throw new TypeError('modelPrices must be an array');
   const resolved = (value) => (value ? path.resolve(value) : '');
   return {
     stateDir: resolved(stateDir),
@@ -209,6 +219,28 @@ function runtimeSettings(settings, runtimeSessionsDir) {
     logFile: resolved(logFile),
     logLevelCode: logLevel === undefined ? 0 : LOG_LEVELS[logLevel],
     logStderrCode: logStderr === undefined ? 0 : LOG_STDERR[logStderr],
+    modelPrices: Array.from(modelPrices ?? [], (entry) => {
+      requireObject('model price', entry);
+      const { model, inputPerMtok, outputPerMtok, cacheReadPerMtok, cacheWritePerMtok } = entry;
+      return { model: requireString('model', model), inputPerMtok, outputPerMtok, cacheReadPerMtok, cacheWritePerMtok };
+    }),
+    installLayoutCode: installLayout === undefined ? 0 : enumCode(INSTALL_LAYOUTS, 'installLayout', installLayout),
+    signalPolicyCode: signalPolicy === undefined ? 0 : enumCode(SIGNAL_POLICIES, 'signalPolicy', signalPolicy),
+    telemetryCode: telemetry === undefined ? 0 : enumCode(TELEMETRY, 'telemetry', telemetry),
+    kgServiceExecutable,
+    writerProduct,
+  };
+}
+
+function teamConfig(team) {
+  requireObject('team', team);
+  const { role, teamName = '', memberName = '', leadSessionId = '', memberLease = '' } = team;
+  return {
+    roleCode: enumCode(TEAM_ROLES, 'team.role', role),
+    teamName: requireString('teamName', teamName),
+    memberName: requireString('memberName', memberName),
+    leadSessionId: requireString('leadSessionId', leadSessionId),
+    memberLease: requireString('memberLease', memberLease),
   };
 }
 
@@ -281,10 +313,10 @@ function errorText(error) {
 /** Answer a blocked native call exactly once; a second answer would touch freed memory. */
 function once(handle, fallbackStatus) {
   let done = false;
-  return (status, text) => {
+  return (status, text, media = 0) => {
     if (done) return;
     done = true;
-    native.completeCall(handle, status ?? fallbackStatus, text ?? '');
+    native.completeCall(handle, status ?? fallbackStatus, text ?? '', media);
   };
 }
 
@@ -476,7 +508,17 @@ const MCP_ERRORS = { timeout: 1, network_error: 2, auth_error: 3, server_error: 
 const MCP_OPEN = { ok: 0, ...MCP_ERRORS, fatal: 6 };
 const MCP_EXCHANGE = { response: 0, ...MCP_ERRORS, cancelled: 6, indeterminate: 7, fatal: 8 };
 const MCP_NOTIFY = { ok: 0, failed: 1 };
-const MCP_WRITE = ['ok', 'aborted', 'too_large', 'failed', 'closed'];
+const SINK_STATUS = ['ok', 'aborted', 'too_large', 'failed', 'closed'];
+
+function resultSink(handle, maxBytes, write) {
+  return {
+    maxBytes,
+    write(chunk) {
+      if (!isUint8Array(chunk)) throw new TypeError('chunk must be a Uint8Array');
+      return SINK_STATUS[write(handle, chunk)];
+    },
+  };
+}
 
 function mcpDispatcher(connector) {
   requireObject('connector', connector);
@@ -526,13 +568,7 @@ function mcpDispatcher(connector) {
         const status = await connector.notify({ ...context, notificationJson: payload });
         finish(enumCode(MCP_NOTIFY, 'notify status', status));
       } else if (kind === 'requestToolStream') {
-        const sink = {
-          maxBytes,
-          write(chunk) {
-            if (!isUint8Array(chunk)) throw new TypeError('chunk must be a Uint8Array');
-            return MCP_WRITE[native.writeMcp(handle, chunk)];
-          },
-        };
+        const sink = resultSink(handle, maxBytes, native.writeMcp);
         const status = await connector.requestToolStream({ ...context, requestJson: payload, sink });
         finish(enumCode(MCP_EXCHANGE, 'exchange status', status));
       } else {
@@ -639,10 +675,42 @@ function transcriptStatus({ transcriptOutcomeCode, transcriptErrorCode }) {
   };
 }
 
+function streamTool(spec) {
+  requireObject('host stream tool', spec);
+  const { name, description = name, inputSchema = { type: 'object', properties: {} }, handler } = spec;
+  requireString('name', name);
+  requireString('description', description);
+  requireObject('inputSchema', inputSchema);
+  if (typeof handler !== 'function') throw new TypeError('stream tool handler must be a function');
+  return { name, description, inputSchema, handler };
+}
+
+function finishStream(finish, result) {
+  requireObject('stream result', result);
+  const { status, media, detail } = result;
+  const code = enumCode(HOST_STATUS, 'stream status', status);
+  if (code === HOST_OK) {
+    if (detail !== undefined) throw new TypeError('a successful stream cannot include detail');
+    finish(code, '', enumCode(HOST_MEDIA, 'stream media', media));
+  } else {
+    if (media !== undefined) throw new TypeError('only a successful stream can include media');
+    finish(code, detail === undefined ? '' : requireString('detail', detail));
+  }
+}
+
 class Runtime {
   constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, settings = {}, sessionsDir,
-    mcpServers: servers = [], mcpCatalogLimits } = {}) {
+    mcpServers: servers = [], mcpCatalogLimits, hostStreamTools = [], processPlugins = [],
+    enableTeams = false, progressUpdates = false } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
+    if (typeof enableTeams !== 'boolean') throw new TypeError('enableTeams must be a boolean');
+    if (typeof progressUpdates !== 'boolean') throw new TypeError('progressUpdates must be a boolean');
+    if (!Array.isArray(hostStreamTools)) throw new TypeError('hostStreamTools must be an array');
+    if (!Array.isArray(processPlugins)) throw new TypeError('processPlugins must be an array');
+    const sources = Array.from(processPlugins, (source) => {
+      requireObject('process plugin', source);
+      return { root: requireString('root', source.root), layerCode: enumCode(PLUGIN_LAYERS, 'layer', source.layer) };
+    });
     const processSettings = runtimeSettings(settings, sessionsDir);
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
     const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
@@ -650,15 +718,25 @@ class Runtime {
     this._native = loadNative(library);
     this.tools = [...tools];
     this.hostTools = [...hostTools];
+    this.hostStreamTools = Array.from(hostStreamTools, streamTool);
     this.sessions = new Set();
-    const specs = this.hostTools.map((hostTool) => ({
+    const descriptor = (hostTool) => ({
       name: hostTool.name,
       description: hostTool.description,
       schema: JSON.stringify(hostTool.inputSchema),
-    }));
-    this._handle = coreCall('runtime.create', this._native.runtimeCreate, this.tools, specs, (kind, handle, index, args, sessionId, runId, jobId) => {
-      this._dispatchTool(handle, index, args, { sessionId, runId, jobId: jobId === '' ? null : jobId });
-    }, preview, processSettings, { servers: mcpServers(servers), mcpCatalogLimits });
+    });
+    const dispatch = (kind, handle, index, args, sessionId, runId, jobId, maxBytes) => {
+      const context = { sessionId, runId, jobId: jobId === '' ? null : jobId };
+      if (kind === 'stream') context.sink = resultSink(handle, maxBytes, native.writeHost);
+      this._dispatchTool(handle, index, args, context);
+    };
+    this._handle = coreCall('runtime.create', this._native.runtimeCreate, this.tools, this.hostTools.map(descriptor),
+      dispatch, preview, processSettings, {
+        servers: mcpServers(servers), mcpCatalogLimits, processPlugins: sources,
+        hostStreamTools: this.hostStreamTools.map(descriptor),
+        enableTeams: enableTeams ? 1n : 0n,
+        progressUpdates: progressUpdates ? 1n : 0n,
+      });
   }
 
   _dispatchTool(handle, index, args, context) {
@@ -668,7 +746,7 @@ class Runtime {
     const run = context.jobId === null && session._active && session._active.runId === context.runId ? session._active : null;
     if (wasAborted(run)) return answer(HOST_FAILED, TOOL_NOT_STARTED);
     const { signal, finish } = waitingCall(run ? run.waiting : session._waiting, answer, HOST_FAILED, TOOL_OUTCOME_UNKNOWN);
-    const hostTool = this.hostTools[index];
+    const hostTool = context.sink ? this.hostStreamTools[index] : this.hostTools[index];
     let started;
     try {
       started = Promise.resolve(hostTool.handler(args ? JSON.parse(args) : {}, { ...context, signal }));
@@ -676,11 +754,12 @@ class Runtime {
       started = Promise.reject(error);
     }
     started
-      .then((value) => (typeof value === 'string' || wasAborted(run) ? value : toJson(value, `${hostTool.name} result`)))
-      .then(
-        (text) => finish(HOST_OK, text),
-        (error) => finish(HOST_FAILED, error instanceof ToolError && typeof error.message === 'string' ? error.message : errorText(error)),
-      )
+      .then((value) => {
+        if (signal.aborted) return;
+        if (context.sink) return finishStream(finish, value);
+        finish(HOST_OK, typeof value === 'string' ? value : toJson(value, `${hostTool.name} result`));
+      })
+      .catch((error) => finish(HOST_FAILED, error instanceof ToolError && typeof error.message === 'string' ? error.message : errorText(error)))
       // Last resort: the call is answered whatever went wrong above; once()
       // ignores a second answer.
       .catch(() => finish(HOST_FAILED, 'Error'));
@@ -820,6 +899,7 @@ class Session {
       skillCatalog,
       skillPolicy,
       mcpSelection,
+      team,
       newSessionId = '',
       savedSessionId,
       initialGoalJson = '',
@@ -894,7 +974,8 @@ class Session {
     if (backend && !key) throw new Error("webSearch needs the Session's apiKey");
     let selected = tools;
     if (!selected) {
-      selected = [...runtime.tools, ...runtime.hostTools.map((hostTool) => hostTool.name)];
+      selected = [...runtime.tools, ...runtime.hostTools.map((hostTool) => hostTool.name),
+        ...runtime.hostStreamTools.map((hostTool) => hostTool.name)];
       if (shell === 'disabled') selected = selected.filter((name) => !SHELL_TOOLS.includes(name));
     }
     this.runtime = runtime;
@@ -926,6 +1007,7 @@ class Session {
         skillCatalog,
         skillPolicy: skillPolicy === undefined ? undefined : copySkillPolicy(skillPolicy),
         mcpSelection: mcpSelection === undefined ? undefined : mcpSelectors(mcpSelection),
+        team: team === undefined ? undefined : teamConfig(team),
         newSessionId,
         savedSessionId,
         initialGoalJson,
@@ -957,7 +1039,7 @@ class Session {
         this._nextRunId = BigInt(/"last_run_id":\s*(\d+)/.exec(restored)[1]) + 1n;
         this._nextCompactId = BigInt(/"last_compact_id":\s*(\d+)/.exec(restored)[1]) + 1n;
       }
-      if (runtime.hostTools.length) this._sessionId = this.describe().session_id;
+      if (runtime.hostTools.length || runtime.hostStreamTools.length) this._sessionId = this.describe().session_id;
       if (backend) {
         this._native.sessionSetRoute(this._handle, JSON.stringify({
           provider_kind_code: PROVIDERS[provider],
@@ -1391,6 +1473,29 @@ class Session {
 
   describe() {
     return JSON.parse(this._native.sessionDescribe(this._handle));
+  }
+
+  describeTeam() {
+    return JSON.parse(this._idleCall('team.describe', this._native.teamDescribe));
+  }
+
+  pollTeam() {
+    return JSON.parse(this._idleCall('team.poll', this._native.teamPoll));
+  }
+
+  deliverMessage(request) {
+    requireObject('deliverMessage request', request);
+    return JSON.parse(this._idleCall('team.deliver_message', this._native.teamDeliverMessage, toJson(request, 'deliverMessage request')));
+  }
+
+  readInbox(request = {}) {
+    requireObject('readInbox request', request);
+    return JSON.parse(this._idleCall('team.read_inbox', this._native.teamReadInbox, toJson(request, 'readInbox request')));
+  }
+
+  takeSpawn(request = {}) {
+    requireObject('takeSpawn request', request);
+    return JSON.parse(this._idleCall('team.take_spawn', this._native.teamTakeSpawn, toJson(request, 'takeSpawn request')));
   }
 
   renameSession(customTitle) {

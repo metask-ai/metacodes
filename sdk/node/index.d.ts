@@ -69,6 +69,28 @@ export interface Tool<Args = Record<string, unknown>> {
   handler: (args: Args, context: ToolCallContext) => unknown | Promise<unknown>;
 }
 
+export interface HostResultSink {
+  readonly maxBytes: bigint;
+  write(chunk: Uint8Array): 'ok' | 'aborted' | 'too_large' | 'failed' | 'closed';
+}
+
+export type HostStreamResult =
+  | { status: 'ok'; media: 'text_utf8' | 'json' | 'binary'; detail?: never }
+  | { status: 'failed' | 'rejected'; detail?: string; media?: never }
+  | { status: 'fatal'; detail?: never; media?: never };
+
+export interface HostStreamTool<Args = Record<string, unknown>> {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  handler: (args: Args, context: ToolCallContext & { sink: HostResultSink }) => HostStreamResult | Promise<HostStreamResult>;
+}
+
+export interface ProcessPluginSource {
+  layer: 'builtin' | 'personal' | 'project' | 'session' | 'managed';
+  root: string;
+}
+
 export function tool<Args = Record<string, unknown>>(spec: {
   name: string;
   description?: string;
@@ -336,10 +358,7 @@ export interface McpRequest<C> {
   timeoutMs: number;
   signal: AbortSignal;
 }
-export interface McpResultSink {
-  readonly maxBytes: bigint;
-  write(chunk: Uint8Array): 'ok' | 'aborted' | 'too_large' | 'failed' | 'closed';
-}
+export interface McpResultSink extends HostResultSink {}
 type McpCallback<T> = T | Promise<T>;
 export interface McpConnector<C = unknown> {
   open(options: {
@@ -417,6 +436,34 @@ export interface McpCatalog extends Record<string, unknown> {
   }>;
 }
 
+export type TeamConfig =
+  | { role: 'lead'; teamName?: string }
+  | { role: 'member'; teamName: string; memberName: string; leadSessionId: string; memberLease: string };
+
+export interface TeamSpawn {
+  name: string;
+  prompt: string;
+  agent_type: string | null;
+  effort: string | null;
+  model: string | null;
+}
+
+export interface TeamDescription {
+  name: string;
+  role: 'lead' | 'member';
+  members: Array<{ name: string; session_id: string; lease_id: string; status: 'active' | 'idle' }>;
+  pending_spawns: TeamSpawn[];
+}
+
+export interface TeamMessage {
+  from: string;
+  text: string;
+  summary: string | null;
+  timestamp: string;
+  session_id: string | null;
+  lease_id: string | null;
+}
+
 export interface SessionOptions {
   provider?: 'anthropic' | 'openai' | 'gemini' | 'bedrock';
   apiKey?: string;
@@ -427,6 +474,7 @@ export interface SessionOptions {
   skillCatalog?: SkillCatalog;
   skillPolicy?: SkillPolicy;
   mcpSelection?: McpSelection;
+  team?: TeamConfig;
   newSessionId?: string;
   /** Opens this saved session of `workspace` instead of a fresh one; implies `persistTranscript`. */
   savedSessionId?: string;
@@ -467,7 +515,7 @@ export type RestoreOptions = Pick<SessionOptions,
   | 'provider' | 'apiKey' | 'baseUrl' | 'workspace' | 'workspaceHome'
   | 'diagnosticEvents' | 'extendedEvents' | 'backgroundHostTools' | 'hasPendingInput' | 'tools' | 'permissionMode'
   | 'shell' | 'openaiProtocol' | 'allow' | 'ask' | 'deny' | 'modelCapabilities' | 'webSearch' | 'onEvent' | 'onUiRequest'
-  | 'durableBudget' | 'runJournalMode' | 'skillCatalog' | 'skillPolicy' | 'mcpSelection'
+  | 'durableBudget' | 'runJournalMode' | 'skillCatalog' | 'skillPolicy' | 'mcpSelection' | 'team'
 > & { checkpoint: Uint8Array; limits?: CheckpointLimits };
 
 export type RestoreReport = Record<string, unknown> & {
@@ -535,6 +583,11 @@ export class Session {
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
   describe(): Record<string, unknown>;
+  describeTeam(): { team: TeamDescription | null };
+  pollTeam(): { input: string | null };
+  deliverMessage(request: { to: string; text: string; summary?: string | null }): { to: string; delivered: number };
+  readInbox(request?: Record<string, unknown>): { owner: string; messages: TeamMessage[] };
+  takeSpawn(request?: Record<string, unknown>): { spawn: TeamSpawn | null };
   renameSession(customTitle: string): Record<string, unknown>;
   handoff(request: Record<string, unknown>): Record<string, unknown>;
   setRunPolicy(policy: Record<string, unknown>): Record<string, unknown>;
@@ -565,6 +618,14 @@ export class Session {
   close(): void;
 }
 
+export interface ModelPrice {
+  model: string;
+  inputPerMtok: number;
+  outputPerMtok: number;
+  cacheReadPerMtok: number;
+  cacheWritePerMtok: number;
+}
+
 export interface RuntimeSettings {
   stateDir?: string;
   sessionsDir?: string;
@@ -572,6 +633,12 @@ export interface RuntimeSettings {
   logModules?: string;
   logFile?: string;
   logStderr?: 'allowed' | 'suppressed';
+  modelPrices?: readonly ModelPrice[];
+  installLayout?: 'development' | 'release';
+  signalPolicy?: 'default' | 'sigpipe_ignored';
+  telemetry?: 'off' | 'on';
+  kgServiceExecutable?: string;
+  writerProduct?: string;
 }
 
 export interface ExportSessionResult extends Record<string, unknown> {
@@ -623,6 +690,10 @@ export class Runtime {
   constructor(options?: {
     tools?: string[];
     hostTools?: Tool<any>[];
+    hostStreamTools?: readonly HostStreamTool<any>[];
+    processPlugins?: readonly ProcessPluginSource[];
+    enableTeams?: boolean;
+    progressUpdates?: boolean;
     library?: string;
     preview?: boolean;
     settings?: RuntimeSettings;
@@ -632,6 +703,7 @@ export class Runtime {
   });
   readonly tools: string[];
   readonly hostTools: Tool<any>[];
+  readonly hostStreamTools: readonly HostStreamTool<any>[];
   session(model: string, options?: SessionOptions): Session;
   restoreSession(options: RestoreOptions): Session;
   resolveWorkspaceSkillCatalog(query: SkillCatalogQuery): Promise<{ catalog: SkillCatalog; descriptor: SkillCatalogDescriptor }>;
