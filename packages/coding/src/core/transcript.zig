@@ -4019,7 +4019,12 @@ pub fn deleteSessionIfUnchanged(
     defer if (shown) |found| found.deinit(allocator);
     if (shown == null) {
         if (expected != null) return if (anyIsNoDirectory(&.{ shared_dirs.items, legacy_dirs.items })) error.NotDirectory else error.NotFound;
-        if (marker.state != .absent) return removeHiddenCopies(allocator, &.{ shared_dirs.items, legacy_dirs.items }, id);
+        if (marker.state != .absent) return removeHiddenCopies(
+            allocator,
+            &.{ shared_dirs.items, legacy_dirs.items },
+            id,
+            if (legacy_distinct) if (legacy_root) |lr| lr.path else null else null,
+        );
     }
     for (legacy_dirs.items) |dir| {
         if (session_handoff.isReservedForOther(dir, &.{})) return error.HandoffInProgress;
@@ -4052,12 +4057,75 @@ pub fn deleteSessionIfUnchanged(
         try marker.write();
         if (retained == null) retained = try allocator.dupe(u8, dir);
     };
-    if (legacy_distinct and removed) removeLegacyAgentcoreBlobs(allocator, legacy_root.?.path, id);
+    if (legacy_distinct and removed and retained == null) {
+        if (legacy_root) |lr| removeLegacyAgentcoreBlobs(allocator, lr.path, id);
+    }
     return .{ .legacy_retained = retained };
 }
 
+fn trimLegacyRoot(path: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/\\");
+    if (trimmed.len == 0) return null;
+    if (trimmed.len == 2 and trimmed[1] == ':') return null;
+    return trimmed;
+}
+
+fn canRemoveLegacyAgentcoreBlobs(legacy_root: []const u8, id: SessionId) bool {
+    const root = trimLegacyRoot(legacy_root) orelse return false;
+    var projects_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const root_z = std.fmt.bufPrintZ(&projects_buf, "{s}", .{root}) catch return false;
+    switch (pfs.presence(root_z.ptr)) {
+        .absent, .unknown => return false,
+        .present => {},
+    }
+
+    const projects_z = std.fmt.bufPrintZ(&projects_buf, "{s}/projects", .{root}) catch return false;
+    const projects_st = pfs.statNoFollow(projects_z.ptr) catch |err| switch (err) {
+        error.NotFound => return true,
+        error.Unavailable => return false,
+    };
+    if (projects_st.kind != .directory) return false;
+
+    var iter = pdir.open(projects_z.ptr) orelse return false;
+    defer pdir.close(&iter);
+    var proj_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var sess_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    while (pdir.next(&iter)) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        const proj_z = std.fmt.bufPrintZ(&proj_buf, "{s}/{s}", .{ projects_z, entry.name }) catch return false;
+        const st = pfs.statNoFollow(proj_z.ptr) catch |err| switch (err) {
+            error.NotFound => continue,
+            error.Unavailable => return false,
+        };
+        if (st.kind == .symlink) return false;
+        if (st.kind != .directory) continue;
+        const sess_z = std.fmt.bufPrintZ(&sess_buf, "{s}/{s}", .{ proj_z, id.asSlice() }) catch return false;
+        if (pfs.statNoFollow(sess_z.ptr)) |_| {
+            return false;
+        } else |err| switch (err) {
+            error.NotFound => {},
+            error.Unavailable => return false,
+        }
+    }
+    if (pdir.cutShort(&iter)) return false;
+    return true;
+}
+
 fn removeLegacyAgentcoreBlobs(allocator: std.mem.Allocator, legacy_root: []const u8, id: SessionId) void {
-    const blob_dir_z = std.fmt.allocPrintSentinel(allocator, "{s}/agentcore/sessions/{s}", .{ legacy_root, id.asSlice() }, 0) catch return;
+    const root = trimLegacyRoot(legacy_root) orelse return;
+    if (!canRemoveLegacyAgentcoreBlobs(root, id)) return;
+
+    const agentcore_z = std.fmt.allocPrintSentinel(allocator, "{s}/agentcore", .{root}, 0) catch return;
+    defer allocator.free(agentcore_z);
+    const agentcore_st = pfs.statNoFollow(agentcore_z.ptr) catch return;
+    if (agentcore_st.kind != .directory) return;
+
+    const sessions_z = std.fmt.allocPrintSentinel(allocator, "{s}/sessions", .{agentcore_z}, 0) catch return;
+    defer allocator.free(sessions_z);
+    const sessions_st = pfs.statNoFollow(sessions_z.ptr) catch return;
+    if (sessions_st.kind != .directory) return;
+
+    const blob_dir_z = std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ sessions_z, id.asSlice() }, 0) catch return;
     defer allocator.free(blob_dir_z);
     const st = pfs.statNoFollow(blob_dir_z.ptr) catch return;
     if (st.kind != .directory) return;
@@ -4074,16 +4142,28 @@ fn anyIsNoDirectory(dirs: []const []const []u8) bool {
     return false;
 }
 
-fn removeHiddenCopies(allocator: std.mem.Allocator, dirs: []const []const []u8, id: SessionId) DeleteError!DeleteOutcome {
+fn removeHiddenCopies(
+    allocator: std.mem.Allocator,
+    dirs: []const []const []u8,
+    id: SessionId,
+    legacy_blob_root: ?[]const u8,
+) DeleteError!DeleteOutcome {
     var removed = false;
-    for (dirs) |group| for (group) |dir| {
+    var retained: ?[]u8 = null;
+    errdefer if (retained) |p| allocator.free(p);
+    for (dirs, 0..) |group, group_idx| for (group) |dir| {
         deleteSessionDir(allocator, dir, id) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.NotFound) continue;
+            if (group_idx == 1 and retained == null) retained = try allocator.dupe(u8, dir);
             continue;
         };
         removed = true;
     };
-    return if (removed) .{} else error.NotFound;
+    if (removed and retained == null) {
+        if (legacy_blob_root) |root| removeLegacyAgentcoreBlobs(allocator, root, id);
+    }
+    return if (removed) .{ .legacy_retained = retained } else error.NotFound;
 }
 
 fn deleteUnchangedCopies(
@@ -8053,4 +8133,507 @@ test "skillInvocationTitle accepts arbitrary JSON key order and rejects duplicat
     try std.testing.expect(skillInvocationTitle(dup_name, &buf) == null);
     const missing_name = "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"values\":[\"a\"]}}";
     try std.testing.expect(skillInvocationTitle(missing_name, &buf) == null);
+}
+
+test "deleting shared copy while another process holds legacy run lease keeps legacy tool-result blobs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const T = TwoCopies;
+    var rig: T = undefined;
+    try rig.init(.{ T.first, T.plain }, .{ T.first, T.plain });
+    defer rig.deinit();
+
+    const blob_dir = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ rig.legacy_root, rig.sid.asSlice() });
+    defer a.free(blob_dir);
+    try util_fs.mkdirParents(blob_dir);
+    const blob_name = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.blob";
+    try writeTestFile(a, blob_dir, blob_name, "saved-tool-output");
+    const blob_path_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ blob_dir, blob_name }, 0);
+    defer a.free(blob_path_z);
+    try std.testing.expect(pfs.exists(blob_path_z.ptr));
+
+    const flock_script =
+        "import fcntl, sys, time\n" ++
+        "f = open(sys.argv[1], 'r+b')\n" ++
+        "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n" ++
+        "sys.stdout.write('L\\n')\n" ++
+        "sys.stdout.flush()\n" ++
+        "time.sleep(5)\n";
+
+    {
+        var sl = try session_lock.SessionLock.acquire(rig.legacy);
+        sl.release();
+        const session_lock_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ rig.legacy, session_lock.FILE_NAME }, 0);
+        defer a.free(session_lock_path);
+        const touch_fd = pfs.open(session_lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(touch_fd >= 0);
+        _ = pfs.close(touch_fd);
+        defer pfs.unlinkPath(session_lock_path.ptr) catch {};
+
+        var sl_holder = try std.process.spawn(std.testing.io, .{
+            .argv = &.{ "python3", "-c", flock_script, session_lock_path },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        defer sl_holder.kill(std.testing.io);
+        const sl_stdout = sl_holder.stdout orelse return error.TestUnexpectedResult;
+        var ready: [1]u8 = undefined;
+        while (try sl_stdout.readStreaming(std.testing.io, &.{&ready}) == 0) {}
+
+        try std.testing.expectError(error.SessionOpen, deleteSessionIfUnchanged(
+            a,
+            .{ .path = rig.shared_root },
+            .{ .path = rig.legacy_root },
+            T.cwd,
+            rig.sid,
+            null,
+        ));
+        try std.testing.expect(hasTranscriptFile(rig.shared));
+        try std.testing.expect(hasTranscriptFile(rig.legacy));
+        try std.testing.expect(pfs.exists(blob_path_z.ptr));
+    }
+
+    {
+        var j = try run_journal.Journal.init(rig.legacy, rig.sid);
+        j.deinit();
+    }
+    const lease_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ rig.legacy, run_journal.LOCK_FILE_NAME });
+    defer a.free(lease_path);
+
+    {
+        var lease_holder = try std.process.spawn(std.testing.io, .{
+            .argv = &.{ "python3", "-c", flock_script, lease_path },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        defer lease_holder.kill(std.testing.io);
+        const lease_stdout = lease_holder.stdout orelse return error.TestUnexpectedResult;
+        var lease_ready: [1]u8 = undefined;
+        while (try lease_stdout.readStreaming(std.testing.io, &.{&lease_ready}) == 0) {}
+
+        var outcome = try deleteSessionIfUnchanged(
+            a,
+            .{ .path = rig.shared_root },
+            .{ .path = rig.legacy_root },
+            T.cwd,
+            rig.sid,
+            null,
+        );
+        defer outcome.deinit(a);
+
+        const retained_path = outcome.legacy_retained orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(rig.legacy, retained_path);
+        try std.testing.expect(!hasTranscriptFile(rig.shared));
+        try std.testing.expect(hasTranscriptFile(rig.legacy));
+        try std.testing.expect(pfs.exists(blob_path_z.ptr));
+    }
+
+    var cleanup = try deleteSessionIfUnchanged(
+        a,
+        .{ .path = rig.shared_root },
+        .{ .path = rig.legacy_root },
+        T.cwd,
+        rig.sid,
+        null,
+    );
+    defer cleanup.deinit(a);
+    try std.testing.expect(cleanup.legacy_retained == null);
+    try std.testing.expect(!hasTranscriptFile(rig.legacy));
+    try std.testing.expect(!pfs.exists(blob_path_z.ptr));
+}
+
+test "deleting shared copy keeps legacy tool-result blobs while another cwd hash still has a legacy copy" {
+    const a = std.testing.allocator;
+    const T = TwoCopies;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const shared_root = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared_root);
+    const legacy_root = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
+    defer a.free(legacy_root);
+    const cwd_a = try std.fmt.allocPrint(a, "{s}/cwd-a", .{base});
+    defer a.free(cwd_a);
+    const cwd_b = try std.fmt.allocPrint(a, "{s}/cwd-b", .{base});
+    defer a.free(cwd_b);
+    try util_fs.mkdirParents(cwd_a);
+    try util_fs.mkdirParents(cwd_b);
+
+    const sid = genSessionId();
+    const shared_a = try sessionDir(a, .{ .path = shared_root }, cwd_a, sid);
+    defer a.free(shared_a);
+    const legacy_b = try sessionDir(a, .{ .path = legacy_root }, cwd_b, sid);
+    defer a.free(legacy_b);
+    for ([_][]const u8{ shared_a, legacy_b }) |dir| {
+        try util_fs.mkdirParents(dir);
+        try writeTestFile(a, dir, "transcript.jsonl", T.first);
+        try writeTestFile(a, dir, "meta.json", T.plain);
+    }
+
+    const blob_dir = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ legacy_root, sid.asSlice() });
+    defer a.free(blob_dir);
+    try util_fs.mkdirParents(blob_dir);
+    const blob_name = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.blob";
+    try writeTestFile(a, blob_dir, blob_name, "other-cwd-tool-output");
+    const blob_path_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ blob_dir, blob_name }, 0);
+    defer a.free(blob_path_z);
+
+    var outcome = try deleteSessionEverywhere(
+        a,
+        .{ .path = shared_root },
+        .{ .path = legacy_root },
+        cwd_a,
+        sid,
+    );
+    defer outcome.deinit(a);
+    try std.testing.expect(outcome.legacy_retained == null);
+    try std.testing.expect(!hasTranscriptFile(shared_a));
+    try std.testing.expect(hasTranscriptFile(legacy_b));
+    try std.testing.expect(pfs.exists(blob_path_z.ptr));
+
+    var cleanup = try deleteSessionEverywhere(
+        a,
+        .{ .path = shared_root },
+        .{ .path = legacy_root },
+        cwd_b,
+        sid,
+    );
+    defer cleanup.deinit(a);
+    try std.testing.expect(cleanup.legacy_retained == null);
+    try std.testing.expect(!hasTranscriptFile(legacy_b));
+    try std.testing.expect(!pfs.exists(blob_path_z.ptr));
+}
+
+test "legacy tool-result blob cleanup skips unreadable or symlinked legacy projects directories" {
+    if (@import("builtin").os.tag == .windows or std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const T = TwoCopies;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const shared_root = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared_root);
+    const legacy_root = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
+    defer a.free(legacy_root);
+    const cwd = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(cwd);
+    try util_fs.mkdirParents(cwd);
+
+    const sid = genSessionId();
+    const shared_dir = try sessionDir(a, .{ .path = shared_root }, cwd, sid);
+    defer a.free(shared_dir);
+    try util_fs.mkdirParents(shared_dir);
+    try writeTestFile(a, shared_dir, "transcript.jsonl", T.first);
+    try writeTestFile(a, shared_dir, "meta.json", T.plain);
+
+    const legacy_projects_z = try std.fmt.allocPrintSentinel(a, "{s}/projects", .{legacy_root}, 0);
+    defer a.free(legacy_projects_z);
+    try util_fs.mkdirParents(legacy_projects_z);
+
+    const ext_proj_z = try std.fmt.allocPrintSentinel(a, "{s}/external-proj", .{base}, 0);
+    defer a.free(ext_proj_z);
+    try util_fs.mkdirParents(ext_proj_z);
+    const link_proj_z = try std.fmt.allocPrintSentinel(a, "{s}/0123456789abcdef", .{legacy_projects_z}, 0);
+    defer a.free(link_proj_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(ext_proj_z.ptr, link_proj_z.ptr));
+
+    const blob_dir = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ legacy_root, sid.asSlice() });
+    defer a.free(blob_dir);
+    try util_fs.mkdirParents(blob_dir);
+    const blob_name = "2123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.blob";
+    try writeTestFile(a, blob_dir, blob_name, "guarded-tool-output");
+    const blob_path_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ blob_dir, blob_name }, 0);
+    defer a.free(blob_path_z);
+
+    var outcome = try deleteSessionEverywhere(
+        a,
+        .{ .path = shared_root },
+        .{ .path = legacy_root },
+        cwd,
+        sid,
+    );
+    defer outcome.deinit(a);
+    try std.testing.expect(outcome.legacy_retained == null);
+    try std.testing.expect(pfs.exists(blob_path_z.ptr));
+
+    try pfs.unlinkPath(link_proj_z.ptr);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(legacy_projects_z.ptr, 0));
+    {
+        defer _ = pfs.chmod(legacy_projects_z.ptr, 0o700);
+        removeLegacyAgentcoreBlobs(a, legacy_root, sid);
+        try std.testing.expect(pfs.exists(blob_path_z.ptr));
+    }
+
+    removeLegacyAgentcoreBlobs(a, legacy_root, sid);
+    try std.testing.expect(!pfs.exists(blob_path_z.ptr));
+}
+
+test "removeHiddenCopies returns retained legacy directory and preserves legacy tool-result blobs" {
+    if (@import("builtin").os.tag == .windows or std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const T = TwoCopies;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const shared_root = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared_root);
+    const legacy_root = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
+    defer a.free(legacy_root);
+    const real_cwd_z = try std.fmt.allocPrintSentinel(a, "{s}/real-cwd", .{base}, 0);
+    defer a.free(real_cwd_z);
+    const link_cwd_z = try std.fmt.allocPrintSentinel(a, "{s}/link-cwd", .{base}, 0);
+    defer a.free(link_cwd_z);
+    try util_fs.mkdirParents(real_cwd_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(real_cwd_z.ptr, link_cwd_z.ptr));
+
+    const sid = genSessionId();
+    const hashes = try sessionCwdHashes(a, link_cwd_z);
+    const legacy_hashes = hashes.legacySlice();
+    try std.testing.expect(legacy_hashes.len >= 1);
+    const legacy_canonical = try sessionDirForHash(a, .{ .path = legacy_root }, hashes.canonical[0..], sid);
+    defer a.free(legacy_canonical);
+    const legacy_link = try sessionDirForHash(a, .{ .path = legacy_root }, legacy_hashes[0][0..], sid);
+    defer a.free(legacy_link);
+    for ([_][]const u8{ legacy_canonical, legacy_link }) |dir| {
+        try util_fs.mkdirParents(dir);
+        try writeTestFile(a, dir, "transcript.jsonl", T.first);
+        try writeTestFile(a, dir, "meta.json", T.plain);
+    }
+
+    const blob_dir = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ legacy_root, sid.asSlice() });
+    defer a.free(blob_dir);
+    try util_fs.mkdirParents(blob_dir);
+    const blob_name = "3123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.blob";
+    try writeTestFile(a, blob_dir, blob_name, "hidden-retained-output");
+    const blob_path_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ blob_dir, blob_name }, 0);
+    defer a.free(blob_path_z);
+
+    var marker: DeletionMarker = .init(a, shared_root, sid);
+    try marker.write();
+
+    const legacy_link_parent = std.fs.path.dirname(legacy_link) orelse return error.TestUnexpectedResult;
+    const legacy_link_parent_z = try a.dupeZ(u8, legacy_link_parent);
+    defer a.free(legacy_link_parent_z);
+    const legacy_link_z = try a.dupeZ(u8, legacy_link);
+    defer a.free(legacy_link_z);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(legacy_link_z.ptr, 0o500));
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(legacy_link_parent_z.ptr, 0o500));
+    {
+        defer {
+            _ = pfs.chmod(legacy_link_parent_z.ptr, 0o700);
+            _ = pfs.chmod(legacy_link_z.ptr, 0o700);
+        }
+        var outcome = try deleteSessionEverywhere(
+            a,
+            .{ .path = shared_root },
+            .{ .path = legacy_root },
+            link_cwd_z,
+            sid,
+        );
+        defer outcome.deinit(a);
+        const retained_path = outcome.legacy_retained orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(legacy_link, retained_path);
+        try std.testing.expect(!hasTranscriptFile(legacy_canonical));
+        try std.testing.expect(hasTranscriptFile(legacy_link));
+        try std.testing.expect(pfs.exists(blob_path_z.ptr));
+    }
+
+    var cleanup = try deleteSessionEverywhere(
+        a,
+        .{ .path = shared_root },
+        .{ .path = legacy_root },
+        link_cwd_z,
+        sid,
+    );
+    defer cleanup.deinit(a);
+    try std.testing.expect(cleanup.legacy_retained == null);
+    try std.testing.expect(!hasTranscriptFile(legacy_link));
+    try std.testing.expect(!pfs.exists(blob_path_z.ptr));
+}
+
+test "legacy tool-result blob cleanup refuses symlinked agentcore directories while supporting symlinked legacy root" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const T = TwoCopies;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const shared_root = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared_root);
+    const cwd = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(cwd);
+    try util_fs.mkdirParents(cwd);
+
+    const legacy_root1 = try std.fmt.allocPrint(a, "{s}/legacy-link-agentcore", .{base});
+    defer a.free(legacy_root1);
+    try util_fs.mkdirParents(legacy_root1);
+    const ext_agentcore_z = try std.fmt.allocPrintSentinel(a, "{s}/external-agentcore", .{base}, 0);
+    defer a.free(ext_agentcore_z);
+    const sid1 = genSessionId();
+    const ext_blob1_dir = try std.fmt.allocPrint(a, "{s}/sessions/{s}/tool-results/sha256", .{ ext_agentcore_z, sid1.asSlice() });
+    defer a.free(ext_blob1_dir);
+    try util_fs.mkdirParents(ext_blob1_dir);
+    const blob1_name = "5123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.blob";
+    try writeTestFile(a, ext_blob1_dir, blob1_name, "external-agentcore-blob");
+    const ext_blob1_path_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ ext_blob1_dir, blob1_name }, 0);
+    defer a.free(ext_blob1_path_z);
+    const link_agentcore_z = try std.fmt.allocPrintSentinel(a, "{s}/agentcore", .{legacy_root1}, 0);
+    defer a.free(link_agentcore_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(ext_agentcore_z.ptr, link_agentcore_z.ptr));
+    const shared1 = try sessionDir(a, .{ .path = shared_root }, cwd, sid1);
+    defer a.free(shared1);
+    try util_fs.mkdirParents(shared1);
+    try writeTestFile(a, shared1, "transcript.jsonl", T.first);
+    try writeTestFile(a, shared1, "meta.json", T.plain);
+
+    var outcome1 = try deleteSessionEverywhere(
+        a,
+        .{ .path = shared_root },
+        .{ .path = legacy_root1 },
+        cwd,
+        sid1,
+    );
+    defer outcome1.deinit(a);
+    try std.testing.expect(outcome1.legacy_retained == null);
+    try std.testing.expect(!hasTranscriptFile(shared1));
+    try std.testing.expect(pfs.exists(ext_blob1_path_z.ptr));
+
+    const legacy_root2 = try std.fmt.allocPrint(a, "{s}/legacy-link-sessions", .{base});
+    defer a.free(legacy_root2);
+    const legacy2_agentcore = try std.fmt.allocPrint(a, "{s}/agentcore", .{legacy_root2});
+    defer a.free(legacy2_agentcore);
+    try util_fs.mkdirParents(legacy2_agentcore);
+    const ext_sessions_z = try std.fmt.allocPrintSentinel(a, "{s}/external-sessions", .{base}, 0);
+    defer a.free(ext_sessions_z);
+    const sid2 = genSessionId();
+    const ext_blob2_dir = try std.fmt.allocPrint(a, "{s}/{s}/tool-results/sha256", .{ ext_sessions_z, sid2.asSlice() });
+    defer a.free(ext_blob2_dir);
+    try util_fs.mkdirParents(ext_blob2_dir);
+    const blob2_name = "6123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.blob";
+    try writeTestFile(a, ext_blob2_dir, blob2_name, "external-sessions-blob");
+    const ext_blob2_path_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ ext_blob2_dir, blob2_name }, 0);
+    defer a.free(ext_blob2_path_z);
+    const link_sessions_z = try std.fmt.allocPrintSentinel(a, "{s}/sessions", .{legacy2_agentcore}, 0);
+    defer a.free(link_sessions_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(ext_sessions_z.ptr, link_sessions_z.ptr));
+    const shared2 = try sessionDir(a, .{ .path = shared_root }, cwd, sid2);
+    defer a.free(shared2);
+    try util_fs.mkdirParents(shared2);
+    try writeTestFile(a, shared2, "transcript.jsonl", T.first);
+    try writeTestFile(a, shared2, "meta.json", T.plain);
+
+    var outcome2 = try deleteSessionEverywhere(
+        a,
+        .{ .path = shared_root },
+        .{ .path = legacy_root2 },
+        cwd,
+        sid2,
+    );
+    defer outcome2.deinit(a);
+    try std.testing.expect(outcome2.legacy_retained == null);
+    try std.testing.expect(!hasTranscriptFile(shared2));
+    try std.testing.expect(pfs.exists(ext_blob2_path_z.ptr));
+
+    const real_legacy_root_z = try std.fmt.allocPrintSentinel(a, "{s}/real-legacy-root", .{base}, 0);
+    defer a.free(real_legacy_root_z);
+    const sid3 = genSessionId();
+    const real_blob3_session_z = try std.fmt.allocPrintSentinel(a, "{s}/agentcore/sessions/{s}", .{ real_legacy_root_z, sid3.asSlice() }, 0);
+    defer a.free(real_blob3_session_z);
+    const real_blob3_dir = try std.fmt.allocPrint(a, "{s}/tool-results/sha256", .{real_blob3_session_z});
+    defer a.free(real_blob3_dir);
+    try util_fs.mkdirParents(real_blob3_dir);
+    const blob3_name = "7123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.blob";
+    try writeTestFile(a, real_blob3_dir, blob3_name, "symlinked-legacy-root-blob");
+    const real_blob3_path_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ real_blob3_dir, blob3_name }, 0);
+    defer a.free(real_blob3_path_z);
+    const link_legacy_root_z = try std.fmt.allocPrintSentinel(a, "{s}/link-legacy-root", .{base}, 0);
+    defer a.free(link_legacy_root_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(real_legacy_root_z.ptr, link_legacy_root_z.ptr));
+
+    const dangling_proj_dir = try std.fmt.allocPrint(a, "{s}/projects/0123456789abcdef", .{real_legacy_root_z});
+    defer a.free(dangling_proj_dir);
+    try util_fs.mkdirParents(dangling_proj_dir);
+    const missing_target_z = try std.fmt.allocPrintSentinel(a, "{s}/missing-session-target", .{base}, 0);
+    defer a.free(missing_target_z);
+    const dangling_sess_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dangling_proj_dir, sid3.asSlice() }, 0);
+    defer a.free(dangling_sess_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(missing_target_z.ptr, dangling_sess_z.ptr));
+    const link_legacy_root_slash = try std.fmt.allocPrint(a, "{s}/", .{link_legacy_root_z});
+    defer a.free(link_legacy_root_slash);
+    removeLegacyAgentcoreBlobs(a, link_legacy_root_slash, sid3);
+    try std.testing.expect(pfs.exists(real_blob3_path_z.ptr));
+    try pfs.unlinkPath(dangling_sess_z.ptr);
+
+    const shared3 = try sessionDir(a, .{ .path = shared_root }, cwd, sid3);
+    defer a.free(shared3);
+    try util_fs.mkdirParents(shared3);
+    try writeTestFile(a, shared3, "transcript.jsonl", T.first);
+    try writeTestFile(a, shared3, "meta.json", T.plain);
+
+    var outcome3 = try deleteSessionEverywhere(
+        a,
+        .{ .path = shared_root },
+        .{ .path = link_legacy_root_z },
+        cwd,
+        sid3,
+    );
+    defer outcome3.deinit(a);
+    try std.testing.expect(outcome3.legacy_retained == null);
+    try std.testing.expect(!hasTranscriptFile(shared3));
+    try std.testing.expect(!pfs.exists(real_blob3_path_z.ptr));
+    try std.testing.expect(!pfs.exists(real_blob3_session_z.ptr));
+}
+
+test "removeHiddenCopies ignores absent legacy candidate directories and cleans legacy tool-result blobs" {
+    const a = std.testing.allocator;
+    const T = TwoCopies;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy_root = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
+    defer a.free(legacy_root);
+    const cwd_a = try std.fmt.allocPrint(a, "{s}/cwd-a", .{base});
+    defer a.free(cwd_a);
+    const cwd_b = try std.fmt.allocPrint(a, "{s}/cwd-b", .{base});
+    defer a.free(cwd_b);
+    try util_fs.mkdirParents(cwd_a);
+    try util_fs.mkdirParents(cwd_b);
+
+    const sid = genSessionId();
+    const missing_legacy = try sessionDir(a, .{ .path = legacy_root }, cwd_a, sid);
+    defer a.free(missing_legacy);
+    const existing_legacy = try sessionDir(a, .{ .path = legacy_root }, cwd_b, sid);
+    defer a.free(existing_legacy);
+    try util_fs.mkdirParents(existing_legacy);
+    try writeTestFile(a, existing_legacy, "transcript.jsonl", T.first);
+    try writeTestFile(a, existing_legacy, "meta.json", T.plain);
+
+    const blob_dir = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ legacy_root, sid.asSlice() });
+    defer a.free(blob_dir);
+    try util_fs.mkdirParents(blob_dir);
+    const blob_name = "4123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.blob";
+    try writeTestFile(a, blob_dir, blob_name, "absent-candidate-output");
+    const blob_path_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ blob_dir, blob_name }, 0);
+    defer a.free(blob_path_z);
+
+    const empty_dirs: []const []u8 = &.{};
+    const legacy_candidates = [_][]u8{ missing_legacy, existing_legacy };
+    const candidate_groups = [_][]const []u8{ empty_dirs, &legacy_candidates };
+    var outcome = try removeHiddenCopies(
+        a,
+        &candidate_groups,
+        sid,
+        legacy_root,
+    );
+    defer outcome.deinit(a);
+    try std.testing.expect(outcome.legacy_retained == null);
+    try std.testing.expect(!hasTranscriptFile(existing_legacy));
+    try std.testing.expect(!pfs.exists(blob_path_z.ptr));
 }

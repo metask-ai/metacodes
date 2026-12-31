@@ -1372,8 +1372,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 } else {
                     out.push(state)
                 };
-                let default_cleared = v["default_cleared"].as_bool().unwrap_or(false);
-                if provider == "metask" && (removed_any || default_cleared) {
+                if provider == "metask" {
                     fx.push(Effect::Kernel(super::calls::Ask::Rebind {
                         purpose: Purpose::MetaskSignedOut,
                         provider: provider.clone(),

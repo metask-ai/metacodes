@@ -84,14 +84,13 @@ and `examples/README.md`, plus these patches:
   rest of the sequence into the prompt. The tests in `mio.rs` cover the parser
   and the source; the split-key tests in `tests/terminal_e2e.rs` cover the TUI
   end to end.
-- `src/event/source/unix/mio.rs` (`UNCLOSED_PASTE_WAIT`,
-  `flush_unclosed_paste`, `expire_unclosed_paste`, `is_ctrl_c_read`) (#1791): an
-  unclosed bracketed paste (`ESC[200~` without `ESC[201~`) is flushed after
-  500 ms of idle time (or on EOF), and a standalone Ctrl+C read (`0x03`,
-  `CSI 99;5u`, or `CSI 27;5;99~`) with no queued bytes breaks out immediately.
-  On timeout flush, any embedded `0x03` is re-parsed as Ctrl+C instead of being
-  swallowed into the paste body. Complete pastes (including those containing
-  `0x03` with `ESC[201~`) stay untouched. Covered by the unclosed-paste tests in
+- `src/event/source/unix/mio.rs` (`PASTE_START`, `in_bracketed_paste`): while
+  buffering an incomplete bracketed paste (`ESC[200~` without `ESC[201~`), the
+  `TTY_TOKEN` read loop breaks back to `Poll::poll` once `FIONREAD`
+  (`!input_waiting()`) reports no queued bytes, because the terminal fd is
+  blocking. That lets `try_read` honor its timeout and keeps other poll tokens
+  such as `SIGNAL_TOKEN` (`SIGWINCH` resize) responsive without prematurely
+  flushing slow multi-chunk pastes. Covered by the bracketed-paste tests in
   `mio.rs`.
 - `src/event/sys/windows/parse.rs`, `parse_key_event_record`: an Alt code,
   a `VK_MENU` release whose `uChar` holds a character, is reported as a

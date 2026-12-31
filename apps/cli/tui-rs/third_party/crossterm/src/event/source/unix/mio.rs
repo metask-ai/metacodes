@@ -27,12 +27,7 @@ const WAKE_TOKEN: Token = Token(2);
 const TTY_BUFFER_SIZE: usize = 1_024;
 
 const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
-const UNCLOSED_PASTE_WAIT: Duration = Duration::from_millis(500);
 const PASTE_START: &[u8] = b"\x1B[200~";
-
-fn is_ctrl_c_read(buffer: &[u8]) -> bool {
-    matches!(buffer, b"\x03" | b"\x1b[99;5u" | b"\x1b[27;5;99~")
-}
 
 pub(crate) struct UnixInternalEventSource {
     poll: Poll,
@@ -95,23 +90,6 @@ impl UnixInternalEventSource {
         }
         self.parser.flush_lone_esc()
     }
-
-    fn expire_unclosed_paste(&mut self) -> Option<InternalEvent> {
-        if self.parser.unclosed_paste_wait()? > Duration::ZERO {
-            return None;
-        }
-        if self.input_waiting() {
-            if let Ok(read_count @ 1..) = self.tty_fd.read(&mut self.tty_buffer) {
-                self.parser.advance_chunk(
-                    &self.tty_buffer[..read_count],
-                    read_count == TTY_BUFFER_SIZE,
-                    true,
-                );
-                return self.parser.next();
-            }
-        }
-        self.parser.expire_unclosed_paste()
-    }
 }
 
 impl EventSource for UnixInternalEventSource {
@@ -122,21 +100,14 @@ impl EventSource for UnixInternalEventSource {
         if let Some(event) = self.expire_held_esc() {
             return Ok(Some(event));
         }
-        if let Some(event) = self.expire_unclosed_paste() {
-            return Ok(Some(event));
-        }
 
         let timeout = PollTimeout::new(timeout);
 
         loop {
-            let wait = [
-                self.parser.lone_esc_wait(),
-                self.parser.unclosed_paste_wait(),
-                timeout.leftover(),
-            ]
-            .into_iter()
-            .flatten()
-            .min();
+            let wait = match (self.parser.lone_esc_wait(), timeout.leftover()) {
+                (Some(esc), Some(left)) => Some(esc.min(left)),
+                (esc, left) => esc.or(left),
+            };
             if let Err(e) = self.poll.poll(&mut self.events, wait) {
                 // Mio will throw an interrupted error in case of cursor position retrieval. We need to retry until it succeeds.
                 // Previous versions of Mio (< 0.7) would automatically retry the poll call if it was interrupted (if EINTR was returned).
@@ -152,9 +123,6 @@ impl EventSource for UnixInternalEventSource {
                 if let Some(event) = self.expire_held_esc() {
                     return Ok(Some(event));
                 }
-                if let Some(event) = self.expire_unclosed_paste() {
-                    return Ok(Some(event));
-                }
                 if timeout.elapsed() {
                     return Ok(None);
                 }
@@ -168,18 +136,15 @@ impl EventSource for UnixInternalEventSource {
                             match self.tty_fd.read(&mut self.tty_buffer) {
                                 Ok(0) => {
                                     self.parser.flush_held_esc();
-                                    self.parser.flush_unclosed_paste();
                                     if let Some(event) = self.parser.next() {
                                         return Ok(Some(event));
                                     }
                                     break;
                                 }
                                 Ok(read_count) => {
-                                    let waiting = self.input_waiting();
-                                    self.parser.advance_chunk(
+                                    self.parser.advance(
                                         &self.tty_buffer[..read_count],
                                         read_count == TTY_BUFFER_SIZE,
-                                        waiting,
                                     );
                                 }
                                 Err(e) => {
@@ -198,7 +163,7 @@ impl EventSource for UnixInternalEventSource {
                                 return Ok(Some(event));
                             }
                             if (self.parser.lone_esc_wait().is_some()
-                                || self.parser.unclosed_paste_wait().is_some())
+                                || self.parser.in_bracketed_paste())
                                 && !self.input_waiting()
                             {
                                 break;
@@ -259,7 +224,6 @@ struct Parser {
     buffer: Vec<u8>,
     internal_events: VecDeque<InternalEvent>,
     lone_esc_since: Option<Instant>,
-    unclosed_paste_since: Option<Instant>,
 }
 
 impl Default for Parser {
@@ -283,27 +247,15 @@ impl Default for Parser {
             // is processed -> events pushed.
             internal_events: VecDeque::with_capacity(128),
             lone_esc_since: None,
-            unclosed_paste_since: None,
         }
     }
 }
 
 impl Parser {
     fn advance(&mut self, buffer: &[u8], more: bool) {
-        self.advance_chunk(buffer, more, false);
-    }
-
-    fn advance_chunk(&mut self, buffer: &[u8], more: bool, input_waiting: bool) {
         if self.lone_esc_since.take().is_some() && !matches!(buffer.first(), Some(b'[' | b'O')) {
             self.flush_esc();
         }
-        if self.in_bracketed_paste() && is_ctrl_c_read(buffer) && !more && !input_waiting {
-            self.flush_unclosed_paste();
-        }
-        self.advance_bytes(buffer, more);
-    }
-
-    fn advance_bytes(&mut self, buffer: &[u8], more: bool) {
         for (idx, byte) in buffer.iter().enumerate() {
             self.buffer.push(*byte);
             let more = idx + 1 < buffer.len() || more || self.buffer == b"\x1B";
@@ -327,51 +279,10 @@ impl Parser {
         if self.buffer == b"\x1B" {
             self.lone_esc_since = Some(Instant::now());
         }
-        if self.in_bracketed_paste() {
-            self.unclosed_paste_since = Some(Instant::now());
-        } else {
-            self.unclosed_paste_since = None;
-        }
     }
 
     fn in_bracketed_paste(&self) -> bool {
         self.buffer.starts_with(PASTE_START)
-    }
-
-    fn unclosed_paste_wait(&self) -> Option<Duration> {
-        self.unclosed_paste_since
-            .map(|since| UNCLOSED_PASTE_WAIT.saturating_sub(since.elapsed()))
-    }
-
-    fn expire_unclosed_paste(&mut self) -> Option<InternalEvent> {
-        if self.unclosed_paste_wait()? > Duration::ZERO {
-            return None;
-        }
-        self.flush_unclosed_paste();
-        self.internal_events.pop_front()
-    }
-
-    fn flush_unclosed_paste(&mut self) -> bool {
-        if !self.in_bracketed_paste() {
-            self.unclosed_paste_since = None;
-            return false;
-        }
-        self.unclosed_paste_since = None;
-        let raw = std::mem::take(&mut self.buffer);
-        let body = &raw[PASTE_START.len()..];
-        let (paste_part, rest) = match body.iter().position(|&b| b == 0x03) {
-            Some(at) => (&body[..at], &body[at..]),
-            None => (body, &[][..]),
-        };
-        if !paste_part.is_empty() {
-            let text = String::from_utf8_lossy(paste_part).to_string();
-            self.internal_events
-                .push_back(InternalEvent::Event(Event::Paste(text)));
-        }
-        if !rest.is_empty() {
-            self.advance_bytes(rest, false);
-        }
-        true
     }
 
     fn lone_esc_wait(&self) -> Option<Duration> {
@@ -417,6 +328,8 @@ mod tests {
         os::unix::net::UnixStream,
         time::{Duration, Instant},
     };
+
+    use serial_test::serial;
 
     use super::{Parser, UnixInternalEventSource, LONE_ESC_WAIT};
     use crate::event::{
@@ -525,7 +438,46 @@ mod tests {
         ]
     }
 
+    #[cfg(feature = "bracketed-paste")]
+    struct PeerWatchdog {
+        done: Option<std::sync::mpsc::Sender<()>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    impl PeerWatchdog {
+        fn start(peer: &UnixStream, timeout: Duration) -> Self {
+            let killer = peer.try_clone().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                if matches!(
+                    rx.recv_timeout(timeout),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let _ = killer.shutdown(std::net::Shutdown::Both);
+                }
+            });
+            Self {
+                done: Some(tx),
+                handle: Some(handle),
+            }
+        }
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    impl Drop for PeerWatchdog {
+        fn drop(&mut self) {
+            if let Some(tx) = self.done.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     #[test]
+    #[serial]
     fn a_held_esc_past_its_wait_joins_a_sequence_that_already_arrived() {
         let (mut source, mut peer) = source_with_peer();
         hold_esc(&mut source, &mut peer);
@@ -538,6 +490,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn a_held_esc_past_its_wait_with_nothing_arrived_is_esc_and_joins_nothing_later() {
         let (mut source, mut peer) = source_with_peer();
         hold_esc(&mut source, &mut peer);
@@ -554,6 +507,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn a_held_esc_released_before_a_pause_never_joins_what_follows() {
         let (mut source, mut peer) = source_with_peer();
         hold_esc(&mut source, &mut peer);
@@ -568,110 +522,111 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "bracketed-paste")]
     #[test]
-    fn an_unclosed_bracketed_paste_flushes_after_its_wait_so_later_keys_work() {
-        let mut parser = Parser::default();
-        parser.advance(b"\x1B[200~unterminated paste body", false);
-        assert_eq!(parser.next(), None);
-        assert_eq!(parser.expire_unclosed_paste(), None);
-        parser.unclosed_paste_since = Instant::now().checked_sub(super::UNCLOSED_PASTE_WAIT);
-        assert_eq!(
-            parser.expire_unclosed_paste(),
-            Some(InternalEvent::Event(Event::Paste(
-                "unterminated paste body".to_string()
-            )))
-        );
-        assert_eq!(parser.unclosed_paste_wait(), None);
-        parser.advance(b"hi\r\x03\x03", false);
-        assert_eq!(
-            parser.collect::<Vec<_>>(),
-            [
-                plain(KeyCode::Char('h')),
-                plain(KeyCode::Char('i')),
-                plain(KeyCode::Enter),
-                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
-                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            ]
-        );
-    }
-
-    #[test]
-    fn ctrl_c_breaks_out_of_an_unclosed_bracketed_paste_immediately() {
-        let mut parser = Parser::default();
-        parser.advance(b"\x1B[200~unterminated paste body", false);
-        assert_eq!(parser.next(), None);
-        parser.advance(b"\x03", false);
-        parser.advance(b"\x03", false);
-        assert_eq!(
-            parser.collect::<Vec<_>>(),
-            [
-                InternalEvent::Event(Event::Paste("unterminated paste body".to_string())),
-                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
-                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_coalesced_ctrl_c_inside_a_timed_out_paste_still_fires_after_the_wait() {
-        let mut parser = Parser::default();
-        parser.advance(b"\x1B[200~body", false);
-        parser.advance(b"hi\r\x03\x03", false);
-        assert_eq!(parser.next(), None);
-        parser.unclosed_paste_since = Instant::now().checked_sub(super::UNCLOSED_PASTE_WAIT);
-        let first = parser.expire_unclosed_paste();
-        let mut events: Vec<_> = first.into_iter().collect();
-        events.extend(parser);
-        assert_eq!(
-            events,
-            [
-                InternalEvent::Event(Event::Paste("bodyhi\r".to_string())),
-                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
-                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_complete_bracketed_paste_with_ctrl_c_stays_one_paste() {
-        let mut parser = Parser::default();
-        parser.advance(b"\x1B[200~a\x03b\x1B[201~", false);
-        assert_eq!(
-            parser.collect::<Vec<_>>(),
-            [InternalEvent::Event(Event::Paste("a\x03b".to_string()))]
-        );
-    }
-
-    #[test]
-    fn a_multi_chunk_bracketed_paste_waits_for_its_end_marker() {
-        let mut parser = Parser::default();
-        parser.advance(b"\x1B[200~part1", false);
-        assert_eq!(parser.next(), None);
-        parser.advance(b"part2\x1B[201~", false);
-        assert_eq!(
-            parser.collect::<Vec<_>>(),
-            [InternalEvent::Event(Event::Paste("part1part2".to_string()))]
-        );
-    }
-
-    #[test]
-    fn an_unclosed_bracketed_paste_source_expires_without_more_input() {
+    #[serial]
+    fn a_slow_multi_chunk_bracketed_paste_waits_past_500ms_for_its_end_marker() {
         let (mut source, mut peer) = source_with_peer();
-        peer.write_all(b"\x1B[200~body").unwrap();
+        let _watchdog = PeerWatchdog::start(&peer, Duration::from_secs(5));
+        peer.write_all(b"\x1B[200~line1\r").unwrap();
         assert_eq!(
             source.try_read(Some(Duration::from_millis(20))).unwrap(),
             None
         );
-        assert!(source.parser.unclosed_paste_wait().is_some());
-        source.parser.unclosed_paste_since = Instant::now().checked_sub(super::UNCLOSED_PASTE_WAIT);
-        assert_eq!(
-            source.try_read(Some(Duration::ZERO)).unwrap(),
-            Some(InternalEvent::Event(Event::Paste("body".to_string())))
-        );
-        peer.write_all(b"\x03").unwrap();
+        std::thread::sleep(Duration::from_millis(550));
+        assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
+        peer.write_all(b"line2\x1B[201~").unwrap();
         assert_eq!(
             next(&mut source),
-            Some(key(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            Some(InternalEvent::Event(Event::Paste(
+                "line1\rline2".to_string()
+            )))
         );
+        assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    #[serial]
+    fn a_paused_bracketed_paste_yields_none_on_timeout_and_completes_later() {
+        let (mut source, mut peer) = source_with_peer();
+        let _watchdog = PeerWatchdog::start(&peer, Duration::from_secs(5));
+        peer.write_all(b"\x1B[200~first half").unwrap();
+        let first_wait = Instant::now();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(80))).unwrap(),
+            None
+        );
+        let first_elapsed = first_wait.elapsed();
+        assert!(
+            first_elapsed >= Duration::from_millis(50) && first_elapsed < Duration::from_secs(2),
+            "unexpected first mid-paste wait: {first_elapsed:?}"
+        );
+        let second_wait = Instant::now();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(60))).unwrap(),
+            None
+        );
+        let second_elapsed = second_wait.elapsed();
+        assert!(
+            second_elapsed >= Duration::from_millis(40) && second_elapsed < Duration::from_secs(2),
+            "unexpected second mid-paste wait: {second_elapsed:?}"
+        );
+        peer.write_all(b" second half\x1B[201~").unwrap();
+        assert_eq!(
+            next(&mut source),
+            Some(InternalEvent::Event(Event::Paste(
+                "first half second half".to_string()
+            )))
+        );
+        assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    #[serial]
+    fn a_window_resize_arrives_during_a_paused_bracketed_paste() {
+        temp_env::with_var("TERM", Some("xterm-256color"), || {
+            let expected_size = crate::terminal::size();
+            let (mut source, mut peer) = source_with_peer();
+            let _watchdog = PeerWatchdog::start(&peer, Duration::from_secs(5));
+            peer.write_all(b"\x1B[200~first half").unwrap();
+            assert_eq!(
+                source.try_read(Some(Duration::from_millis(20))).unwrap(),
+                None
+            );
+            assert!(source.parser.in_bracketed_paste());
+            let raiser = std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                signal_hook::low_level::raise(signal_hook::consts::SIGWINCH).unwrap();
+            });
+            let resize = source.try_read(Some(Duration::from_secs(2)));
+            raiser.join().unwrap();
+            match expected_size {
+                Ok((expected_cols, expected_rows)) => assert!(
+                    matches!(
+                        resize,
+                        Ok(Some(InternalEvent::Event(Event::Resize(cols, rows))))
+                            if (expected_cols == 0 || cols > 0)
+                                && (expected_rows == 0 || rows > 0)
+                    ),
+                    "expected Event::Resize during paused paste, got {resize:?}"
+                ),
+                Err(_) => assert!(
+                    resize.is_err(),
+                    "expected terminal::size error on SIGWINCH without tty/tput, got {resize:?}"
+                ),
+            }
+            assert!(source.parser.in_bracketed_paste());
+            peer.write_all(b" second half\x1B[201~").unwrap();
+            assert_eq!(
+                next(&mut source),
+                Some(InternalEvent::Event(Event::Paste(
+                    "first half second half".to_string()
+                )))
+            );
+            assert!(!source.parser.in_bracketed_paste());
+            assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
+        });
     }
 }

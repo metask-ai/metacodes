@@ -1839,6 +1839,243 @@ fn signing_out_of_metask_moves_the_session_to_the_env_provider_or_leaves_it_unbo
 }
 
 #[test]
+fn adopt_metask_sign_out_keeps_flag_and_env_routes_and_unbinds_already_cleared_metask_session() {
+    use metacodes_tui::kernel::MetaskSignOut;
+    use metacodes_tui::kernel::SIGNED_OUT_UNBOUND;
+    use metacodes_tui::route::credentials::AuthPrecedence;
+    locked(|| {
+        let mut flag_boot = Boot::new();
+        let origin = flag_boot.provider.origin();
+        flag_boot.flags = Flags {
+            provider: Some("metask".into()),
+            model: Some("flag-model".into()),
+            api_key: Some(Secret::new("sk-flag-1111")),
+            base_url: Some(origin),
+            ..Flags::default()
+        };
+        let mut flag_session = flag_boot.start();
+        assert_eq!(
+            flag_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Kept
+        );
+        assert_eq!(flag_session.kernel().session_info().unbound, None);
+        assert_eq!(
+            flag_session
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .provider,
+            "metask"
+        );
+
+        let mut metask_env_boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        metask_env_boot.flags.provider = Some("metask".into());
+        metask_env_boot.flags.model = Some("session-model".into());
+        let mut metask_env_session = metask_env_boot.start();
+        assert_eq!(
+            metask_env_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Kept
+        );
+        assert_eq!(metask_env_session.kernel().session_info().unbound, None);
+        let metask_env_route = metask_env_session.kernel().route_summary().expect("route");
+        assert_eq!(metask_env_route.provider, "metask");
+        assert_eq!(metask_env_route.model, "session-model");
+        assert_eq!(metask_env_route.origin, Origin::Metask);
+
+        let mut signed_in_with_env =
+            metask_key_and_sign_in(Some(AuthPrecedence::OAuthFirst)).start();
+        assert_eq!(
+            signed_in_with_env
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .origin,
+            Origin::MetaskSignIn
+        );
+        let _ = std::fs::remove_file(
+            signed_in_with_env
+                .boot
+                .sandbox
+                .state
+                .join("oauth/metask.json"),
+        );
+        let after_env_switch = signed_in_with_env.kernel().adopt_metask_sign_out();
+        assert!(
+            matches!(after_env_switch, MetaskSignOut::Switched(_)),
+            "{after_env_switch:?}"
+        );
+        assert_eq!(signed_in_with_env.kernel().session_info().unbound, None);
+        let switched_route = signed_in_with_env.kernel().route_summary().expect("route");
+        assert_eq!(switched_route.provider, "metask");
+        assert_eq!(switched_route.model, "session-model");
+        assert_eq!(switched_route.origin, Origin::Metask);
+        let (head, body) = signed_in_with_env.first_request();
+        assert!(carries(&head, "sk-shell-metask-2222"));
+        assert!(leaks(&head, &body, "sk-shell-metask-2222").is_empty());
+
+        let mut metask_dotenv_boot = Boot::new()
+            .aimed_at_mock()
+            .file(".env", "METASK_API_KEY=sk-dotenv-metask-3333\n");
+        metask_dotenv_boot.flags.provider = Some("metask".into());
+        metask_dotenv_boot.flags.model = Some("session-model".into());
+        let mut metask_dotenv_session = metask_dotenv_boot.start();
+        assert_eq!(
+            metask_dotenv_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Kept
+        );
+        assert_eq!(metask_dotenv_session.kernel().session_info().unbound, None);
+        let metask_dotenv_route = metask_dotenv_session
+            .kernel()
+            .route_summary()
+            .expect("route");
+        assert_eq!(metask_dotenv_route.provider, "metask");
+        assert_eq!(metask_dotenv_route.model, "session-model");
+        assert_eq!(metask_dotenv_route.origin, Origin::Metask);
+
+        let signed_in_dotenv_base = Boot::new();
+        let dotenv_gateway = signed_in_dotenv_base.provider.origin();
+        let dotenv_expires = metacodes_tui::route::start::now_seconds() + 3600;
+        let mut signed_in_dotenv_boot = signed_in_dotenv_base
+            .aimed_at_mock()
+            .file(".env", "METASK_API_KEY=sk-dotenv-metask-4444\n")
+            .file(
+                "oauth/metask.json",
+                &json!({
+                    "schema_version": 1,
+                    "access_token": "tok-session-8888",
+                    "refresh_token": "refresh",
+                    "expires_at": dotenv_expires,
+                    "gateway_url": dotenv_gateway,
+                })
+                .to_string(),
+            );
+        signed_in_dotenv_boot.flags.provider = Some("metask".into());
+        signed_in_dotenv_boot.flags.model = Some("session-model".into());
+        signed_in_dotenv_boot.flags.auth_precedence = Some(AuthPrecedence::OAuthFirst);
+        let mut signed_in_with_dotenv = signed_in_dotenv_boot.start();
+        assert_eq!(
+            signed_in_with_dotenv
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .origin,
+            Origin::MetaskSignIn
+        );
+        let _ = std::fs::remove_file(
+            signed_in_with_dotenv
+                .boot
+                .sandbox
+                .state
+                .join("oauth/metask.json"),
+        );
+        let after_dotenv_switch = signed_in_with_dotenv.kernel().adopt_metask_sign_out();
+        assert!(
+            matches!(after_dotenv_switch, MetaskSignOut::Switched(_)),
+            "{after_dotenv_switch:?}"
+        );
+        assert_eq!(signed_in_with_dotenv.kernel().session_info().unbound, None);
+        let dotenv_switched_route = signed_in_with_dotenv
+            .kernel()
+            .route_summary()
+            .expect("route");
+        assert_eq!(dotenv_switched_route.provider, "metask");
+        assert_eq!(dotenv_switched_route.model, "session-model");
+        assert_eq!(dotenv_switched_route.origin, Origin::Metask);
+        let (dotenv_head, dotenv_body) = signed_in_with_dotenv.first_request();
+        assert!(carries(&dotenv_head, "sk-dotenv-metask-4444"));
+        assert!(leaks(&dotenv_head, &dotenv_body, "sk-dotenv-metask-4444").is_empty());
+
+        let blank_env_gateway = MockProvider::start(vec![]);
+        let mut blank_env_boot = Boot::new()
+            .env("METASK_API_KEY", "   \t ")
+            .file(
+                "oauth/metask.json",
+                &signed_in_to(&blank_env_gateway).to_string(),
+            )
+            .file(
+                "auth.json",
+                &json!({"selected_model": "session-model", "reasoning_effort": "low"}).to_string(),
+            );
+        blank_env_boot.flags.auth_precedence = Some(AuthPrecedence::OAuthFirst);
+        let mut blank_env_session = blank_env_boot.start();
+        assert_eq!(
+            blank_env_session
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .origin,
+            Origin::MetaskSignIn
+        );
+        let _ = std::fs::remove_file(
+            blank_env_session
+                .boot
+                .sandbox
+                .state
+                .join("oauth/metask.json"),
+        );
+        let _ = std::fs::remove_file(blank_env_session.boot.sandbox.state.join("auth.json"));
+        assert_eq!(
+            blank_env_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Unbound(SIGNED_OUT_UNBOUND.into())
+        );
+        assert_eq!(blank_env_session.kernel().route_summary(), None);
+        assert_eq!(
+            blank_env_session.kernel().session_info().unbound.as_deref(),
+            Some(SIGNED_OUT_UNBOUND)
+        );
+
+        let mut env_session = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .start();
+        assert_eq!(
+            env_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Kept
+        );
+        assert_eq!(env_session.kernel().session_info().unbound, None);
+        assert_eq!(
+            env_session
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .provider,
+            "deepseek"
+        );
+
+        let gateway = MockProvider::start(vec![]);
+        let mut stored_session = Boot::new()
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "session-model", "reasoning_effort": "low"}).to_string(),
+            )
+            .start();
+        assert_eq!(
+            stored_session
+                .kernel()
+                .route_summary()
+                .expect("route")
+                .provider,
+            "metask"
+        );
+        let _ = std::fs::remove_file(stored_session.boot.sandbox.state.join("oauth/metask.json"));
+        let _ = std::fs::remove_file(stored_session.boot.sandbox.state.join("auth.json"));
+        assert_eq!(
+            stored_session.kernel().adopt_metask_sign_out(),
+            MetaskSignOut::Unbound(SIGNED_OUT_UNBOUND.into())
+        );
+        assert_eq!(stored_session.kernel().route_summary(), None);
+        assert_eq!(
+            stored_session.kernel().session_info().unbound.as_deref(),
+            Some(SIGNED_OUT_UNBOUND)
+        );
+    });
+}
+
+#[test]
 fn a_session_left_unbound_by_a_logout_refuses_runs_and_sends_nothing() {
     use metacodes_tui::kernel::real::UNBOUND_REFUSAL;
     locked(|| {

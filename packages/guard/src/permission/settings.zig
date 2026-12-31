@@ -364,8 +364,13 @@ fn isEngineSessionEntry(alloc: std.mem.Allocator, segment: []const u8) bool {
 fn isObservationJournal(name: []const u8) bool {
     const rest = std.mem.cutPrefix(u8, name, "tool-observations.") orelse return false;
     if (std.mem.eql(u8, rest, "jsonl") or std.mem.startsWith(u8, rest, "jsonl.")) return true;
-    const part = std.mem.cutSuffix(u8, rest, ".jsonl") orelse return false;
-    if (std.mem.endsWith(u8, part, ".moved")) return true;
+    const part = if (std.mem.cutSuffix(u8, rest, ".jsonl")) |p|
+        p
+    else if (std.mem.indexOf(u8, rest, ".jsonl.")) |idx|
+        rest[0..idx]
+    else
+        return false;
+    if (std.mem.endsWith(u8, part, ".moved") or std.mem.endsWith(u8, part, ".rotated")) return true;
     if (part.len == 0) return false;
     for (part) |byte| if (!std.ascii.isDigit(byte)) return false;
     return true;
@@ -1062,6 +1067,32 @@ test "isProtectedSessionPath covers the records beside the sessions and the earl
     }) |path| {
         errdefer std.debug.print("protected: {s}\n", .{path});
         try testing.expect(!isProtectedSessionPath("/state", path));
+    }
+}
+
+test "isProtectedSessionPath includes rotated observation journals" {
+    for ([_][]const u8{
+        "/shared/sessions/projects/abcd/0123456789abcdef01234567/tool-observations.0123456789abcdef01234567.rotated.jsonl",
+        "/shared/sessions/projects/abcd/0123456789ABCDEF01234567/TOOL-OBSERVATIONS.0123456789ABCDEF01234567.ROTATED.JSONL",
+        "/shared/sessions/projects/abcd/0123456789abcdef01234567/tool-observations.0123456789abcdef01234567.rotated.jsonl.tmp",
+        "/shared/sessions/projects/abcd/0123456789abcdef01234567/tool-observations.0123456789abcdef01234567.rotated.jsonl.lock",
+        "/shared/sessions/projects/abcd/0123456789ABCDEF01234567/TOOL-OBSERVATIONS.0123456789ABCDEF01234567.ROTATED.JSONL.BAK",
+    }) |path| {
+        errdefer std.debug.print("not protected: {s}\n", .{path});
+        try testing.expect(isProtectedSessionPath("/shared/sessions", path));
+    }
+    try testing.expect(isProtectedSessionPath(
+        "/state",
+        "/state/agentcore/sessions/0123456789abcdef01234567/tool-observations.0123456789abcdef01234567.rotated.jsonl",
+    ));
+    for ([_][]const u8{
+        "/shared/sessions/projects/abcd/0123456789abcdef01234567/tool-observations.0123456789abcdef01234567.rotated.txt",
+        "/shared/sessions/projects/abcd/0123456789abcdef01234567/tool-observations.rotated.jsonl",
+        "/shared/sessions/projects/abcd/0123456789abcdef01234567/tool-observations.rotated.jsonl.tmp",
+        "/shared/sessions/projects/abcd/0123456789abcdef01234567/notes.rotated.jsonl",
+    }) |path| {
+        errdefer std.debug.print("protected: {s}\n", .{path});
+        try testing.expect(!isProtectedSessionPath("/shared/sessions", path));
     }
 }
 
