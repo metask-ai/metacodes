@@ -33,6 +33,7 @@ const state_root = @import("metacodes-base").util.state_root;
 const state_recovery = @import("metacodes-base").app.state_recovery;
 const util_fs = @import("metacodes-base").util.fs;
 const release_source = @import("release_source.zig");
+const metacode_alias = @import("metacode_alias.zig");
 const launcher_script = @import("metacodes-base").app.launcher;
 pub const launcherTarget = launcher_script.launcherTarget;
 pub const launcherBody = launcher_script.launcherBody;
@@ -79,6 +80,16 @@ pub const Options = struct {
     local_config_template: ?[]const u8 = null,
     home: ?[]const u8 = null,
     skip_lean: bool = false,
+    no_alias: bool = false,
+    no_path: bool = false,
+    ensure_user_path: bool = false,
+    local_app_data: ?[]const u8 = null,
+    metacode_data_dir: ?[]const u8 = null,
+    path_env: ?[]const u8 = null,
+    launcher_env: ?[]const u8 = null,
+    has_sign_in: ?*const fn (std.mem.Allocator, []const u8) bool = null,
+    windows_registry: ?metacode_alias.RegistryTarget = null,
+    write_alias_override: ?metacode_alias.WriteAliasFn = null,
 };
 
 pub const SourceChoice = union(enum) {
@@ -375,6 +386,25 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
             try log.print("using the settings and sign-in already in {s}\n", .{chosen_root});
         }
     }
+    metacode_alias.apply(arena, io, .{
+        .prefix = prefix,
+        .executable = executable,
+        .state_root = resolved_root,
+        .is_checkout = update_source == .checkout,
+        .no_alias = options.no_alias,
+        .no_path = options.no_path,
+        .link_dir = options.link_dir,
+        .link_name = options.link_name,
+        .home = options.home,
+        .local_app_data = options.local_app_data,
+        .metacode_data_dir = options.metacode_data_dir,
+        .path_env = options.path_env,
+        .launcher_env = options.launcher_env,
+        .ensure_user_path = options.ensure_user_path,
+        .has_sign_in = options.has_sign_in,
+        .windows_registry = options.windows_registry,
+        .write_alias_override = options.write_alias_override,
+    }, log);
     return outcome;
 }
 
@@ -4841,4 +4871,77 @@ test "install upgrade summarizes dropped files into one line in brief mode and l
     _ = try run(arena, testing.io, new_unit, .{ .prefix = single_prefix, .upgrade = true, .self_check = false }, &single_log.writer);
     try testing.expect(std.mem.indexOf(u8, single_log.written(), "removed 1 file from the previous version\n") != null);
     try testing.expect(std.mem.indexOf(u8, single_log.written(), "(not part of this version)") == null);
+}
+
+test "install: metacode alias takeover, sign-in notice, upgrade without --link, and opt-outs" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const cwd = std.Io.Dir.cwd();
+
+    const home = try fixture.path(arena, "home");
+    const prefix = try std.fs.path.join(arena, &.{ home, ".local", "opt", "metacodes" });
+    const link_dir = try std.fs.path.join(arena, &.{ home, ".local", "bin" });
+    const data_dir = try std.fs.path.join(arena, &.{ home, ".metacode" });
+    try cwd.createDirPath(testing.io, link_dir);
+    try cwd.createDirPath(testing.io, data_dir);
+
+    const old_path = try std.fs.path.join(arena, &.{ link_dir, "metacode" });
+    const old_bytes = "ELF...\"format\":\"metacode-distribution-identity-v1\",\"product_version\":\"0.2.33\"...";
+    try cwd.writeFile(testing.io, .{ .sub_path = old_path, .data = old_bytes });
+    try cwd.writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ data_dir, "install.json" }),
+        .data = try std.json.Stringify.valueAlloc(arena, .{
+            .source = "website-install-script",
+            .install_dir = link_dir,
+            .installed_version = "0.2.33",
+        }, .{}),
+    });
+
+    const source = try fixture.unit(arena, "0.19.3", &unit_files);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, source, .{
+        .prefix = prefix,
+        .shared_state = true,
+        .link_dir = link_dir,
+        .home = home,
+        .metacode_data_dir = data_dir,
+        .path_env = link_dir,
+        .self_check = false,
+    }, &log.writer);
+
+    const legacy_path = try std.fs.path.join(arena, &.{ link_dir, "metacode-legacy" });
+    try testing.expectEqualStrings(old_bytes, try read(arena, legacy_path));
+    const alias_body = try read(arena, old_path);
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ prefix, "bin", "metacodes" }), (try launcherTarget(arena, alias_body)).?);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "warning: ") != null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "sign in") != null);
+
+    try cwd.deleteFile(testing.io, old_path);
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, source, .{
+        .prefix = prefix,
+        .upgrade = true,
+        .home = home,
+        .metacode_data_dir = data_dir,
+        .path_env = link_dir,
+        .self_check = false,
+    }, &log.writer);
+    try cwd.access(testing.io, old_path, .{});
+
+    try cwd.deleteFile(testing.io, old_path);
+    _ = try run(arena, testing.io, source, .{
+        .prefix = prefix,
+        .upgrade = true,
+        .no_alias = true,
+        .home = home,
+        .metacode_data_dir = data_dir,
+        .path_env = link_dir,
+        .self_check = false,
+    }, &log.writer);
+    try testing.expectError(error.FileNotFound, cwd.access(testing.io, old_path, .{}));
 }

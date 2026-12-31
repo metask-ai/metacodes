@@ -1,1 +1,0 @@
-- Summarize obsolete files removed during `install --upgrade` (including `install.sh` upgrades) into a single line in default output instead of printing one line per deleted file; keep per-file listing under `--verbose`.

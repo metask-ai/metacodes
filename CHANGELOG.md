@@ -10,6 +10,149 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.19.3 — 2026-12-30
+
+### Added
+
+- Standard installs now also provide the `metacode` command alongside
+  `metacodes` so either name starts MetaCodes. When the legacy MetaCode CLI is
+  present, it stays available as `metacode-legacy` (renamed in place on macOS
+  and Linux; kept untouched on Windows with `<prefix>\bin` moved ahead of it on
+  the user `PATH` and a `metacode-legacy.cmd` wrapper). Users moving from the
+  legacy program must sign in again because the legacy account does not work
+  directly. `metacode uninstall` always refuses (use `metacodes uninstall` to
+  remove MetaCodes), and on Windows scripts and other programs should call
+  `metacodes` directly rather than `metacode.cmd`.
+
+- Localized the `/resume` session picker, `/login`, Metask sign-in, `/logout` reports, and unbound-model guidance for Simplified Chinese while keeping provider names, URLs, commands, and original error reasons verbatim.
+- Refactored `route::short_reason` to compute the summary directly instead of stripping an English prefix.
+
+- Added `/language` to the interactive terminal interface to list and switch between English (`en`) and Simplified Chinese (`zh` / `zh-CN`), persisted under `language` in `config.json` without modifying other settings; serve, web, and daemon report `/language` as unsupported instead of forwarding it as a message or skill.
+- Translated the main screen, slash command menu descriptions (skills keep their original text), `/status`, `/help`, thinking status, and categorized model error headlines (keeping the provider's original error message on its own line) for Simplified Chinese; English output and model requests remain unchanged.
+
+- Localized unsent request override notices (including subagent notices), image-limit omission and request-abort notices, and Lean project-rule activation refusal errors for Simplified Chinese in the TUI while keeping English output, dynamic values, and model-facing placeholders unchanged.
+
+### Changed
+
+- With a Metask API key and no address, requests go to
+  `https://www.metask-ai.com` instead of `https://napi.metask-ai.com`, which is
+  retired. A model picked there with `/model` as the default or in a preset has to
+  be picked again.
+
+- The full-screen interface can take its texts from a table per language. Nothing on screen changes yet.
+
+- The texts of the permission and question windows, tool cards, model picker, copy notices and request-failure advice moved into the interface's text tables, with a Chinese translation. English is unchanged and stays the language shown.
+
+- Suppress the startup `theme is ignored` notice in `metacodes-tui` for `config.json` values other than `mono` and `monochrome`; `mono`/`monochrome` and `permission_mode` notices are unchanged.
+
+### Removed
+
+- The OAuth token that a browser sign-in from before `oauth/metask.json` left in
+  `auth.json` is no longer refreshed: `napi.metask-ai.com` issued it, and
+  `www.metask-ai.com` does not accept it. Run `metacodes login`.
+
+### Fixed
+
+- Resolve absolute paths in `Read`, `Write`, and `Edit` without querying the process working directory when `cwd_abs` is unset and the current working directory has been deleted.
+
+- Preserve CRLF, mixed LF/CRLF, missing trailing newlines, and UTF-8 BOM headers when applying patches with ApplyPatch, match CRLF and BOM-prefixed first lines from plain LF patches, and support creating, updating, and clearing zero-byte files consistently with patch rollback.
+
+- Report accurate causes and actionable next steps for file tool errors across Read, Write, Edit, NotebookEdit, and ApplyPatch (disk full/quota, directories, overlong names/paths before permission checks, unpaired UTF-16 surrogates, Read offset/limit bounds, sandbox errno allowlist, and expectSameFile verification errors).
+
+- Edit Jupyter notebooks by byte-range replacement in NotebookEdit so untouched cells, top-level fields, key order, indentation, line endings, scientific notation, duplicate keys, UTF-8 BOM headers, and trailing newline state stay unchanged, and accept 0-based cell positions when no cell has an id (omitting id on insert for nbformat 4.4 and earlier).
+
+- Restore earlier file changes (including contents, permissions, symlinks, and case-only renames) when a multi-file ApplyPatch write fails, refuse to overwrite files modified externally before rollback, and save original contents to a backup file with its path reported when recovery cannot complete.
+
+- Exiting the interactive terminal after an external `Ctrl+G` editor exits abnormally without restoring terminal state now restores the original startup termios settings and clears legacy mouse mode (`1000`).
+
+- External SIGUSR1 and SIGUSR2 now use the interactive terminal's graceful exit path, restoring terminal settings even during startup and stopping active tools before the process exits with the received signal.
+
+- Pressing `Enter` to send a message while the interactive terminal is waiting for a background job now notifies the kernel via `on_pending_input`, ending the wait immediately and sending the queued message.
+
+- Interactive `!` shell commands now run asynchronously on a worker thread and can be interrupted immediately with `Esc` or `Ctrl+C` (printing `Interrupted`) instead of blocking the terminal until auto-backgrounding.
+
+- Dismissing the startup `--resume` picker with `Esc` now clears the deferred legacy permission-rules warning so a later `/resume` does not repeat it.
+
+- TUI startup now names the settings file or CLI flag, rule list and entry number, rule preview, and limit when a permission rule exceeds 64 KiB, total rules exceed 1024, or total rule bytes exceed 1 MiB.
+
+- Pure-projection `/compact` now persists `compact_boundary` and `compact_summary` through `meta.json` without rewriting `transcript.jsonl`, allowing compaction to save on nearly-full disks, retrying deferred `meta.json` writes once space returns, preserving writer state on failed rewrites, cleaning up repair/backup temporary files on write errors, and surfacing disk-save warnings across CLI and Web UI (#1795).
+
+- Clarify disk-full and missing-session-directory errors across the run journal, AgentCore diagnostics, session rename/archive/export, and headless startup so full-disk failures mention insufficient disk space and a deleted session directory is distinguished from generic `LeaseOpenFailed` errors.
+
+- Startup session migration now tracks fingerprints, signatures, and notice digests per legacy state directory in `.migration-state`, so alternating startups between two legacy directories no longer triggers full rescans or repeats migration notices.
+
+- Editing `/goal` while temporarily downgraded to an older version now refreshes `goal.json` into the shared session copy after upgrading back, without overwriting a newer shared goal or resurrecting a cleared goal.
+
+- **Notice when older images are cleared for the image budget:** Emit a user-visible `notification` event (shown as a warning in the TUI, emitted on `--stream-json`, and printed on plain `-p` stderr) whenever earlier delivered user or tool-result images are removed from conversation history and replaced in place with placeholders to fit the request image budget and the request proceeds, naming the replaced image count, byte total, and image budget. Original images are still removed from the session history when cleared; this change adds the user-visible notice only.
+
+- Summarize obsolete files removed during `install --upgrade` (including `install.sh` upgrades) into a single line in default output instead of printing one line per deleted file; keep per-file listing under `--verbose`.
+
+- Stream Lean component download progress lines to stderr during `metacodes lean install`, including while waiting for initial response bytes on slow or stalled connections, while keeping `install` failure warnings focused on the `error:` line.
+
+- Clean mismatched leftover Lean component files under `<prefix>/libexec/metacodes/` after `metacodes update --allow-downgrade` succeeds (preserving the existing Lean install if downgrade fails and letting cross-version downgrades install the target version's matching Lean kernel), and note the pending cleanup in `metacodes update --check`.
+
+- **Gemini `base_url` `/v1beta` normalization:** Strip trailing slashes and a trailing `/v1beta` segment before appending `/v1beta/models/<model>:streamGenerateContent?alt=sse` in `GeminiClient`, so passing a `/v1beta`-suffixed `base_url` without `--provider` no longer produces `/v1beta/v1beta/models/...`.
+
+- Fixed `PreToolUse` and `PostToolUse` hook stdin serialization so non-JSON, malformed, truncated, or invalid UTF-8 `tool_input` and `tool_response` payloads (such as `Read`, `Grep`, and MCP text results) are safely encoded as valid RFC 8259 JSON strings while valid JSON values remain structured.
+- Fixed `PreCompact` hook stdin serialization to JSON-escape `trigger`.
+- Raised the hook stdout/stderr capture ceiling from 4 KiB to 1 MiB so hooks emitting larger diagnostics, `updatedInput`, or `additionalContext` payloads are no longer terminated at 4 KiB, while keeping runaway output bounded and `PreToolUse` fail-closed with `output_cut_off` (taking precedence over signal-ended classification) if the limit is exceeded.
+- Capped `additionalContext` (both single-hook and accumulated across multiple hooks on the same event) at 16 KiB (16384 UTF-8 bytes) on a valid UTF-8 codepoint boundary, repairing invalid UTF-8 bytes with U+FFFD before applying the 16 KiB UTF-8 byte cap so invalid-byte replacement cannot expand the context past 16 KiB, and appending a truncation trailer naming the omitted and total repaired byte counts; `updatedInput` is not truncated.
+
+- **Stall gate read-only query keying and `--resume-response` stop notice:** Key `stall_gate` observations by `(tool, input, normalized_result)` only for an explicit allowlist of 17 built-in read-only query tools (`Read`, `Glob`, `Grep`, `CodeMap`, `FindSymbol`, `ReadArtifact`, `ListMcpResourcesTool`, `ReadMcpResourceTool`, `CronList`, `WebFetch`, `WebSearch`, `KgRecall`, `KgContext`, `FormalAuditTask`, `TaskGet`, `TaskList`, `ToolSearch`) and Host tools explicitly declared read-only (`category == .read` and `replay == .read_only`), so distinct lookups returning identical answers (such as empty files, empty search matches, or `AVAILABLE`) are no longer misclassified as spinning while repeated identical queries, polling/execute tools, and non-query `.read`-category tools (such as `ExecuteCode`, `Task`, `Agent`, `SendMessage`, and `TaskStop`) still trigger stall detection; also print the stall stop notice on stderr when a `--resume-response` run stops due to stalling.
+
+- **TinyKG auto-start for renamed executables:** Mark the real `metacodes` and `metacodes-runner` entrypoints as TinyKG-service-capable at startup (and forward the running executable path via `METACODES_TUI_CLI` during TUI handoff) so renaming the installed binary no longer prevents TinyKG auto-start while test binaries remain guarded from spawning themselves.
+
+- Redirect stdout and stderr of password-reading `Bash` and `Monitor` commands to the OS null device (`NUL` / `/dev/null`) at process spawn and remove shell-level `hidden_output.wrapCommand` wrapping (`(...) >nul 2>&1` / `& { ... } *> $null`), preventing syntax errors and output escapes on `cmd` and PowerShell.
+
+- `scripts/install.sh --uninstall` now delegates directly to
+  `<prefix>/bin/metacodes uninstall` (preserving its output and exit code)
+  whenever the installed binary is runnable and supports `uninstall`. When the
+  binary is missing, broken, or older, the shell fallback classifies TinyKG by
+  `ppid` parentage (so sessions mentioning `kgd` are never terminated) and
+  refuses to delete prefixes overlapping `~/.metask`/`$METASK_HOME` or
+  containing `project-rules` or session data.
+
+- Fixed two race windows where a session just deleted by another application could reappear or lose its deletion marker: restoring an older checkpoint without a content identity now refuses when the deletion marker is set instead of clearing it and rewriting the session, and `-p --resume` now refuses a missing session without clearing its deletion marker or creating an empty session directory.
+
+- Count nesting levels emitted by custom `jsonStringify` implementations in `json_depth.anyExceeds` so bounded JSON writers reject over-deep custom serializer output before hitting Zig's fixed writer stack limit.
+
+- Opening or restoring a saved session through AgentCore with a symlinked `workspace_root` now preserves the unresolved path for legacy project-directory lookup, so sessions saved under the symlink path are found and migrated consistently with `list_sessions`.
+
+- Pass explicit `--max-tokens` (`config.max_tokens`) to `BedrockClient.max_tokens_override` on startup and on model/provider switches.
+
+- Keep consecutive signed and redacted Bedrock Converse reasoning blocks separate when they share a `contentBlockIndex` without an intervening `contentBlockStop`.
+
+- Headless `-p` and `--resume-response` runs now read `METACODES_COST_BUDGET`, warn on stderr when configured request overrides are not sent by the active provider protocol (without repeating the startup `--response-format` notice), forward agent-definition request overrides in `TaskBatch`, surface unsent subagent request overrides through parent notification events and headless stderr across `Task` and `TaskBatch`, and display `request_overrides_unsent` warnings in the Rust TUI.
+
+- **Image request cap and over-budget fallback:** Separate `agent_loop.Options.provider_request_bytes_cap` (whole-request cap) from `agent_loop.Options.image_request_bytes_cap` (image-bytes-only cap), holding inline images to the lesser of `image_request_bytes_cap` and what `min(provider_request_bytes_cap, 16 MiB)` leaves after subtracting non-image request bytes and 128 KiB of headroom. Only when `provider_request_bytes_cap` is explicitly set below 16 MiB and undelivered new images in a turn still exceed the remaining whole-request budget on a vision-capable model after clearing eligible earlier images, replace the images that do not fit in place with descriptive text placeholders naming the image ordinal, byte size, remaining budget, and request cap while request slack permits (up to 16 omitted images; compact placeholders when tight), refuse the request if cleared stubs still exceed the request cap, and emit a user-visible notification across the TUI, `--stream-json`, and plain `-p` stderr. At the default 16 MiB cap or larger, undelivered new images are left untouched and sent as provided (logging a warning when over cap).
+
+- Fixed AgentCore session import refusal diagnostics for newer transcript format versions so the formatted refusal message stays allocated on the failure allocator and remains valid after the import call returns.
+
+- Isolate invalid entries (including registry and alias collisions) when loading `custom_providers` from `config.json` so valid custom providers still load while skipped entries are recorded and reported by `--check-providers`, `providers list`, and startup warnings; strict validation remains enforced when writing provider definitions.
+- Label unnamed invalid entries in legacy `mcp_servers` arrays as `mcp_servers[<index>]` so they are reported as entry-level problems without blocking in-session MCP hot reload, and include the repository root in CLI MCP working roots so edits to `<project>/.mcp.json` from a subdirectory wait for `/mcp reconnect`.
+
+- Hardened remaining JSON depth checks and bounded writers across MCP, sealed skills, process plugins, config readers, and AgentCore session permissions; mapped over-deep JSON errors in MCP client and MCP configuration edits away from out-of-memory; aligned `session_permission.DEFAULT_MAX_JSON_DEPTH` to `json_depth.max_depth`; kept MCP `Profile.product.limits.max_json_depth` at 256 so valid deep server responses continue to be admitted; counted tagged union wrapping in `json_depth.anyExceeds`; and added 300-level nesting tests for the remaining entry points.
+
+- Record empty files as read in full when read from line 1 (including when an outline request falls back to empty-file output), so subsequent writes succeed while unread or out-of-range reads remain rejected.
+
+- Keep file read tracking accurate across patches: rolling back a failed multi-file patch restores prior read state without marking unread files as read, while a successful patch marks uninspected or outdated edited files as partially read so targeted edits remain allowed without permitting full-file overwrites before reading.
+
+- Read tracking now matches files by filesystem file identity when the exact path string differs, so editing or writing the same file through another case or Unicode normalization form on a case- or normalization-insensitive volume no longer fails with `NotRead` while distinct files remain separate.
+
+- Preserve the original permission error code (`EPERM`) when the sandbox helper refuses to open a file instead of reporting it as `EACCES`.
+
+- External MCP, plugin, and Host/AgentCore tool schemas now recursively synthesize `"items": {}` for every `"type": "array"` (or union type containing `"array"`) subschema that omits `"items"`, both at schema projection/cloning time and during provider wire serialization. Schemas that already declare `"items"` on every array remain byte-for-byte unchanged, avoiding HTTP 400 errors on Gemini and OpenAI/Anthropic-compatible Gemini relays.
+
+- Input history saves now merge new entries from concurrent sessions under a file lock, follow symlinks to their target instead of replacing them, skip only invalid UTF-8 lines on load, keep owner-only permissions on Unix, leave an existing history file untouched when a session exits with no new input (normalizing legacy plain-text entries to JSONL when saving new input), and stop retrying after non-retryable write errors such as a read-only history file.
+
+- In the `/login` and Metask sign-in dialogs, status and error messages wrap onto multiple lines on narrow terminals instead of truncating, and short terminals keep the footer key hints together with the active option, sign-in URL, or device code visible.
+
+- Ship Authenticode-signed Windows x64 copies of ripgrep, BusyBox, TinyKG and TinyKGd so Windows can verify their publisher when MetaCodes launches them.
+
+- Read Windows environment variables through the wide-character `platform.paths` helpers in `agentcore`, `ai`, and user-facing `base` call sites (`METASK_API_KEY`, provider API key aliases, OAuth/API URL overrides, retry/timeout settings, `METACODES_LOG`, and `METACODES_EVAL_METADATA`), eliminating 64 KiB stack buffers in `paths.zig`, checking `SetEnvironmentVariableW` return status, and clearing both the Windows PEB and CRT environment copies on unset.
+
+- Match write targets spelled as Windows verbatim drive paths (`\?\C:\...`) against the working and added directories, so writing inside an added directory no longer asks for permission.
+
 ## 0.19.2 — 2026-12-29
 
 ### Fixed

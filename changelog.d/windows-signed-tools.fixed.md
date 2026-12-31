@@ -1,1 +1,0 @@
-- Ship Authenticode-signed Windows x64 copies of ripgrep, BusyBox, TinyKG and TinyKGd so Windows can verify their publisher when MetaCodes launches them.

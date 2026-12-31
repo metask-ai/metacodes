@@ -1,1 +1,0 @@
-- Count nesting levels emitted by custom `jsonStringify` implementations in `json_depth.anyExceeds` so bounded JSON writers reject over-deep custom serializer output before hitting Zig's fixed writer stack limit.

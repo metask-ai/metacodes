@@ -1,1 +1,0 @@
-- Clarify disk-full and missing-session-directory errors across the run journal, AgentCore diagnostics, session rename/archive/export, and headless startup so full-disk failures mention insufficient disk space and a deleted session directory is distinguished from generic `LeaseOpenFailed` errors.

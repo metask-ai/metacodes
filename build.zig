@@ -397,6 +397,13 @@ pub fn addRecordedTest(b: *std.Build, options: std.Build.TestOptions) *std.Build
     return b.addTest(recorded);
 }
 
+fn compileInTurn(b: *std.Build, optimize: std.builtin.OptimizeMode, compiles: []const *std.Build.Step.Compile) void {
+    const host = b.graph.host.result;
+    if (host.os.tag != .linux or host.cpu.arch != .aarch64) return;
+    if (optimize == .Debug or compiles.len < 2) return;
+    for (compiles[0 .. compiles.len - 1], compiles[1..]) |earlier, later| later.step.dependOn(&earlier.step);
+}
+
 /// A nested `zig build` is part of the caller's build graph, so it must honor
 /// the caller-selected local and global caches instead of creating an implicit
 /// second cache under the consumer fixture.
@@ -2170,6 +2177,18 @@ pub fn build(b: *std.Build) void {
     );
     project_rule_mac_pilot_step.dependOn(&project_rule_mac_pilot_run.step);
 
+    const agentcore_runner_exe = if (release_layout) runner_exe else addRunnerExecutable(
+        b,
+        target,
+        buildInfoOptions(b, target.result, .ReleaseSmall, true, tinykg_input, build_identity, "external"),
+        .bundled,
+    );
+    const separate_runner_exe = addRunnerExecutable(
+        b,
+        target,
+        buildInfoOptions(b, target.result, .ReleaseSafe, true, tinykg_input, build_identity, "external"),
+        .separate,
+    );
     const agentcore_outputs = agentcore.add(b, .{
         .target = target,
         .target_was_explicit = target_was_explicit,
@@ -2179,18 +2198,8 @@ pub fn build(b: *std.Build) void {
         .core_mod = core_mod,
         .test_harness_mod = test_harness_mod,
         .sandbox_helper_exe = sandbox_helper_exe,
-        .runner_exe = if (release_layout) runner_exe else addRunnerExecutable(
-            b,
-            target,
-            buildInfoOptions(b, target.result, .ReleaseSmall, true, tinykg_input, build_identity, "external"),
-            .bundled,
-        ),
-        .separate_runner_exe = addRunnerExecutable(
-            b,
-            target,
-            buildInfoOptions(b, target.result, .ReleaseSafe, true, tinykg_input, build_identity, "external"),
-            .separate,
-        ),
+        .runner_exe = agentcore_runner_exe,
+        .separate_runner_exe = separate_runner_exe,
         .http_status_gate_step = http_status_gate_step,
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
@@ -3196,6 +3205,17 @@ pub fn build(b: *std.Build) void {
         .root_module = agentcore_dns_abort_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
+    compileInTurn(b, optimize, &.{
+        agentcore_dns_abort_test,
+        dispatcher_metadata_test,
+        agentcore_outputs.agentcore_abi_test,
+        agentcore_outputs.agentcore_contract_test,
+    });
+    if (release_layout) {
+        compileInTurn(b, optimize, &.{ agentcore_shared_lib, agentcore_outputs.agentcore_lib, separate_runner_exe });
+    } else {
+        compileInTurn(b, optimize, &.{ agentcore_shared_lib, agentcore_outputs.agentcore_lib, agentcore_runner_exe, separate_runner_exe });
+    }
     const agentcore_dns_abort_run = addTestRunArtifact(b, agentcore_dns_abort_test);
     agentcore.isolateHome(agentcore_dns_abort_run, "agentcore-dns-abort");
     const agentcore_dns_abort_step = b.step("test:agentcore-dns-abort", "Run the AgentCore ABI DNS-abort cancellation L2 suite");
