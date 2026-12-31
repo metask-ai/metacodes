@@ -20,7 +20,7 @@
 //! **诚实登记——以下未做**:
 //!   - **非流式 pSend**:返回 error.NotImplemented → auto-compact summary 在 OpenAI 路径退化成
 //!     纯丢老消息(compact_summary.summarize catch 兜底,不崩)。
-//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明的厂商有文档字段时(`request_overrides.zig`),`--max-tokens` 和 run policy 的 max_tokens override 外发原值并作请求预算;未显式指定且无 Host 声明时,catalog 或已核实内置 profile 的输出上限按 `min(limit, window / 2)` 外发并作请求预算。其余路由、未知模型和 Host 声明只进本地预算,从不外发;context window 按 Host 声明 > ModelContext > catalog > 已核实内置 profile > 128000 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
+//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明的厂商有文档字段时(`request_overrides.zig`),`--max-tokens` 和 run policy 的 max_tokens override 外发原值并作请求预算;未显式指定且无 Host 声明时,catalog 的输出上限,或已核实内置 profile 的输出上限(后者只在请求地址是该厂商的官方端点时)按 `min(limit, window / 2)` 外发并作请求预算。其余路由、非官方端点上的内置型号、未知模型和 Host 声明只进本地预算,从不外发;context window 按 Host 声明 > ModelContext > catalog > 已核实内置 profile > 128000 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
 //!   - **keep_alive=false**(每请求新连接):牺牲连接池(省 TLS 握手)换稳定性;流式池化收益小。
 //!   - thinking/o1-reasoning、prompt cache、completion(非 chat)。
 //!
@@ -279,7 +279,7 @@ pub const OpenAIClient = struct {
             .chat_completions => .openai_chat,
             .responses => .openai_responses,
         };
-        return model_limits_mod.builtinProfileLimits(vendor, self.declared_dialect.request_profile, wire, model);
+        return model_limits_mod.builtinProfileLimits(vendor, self.declared_dialect.request_profile, wire, model, self.effectiveUrl());
     }
     fn windowForWithBuiltin(self: *const OpenAIClient, model: []const u8, builtin: model_limits_mod.KnownLimits) context_pressure.Window {
         return model_limits_mod.resolveWindow(
@@ -533,8 +533,9 @@ pub const OpenAIClient = struct {
         const extra_headers = self.requestHeaders(&headers_buffer, auth, account_fba.allocator(), rid);
         const manager = try http_connection.managerClient(&self.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
-        const proxied = if (manager == null) http_proxy.openClient(&self.http_client, uri) catch |err| {
-            return client_mod.requestProxyFailure("openai", rid, err);
+        var proxy_diag: http_proxy.Diagnostic = .{};
+        const proxied = if (manager == null) http_proxy.openClient(&self.http_client, uri, &proxy_diag) catch |err| {
+            return client_mod.requestProxyFailure("openai", rid, err, proxy_diag.variable);
         } else null;
         errdefer http_proxy.releaseClient(proxied);
         const transport = manager orelse if (proxied) |p| &p.client else &self.http_client;
@@ -555,7 +556,7 @@ pub const OpenAIClient = struct {
                 return error.Aborted;
             }
             // req_ptr.* 未初始化, errdefer destroy 即可
-            return client_mod.requestSetupFailure("openai", rid, raw_err);
+            return client_mod.requestSetupFailureVia("openai", rid, proxied, raw_err);
         };
         // Ask the server to keep the connection open; `keep_alive = false`
         // still closes it once the answer is read (#573).

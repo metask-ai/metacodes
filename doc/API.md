@@ -619,6 +619,45 @@ normative model; the entry points are:
 | `<session_dir>/runtime-selection.json` | `session_selection`; a session-scoped choice never reaches `config.json` |
 | `packages/ai/src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
 
+### Network proxy
+
+Model requests and the model-list fetch read the standard proxy variables of
+the `metacodes` process. An `http://` endpoint reads, in order, `http_proxy`,
+`HTTP_PROXY`, `all_proxy`, `ALL_PROXY`; an `https://` endpoint reads
+`https_proxy`, `HTTPS_PROXY`, `all_proxy`, `ALL_PROXY`. The first variable that
+holds a usable proxy wins. These requests are model requests (Messages,
+OpenAI-compatible, Gemini and Bedrock endpoints), the model-list and catalog
+fetches, and a web search that runs through the model provider. Login and
+OAuth, MCP over HTTP and SSE, telemetry and feedback do not read these
+variables. `web_fetch`, `metacodes update` and the installer download through
+`curl`, which reads its own proxy variables.
+
+- Only `http://` proxies are used, and a proxy address may omit the scheme.
+  Credentials in the address are sent as basic authentication and are never
+  printed.
+- A variable that names another type (`socks5://`, `socks5h://`, `socks4://`,
+  `https://`) or holds a malformed address is skipped in favour of the next
+  variable. When no variable holds a usable proxy, a skipped unsupported type
+  connects directly, and the first such skip in a process writes one line that
+  names the variable to the log at the `warn` level. The default log level does
+  not show it; `METACODES_LOG=warn` does. A malformed address fails the request
+  with a configuration error that names the first malformed variable.
+- These connect directly without a proxy: `localhost`, `*.localhost`, and
+  literal IP addresses in `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `169.254.0.0/16`, `0.0.0.0`, `::1`, `::`, `fc00::/7`,
+  `fe80::/10`, and IPv4-mapped forms of these. Only literal addresses are
+  checked; a name is never resolved to decide.
+- `no_proxy` and `NO_PROXY` are both read, and a match in either one connects
+  directly. Entries are exact hosts, domain suffixes (`example.com` or
+  `.example.com`), `*`, an optional `:port`, IP literals, or CIDR ranges
+  (`203.0.113.0/24`, `2001:db8::/32`). A trailing dot is ignored, and an IPv6
+  address matches whatever spelling it uses. A malformed CIDR entry is skipped
+  and matches nothing.
+- A proxy that is set but not running fails the request with
+  `Proxy unreachable`, naming the variable. A failed TLS handshake through a
+  proxy keeps the usual TLS retry limit. Neither falls back to a direct
+  connection.
+
 ### Session auto-title
 
 A persisted interactive session whose Host asks for a title (see the opt-in
@@ -2080,7 +2119,13 @@ with placeholder text (an image *tool result* that cannot be sent becomes an
 explicit placeholder; see below). The same declaration can carry the model's
 input window and output limit (`Declaration.max_input_tokens` and
 `max_tokens`, or `ModelProfileV1` over the ABI); they outrank
-`models.toml`, the catalog (read on the Messages route only) and the defaults.
+`models.toml`, the catalog (the provider's model listing: the CLI reads it at startup on the Messages route and on the Metask chat route; a custom OpenAI-compatible or Gemini route does not fetch `/v1/models` at startup, so its listing is not used), the built-in
+profile limits and the defaults. The built-in profile limits (window and output
+limit) apply only at that provider's official endpoint; at any other endpoint
+(a `base_url` override, a gateway, a local model, a custom route) they are not
+used, the window falls back to the route's default, and no built-in output limit
+is sent. The output limit a built-in profile declares is sent only when its
+provenance is known.
 On the Messages and Bedrock routes the run policy's
 `request_overrides.max_tokens` outranks the declared output limit. On an
 OpenAI-compatible or Gemini route a declared output limit is only the local

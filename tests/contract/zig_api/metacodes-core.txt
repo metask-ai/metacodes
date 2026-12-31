@@ -8997,7 +8997,8 @@ metacodes-core.client.reportRedirect: fn reportRedirect(comptime module: []const
 metacodes-core.client.reportBodyStall: fn reportBodyStall(comptime module: []const u8, rid: log.RequestId, stall: provider_mod.RequestAbortRegistry.Stall) void
 metacodes-core.client.requestSetupFailure: fn requestSetupFailure(comptime module: []const u8, rid: log.RequestId, raw_err: anyerror) anyerror
 metacodes-core.client.requestTransportFailure: fn requestTransportFailure(comptime module: []const u8, rid: log.RequestId, comptime stage: []const u8, err: anyerror) anyerror
-metacodes-core.client.requestProxyFailure: fn requestProxyFailure(comptime module: []const u8, rid: log.RequestId, err: http_proxy.Error) anyerror
+metacodes-core.client.requestProxyFailure: fn requestProxyFailure(comptime module: []const u8, rid: log.RequestId, err: http_proxy.Error, variable: []const u8) anyerror
+metacodes-core.client.requestSetupFailureVia: fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, proxied: ?*const http_proxy.ProxiedClient, raw_err: anyerror) anyerror
 metacodes-core.client.noteConnectFailure: fn noteConnectFailure(err: anyerror) void
 metacodes-core.client.reportServerError: fn reportServerError(comptime module: []const u8, rid: log.RequestId, err_obj: []const u8, credential: ?model_error.SecretPrint) error{ ApiError, ServiceUnavailable }
 metacodes-core.client.ReadFailure: struct

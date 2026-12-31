@@ -35,13 +35,10 @@
 
 # ── DeepSeek ──
 "deepseek-v4" = 1048576
-"deepseek-flash" = 1048576
 "deepseek-reasoner" = 128000
 "deepseek-chat" = 128000
 
 # ── Qwen ──
-"qwen3.8-max" = 1000000
-"qwen3.8-flash" = 1000000
 "qwen3-max" = 256000
 "qwen-plus" = 1000000
 "qwen-flash" = 1000000

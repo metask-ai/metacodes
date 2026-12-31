@@ -14,6 +14,7 @@ const std = @import("std");
 const http_status = @import("http_status.zig");
 const http_connection = @import("http_connection.zig");
 const http_proxy = @import("http_proxy.zig");
+const log = @import("metacodes-base").util.log;
 const models_pages = @import("models_pages.zig");
 const auth_header = @import("auth_header.zig");
 const deadline_race = @import("deadline_race.zig");
@@ -169,7 +170,11 @@ fn exchange(
 
     const manager = http_connection.managerClient(&client, uri, if (authorization) |header| header.value else "") catch return error.RequestFailed;
     defer http_connection.releaseManagerClient(manager);
-    const proxied = if (manager == null) http_proxy.openClient(&client, uri) catch return error.RequestFailed else null;
+    var proxy_diag: http_proxy.Diagnostic = .{};
+    const proxied = if (manager == null) http_proxy.openClient(&client, uri, &proxy_diag) catch |err| {
+        log.warn("catalog", "proxy setup failed ({s}): {s}", .{ proxy_diag.variable, @errorName(err) });
+        return error.RequestFailed;
+    } else null;
     defer http_proxy.releaseClient(proxied);
     const transport = manager orelse if (proxied) |p| &p.client else &client;
     var http_request = transport.request(.GET, uri, .{
@@ -181,7 +186,10 @@ fn exchange(
         // That also keeps a key check honest — a host that never saw the key
         // has nothing to say about it.
         .redirect_behavior = if (credential == null) @enumFromInt(3) else .unhandled,
-    }) catch return error.RequestFailed;
+    }) catch |err| {
+        if (proxied) |p| log.warn("catalog", "proxy request failed ({s}): {s}", .{ p.variable, @errorName(err) });
+        return error.RequestFailed;
+    };
     defer http_request.deinit();
 
     http_connection.sendBodiless(&http_request) catch return error.RequestFailed;

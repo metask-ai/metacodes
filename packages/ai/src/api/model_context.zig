@@ -181,9 +181,9 @@ test "bundled 默认可解析且含主力模型" {
     try testing.expectEqual(@as(?u32, 1000000), mc.windowFor("claude-opus-4-8"));
     // sonnet-4(20250514)= 200K。
     try testing.expectEqual(@as(?u32, 200000), mc.windowFor("claude-sonnet-4-20250514"));
-    try testing.expectEqual(@as(?u32, 1000000), mc.windowFor("qwen3.8-max"));
-    try testing.expectEqual(@as(?u32, 1000000), mc.windowFor("qwen3.8-flash"));
-    try testing.expectEqual(@as(?u32, 1048576), mc.windowFor("deepseek-flash"));
+    try testing.expectEqual(@as(?u32, null), mc.windowFor("qwen3.8-max"));
+    try testing.expectEqual(@as(?u32, null), mc.windowFor("qwen3.8-flash"));
+    try testing.expectEqual(@as(?u32, null), mc.windowFor("deepseek-flash"));
     try testing.expectEqual(@as(?u32, 1048576), mc.windowFor("deepseek-v4-pro"));
     try testing.expectEqual(@as(?u32, 128000), mc.windowFor("deepseek-chat"));
     try testing.expectEqual(@as(?u32, 128000), mc.windowFor("deepseek-reasoner"));

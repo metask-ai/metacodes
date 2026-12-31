@@ -37,9 +37,12 @@ const CONTROLS = [_]controls.ControlSpec{.{
 }};
 
 /// 1,000,000-token window and 131,072 output tokens for the Qwen 3.8 line, as
-/// third-party listings report. Model Studio's own model pages do not state
-/// them (checked 2026-11), so the provenance records them as unverified
-/// (`freshness = .unknown`) until a catalog or the vendor confirms them.
+/// the Model Studio model pages state them (checked 2026-12-31:
+/// https://www.alibabacloud.com/help/en/model-studio/qwen3-8-max and
+/// https://www.alibabacloud.com/help/en/model-studio/qwen3-8-flash). The
+/// provenance stays `freshness = .unknown` because the output limit has not
+/// been tried against the live service: the window is used only at the
+/// official endpoint, and the output limit is sent only once it is known.
 const LIMITS = offer.EffectiveLimits{
     .context_window = 1_000_000,
     .max_output_tokens = 131_072,

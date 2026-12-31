@@ -379,7 +379,8 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const channel_named = config.provider_channel != null or config.provider_offer != null;
     const cli_reasoning_effort_explicit = config.reasoning_effort != null;
     const inputs = routing.prepareStartup(allocator, &config, &local_config, .run);
-    var model_source: routing.ModelSource = if (config.model_explicit) .explicit else .unset;
+    const model_named = config.model_explicit;
+    var model_source: routing.ModelSource = if (model_named) .explicit else .unset;
     var retired_warns: routing.ModelWarnDedupe = .{};
     var startup_warned_model: ?[]const u8 = null;
     const preset_facts = inputs.presets;
@@ -392,7 +393,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .io = init.io,
         .gpa = init.gpa,
         .session = &startup_metask,
-        .allow_retired_fallback = config.base_url == null,
+        .allow_retired_fallback = config.base_url == null and !model_named,
     } else null;
     const stops_unbound = !(config.dump_prompt or config.dump_plugins) and !(interactive_tui and platform_term.isatty(0));
     var stored_list: ?MetaskList = null;
@@ -997,8 +998,9 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .handed_key = if (start_key_from_flag and unbound == null) api_key else null,
         .startup_warned_model = startup_warned_model,
         .metask_custom_base_url = requested_base_url != null,
-        .check_retired_stored_global = stored_default_applied and !interactive_tui and requested_base_url == null and retired_global_replacement == null and retired_global_unreplaced == null and selectedProfileIsMetask(config),
+        .check_retired_stored_global = stored_default_applied and !model_named and !interactive_tui and requested_base_url == null and retired_global_replacement == null and retired_global_unreplaced == null and selectedProfileIsMetask(config),
         .cli_reasoning_effort_explicit = cli_reasoning_effort_explicit,
+        .model_named = model_named,
     };
     const interactive = if (interactive_tui) terminal else null;
     if (interactive) |ui| ui.beforeApp(ui.ctx, gpa, allocator, config.state_root, config.no_theme, quiet_stderr);
@@ -1203,6 +1205,7 @@ fn runService(ui: launch.Frontend.Terminal, app: *app_mod.App, config: *const ty
             .metask_custom_base_url = init_options.metask_custom_base_url,
             .check_retired_stored_global = init_options.check_retired_stored_global,
             .cli_reasoning_effort_explicit = init_options.cli_reasoning_effort_explicit,
+            .model_named = init_options.model_named,
         }, app, initial > 0) catch |err| {
             log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
             return 1;

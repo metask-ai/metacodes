@@ -409,6 +409,7 @@ pub const SessionFactory = struct {
         metask_custom_base_url: bool = false,
         check_retired_stored_global: bool = false,
         cli_reasoning_effort_explicit: bool = false,
+        model_named: bool = false,
     };
 
     config: types.Config,
@@ -422,6 +423,7 @@ pub const SessionFactory = struct {
     metask_custom_base_url: bool = false,
     check_retired_stored_global: bool = false,
     cli_reasoning_effort_explicit: bool = false,
+    model_named: bool = false,
 
     pub fn take(gpa: std.mem.Allocator, source: Source, first: ?*App, keep_first: bool) !SessionFactory {
         if (first) |app| app.detachSigintAbort();
@@ -456,6 +458,7 @@ pub const SessionFactory = struct {
             .metask_custom_base_url = source.metask_custom_base_url,
             .check_retired_stored_global = source.check_retired_stored_global,
             .cli_reasoning_effort_explicit = source.cli_reasoning_effort_explicit,
+            .model_named = source.model_named,
         };
         if (first) |app| {
             if (app.retired_built_in_global_switched) {
@@ -584,6 +587,7 @@ pub const SessionFactory = struct {
             .metask_custom_base_url = metask_custom_base_url,
             .check_retired_stored_global = check_retired,
             .cli_reasoning_effort_explicit = cli_reasoning_effort_explicit,
+            .model_named = self.model_named,
         });
         if (app.transcript_meta_error) |err| if (err == error.MigrationLockBusy) {
             app.deinit();
@@ -748,6 +752,7 @@ pub const App = struct {
     metask_listed_beside: bool = false,
     metask_live_listing_complete: bool = false,
     metask_custom_base_url: bool = false,
+    model_named: bool = false,
     retired_built_in_global_checked: bool = false,
     retired_built_in_global_switched: bool = false,
     metask_live_gateway: ?[]u8 = null,
@@ -1111,6 +1116,7 @@ pub const App = struct {
         metask_custom_base_url: bool = false,
         check_retired_stored_global: bool = false,
         cli_reasoning_effort_explicit: bool = false,
+        model_named: bool = false,
     };
 
     pub const LocalRoute = presets_mod.LocalRoute;
@@ -1193,6 +1199,7 @@ pub const App = struct {
             .metask_session_list = .{ .background = options.models_cache and !@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE") },
             .startup_warned_model = options.startup_warned_model,
             .metask_custom_base_url = options.metask_custom_base_url,
+            .model_named = options.model_named,
             // 本会话身份(路由 + transcript 目录)。`--session <id>` 显式指定(subprocess resume 复用
             // 挂起 session 的目录,task#20);否则 gen 新的。非法/非 24-char id 回退 gen。
             .session_id = if (config.session_id) |s|
@@ -4694,7 +4701,7 @@ pub const App = struct {
         host: *provider_host_mod.Host,
         selection: provider_selection_mod.RuntimeSelection,
     ) !bool {
-        if (!app.config.metask_oauth_selected or !app.metask_live_listing_complete or app.metask_custom_base_url) {
+        if (app.model_named or !app.config.metask_oauth_selected or !app.metask_live_listing_complete or app.metask_custom_base_url) {
             return error.SessionSelectionUnavailable;
         }
         const gateway = app.metask_live_gateway orelse return error.SessionSelectionUnavailable;
