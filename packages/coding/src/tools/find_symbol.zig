@@ -329,6 +329,7 @@ test "FindSymbol 无 LSP 服务 → 带提示的空结果(非裸 [],不伪装查
     // 不是裸 "[]";点名关掉它的开关(LSP 默认开,所以引导是"别用 --no-lsp"而非"加 --lsp")。
     try std.testing.expect(!std.mem.eql(u8, r, "[]"));
     try std.testing.expect(std.mem.indexOf(u8, r, "--no-lsp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r, "only headless -p mode accepts --no-lsp") != null);
     try std.testing.expect(std.mem.indexOf(u8, r, "does NOT mean") != null);
 }
 
