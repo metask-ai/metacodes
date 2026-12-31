@@ -1,0 +1,1 @@
+- Fixed sessions becoming unusable when Grep matched non-UTF-8 text or a tool returned malformed bytes. Inline results replace invalid bytes with U+FFFD before budgeting. Published binary results remain recoverable through `ReadArtifact`.
