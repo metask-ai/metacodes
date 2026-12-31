@@ -3,6 +3,10 @@ const builtin = @import("builtin");
 const harness = @import("harness");
 const core = @import("test_core");
 const cli_args = @import("cli_arguments.zig");
+const runner_app = @import("metacodes-runner").app_root;
+const runner_headless = @import("metacodes-runner").headless;
+const ppaths = @import("platform").paths;
+const psignal = @import("platform").signal;
 
 const testing = std.testing;
 
@@ -39,6 +43,14 @@ const BACKGROUND_WAIT_SSE =
     "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"waiting-for-background-job\"}}\n\n" ++
     "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const START_BG_AGENT_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_bg_agent\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_bg_agent\",\"name\":\"Task\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"description\\\":\\\"slow child\\\",\\\"prompt\\\":\\\"wait on server\\\",\\\"subagent_type\\\":\\\"general-purpose\\\",\\\"run_in_background\\\":true}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
 
 const OVERLOADED_BODY = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"fake overload\"}}";
@@ -371,7 +383,7 @@ test "L2 print timeout: unresponsive server stops on time with stderr notice and
     var server = try harness.MockServer.startCassetteSilent(&.{REPLY_SSE}, 0, 0);
     defer server.stop();
 
-    const out = try case.runWithServer(server, &.{ "-p", "--timeout", "2", "hello" });
+    const out = try case.runWithServer(server, &.{ "-p", "hello", "--timeout", "2" });
     errdefer std.debug.print("exit={d} elapsed_ms={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.exit_code, out.elapsed_ms, out.stdout, out.stderr });
     try testing.expectEqual(@as(i32, 1), out.exit_code);
     try testing.expect(out.elapsed_ms >= 1500 and out.elapsed_ms < 10_000);
@@ -442,9 +454,11 @@ test "L2 print timeout: --stream-json emits valid NDJSON lines showing timeout a
         defer server.stop();
 
         var extra: std.ArrayList([]const u8) = .empty;
-        try extra.appendSlice(a, &.{ "-p", "--timeout=2", "--stream-json" });
-        if (with_json) try extra.append(a, "--json");
-        try extra.append(a, "hello");
+        if (with_json) {
+            try extra.appendSlice(a, &.{ "-p", "hello", "--timeout=2", "--stream-json", "--json" });
+        } else {
+            try extra.appendSlice(a, &.{ "--timeout=2", "-p", "hello", "--stream-json" });
+        }
 
         const out = try case.runWithServer(server, extra.items);
         errdefer std.debug.print("with_json={any} exit={d} elapsed_ms={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ with_json, out.exit_code, out.elapsed_ms, out.stdout, out.stderr });
@@ -493,13 +507,13 @@ test "L2 print timeout: running sleep tool stops on time, kills grandchild proce
     const sid = "0123456789abcdef01234567";
     const out = try case.runWithServer(server, &.{
         "-p",
+        "run two steps",
         "--timeout",
         "3",
         "--permission",
         "bypassPermissions",
         "--session",
         sid,
-        "run two steps",
     });
     errdefer std.debug.print("exit={d} elapsed_ms={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.exit_code, out.elapsed_ms, out.stdout, out.stderr });
     try testing.expectEqual(@as(i32, 1), out.exit_code);
@@ -530,12 +544,12 @@ test "L2 print timeout: background task wait stops on time and kills background 
     defer server.stop();
 
     const out = try case.runWithServer(server, &.{
-        "-p",
         "--timeout",
         "3",
+        "-p",
+        "start background job",
         "--permission",
         "bypassPermissions",
-        "start background job",
     });
     errdefer std.debug.print("exit={d} elapsed_ms={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.exit_code, out.elapsed_ms, out.stdout, out.stderr });
     try testing.expectEqual(@as(i32, 1), out.exit_code);
@@ -554,7 +568,7 @@ test "L2 print timeout: prompt completing before timeout exits 0 immediately wit
     var server = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
     defer server.stop();
 
-    const out = try case.runWithServer(server, &.{ "-p", "--timeout", "30", "hello" });
+    const out = try case.runWithServer(server, &.{ "-p", "hello", "--timeout", "30" });
     errdefer std.debug.print("exit={d} elapsed_ms={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.exit_code, out.elapsed_ms, out.stdout, out.stderr });
     try testing.expectEqual(@as(i32, 0), out.exit_code);
     try testing.expect(out.elapsed_ms < 10_000);
@@ -572,7 +586,7 @@ test "L2 print timeout: real SIGINT while --timeout is active keeps Ctrl+C behav
     {
         var server = try harness.MockServer.startCassetteSilent(&.{REPLY_SSE}, 0, 0);
         defer server.stop();
-        const out = try case.runWithServerAndSigint(server, &.{ "-p", "--timeout", "60", "hello" });
+        const out = try case.runWithServerAndSigint(server, &.{ "-p", "hello", "--timeout", "60" });
         errdefer std.debug.print("plain sigint exit={d} elapsed_ms={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.exit_code, out.elapsed_ms, out.stdout, out.stderr });
         try testing.expectEqual(@as(i32, 1), out.exit_code);
         try testing.expect(out.elapsed_ms < 10_000);
@@ -583,7 +597,7 @@ test "L2 print timeout: real SIGINT while --timeout is active keeps Ctrl+C behav
     {
         var server = try harness.MockServer.startCassetteSilent(&.{REPLY_SSE}, 0, 0);
         defer server.stop();
-        const out = try case.runWithServerAndSigint(server, &.{ "-p", "--timeout", "60", "--json", "hello" });
+        const out = try case.runWithServerAndSigint(server, &.{ "--timeout", "60", "-p", "hello", "--json" });
         errdefer std.debug.print("json sigint exit={d} elapsed_ms={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.exit_code, out.elapsed_ms, out.stdout, out.stderr });
         try testing.expectEqual(@as(i32, 1), out.exit_code);
         try testing.expect(out.elapsed_ms < 10_000);
@@ -603,28 +617,24 @@ test "L2 print timeout: argument validation, ordering, dash-prefixed prompts, an
     defer arena.deinit();
     const a = arena.allocator();
 
-    const valid_orders = [_]struct { argv: []const [*:0]const u8, prompt: []const u8 }{
-        .{ .argv = &.{ "metacodes", "-p", "--timeout", "60", "hi" }, .prompt = "hi" },
-        .{ .argv = &.{ "metacodes", "--timeout", "60", "-p", "hi" }, .prompt = "hi" },
-        .{ .argv = &.{ "metacodes", "-p", "hi", "--timeout", "60" }, .prompt = "hi" },
-        .{ .argv = &.{ "metacodes", "--print", "--timeout", "60", "hi" }, .prompt = "hi" },
-        .{ .argv = &.{ "metacodes", "-p", "--timeout=60", "hi" }, .prompt = "hi" },
-        .{ .argv = &.{ "metacodes", "-p", "--json", "--timeout", "60", "hi" }, .prompt = "hi" },
-        .{ .argv = &.{ "metacodes", "-p", "--timeout", "60", "- list 3 items" }, .prompt = "- list 3 items" },
-        .{ .argv = &.{ "metacodes", "-p", "--timeout", "60", "-1" }, .prompt = "-1" },
-        .{ .argv = &.{ "metacodes", "-p", "--timeout", "60", "---" }, .prompt = "---" },
-        .{ .argv = &.{ "metacodes", "-p", "--timeout", "60", "--", "--timeout" }, .prompt = "--timeout" },
-        .{ .argv = &.{ "metacodes", "-p", "--timeout", "60", "--", "- list 3 items" }, .prompt = "- list 3 items" },
-        .{ .argv = &.{ "metacodes", "--timeout", "60", "-p", "- list 3 items" }, .prompt = "- list 3 items" },
-        .{ .argv = &.{ "metacodes", "-p", "- list 3 items" }, .prompt = "- list 3 items" },
-        .{ .argv = &.{ "metacodes", "-p", "-1" }, .prompt = "-1" },
-        .{ .argv = &.{ "metacodes", "-p", "-" }, .prompt = "-" },
-        .{ .argv = &.{ "metacodes", "-p", "---" }, .prompt = "---" },
-        .{ .argv = &.{ "metacodes", "-p", "--no-ff" }, .prompt = "--no-ff" },
-        .{ .argv = &.{ "metacodes", "-p", "--version" }, .prompt = "--version" },
-        .{ .argv = &.{ "metacodes", "-p", "-h" }, .prompt = "-h" },
-        .{ .argv = &.{ "metacodes", "-p", "--help" }, .prompt = "--help" },
-        .{ .argv = &.{ "metacodes", "-p", "--", "--timeout" }, .prompt = "--timeout" },
+    const valid_orders = [_]struct { argv: []const [*:0]const u8, prompt: []const u8, timeout: ?u64 }{
+        .{ .argv = &.{ "metacodes", "-p", "hi", "--timeout", "60" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "--timeout", "60", "-p", "hi" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "-p", "hi", "--timeout=60" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "--timeout=60", "-p", "hi" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "--print", "hi", "--timeout", "60" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "--timeout", "60", "--print", "hi" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "--json", "--timeout", "60", "-p", "hi" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "-p", "- list 3 items", "--timeout", "60" }, .prompt = "- list 3 items", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "--timeout", "60", "-p", "- list 3 items" }, .prompt = "- list 3 items", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "-p", "- list 3 items" }, .prompt = "- list 3 items", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "-1" }, .prompt = "-1", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "-" }, .prompt = "-", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "---" }, .prompt = "---", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "--no-ff" }, .prompt = "--no-ff", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "--version" }, .prompt = "--version", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "-h" }, .prompt = "-h", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "--help" }, .prompt = "--help", .timeout = null },
     };
     for (valid_orders) |c| {
         const cfg = cli_args.parse(c.argv, a);
@@ -632,6 +642,7 @@ test "L2 print timeout: argument validation, ordering, dash-prefixed prompts, an
         try testing.expect(cfg.parse_error == null);
         try testing.expect(!cfg.show_version);
         try testing.expectEqualStrings(c.prompt, cfg.prompt orelse "");
+        try testing.expectEqual(c.timeout, cfg.timeout_seconds);
     }
 
     const invalid_cases = [_]struct { argv: []const [*:0]const u8, needle: []const u8 }{
@@ -656,8 +667,6 @@ test "L2 print timeout: argument validation, ordering, dash-prefixed prompts, an
         .{ .argv = &.{ "metacodes", "--model", "m", "--timeout", "10" }, .needle = "requires -p/--print" },
         .{ .argv = &.{ "metacodes", "serve", "--timeout", "10" }, .needle = "requires -p/--print" },
         .{ .argv = &.{ "metacodes", "serve", "8080", "--timeout", "10" }, .needle = "requires -p/--print" },
-        .{ .argv = &.{ "metacodes", "-p", "--timeout", "10" }, .needle = "missing value for -p" },
-        .{ .argv = &.{ "metacodes", "-p", "--timeout", "10", "--" }, .needle = "missing value for -p" },
     };
     for (invalid_cases) |c| {
         const cfg = cli_args.parse(c.argv, a);
@@ -668,7 +677,7 @@ test "L2 print timeout: argument validation, ordering, dash-prefixed prompts, an
     }
 
     const unknown_cases = [_]struct { argv: []const [*:0]const u8, needle: []const u8 }{
-        .{ .argv = &.{ "metacodes", "-p", "--timeout", "60", "--unknown-flag", "hello" }, .needle = "unknown flag '--unknown-flag'" },
+        .{ .argv = &.{ "metacodes", "-p", "--timeout", "60", "hi" }, .needle = "unexpected positional argument '60'" },
         .{ .argv = &.{ "metacodes", "-p", "--unknown-flag", "hello" }, .needle = "unexpected positional argument 'hello'" },
         .{ .argv = &.{ "metacodes", "--", "--timeout" }, .needle = "unknown flag '--'" },
     };
@@ -693,6 +702,7 @@ test "L2 print timeout: argument validation, ordering, dash-prefixed prompts, an
         .{ .args = &.{ "-p", "hi", "--timeout", "abc" }, .needle = "--timeout" },
         .{ .args = &.{ "-p", "hi", "--timeout" }, .needle = "missing value for --timeout" },
         .{ .args = &.{ "-p", "hi", "--timeout", "99999999999999999999999999999" }, .needle = "--timeout" },
+        .{ .args = &.{ "-p", "--timeout", "60", "hi" }, .needle = "unexpected positional argument '60'" },
     };
     for (proc_cases) |c| {
         const out = try case.runRawArgs(c.args);
@@ -701,4 +711,103 @@ test "L2 print timeout: argument validation, ordering, dash-prefixed prompts, an
         try testing.expect(std.mem.indexOf(u8, out.stderr, "unknown flag") == null);
         try testing.expect(std.mem.indexOf(u8, out.stderr, c.needle) != null);
     }
+}
+
+const ScopedEnv = struct {
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    previous: ?[:0]u8,
+
+    fn set(allocator: std.mem.Allocator, name: []const u8, value: ?[]const u8) !ScopedEnv {
+        const previous = try ppaths.envUtf8(allocator, name);
+        try ppaths.setEnvUtf8(name, value);
+        return .{ .allocator = allocator, .name = name, .previous = previous };
+    }
+
+    fn restore(self: *ScopedEnv) void {
+        ppaths.setEnvUtf8(self.name, self.previous) catch {};
+        if (self.previous) |prev| self.allocator.free(prev);
+        self.* = undefined;
+    }
+};
+
+test "L2 print timeout: background sub-agent is aborted when timeout fires before app deinit" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try a.dupe(u8, root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)]);
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    try tmp.dir.createDirPath(testing.io, "state");
+
+    var env_home = try ScopedEnv.set(testing.allocator, "HOME", root);
+    defer env_home.restore();
+    var env_kg = try ScopedEnv.set(testing.allocator, "METACODES_KG_AUTOSTART", "0");
+    defer env_kg.restore();
+    var env_jev = try ScopedEnv.set(testing.allocator, "METACODES_JEV_URL", "off");
+    defer env_jev.restore();
+    var env_probe = try ScopedEnv.set(testing.allocator, "METACODES_NO_PROBE", "1");
+    defer env_probe.restore();
+    var env_upd = try ScopedEnv.set(testing.allocator, "METACODES_NO_UPDATE_CHECK", "1");
+    defer env_upd.restore();
+
+    var io_runtime = psignal.threadedIo(testing.allocator, .{});
+    defer io_runtime.deinit();
+
+    var server = try harness.MockServer.startCassetteSilentFrom(&.{START_BG_AGENT_SSE}, 1);
+    defer server.stop();
+    const url_z = try a.dupeZ(u8, try server.urlOwned(a));
+
+    var cfg = cli_args.parse(&.{
+        "metacodes",
+        "--timeout",
+        "2",
+        "-p",
+        "start background sub-agent",
+        "--base-url",
+        url_z.ptr,
+        "--permission",
+        "bypassPermissions",
+        "--model",
+        "claude-sonnet-4-6",
+        "--no-lsp",
+    }, a);
+    try testing.expect(cfg.parse_error == null);
+    cfg.state_root = state;
+    cfg.sessions_dir = state;
+
+    var app = try runner_app.App.init(testing.allocator, io_runtime.io(), cfg, "sk-ant-test-local");
+    defer app.deinit();
+
+    const started_ms = core.util_time.nowMs();
+    const exit_code = try runner_headless.run(app, testing.allocator, "start background sub-agent", null, false, null);
+    const elapsed_ms = core.util_time.nowMs() - started_ms;
+    errdefer std.debug.print("bg subagent timeout: exit={d} elapsed_ms={d} requests={d} reason={s}\n", .{ exit_code, elapsed_ms, server.requestCount(), @tagName(app.abort.reason()) });
+
+    try testing.expectEqual(@as(u8, 1), exit_code);
+    try testing.expect(elapsed_ms >= 1500 and elapsed_ms < 10_000);
+    try testing.expectEqual(core.util_abort.Reason.timeout, app.abort.reason());
+    try testing.expect(server.requestCount() >= 2);
+
+    const jobs = &(app.agent_jobs orelse return error.NoAgentJobs);
+    const snaps = try jobs.snapshotJobsForSession(testing.allocator, app.session_id);
+    defer @TypeOf(jobs.*).freeSnapshots(testing.allocator, snaps);
+
+    var bg_count: usize = 0;
+    for (snaps) |snap| {
+        if (snap.foreground) continue;
+        bg_count += 1;
+        const entry = jobs.getBackgroundForSession(snap.id, app.session_id) orelse return error.BackgroundJobMissing;
+        try testing.expect(entry.abort.isAborted());
+    }
+    try testing.expect(bg_count >= 1);
+
+    const settle_deadline = core.util_time.nowMs() + 5_000;
+    while (jobs.runningCountForSession(app.session_id) > 0) : (core.util_time.sleepMs(20)) {
+        if (core.util_time.nowMs() >= settle_deadline) return error.BackgroundSubAgentStillRunning;
+    }
+    try testing.expectEqual(@as(usize, 0), jobs.runningCountForSession(app.session_id));
 }

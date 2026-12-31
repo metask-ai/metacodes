@@ -359,7 +359,7 @@ metacodes                                   # interactive TUI
 metacodes --resume [<title>]                # resume a session of this directory (latest or picker if omitted)
 metacodes import codex <rollout.jsonl>      # bring a Codex session here (also claude-code, workbuddy, dsh)
 metacodes -p "explain src/main.zig" --json  # headless: one prompt, one NDJSON result
-metacodes -p --timeout 60 "run checks"      # headless: stop after 60 wall-clock seconds
+metacodes -p "run checks" --timeout 60      # headless: stop after 60 wall-clock seconds
 metacodes - --stream-json < task.txt        # headless, prompt from stdin, streaming every event as NDJSON
 metacodes serve --sessions 4                # HTTP daemon with create/destroy session routes
 metacodes doctor                            # where every runtime asset resolves from

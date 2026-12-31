@@ -235,8 +235,22 @@ const DeadlineTimer = struct {
         }
         self.app.abort.abort(.timeout);
         self.app.cancelInFlightRequest(&self.app.abort);
+        if (self.app.agent_jobs) |*jobs| _ = jobs.abortAllRunningForSession(self.app.session_id);
     }
 };
+
+fn writeTimeoutNotice(
+    timeout_seconds: ?u64,
+    abort: *const @import("metacodes-internal").util.abort.AbortSignal,
+    write_ctx: ?*anyopaque,
+    write_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void,
+) void {
+    const seconds = timeout_seconds orelse return;
+    if (abort.reason() != .timeout) return;
+    var line_buf: [64]u8 = undefined;
+    const line = std.fmt.bufPrint(&line_buf, "timed out after {d} s", .{seconds}) catch "timed out";
+    write_fn(write_ctx, line);
+}
 
 fn emitEarlyTimeout(app: *app_mod.App, allocator: std.mem.Allocator, json_output: bool, stream_json: bool) !void {
     const seconds = app.config.timeout_seconds orelse return;
@@ -249,7 +263,7 @@ fn emitEarlyTimeout(app: *app_mod.App, allocator: std.mem.Allocator, json_output
         };
         try emitJson(allocator, "", "none", &app.file_change_journal, null, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), seconds, empty_result, &app.usage, app.activeModel());
     }
-    std.debug.print("timed out after {d} s\n", .{seconds});
+    writeTimeoutNotice(seconds, &app.abort, null, defaultStderrLine);
 }
 
 /// headless 用 WriterBackend null-sink:吞掉 agent_loop 的流式输出（ANSI + tool 注解），
@@ -1174,6 +1188,7 @@ fn ensureRunControlLeanFor(
     ) catch |err| switch (err) {
         error.KernelEnvInvalid => return true,
         else => |lean_err| {
+            if (opts.abort) |sig| if (sig.reason() == .timeout) return false;
             var msg_buf: [256]u8 = undefined;
             const msg = std.fmt.allocPrint(a, "error: project rule activation refused for {s}: {s}; run metacodes doctor", .{ rules_dir, lean_trigger.formatFailure(&msg_buf, lean_err) }) catch "error: project rule activation refused; run metacodes doctor";
             write_fn(write_ctx, msg);
@@ -1253,6 +1268,7 @@ fn openRunControlFor(
             .legacy_root = lookup.legacy_root,
         },
     ) catch |err| {
+        if (abort) |sig| if (sig.reason() == .timeout) return null;
         if (err == error.ProjectKernelDigestMismatch or err == error.PromotionReattestationFailed or
             err == error.ProjectKernelConfigurationMissing or err == error.ProjectKernelConfigurationInvalid)
         {
@@ -2368,4 +2384,100 @@ test "headless I/O failure formatter explains full disk and missing directory" {
     try std.testing.expect(std.mem.indexOf(u8, describeIoFailure(error.NoSpace), "disk space") != null);
     try std.testing.expect(std.mem.indexOf(u8, describeIoFailure(error.NoParentDir), "directory does not exist") != null);
     try std.testing.expectEqualStrings("OutOfMemory", describeIoFailure(error.OutOfMemory));
+}
+
+test "headless openRunControl and ensureRunControlLeanFor suppress refusal errors on timeout" {
+    const allocator = std.testing.allocator;
+    const lean_config = @import("metacodes-internal").formal.lean_config;
+    const AbortSignal = @import("metacodes-internal").util.abort.AbortSignal;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const project_root = try std.fs.path.join(allocator, &.{ root, "workspace" });
+    defer allocator.free(project_root);
+    const state_root = try std.fs.path.join(allocator, &.{ root, "state" });
+    defer allocator.free(state_root);
+    const session_dir = try std.fs.path.join(allocator, &.{ root, "session" });
+    defer allocator.free(session_dir);
+    try @import("metacodes-internal").util.fs.mkdirParents(project_root);
+    try @import("metacodes-internal").util.fs.mkdirParents(state_root);
+    try @import("metacodes-internal").util.fs.mkdirParents(session_dir);
+    const hash = try @import("metacodes-internal").core.transcript.sessionCwdHash(allocator, project_root);
+    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer allocator.free(rules_dir);
+    try @import("metacodes-internal").util.fs.mkdirParents(rules_dir);
+    const active_path = try std.fs.path.join(allocator, &.{ rules_dir, "active.json" });
+    defer allocator.free(active_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active_path, .data = "{}" });
+    const cfg_path = try std.fs.path.join(allocator, &.{ state_root, "config.json" });
+    defer allocator.free(cfg_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+
+    platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    platform_paths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    defer {
+        platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+        platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+        platform_paths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    }
+
+    const Capture = struct {
+        lines: usize = 0,
+        last: [std.fs.max_path_bytes + 512]u8 = undefined,
+        last_len: usize = 0,
+        fn write(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.lines += 1;
+            const n = @min(line.len, self.last.len);
+            @memcpy(self.last[0..n], line[0..n]);
+            self.last_len = n;
+        }
+    };
+
+    const lookup: project_activation.RulesLookup = .{
+        .session_dir = session_dir,
+        .state_root = state_root,
+        .project_root = project_root,
+        .cwd = project_root,
+        .legacy_root = null,
+    };
+    const sid = @import("metacodes-internal").core.session_id.SessionId.fromSlice("0123456789abcdef0123456f").?;
+
+    var timeout_abort = AbortSignal.init();
+    timeout_abort.abort(.timeout);
+
+    var lean_timeout_cap = Capture{};
+    try std.testing.expect(!ensureRunControlLeanFor(allocator, lookup, true, &timeout_abort, .{
+        .prefix_dir = root,
+        .state_root = state_root,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    }, &lean_timeout_cap, Capture.write, null));
+    try std.testing.expectEqual(@as(usize, 0), lean_timeout_cap.lines);
+    writeTimeoutNotice(2, &timeout_abort, &lean_timeout_cap, Capture.write);
+    try std.testing.expectEqual(@as(usize, 1), lean_timeout_cap.lines);
+    try std.testing.expectEqualStrings("timed out after 2 s", lean_timeout_cap.last[0..lean_timeout_cap.last_len]);
+
+    try platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", "relative-kernel");
+    var open_timeout_cap = Capture{};
+    if (openRunControlFor(allocator, lookup, sid, &timeout_abort, &open_timeout_cap, Capture.write)) |value| {
+        value.deinit();
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(usize, 0), open_timeout_cap.lines);
+    writeTimeoutNotice(5, &timeout_abort, &open_timeout_cap, Capture.write);
+    try std.testing.expectEqual(@as(usize, 1), open_timeout_cap.lines);
+    try std.testing.expectEqualStrings("timed out after 5 s", open_timeout_cap.last[0..open_timeout_cap.last_len]);
+
+    var ctrl_c_abort = AbortSignal.init();
+    ctrl_c_abort.abort(.user_ctrl_c);
+    var open_ctrl_c_cap = Capture{};
+    if (openRunControlFor(allocator, lookup, sid, &ctrl_c_abort, &open_ctrl_c_cap, Capture.write)) |value| {
+        value.deinit();
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(open_ctrl_c_cap.lines >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, open_ctrl_c_cap.last[0..open_ctrl_c_cap.last_len], "project rule activation refused") != null);
 }
