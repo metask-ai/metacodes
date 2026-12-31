@@ -487,12 +487,23 @@ fn refuses_resume(detail: &str) -> bool {
     detail.starts_with("error: --resume:") || detail.starts_with("error: cannot resume session ")
 }
 
+const PICK_IN_A_TERMINAL: &str = " Run --resume in a terminal to pick one.";
+
 pub fn start_refusal(detail: &str) -> (String, i32) {
     if refuses_resume(detail) {
         (format!("{detail}\n"), EXIT_FAILURE)
     } else {
         (format!("error: {detail}\n"), EXIT_USAGE)
     }
+}
+
+pub fn start_refusal_for(detail: &str, can_fullscreen: bool) -> (String, i32) {
+    let detail = if !can_fullscreen && refuses_resume(detail) {
+        detail.strip_suffix(PICK_IN_A_TERMINAL).unwrap_or(detail)
+    } else {
+        detail
+    };
+    start_refusal(detail)
 }
 
 #[cfg(not(feature = "kernel"))]
@@ -672,7 +683,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     match result {
         Ok(()) => EXIT_OK,
         Err(err) if refused.get() || refuses_resume(&err.to_string()) => {
-            let (line, code) = start_refusal(&err.to_string());
+            let (line, code) = start_refusal_for(&err.to_string(), interactive_tty);
             write_stderr(&line);
             code
         }

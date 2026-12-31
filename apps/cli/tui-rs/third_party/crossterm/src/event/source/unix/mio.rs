@@ -207,6 +207,10 @@ impl EventSource for UnixInternalEventSource {
         self.parser.flush_held_esc()
     }
 
+    fn set_lone_esc_wait(&mut self, wait: Duration) {
+        self.parser.lone_esc_timeout = wait;
+    }
+
     #[cfg(feature = "event-stream")]
     fn waker(&self) -> Waker {
         self.waker.clone()
@@ -224,6 +228,7 @@ struct Parser {
     buffer: Vec<u8>,
     internal_events: VecDeque<InternalEvent>,
     lone_esc_since: Option<Instant>,
+    lone_esc_timeout: Duration,
 }
 
 impl Default for Parser {
@@ -247,6 +252,7 @@ impl Default for Parser {
             // is processed -> events pushed.
             internal_events: VecDeque::with_capacity(128),
             lone_esc_since: None,
+            lone_esc_timeout: LONE_ESC_WAIT,
         }
     }
 }
@@ -287,7 +293,7 @@ impl Parser {
 
     fn lone_esc_wait(&self) -> Option<Duration> {
         self.lone_esc_since
-            .map(|since| LONE_ESC_WAIT.saturating_sub(since.elapsed()))
+            .map(|since| self.lone_esc_timeout.saturating_sub(since.elapsed()))
     }
 
     fn flush_lone_esc(&mut self) -> Option<InternalEvent> {
@@ -519,6 +525,36 @@ mod tests {
         assert_eq!(
             [next(&mut source), next(&mut source)],
             bracket_then_shift_a()
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_longer_lone_esc_wait_joins_a_slow_split_arrow_and_still_flushes_after_expiry() {
+        let (mut source, mut peer) = source_with_peer();
+        source.set_lone_esc_wait(Duration::from_millis(500));
+        peer.write_all(b"\x1B").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
+        peer.write_all(b"[D").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(100))).unwrap(),
+            Some(plain(KeyCode::Left))
+        );
+
+        peer.write_all(b"\x1B").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        source.parser.lone_esc_since = Instant::now().checked_sub(Duration::from_millis(500));
+        assert_eq!(
+            source.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(plain(KeyCode::Esc))
         );
     }
 

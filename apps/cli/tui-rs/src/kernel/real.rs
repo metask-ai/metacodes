@@ -884,8 +884,11 @@ unsafe extern "C" fn on_pending_input(
     if ctx.is_null() {
         return 0;
     }
-    let bridge = unsafe { &*(ctx as *const Bridge) };
-    u32::from(bridge.queued_input.load(Ordering::Acquire))
+    crate::term::catch_quietly(|| {
+        let bridge = unsafe { &*(ctx as *const Bridge) };
+        u32::from(bridge.queued_input.load(Ordering::Acquire))
+    })
+    .unwrap_or(0)
 }
 
 fn view(text: &str) -> raw::metask_agentcore_bytes_view_v1 {

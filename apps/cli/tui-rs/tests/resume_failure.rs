@@ -257,25 +257,55 @@ fn a_session_chosen_at_startup_that_does_not_open_brings_the_list_back_with_the_
 
 #[test]
 fn a_session_named_at_startup_that_does_not_open_leads_to_the_list_with_the_reason() {
-    for missing in [false, true] {
+    for case in ["too_large", "deleted", "missing"] {
         let mut d = driver(true, ["first work", "second work"]);
-        if missing {
-            d.kernel.share.disk.remove(FIRST);
-        } else {
-            fails_to_open(&mut d, TOO_LARGE);
+        match case {
+            "deleted" => {
+                d.kernel.share.disk.remove(FIRST);
+            }
+            "missing" => {
+                d.kernel.share.unreachable = true;
+            }
+            _ => {
+                fails_to_open(&mut d, TOO_LARGE);
+            }
         }
         named_at_startup(&mut d);
         shows(&d, "Could not open 'first work': ");
-        if missing {
-            shows(
-                &d,
-                "session not found, or it cannot be read; check permissions.",
-            );
-        } else {
-            shows(&d, TOO_LARGE_SAID);
+        match case {
+            "deleted" => {
+                shows(&d, "this session was deleted in another app.");
+                hides(&d, "check permissions");
+            }
+            "missing" => {
+                shows(
+                    &d,
+                    "session not found, or it cannot be read; check permissions.",
+                );
+                hides(&d, "deleted");
+            }
+            _ => {
+                shows(&d, TOO_LARGE_SAID);
+            }
         }
         only_a_chosen_new_session_takes_messages(&mut d);
     }
+}
+
+#[test]
+fn resuming_a_session_deleted_elsewhere_says_it_was_deleted() {
+    let mut d = driver(true, ["first work", "second work"]);
+    d.kernel.resume_id = Some(SECOND.into());
+    d.kernel.history = conversation("second");
+    metacodes_tui::app::replay(&mut d.state, &conversation("second"));
+    send(&mut d, "/resume");
+    d.kernel.share.disk.remove(FIRST);
+    press(&mut d, KeyCode::Enter);
+    shows(
+        &d,
+        "Could not open 'first work': this session was deleted in another app. You are still in the session you had open.",
+    );
+    hides(&d, "check permissions");
 }
 
 #[test]
@@ -629,7 +659,7 @@ fn a_session_list_that_may_not_be_read_names_the_directory() {
         "CoreError: {}",
         mark_denied("this process may not read them", "/work/sessions")
     );
-    let told = "Could not list saved sessions: no permission to read /work/sessions: CoreError: this process may not read them.";
+    let told = "Could not list saved sessions: no permission to read /work/sessions.";
     for at_startup in [false, true] {
         let mut d = if at_startup {
             let mut d = started_with_the_list(true);
@@ -644,6 +674,7 @@ fn a_session_list_that_may_not_be_read_names_the_directory() {
         });
         shows(&d, told);
         hides(&d, "session_access_denied");
+        hides(&d, "CoreError");
         assert_eq!(d.state.resume_picker.is_some(), at_startup);
     }
 }

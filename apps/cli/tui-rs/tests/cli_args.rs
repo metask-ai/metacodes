@@ -1003,3 +1003,26 @@ fn a_resume_the_engine_refuses_at_startup_is_reported_once_with_the_cli_exit_cod
         ("error: unknown provider 'x'\n".to_string(), EXIT_USAGE)
     );
 }
+
+#[test]
+fn start_refusal_for_strips_picker_hint_for_piped_stdin_and_dumb_term() {
+    use metacodes_tui::app::lines::draws_tui;
+    use metacodes_tui::entry::EXIT_FAILURE;
+    use metacodes_tui::entry::start_refusal_for;
+
+    let raw = "error: --resume: no session matching 'x' (3 sessions in this directory). Run --resume in a terminal to pick one.";
+    let trimmed = "error: --resume: no session matching 'x' (3 sessions in this directory).\n";
+
+    assert_eq!(
+        start_refusal_for(raw, draws_tui(false, Some("xterm-256color"))),
+        (trimmed.to_string(), EXIT_FAILURE)
+    );
+    assert_eq!(
+        start_refusal_for(raw, draws_tui(true, Some("dumb"))),
+        (trimmed.to_string(), EXIT_FAILURE)
+    );
+    assert_eq!(
+        start_refusal_for(raw, draws_tui(true, Some("xterm-256color"))),
+        (format!("{raw}\n"), EXIT_FAILURE)
+    );
+}
