@@ -117,6 +117,7 @@ jobs:
       sdk: ${{ steps.decide.outputs.sdk }}
       tui_kernel: ${{ steps.decide.outputs.tui_kernel }}
       tui_rs: ${{ steps.decide.outputs.tui_rs }}
+      tui_macos: ${{ steps.decide.outputs.tui_macos }}
       reason: ${{ steps.decide.outputs.reason }}
       doc_references: ${{ steps.decide.outputs.doc_references }}
       release_docs: ${{ steps.decide.outputs.release_docs }}
@@ -1003,7 +1004,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_agentcore_release -v
       - name: Runner plan and VM pool unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
-        run: python3 -m unittest scripts.tests.test_ci_pool_plan scripts.tests.test_vm_pool scripts.tests.test_git_bash_anchor -v
+        run: python3 -m unittest scripts.tests.test_ci_pool_plan scripts.tests.test_vm_pool scripts.tests.test_git_bash_anchor scripts.tests.test_ci_cache_prune -v
       - name: Diff whitespace check
         if: matrix.checks && env.FAST_PATH != 'true'
         run: git diff --check
@@ -1418,9 +1419,10 @@ jobs:
           - os: Windows
             runner: windows-latest
             target: x86_64-windows-msvc
-    runs-on: ${{ needs.scope.outputs.tui_kernel == 'false' && 'ubuntu-latest' || matrix.runner }}
+    runs-on: ${{ (needs.scope.outputs.tui_kernel == 'false' || (matrix.os == 'macOS' && needs.scope.outputs.tui_macos == 'false')) && 'ubuntu-latest' || matrix.runner }}
     env:
       TUI_KERNEL: ${{ needs.scope.outputs.tui_kernel }}
+      TUI_MACOS: ${{ needs.scope.outputs.tui_macos }}
       RUST_TOOLCHAIN: 1.98.0
       CARGO_TERM_COLOR: never
     steps:
@@ -1429,28 +1431,28 @@ jobs:
           REASON: ${{ needs.scope.outputs.reason }}
         run: echo "$REASON"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: env.TUI_KERNEL != 'false'
+        if: env.TUI_KERNEL != 'false' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: env.TUI_KERNEL != 'false'
+        if: env.TUI_KERNEL != 'false' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         with:
           version: 0.16.0
           use-cache: false
       - name: Restore the Zig cache main saved
-        if: env.TUI_KERNEL != 'false'
+        if: env.TUI_KERNEL != 'false' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
           restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
       - name: Rust toolchain
-        if: env.TUI_KERNEL != 'false'
+        if: env.TUI_KERNEL != 'false' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         shell: bash
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - name: Rust TUI on this tree's kernel
-        if: env.TUI_KERNEL != 'false'
+        if: env.TUI_KERNEL != 'false' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         shell: bash
         run: scripts/ci_tui_kernel.sh ${{ matrix.target }}
 
@@ -1472,6 +1474,7 @@ jobs:
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       TUI_RS: ${{ needs.scope.outputs.tui_rs }}
+      TUI_MACOS: ${{ needs.scope.outputs.tui_macos }}
       RUST_TOOLCHAIN: 1.98.0
       CARGO_TERM_COLOR: never
     steps: &tui-rs-steps
@@ -1480,9 +1483,9 @@ jobs:
           REASON: ${{ needs.scope.outputs.reason }}
         run: echo "$REASON"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
       - name: Check out the bundle reader and release ledger
-        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && matrix.os != 'Windows'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false') && matrix.os != 'Windows'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: 16ad0fbbc191b906e238b2e043e628ab26a7caf5
@@ -1493,13 +1496,13 @@ jobs:
             /scripts/
             /sdk/agentcore-releases.json
       - name: Rust toolchain
-        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - name: Fetch the locked AgentCore bundle
-        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && matrix.os != 'Windows'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false') && matrix.os != 'Windows'
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
@@ -1507,7 +1510,7 @@ jobs:
           bundle=$(python3 .bundle-tools/scripts/agentcore_release.py fetch-bundle --lock "apps/cli/tui-rs/agentcore-lock/$TARGET.json" --out "$RUNNER_TEMP/sdk")
           echo "METASK_AGENTCORE_BUNDLE_DIR=$bundle" >> "$GITHUB_ENV"
       - name: Rust TUI on its released kernel
-        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         run: scripts/ci_tui_rs.sh ${{ matrix.target }}
 
   tui-rs:
@@ -1525,13 +1528,14 @@ jobs:
           - os: Windows
             runner: windows-latest
             target: x86_64-windows-msvc
-    runs-on: ${{ (needs.release-fast-path.outputs.fast == 'true' || needs.scope.outputs.tui_rs == 'false') && 'ubuntu-latest' || matrix.runner }}
+    runs-on: ${{ (needs.release-fast-path.outputs.fast == 'true' || needs.scope.outputs.tui_rs == 'false' || (matrix.os == 'macOS' && needs.scope.outputs.tui_macos == 'false')) && 'ubuntu-latest' || matrix.runner }}
     defaults:
       run:
         shell: bash
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       TUI_RS: ${{ needs.scope.outputs.tui_rs }}
+      TUI_MACOS: ${{ needs.scope.outputs.tui_macos }}
       RUST_TOOLCHAIN: 1.98.0
       CARGO_TERM_COLOR: never
     steps: *tui-rs-steps
@@ -2328,3 +2332,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci_scope.py merged --since "24 hours ago" --repository "$GITHUB_REPOSITORY"
+
+  prune-warm-caches:
+    name: Prune superseded warm caches
+    needs: [gates-linux, gates-macos, windows-gates, cli-pty, cli-pty-windows, sdk-bindings, sdk-bindings-linux, sdk-bindings-macos]
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Prune superseded Zig warm caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_cache_prune.py --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --best-effort
