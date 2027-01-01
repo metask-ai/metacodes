@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -21,7 +22,6 @@ use portable_pty::MasterPty;
 use portable_pty::PtySize;
 use portable_pty::native_pty_system;
 
-pub const BIN: &str = env!("CARGO_BIN_EXE_metacodes-tui");
 pub const F12: &[u8] = b"\x1b[24~";
 pub const PLAY_SPLASH: &str = "TUI_RS_TEST_PLAY_SPLASH";
 pub const F9: &[u8] = b"\x1b[20~";
@@ -122,7 +122,7 @@ impl<'a> Spawn<'a> {
         std::fs::write(&path, script).expect("write script");
         (
             Self {
-                program: BIN,
+                program: bin(),
                 args: vec![
                     "--fake-script".to_string(),
                     path.to_string_lossy().into_owned(),
@@ -653,8 +653,25 @@ pub fn count(hay: &[u8], needle: &[u8]) -> usize {
     hay.windows(needle.len()).filter(|w| *w == needle).count()
 }
 
+pub fn bin() -> &'static str {
+    static PROGRAM: OnceLock<String> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        std::env::var("CARGO_BIN_EXE_metacodes-tui")
+            .expect("cargo sets CARGO_BIN_EXE_metacodes-tui")
+    })
+}
+
+pub fn manifest_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+        )
+    })
+}
+
 pub fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    manifest_dir()
         .ancestors()
         .nth(3)
         .expect("repo root")

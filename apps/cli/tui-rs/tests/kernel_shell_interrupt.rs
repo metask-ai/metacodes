@@ -22,7 +22,7 @@ fn shell_result_has(s: &Session, needle: &str) -> bool {
 
 fn kernel_spawn(provider: &MockProvider, state: &std::path::Path) -> Spawn<'static> {
     Spawn {
-        program: BIN,
+        program: bin(),
         args: vec![
             "--provider".to_string(),
             "anthropic".to_string(),

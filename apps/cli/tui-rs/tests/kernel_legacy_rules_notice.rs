@@ -7,7 +7,6 @@ use std::io::Write;
 use std::process::Command;
 use std::process::Stdio;
 
-use common::BIN;
 use kernel_support::MockProvider;
 use kernel_support::Step;
 use serde_json::json;
@@ -38,7 +37,7 @@ fn run_touch_told(config: Option<&str>, settings: Option<&str>, sandbox: Option<
         Step::Tool("Bash".into(), json!({"command": "touch made.txt"})),
         Step::Text("finished".into()),
     ]);
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(common::bin())
         .args([
             "--provider",
             "anthropic",

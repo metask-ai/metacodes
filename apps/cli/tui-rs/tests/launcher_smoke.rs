@@ -46,7 +46,7 @@ fn install() -> Install {
     std::fs::create_dir_all(&bin).expect("bin");
     let launcher = bin.join(LAUNCHER);
     runnable::copy(&built, &launcher);
-    runnable::copy(Path::new(BIN), &bin.join(TUI));
+    runnable::copy(Path::new(common::bin()), &bin.join(TUI));
     Install {
         _dir: dir,
         launcher,

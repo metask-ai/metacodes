@@ -18,7 +18,7 @@ fn start_with_state(dir: tempfile::TempDir, state: &std::path::Path) -> Session 
         std::fs::write(&script, "pace manual\n").unwrap();
     }
     let spec = Spawn {
-        program: common::BIN,
+        program: common::bin(),
         args: vec![
             "--fake-script".into(),
             script.to_string_lossy().into_owned(),
@@ -251,7 +251,7 @@ fn start_with_erase(erase: &str) -> Session {
             "stty erase \"$1\"; shift; exec \"$@\"".into(),
             "sh".into(),
             erase.into(),
-            common::BIN.into(),
+            common::bin().into(),
             "--fake-script".into(),
             script.to_string_lossy().into_owned(),
             "--state-dir".into(),
