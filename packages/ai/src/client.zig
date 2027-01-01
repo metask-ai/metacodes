@@ -736,6 +736,14 @@ fn noteProxyUnreachable(variable: []const u8, err: anyerror) void {
     model_error.noteTransportFailure(.connection, .retryable, std.fmt.bufPrint(&buf, "Could not reach the proxy set by {s}: {s}.", .{ variable, @errorName(err) }) catch "Could not reach the proxy.");
 }
 
+fn tunnelledSetupError(raw_err: anyerror, os_tag: std.Target.Os.Tag) anyerror {
+    const err = requestSetupError(raw_err, os_tag);
+    return switch (err) {
+        error.ConnectFailed, error.ConnectionResetByPeer => error.TlsInitializationFailed,
+        else => err,
+    };
+}
+
 pub fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, proxied: ?*const http_proxy.ProxiedClient, raw_err: anyerror) anyerror {
     const p = proxied orelse return requestSetupFailure(module, rid, raw_err);
     if (raw_err == error.Aborted) return error.Aborted;
@@ -748,7 +756,8 @@ pub fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, p
         model_error.noteTransportFailure(.connection, .not_retryable, detail);
         return error.ProxyRejected;
     };
-    const err = requestSetupError(raw_err, builtin.os.tag);
+    const tunnelled = if (p.tunnel) |*tunnel| tunnel.established else false;
+    const err = if (tunnelled) tunnelledSetupError(raw_err, builtin.os.tag) else requestSetupError(raw_err, builtin.os.tag);
     log.errId(module, rid, "proxy request setup failed ({s}): {s}", .{ p.variable, @errorName(err) });
     if (!isTransientNetworkError(err)) return error.RequestFailed;
     if (err == error.TlsInitializationFailed) return err;
@@ -3161,6 +3170,31 @@ test "a request that starts after a proxy failure reports its own failure" {
     const said = last_error.take(&buf) orelse "";
     try std.testing.expect(std.mem.indexOf(u8, said, "RequestFailed") != null);
     try std.testing.expect(std.mem.indexOf(u8, said, "Proxy") == null);
+}
+
+test "a handshake reset inside an open proxy tunnel is a TLS failure, not an unreachable proxy" {
+    try std.testing.expectEqual(error.TlsInitializationFailed, tunnelledSetupError(error.Unexpected, .windows));
+    try std.testing.expectEqual(error.Unexpected, tunnelledSetupError(error.Unexpected, .macos));
+    try std.testing.expectEqual(error.ConnectionTimedOut, tunnelledSetupError(error.ConnectionTimedOut, .windows));
+    var host = "localhost".*;
+    var proxied = http_proxy.ProxiedClient{
+        .client = .{ .allocator = std.testing.allocator, .io = std.testing.io },
+        .proxy = .{ .protocol = .plain, .host = .{ .bytes = &host }, .authorization = null, .port = 8080, .supports_connect = true },
+        .tunnel = .{ .inner_io = std.testing.io, .proxy_host = .{ .bytes = &host }, .proxy_port = 8080, .target_host = &host, .target_port = 443, .authorization = null },
+        .host_bytes = &host,
+        .authorization = null,
+        .variable = "HTTPS_PROXY",
+    };
+    defer proxied.client.deinit();
+    last_error.clear();
+    defer last_error.clear();
+    const rid = log.genRequestId();
+    proxied.tunnel.?.established = true;
+    try std.testing.expectEqual(error.TlsInitializationFailed, requestSetupFailureVia("client", rid, &proxied, error.ConnectionResetByPeer));
+    try std.testing.expect(!last_error.holdsProxyDiagnosis());
+    proxied.tunnel.?.established = false;
+    try std.testing.expectEqual(error.ConnectionResetByPeer, requestSetupFailureVia("client", rid, &proxied, error.ConnectionResetByPeer));
+    try std.testing.expect(last_error.holdsProxyDiagnosis());
 }
 
 test "proxy connect timeouts use the pre-send budget and keep only the final diagnosis" {

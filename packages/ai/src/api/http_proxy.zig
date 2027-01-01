@@ -64,6 +64,7 @@ const TunnelIo = struct {
     target_port: u16,
     authorization: ?[]const u8,
     rejected_status: ?u16 = null,
+    established: bool = false,
 
     fn io(self: *TunnelIo) std.Io {
         return .{
@@ -115,6 +116,7 @@ const TunnelIo = struct {
             if (status >= 400 and status < 500 and status != 408 and status != 429) self.rejected_status = status;
             return error.ConnectionRefused;
         }
+        self.established = true;
         return stream.socket;
     }
 };
