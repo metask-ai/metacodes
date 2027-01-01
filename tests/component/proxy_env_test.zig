@@ -370,3 +370,53 @@ test "L2 proxy: a user cancel reaches a proxy that accepts and never answers CON
     const second = proxy.requestAt(1).?.raw;
     try std.testing.expect(std.mem.startsWith(u8, second, "CONNECT api.example.test:443 HTTP/1.1\r\n"));
 }
+
+test "L2 proxy #1861: a CONNECT 407 does not spend the pre-send retry budget" {
+    const RetryProbe = struct {
+        max_attempts: u32 = 0,
+        pre_send: u32 = 0,
+
+        fn failed(ctx: *anyopaque, attempt: u32, max: u32, _: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.max_attempts = max;
+            return attempt < 2;
+        }
+
+        fn beforeAttempt(_: *anyopaque, _: u32, _: u32) bool {
+            return true;
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+    var proxy = try harness.MockServer.startRepeatingStatus("", "HTTP/1.1 407 Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"test\"\r\n");
+    defer proxy.stop();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTPS_PROXY", try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{proxy.port}));
+    var client = cc.client_mod.Client.initWithBaseUrl(arena, io_runtime.io(), "proxy-test-key", "claude-sonnet-4-20250514", TLS_TARGET_URL);
+    defer client.deinit();
+    var probe = RetryProbe{};
+    const reporter = cc.api_provider.RetryReporter{
+        .state = &probe,
+        .failedFn = RetryProbe.failed,
+        .beforeAttemptFn = RetryProbe.beforeAttempt,
+        .connect_budget_enabled = true,
+        .connect_not_sent_failures_out = &probe.pre_send,
+    };
+    const result = client.provider().sendStreamRetry(&MESSAGES, null, null, null, null, null, 10, 1, reporter, "");
+    if (result) |response| {
+        var opened = response;
+        opened.deinit();
+        return error.TestExpectedFailure;
+    } else |err| {
+        errdefer std.debug.print("407: CONNECT requests={d}, pre-send failures={d}, retry max={d}, result={s}\n", .{ proxy.requestCount(), probe.pre_send, probe.max_attempts, @errorName(err) });
+        const first = proxy.requestAt(0) orelse return error.MissingConnect;
+        try std.testing.expect(std.mem.startsWith(u8, first.raw, "CONNECT api.example.test:443 HTTP/1.1\r\n"));
+        try std.testing.expectEqual(@as(usize, 1), proxy.requestCount());
+        try std.testing.expectEqual(@as(u32, 0), probe.max_attempts);
+        try std.testing.expectEqual(@as(u32, 0), probe.pre_send);
+    }
+}

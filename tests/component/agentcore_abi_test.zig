@@ -35827,6 +35827,25 @@ test "L2 Metask #1571: a turn on a kept Messages route that the gateway refuses 
     try std.testing.expectEqual(@as(usize, 5), move.gateway.requestCount());
 }
 
+test "L2 Metask #1861: a 503 before switching from Messages to Chat does not cancel the retry of a second 503" {
+    const unavailable = "HTTP/1.1 503 Service Unavailable";
+    const overload = "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"temporary overload\"}}";
+    var move: EndpointMove = undefined;
+    try move.start(
+        &.{ STALE_MESSAGES_LISTING, overload, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, overload, OPENAI_FINAL_SSE },
+        &.{ HTTP_OK, unavailable, HTTP_BAD_REQUEST, HTTP_OK, unavailable, HTTP_OK },
+        RENEWAL_ACCESS_1,
+    );
+    defer move.stop();
+    move.gateway.extra_response_headers = "retry-after: 0\r\n";
+    const result = try move.run(1);
+    errdefer std.debug.print("503 across endpoints: stop={d}, aborted={}, chat notice={}, model errors={d}\n", .{ result.stop_reason_code, result.stop_reason_code == wire.STOP_ABORTED, move.probe.named_chat, move.probe.model_errors });
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions ", "POST /v1/chat/completions " });
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(move.probe.named_chat);
+    try std.testing.expectEqual(@as(usize, 0), move.probe.model_errors);
+}
+
 const SIGNED_ANSWER_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n" ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" ++
