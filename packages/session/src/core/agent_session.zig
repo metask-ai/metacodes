@@ -2230,6 +2230,7 @@ pub const AgentSession = struct {
     /// Provider, like `response_observer`; null leaves compaction to the
     /// loop's own token-window policy.
     compaction_control: ?@import("metacodes-coding").core.compaction_control.Control = null,
+    run_save: ?@import("metacodes-coding").core.run_save.Hook = null,
     provider_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST,
     /// Host input submitted to the active Run (#270). Opened at admission,
     /// closed on every path that ends the Run; between Runs it keeps the
@@ -4951,6 +4952,10 @@ pub const AgentSession = struct {
         self.compaction_control = control;
     }
 
+    pub fn setRunSave(self: *AgentSession, hook: ?@import("metacodes-coding").core.run_save.Hook) void {
+        self.run_save = hook;
+    }
+
     pub fn setProviderRequestBytesCap(self: *AgentSession, cap: usize) void {
         self.provider_request_bytes_cap = cap;
     }
@@ -5303,6 +5308,7 @@ pub const AgentSession = struct {
             .response_observer = self.response_observer,
             .metask_ledger_protocol = if (self.metask_ledger) @import("metacodes-ai").provider.metask_ledger.protocolFor(self.provider.kind()) else null,
             .compaction_control = self.compaction_control,
+            .run_save = self.run_save,
             .provider_request_bytes_cap = self.provider_request_bytes_cap,
             .run_inputs = &self.run_inputs,
             .emit_tool_cards = true,

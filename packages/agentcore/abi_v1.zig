@@ -1123,6 +1123,7 @@ const AbiSession = struct {
     hold: session_hold.Hold = .none,
     presence: session_presence.Publisher = .{},
     transcript_writer: ?core.transcript.Writer = null,
+    run_saves: ?core.transcript.RunSaves = null,
     auto_title: core.session_autotitle_runner.AutoTitleRunner = core.session_autotitle_runner.AutoTitleRunner.init(allocator),
     auto_title_enabled: bool = false,
     transcript_model: []u8 = &.{},
@@ -3151,6 +3152,16 @@ const AbiSession = struct {
         return outcome;
     }
 
+    fn beginRunSaves(self: *AbiSession) void {
+        self.run_saves = if (self.transcript_writer) |*writer| .{ .writer = writer } else null;
+        self.core_session.setRunSave(if (self.run_saves) |*saves| saves.hook() else null);
+    }
+
+    fn endRunSaves(self: *AbiSession) void {
+        self.core_session.setRunSave(null);
+        self.run_saves = null;
+    }
+
     fn persistFirst(self: *AbiSession) void {
         switch (self.hold) {
             .syncing => |*unconfirmed| if (self.transcript_writer != null and unconfirmed.opened == .none) {
@@ -4914,6 +4925,8 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
+        self.beginRunSaves();
+        defer self.endRunSaves();
         const prev_request_cap = self.core_session.provider_request_bytes_cap;
         const request_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
         self.core_session.setProviderRequestBytesCap(request_cap);
@@ -5112,6 +5125,8 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
+        self.beginRunSaves();
+        defer self.endRunSaves();
         const prev_request_cap = self.core_session.provider_request_bytes_cap;
         const request_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
         self.core_session.setProviderRequestBytesCap(request_cap);

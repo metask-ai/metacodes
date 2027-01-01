@@ -24761,6 +24761,48 @@ test "L2 transcript: a Session created with persist_transcript is saved where li
     try std.testing.expect(second == null);
 }
 
+test "L2 transcript: saving a turn as it goes changes no byte of any request" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = try transcriptWorkspace(&fixture);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(fixture.arena(), &.{ root, "tree.txt" }), .data = "cedar\n" });
+    const reads = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_read\",\"name\":\"Read\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"tree.txt\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+    const bodies = [_][]const u8{ reads, teamTextSse("a cedar"), teamTextSse("still a cedar") };
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &tools;
+    runtime_config.builtin_tool_count = tools.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer _ = fixture.api.runtime().destroy()(runtime.?, &diagnostic);
+    var requests: [2][bodies.len][]const u8 = undefined;
+    for (&requests, [_]u32{ 0, 1 }) |*sent, persist| {
+        var server = try harness.MockServer.startCassette(&bodies, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithTools(&fixture, runtime.?, url, root, persist, "", &tools, &session));
+        try runTranscriptText(&fixture, session, 1, "which tree is it?");
+        try runTranscriptText(&fixture, session, 2, "and now?");
+        try std.testing.expectEqual(bodies.len, server.requestCount());
+        for (sent, 0..) |*body, index| body.* = try fixture.arena().dupe(u8, (server.requestAt(index) orelse return error.NoRequestCaptured).body());
+    }
+    for (requests[0], requests[1]) |unsaved, saved| try std.testing.expectEqualStrings(unsaved, saved);
+    for ([_][]const u8{ "toolu_read", "cedar", "a cedar", "and now?" }) |said| try std.testing.expect(std.mem.indexOf(u8, requests[1][2], said) != null);
+    try std.testing.expect(std.mem.indexOf(u8, requests[1][2], "No result was recorded") == null);
+}
+
 fn listedTitle(fixture: *AuthFixture, cwd: []const u8, session_id: []const u8) ![]const u8 {
     const request = try std.fmt.allocPrint(fixture.arena(), "{{\"cwd\":{s}}}", .{try quoted(fixture, cwd)});
     const listed = try expectProviderOk(fixture, try runtimeJson(fixture, fixture.api.transcript().listSessions(), request));
@@ -38349,6 +38391,16 @@ const RestoreRig = struct {
         try std.Io.Dir.cwd().createDirPath(std.testing.io, try self.path("transcript.jsonl"));
     }
 
+    fn openSaved(self: *RestoreRig, session: *?*wire.SessionHandle) !void {
+        var host = self.hostConfig(wire.RUN_JOURNAL_DURABLE_WORKSPACE);
+        var config = sessionCreateConfig(&host, self.model);
+        config.persist_transcript = 1;
+        config.saved_session_id = sdk.bytesView(self.id);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.fixture.api.session().create()(self.fixture.runtime, &config, &self.callbacks, session, &diagnostic));
+    }
+
     fn allowSaving(self: *RestoreRig) !void {
         try std.Io.Dir.cwd().deleteDir(std.testing.io, try self.path("transcript.jsonl"));
     }
@@ -38877,7 +38929,8 @@ test "L2 restore same: a transcript equal to the checkpoint keeps its bytes and 
     try rig.save(session);
     destroyTranscriptSession(&fixture, &session);
     const recorded = try rig.read("transcript.jsonl");
-    try std.testing.expect(std.mem.indexOf(u8, recorded, "\"delivered\":true") != null);
+    try std.testing.expectEqual(@as(usize, 4), lineCount(recorded));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, recorded, "\"delivered\":false"));
     const before = try rig.files();
 
     try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
@@ -38888,6 +38941,45 @@ test "L2 restore same: a transcript equal to the checkpoint keeps its bytes and 
     const appended = try rig.read("transcript.jsonl");
     try std.testing.expect(std.mem.startsWith(u8, appended, recorded));
     try std.testing.expectEqual(lineCount(recorded) + 2, lineCount(appended));
+}
+
+test "L2 restore same: a transcript as 0.19.4 saved it, every record but the last marked delivered, equals the checkpoint that carries no mark and stays as it is" {
+    const delivered = "\"delivered\":true";
+    const undelivered = "\"delivered\":false";
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(arena), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try rig.run(session, "first input");
+    try rig.run(session, "second input");
+    destroyTranscriptSession(&fixture, &session);
+    const marked = try std.mem.replaceOwned(u8, arena, try rig.read("transcript.jsonl"), undelivered, delivered);
+    const last = std.mem.lastIndexOf(u8, marked, delivered).?;
+    const released = try std.mem.concat(arena, u8, &.{ marked[0..last], undelivered, marked[last + delivered.len ..] });
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, released, delivered));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, released, undelivered));
+    try rig.write("transcript.jsonl", released);
+    try rig.openSaved(&session);
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+    const before = try rig.files();
+    try std.testing.expectEqualStrings(released, try rig.read("transcript.jsonl"));
+
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+    try rig.expectFile(before, "transcript.jsonl");
+    try rig.expectFile(before, "meta.json");
+    try std.testing.expectEqualStrings("none", (try describeTranscript(&fixture, session)).get("last_outcome").?.string);
+    try rig.run(session, "third input");
+    const appended = try rig.read("transcript.jsonl");
+    try std.testing.expect(std.mem.startsWith(u8, appended, released));
+    try std.testing.expectEqual(lineCount(released) + 2, lineCount(appended));
 }
 
 test "L2 restore metadata: a missing, stale or unreadable meta.json is rewritten alone and reported written; a session never saved is written whole" {
@@ -42563,7 +42655,7 @@ test "L2 rev 38 occupancy: another Runtime sees who has a session, busy only whi
     try rig.expectPhase("busy", "run");
     const before = try rig.files().files();
     const lock_before = try rig.files().read(core.session_lock.FILE_NAME);
-    try std.testing.expectEqual(@as(i64, 2), try rig.total());
+    try std.testing.expectEqual(@as(i64, 3), try rig.total());
     _ = try expectProviderOk(&fixture, try rig.call(rig.other, fixture.api.transcript().listSessions(), .{ .cwd = rig.root }));
     const exported = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "exported" });
     try std.Io.Dir.cwd().createDirPath(std.testing.io, exported);

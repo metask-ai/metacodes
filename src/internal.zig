@@ -141,6 +141,7 @@ pub const core = struct {
     pub const rule_lifecycle = @import("metacodes-coding").core.rule_lifecycle;
     pub const rule_source_receipt = @import("metacodes-coding").core.rule_source_receipt;
     pub const run_input = @import("metacodes-coding").core.run_input;
+    pub const run_save = @import("metacodes-coding").core.run_save;
     pub const run_recovery = @import("metacodes-guard").core.run_recovery;
     pub const self_evolution = @import("metacodes-coding").core.self_evolution;
     pub const host_queue = @import("metacodes-session").core.host_queue;

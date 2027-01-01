@@ -341,6 +341,7 @@ metacodes-core.agent_loop.Options.execution_boundary: ?execution_effect.Boundary
 metacodes-core.agent_loop.Options.response_observer: ?response_candidate.Observer = null
 metacodes-core.agent_loop.Options.retry_observer: ?RetryObserver = null
 metacodes-core.agent_loop.Options.compaction_control: ?compaction_control.Control = null
+metacodes-core.agent_loop.Options.run_save: ?run_save.Hook = null
 metacodes-core.agent_loop.Options.session: @import("session_id.zig").SessionId = @import("session_id.zig").SessionId.single
 metacodes-core.agent_loop.Options.system_prompt: ?[]const u8 = null
 metacodes-core.agent_loop.Options.rsi_policy: ?*const @import("rsi.zig").Policy = null
@@ -1000,6 +1001,7 @@ metacodes-core.agent_session.AgentSession.session_event_sink: ?SessionEventSink 
 metacodes-core.agent_session.AgentSession.host_pending_input: ?HostPendingInputProbe = null
 metacodes-core.agent_session.AgentSession.response_observer: ?@import("response_candidate.zig").Observer = null
 metacodes-core.agent_session.AgentSession.compaction_control: ?@import("compaction_control.zig").Control = null
+metacodes-core.agent_session.AgentSession.run_save: ?@import("run_save.zig").Hook = null
 metacodes-core.agent_session.AgentSession.provider_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST
 metacodes-core.agent_session.AgentSession.run_inputs: run_input.Queue
 metacodes-core.agent_session.AgentSession.run_input_admission: ?run_input.Admission = null
@@ -1154,6 +1156,7 @@ metacodes-core.agent_session.AgentSession.permissionMatchContext: fn permissionM
 metacodes-core.agent_session.AgentSession.pushWorkingRoot: fn pushWorkingRoot(self: *AgentSession, path: []const u8, original: []const u8) anyerror!void
 metacodes-core.agent_session.AgentSession.popWorkingRoot: fn popWorkingRoot(self: *AgentSession, allocator: std.mem.Allocator) anyerror!?@import("worktree.zig").WorktreeEntry
 metacodes-core.agent_session.AgentSession.setCompactionControl: fn setCompactionControl( self: *AgentSession, control: ?@import("compaction_control.zig").Control, ) void
+metacodes-core.agent_session.AgentSession.setRunSave: fn setRunSave(self: *AgentSession, hook: ?@import("run_save.zig").Hook) void
 metacodes-core.agent_session.AgentSession.setProviderRequestBytesCap: fn setProviderRequestBytesCap(self: *AgentSession, cap: usize) void
 metacodes-core.agent_session.AgentSession.setRunInputAdmission: fn setRunInputAdmission(self: *AgentSession, admission: ?run_input.Admission) void
 metacodes-core.agent_session.AgentSession.finishRunInputAdmission: fn finishRunInputAdmission(self: *AgentSession) void
@@ -1957,6 +1960,15 @@ metacodes-core.run_input.Queue.next: fn next(self: *Queue) ?Pending
 metacodes-core.run_input.Queue.adopt: fn adopt(self: *Queue, sequence: u32) void
 metacodes-core.run_input.Queue.close: fn close(self: *Queue) Reconciliation
 metacodes-core.run_input.Queue.reconciliation: fn reconciliation(self: *Queue, run_id: u64) ?Reconciliation
+metacodes-core.run_save: file
+metacodes-core.run_save.Point: enum
+metacodes-core.run_save.Point.before_request
+metacodes-core.run_save.Point.request_accepted
+metacodes-core.run_save.Point.before_tools
+metacodes-core.run_save.Hook: struct
+metacodes-core.run_save.Hook.ctx: *anyopaque
+metacodes-core.run_save.Hook.saveFn: *const fn (ctx: *anyopaque, conversation: *const Conversation, point: Point) void
+metacodes-core.run_save.Hook.save: fn save(self: Hook, conversation: *const Conversation, point: Point) void
 metacodes-core.file_reference: file
 metacodes-core.file_reference.MAX_FILE_REFS_PER_TOOL_RESULT_V1: const usize = 32
 metacodes-core.file_reference.MAX_FILE_REF_PATH_BYTES_V1: const usize = 4096
@@ -4998,6 +5010,10 @@ metacodes-core.transcript.CatchUp.Write.initial
 metacodes-core.transcript.CatchUp.Write.meta
 metacodes-core.transcript.CatchUp.Write.append: usize
 metacodes-core.transcript.CatchUp.Write.rewrite
+metacodes-core.transcript.RunSaves: struct
+metacodes-core.transcript.RunSaves.writer: *Writer
+metacodes-core.transcript.RunSaves.stopped: bool = false
+metacodes-core.transcript.RunSaves.hook: fn hook(self: *RunSaves) run_save.Hook
 metacodes-core.transcript.Claim: struct
 metacodes-core.transcript.Claim.allocator: std.mem.Allocator
 metacodes-core.transcript.Claim.dir: []const u8

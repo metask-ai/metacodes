@@ -4174,13 +4174,23 @@ those legacy blobs as regular single-link files into
 `<session dir>/tool-results/sha256/` (preserving private POSIX permissions
 `0700` on `tool-results/` and `tool-results/sha256/` and `0600` on each
 `<hex>.blob`) as part of the
-migration ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md#product-onboarding-and-migration-prerequisites-metawork--multi-host-rollout)). It writes the committed Conversation after every Run,
-compact and `rewind_to_user_message`, also while a background job it started
-is still running, and a `set_model` changes the model the
-listing shows; a Session the CLI saved and one a Host saved are the same kind
-of record, and each side lists, reads and continues the other's. Each
-persistence attempt reports its outcome without failing the committed Run,
-compact or rewind:
+migration ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md#product-onboarding-and-migration-prerequisites-metawork--multi-host-rollout)). It
+writes the committed Conversation during a Run, before each request and before
+the tools of an answer start, and after every Run, compact and
+`rewind_to_user_message`, also while a background job it started is still
+running, and a `set_model` changes the model the listing shows; a Session the
+CLI saved and one a Host saved are the same kind of record, and each side
+lists, reads and continues the other's.
+
+A save during a Run waits at most 300 ms for the session file and is left to
+the next one when that is in use; after one that fails, the Run saves again
+only when it ends. Messages with an image are saved once a request that carries
+them was accepted. A process that is killed leaves what was saved: a tool call
+without a result is answered in the next request with a note that no result was
+recorded and that the call may have run.
+
+The save that ends a Run, compact or rewind reports its outcome without
+failing it:
 
 - `RunResultV1.transcript_outcome_code` (offset 48) and
   `CompactResultV1.transcript_outcome_code` (offset 72) report
@@ -4722,9 +4732,12 @@ A content id names one version of a conversation. It is `none` before the first
 save, otherwise `<bytes>:<sha256>:<sha256>`: the length and digest of the
 complete records in `transcript.jsonl`, and the digest of the compact boundary
 and summary. Hosts compare it and pass it on; they do not take it apart.
-It changes with every turn, rewind and compaction, whichever version of
-metacodes made it, and with the repair of a record that was not UTF-8. It does
-not change with a rename, an archive mark or an incomplete last record.
+It changes with every save, rewind and compaction, whichever version of
+metacodes made it, and with the repair of a record that was not UTF-8. A Run is
+saved as it goes, before each request and before the tools of an answer start,
+so the id changes several times while the holder is `busy`; an earlier version
+saved once, when the Run ended. It does not change with a rename, an archive
+mark or an incomplete last record.
 `read_messages` returns the id of the whole version it read, whatever page was
 asked for: pages belong together when their ids are equal.
 

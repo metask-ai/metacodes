@@ -42,6 +42,7 @@ pub const execution_effect = @import("metacodes-guard").core.execution_effect;
 pub const response_candidate = @import("metacodes-coding").core.response_candidate; // candidate Provider response -> Conversation commit boundary
 pub const run_recovery = @import("metacodes-guard").core.run_recovery;
 pub const run_input = @import("metacodes-coding").core.run_input; // Host input submitted to an active Run (#270)
+pub const run_save = @import("metacodes-coding").core.run_save;
 pub const file_reference = @import("metacodes-coding").core.file_reference;
 pub const file_change = @import("metacodes-guard").core.file_change; // stable actual-file-modification contract
 pub const output_semantics = @import("metacodes-guard").core.output_semantics; // Run output classification (commentary/final/partial)

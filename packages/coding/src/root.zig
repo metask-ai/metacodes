@@ -84,6 +84,7 @@ pub const core = struct {
     pub const rule_lifecycle = @import("core/rule_lifecycle.zig");
     pub const rule_source_receipt = @import("core/rule_source_receipt.zig");
     pub const run_input = @import("core/run_input.zig");
+    pub const run_save = @import("core/run_save.zig");
     pub const self_evolution = @import("core/self_evolution.zig");
     pub const skill_changes = @import("core/skill_changes.zig");
     pub const stall_gate = @import("core/stall_gate.zig");
