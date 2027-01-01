@@ -1317,16 +1317,27 @@ fn addCoreSuites(
     return suites;
 }
 
+const StagedMockLsp = struct {
+    install_step: *std.Build.Step,
+    installed_path: []const u8,
+};
+
+fn wireMockLspTestInput(run: *std.Build.Step.Run, staged: StagedMockLsp) void {
+    run.step.dependOn(staged.install_step);
+    run.setEnvironmentVariable("METACODES_TEST_MOCK_LSP_BIN", staged.installed_path);
+}
+
 fn addCoreSuitesRun(
     b: *std.Build,
     name: []const u8,
     suites: []const CoreSuite,
     reporter: *std.Build.Step.Compile,
     lean_kernels: StagedLeanKernels,
+    mock_lsp: StagedMockLsp,
 ) *std.Build.Step {
     const step = b.allocator.create(std.Build.Step) catch @panic("OOM");
     step.* = .init(.{ .id = .custom, .name = name, .owner = b });
-    for (suites) |suite| step.dependOn(addCoreSuiteRun(b, suite, reporter, lean_kernels));
+    for (suites) |suite| step.dependOn(addCoreSuiteRun(b, suite, reporter, lean_kernels, mock_lsp));
     return step;
 }
 
@@ -1338,6 +1349,7 @@ fn addCoreSuiteRun(
     core_suite: CoreSuite,
     reporter: *std.Build.Step.Compile,
     lean_kernels: StagedLeanKernels,
+    mock_lsp: StagedMockLsp,
 ) *std.Build.Step {
     const suite = core_suite.compile;
     const shards = core_suite.shards;
@@ -1353,6 +1365,7 @@ fn addCoreSuiteRun(
         run_shard.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", b.fmt("{}", .{shard_index}));
         run_shard.expectExitCode(0);
         wireLeanKernelTestInputs(run_shard, lean_kernels);
+        if (std.mem.eql(u8, suite.name, "metacodes-lsp-test")) wireMockLspTestInput(run_shard, mock_lsp);
         report.* = run_shard.captureStdOut(.{
             .basename = b.fmt("{s}-shard-{}.txt", .{ suite.name, shard_index }),
         });
@@ -1949,6 +1962,23 @@ pub fn build(b: *std.Build) void {
     const mock_mcp_abi_exe = b.addExecutable(.{ .name = "mock_mcp_abi_server", .root_module = mock_mcp_abi_mod });
     const install_mock_mcp_abi = b.addInstallArtifact(mock_mcp_abi_exe, .{});
 
+    const mock_lsp_mod = b.createModule(.{
+        .root_source_file = b.path("tests/_harness/mock_lsp_server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, mock_lsp_mod);
+    const mock_lsp_exe = b.addExecutable(.{
+        .name = "mock_lsp_server",
+        .root_module = mock_lsp_mod,
+    });
+    const install_mock_lsp = b.addInstallArtifact(mock_lsp_exe, .{});
+    const staged_mock_lsp: StagedMockLsp = .{
+        .install_step = &install_mock_lsp.step,
+        .installed_path = b.getInstallPath(.bin, mock_lsp_exe.out_filename),
+    };
+
     // selfexe_probe 二进制:相邻产物解析的进程级探针(adjacent_symlink_test 把它复制成
     // <prefix>/bin/metacodes 后经 symlink 启动)。只链 platform + toolchain,不拖整个 app 图。
     const toolchain_probe_mod = b.createModule(.{
@@ -2080,6 +2110,7 @@ pub fn build(b: *std.Build) void {
     const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe, handover_probe, update_unit_probe and tui_stub");
     test_harness_step.dependOn(&install_mock_mcp.step);
     test_harness_step.dependOn(&install_mock_mcp_abi.step);
+    test_harness_step.dependOn(&install_mock_lsp.step);
     test_harness_step.dependOn(&install_replay.step);
     test_harness_step.dependOn(&install_selfexe_probe.step);
     test_harness_step.dependOn(&install_handover_probe.step);
@@ -2388,7 +2419,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const core_test_step = b.step("test:lib", "Run the complete metacodes-core suite in checked deterministic shards");
-    core_test_step.dependOn(addCoreSuitesRun(b, "core suites", &core_suites, core_shard_reporter, staged_lean_kernels));
+    core_test_step.dependOn(addCoreSuitesRun(b, "core suites", &core_suites, core_shard_reporter, staged_lean_kernels, staged_mock_lsp));
 
     const core_test_monolithic_step = b.step("test:lib-monolithic", "Run the complete metacodes-core suite with one diagnostic process per package");
     for (core_suites) |suite| {
@@ -2397,6 +2428,7 @@ pub fn build(b: *std.Build) void {
         core_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_COUNT", "1");
         core_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", "0");
         wireLeanKernelTestInputs(core_monolithic_run, staged_lean_kernels);
+        if (std.mem.eql(u8, suite.compile.name, "metacodes-lsp-test")) wireMockLspTestInput(core_monolithic_run, staged_mock_lsp);
         core_test_monolithic_step.dependOn(&core_monolithic_run.step);
     }
 
@@ -2437,6 +2469,7 @@ pub fn build(b: *std.Build) void {
         const core_timed_run = addTestRunArtifact(b, core_timed_test);
         if (suite.isolated_home) agentcore.isolateHome(core_timed_run, core_timed_test.name);
         wireLeanKernelTestInputs(core_timed_run, staged_lean_kernels);
+        if (std.mem.eql(u8, suite.compile.name, "metacodes-lsp-test")) wireMockLspTestInput(core_timed_run, staged_mock_lsp);
         core_test_times_step.dependOn(&core_timed_run.step);
     }
     core_test_step.dependOn(http_status_gate_step);
@@ -2775,6 +2808,7 @@ pub fn build(b: *std.Build) void {
         &addCoreSuites(b, target, .ReleaseSafe, createCoreModule(b, target, .ReleaseSafe), tfilter, lib_test_shards),
         core_shard_reporter,
         staged_lean_kernels,
+        staged_mock_lsp,
     );
     // gate:static —— the guards that only read the source (#587). Inside
     // gate:pr they ran beside every compile and test step, and the build
@@ -3005,6 +3039,7 @@ pub fn build(b: *std.Build) void {
         wireTinyKgTestInput(package_test_run, staged_tinykg);
         wireTinyKgdTestInput(package_test_run, staged_tinykgd);
         wireLeanKernelTestInputs(package_test_run, staged_lean_kernels);
+        if (std.mem.eql(u8, name, "lsp")) wireMockLspTestInput(package_test_run, staged_mock_lsp);
         package_test_step.dependOn(&package_test_run.step);
     }
 
@@ -3111,7 +3146,7 @@ pub fn build(b: *std.Build) void {
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
         .cli_bin = b.getInstallPath(.bin, exe.out_filename),
         .runner_bin = b.getInstallPath(.bin, runner_exe.out_filename),
-        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_handover_probe.step, &install_threaded_io_sigio_probe.step, &install_update_unit_probe.step, &install_tui_stub.step },
+        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_mock_lsp.step, &install_selfexe_probe.step, &install_handover_probe.step, &install_threaded_io_sigio_probe.step, &install_update_unit_probe.step, &install_tui_stub.step },
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
         .lean_kernels = staged_lean_kernels,

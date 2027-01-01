@@ -1897,8 +1897,8 @@ test "Read 流式:offset 超文件行数 → 空" {
 /// 装了 zls → 该提;没装 → 不该提(CodeMap/FindSymbol 那时也用不了,提了是误导)。
 /// 刻意不写成"没装就 SkipZigTest"——被 skip 掉的正是这个 bug 当初藏身的那一侧。
 fn zlsInstalled() bool {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    return @import("metacodes-lsp").servers.which("zls", &buf) != null;
+    var buf: [@import("platform").exe_lookup.max_exe_path_bytes]u8 = undefined;
+    return @import("metacodes-lsp").servers.resolveBinary("zls", &buf) == .launchable;
 }
 
 test "Read 弱提示:LSP 在位 + >150行 + zls 真装了 → CodeMap reminder;小文件/非源码/无 LSP/没装 server 不追加" {
@@ -2075,8 +2075,8 @@ test "ReadTool 含 .. 的合法文件名不被误杀" {
 test "Read outline e2e: 真 zls documentSymbol → 大纲(需装 zls)" {
     const a = std.testing.allocator;
     const lsp_servers = @import("metacodes-lsp").servers;
-    var zbuf: [std.fs.max_path_bytes]u8 = undefined;
-    if (lsp_servers.which("zls", &zbuf) == null) return error.SkipZigTest; // 未装 → skip
+    var zbuf: [@import("platform").exe_lookup.max_exe_path_bytes]u8 = undefined;
+    if (lsp_servers.resolveBinary("zls", &zbuf) != .launchable) return error.SkipZigTest;
 
     var base_buf: [512]u8 = undefined;
     const base = a.dupe(u8, @import("metacodes-base").util.fs.testing.perPidDir(&base_buf, "cc-zig-lsp-read")) catch return;

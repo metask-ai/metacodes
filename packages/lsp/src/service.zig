@@ -21,6 +21,7 @@
 const std = @import("std");
 const time = @import("metacodes-base").util.time;
 const pfs = @import("platform").fs;
+const exe_lookup = @import("platform").exe_lookup;
 const sync = @import("platform").sync;
 const client_mod = @import("client.zig");
 const servers = @import("servers.zig");
@@ -191,11 +192,13 @@ pub const Service = struct {
             self.unlock();
         }
 
-        // 解析 binary。
-        var bin_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const bin = servers.which(def.binary, &bin_buf) orelse {
-            self.markBroken(key);
-            return null;
+        var bin_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+        const bin = switch (servers.resolveBinary(def.binary, &bin_buf)) {
+            .launchable => |found| found,
+            .unsupported_wrapper, .not_found => {
+                self.markBroken(key);
+                return null;
+            },
         };
 
         // 构造 argv(binary + args,null 结尾)。
@@ -354,12 +357,12 @@ pub const Service = struct {
             .outside_workspace => return .{ .unavailable = .{ .reason = .outside_workspace } },
         };
         const cl = self.getOrSpawn(r.def, r.server_root) orelse {
-            // getOrSpawn 把所有失败都折成 null。用它自己第一步用的那个谓词(which)区分
-            // "根本没装" vs "装了但起不来/满员"——两者给用户的下一步动作完全不同。
-            return .{ .unavailable = if (servers.binaryAvailable(r.def))
-                .{ .reason = .server_unavailable, .detail = r.def.server_id }
-            else
-                .{ .reason = .server_not_installed, .detail = r.def.binary } };
+            var bin_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+            return .{ .unavailable = switch (servers.binaryStatus(r.def, &bin_buf)) {
+                .launchable => .{ .reason = .server_unavailable, .detail = r.def.server_id },
+                .unsupported_wrapper => .{ .reason = .unsupported_windows_wrapper, .detail = r.def.binary },
+                .not_found => .{ .reason = .server_not_installed, .detail = r.def.binary },
+            } };
         };
         // 同步文档 → server 有 overlay。失败=server 侧异常,不是"没符号"。
         _ = cl.openFile(path, text) catch
@@ -663,4 +666,110 @@ test "Service.setCwd updates workspace root and frees retired roots on shutdown"
     svc.unlock();
     try testing.expectEqualStrings("/tmp/new-worktree", current);
     try testing.expectEqual(@as(usize, 1), retired);
+}
+
+fn copyBinaryForTest(src_path: []const u8, dst_path: []const u8) !void {
+    var src_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var dst_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const src_z = try std.fmt.bufPrintZ(&src_buf, "{s}", .{src_path});
+    const dst_z = try std.fmt.bufPrintZ(&dst_buf, "{s}", .{dst_path});
+    const in_fd = pfs.open(src_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (in_fd < 0) return error.OpenMockLspFailed;
+    defer pfs.close(in_fd);
+    const out_fd = pfs.open(dst_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o755);
+    if (out_fd < 0) return error.CreateMockLspCopyFailed;
+    defer pfs.close(out_fd);
+    var buf: [16 * 1024]u8 = undefined;
+    while (true) {
+        const n = pfs.read(in_fd, &buf);
+        if (n < 0) return error.ReadMockLspFailed;
+        if (n == 0) break;
+        if (!pfs.writeAll(out_fd, buf[0..@intCast(n)])) return error.WriteMockLspFailed;
+    }
+}
+
+test "Service e2e Windows: backslash workspace spawns mock LSP exe for diagnostics and symbols" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const paths = @import("platform").paths;
+    const util_fs = @import("metacodes-base").util.fs;
+
+    const mock_bin = (try paths.envOwned(a, "METACODES_TEST_MOCK_LSP_BIN")) orelse return error.MissingMockLspBin;
+    defer a.free(mock_bin);
+
+    var base_raw_buf: [512]u8 = undefined;
+    const base_raw = util_fs.testing.uniqueDir(&base_raw_buf, "cc-zig-lsp-win");
+    const base = try a.alloc(u8, base_raw.len);
+    defer a.free(base);
+    for (base_raw, base) |c, *out| out.* = if (c == '/') '\\' else c;
+    defer util_fs.removeTreeNoFollow(a, base, .{}) catch {};
+
+    const bin_dir = try std.fmt.allocPrint(a, "{s}\\bin", .{base});
+    defer a.free(bin_dir);
+    const fake_zls = try std.fmt.allocPrint(a, "{s}\\zls.exe", .{bin_dir});
+    defer a.free(fake_zls);
+    const repo = try std.fmt.allocPrint(a, "{s}\\Repo", .{base});
+    defer a.free(repo);
+    const gitdir = try std.fmt.allocPrint(a, "{s}\\.git", .{repo});
+    defer a.free(gitdir);
+    const build_zig = try std.fmt.allocPrint(a, "{s}\\build.zig", .{repo});
+    defer a.free(build_zig);
+    const src_dir = try std.fmt.allocPrint(a, "{s}\\src", .{repo});
+    defer a.free(src_dir);
+    const file = try std.fmt.allocPrint(a, "{s}\\main.zig", .{src_dir});
+    defer a.free(file);
+    const file_mixed = try std.fmt.allocPrint(a, "{s}/src\\main.zig", .{repo});
+    defer a.free(file_mixed);
+
+    try util_fs.mkdirParents(bin_dir);
+    try util_fs.mkdirParents(gitdir);
+    try util_fs.mkdirParents(src_dir);
+    writeFileZ(build_zig, "");
+    try copyBinaryForTest(mock_bin, fake_zls);
+
+    const saved_path = try paths.envOwned(a, "PATH");
+    defer {
+        paths.setEnvUtf8Alloc(a, "PATH", saved_path) catch {};
+        if (saved_path) |p| a.free(p);
+    }
+    const new_path = if (saved_path) |old|
+        try std.fmt.allocPrint(a, "{s};{s}", .{ bin_dir, old })
+    else
+        try a.dupe(u8, bin_dir);
+    defer a.free(new_path);
+    try paths.setEnvUtf8Alloc(a, "PATH", new_path);
+
+    const clean = "pub fn main() void {}\n";
+    const buggy = "pub fn main() void {\n    _ = MOCK_BAD;\n}\n";
+    writeFileZ(file, clean);
+
+    var svc = try Service.create(a, repo, null);
+    defer svc.shutdown();
+
+    svc.snapshotBaseline(file, clean);
+    writeFileZ(file, buggy);
+    const diag = svc.getDiagnostics(a, file, buggy);
+    defer a.free(diag);
+    try testing.expect(std.mem.indexOf(u8, diag, "<diagnostics") != null);
+    try testing.expect(std.mem.indexOf(u8, diag, "main.zig") != null);
+    try testing.expect(std.mem.indexOf(u8, diag, "ERROR") != null);
+    try testing.expect(std.mem.indexOf(u8, diag, "MOCK_LSP_DIAG") != null);
+
+    for ([_][]const u8{ file, file_mixed }) |target_file| {
+        const fetched = svc.fetchSymbols(a, target_file, clean);
+        var syms = switch (fetched) {
+            .ok => |s| s,
+            .unavailable => return error.SymbolCapabilityUnavailable,
+        };
+        defer syms.deinit();
+        try testing.expect(syms.items.len >= 2);
+        var found_point = false;
+        var found_add = false;
+        for (syms.items) |s| {
+            if (std.mem.eql(u8, s.name, "Point") and s.line_start == 1) found_point = true;
+            if (std.mem.eql(u8, s.name, "add") and s.kind == 12 and s.line_start == 6) found_add = true;
+        }
+        try testing.expect(found_point);
+        try testing.expect(found_add);
+    }
 }
