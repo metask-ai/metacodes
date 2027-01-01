@@ -7954,6 +7954,7 @@ fn runtimeCreateImpl(
     keep_materializations = true;
     keep_catalogs = true;
     keep_self = true;
+    metask_renewal.registerRuntime();
     return wire.STATUS_OK;
 }
 
@@ -7974,6 +7975,7 @@ fn runtimeDestroy(handle: ?*wire.RuntimeHandle, out_error: ?*wire.OwnedBytesV1) 
     allocator.free(self.host_tools);
     allocator.free(self.host_stream_tools);
     allocator.destroy(self);
+    metask_renewal.unregisterRuntime();
     return wire.STATUS_OK;
 }
 
@@ -22253,6 +22255,33 @@ test "parseSchema synthesizes items for host array schemas recursively" {
     try std.testing.expect(props.get("enum_trap").?.object.get("items") == null);
 }
 
+test "metask_renewal runtime registration serializes 1->0 drain against concurrent new runtime registration" {
+    const start_count = metask_renewal.activeRuntimeCountForTest();
+    const Worker = struct {
+        fn run() void {
+            var i: usize = 0;
+            while (i < 50) : (i += 1) {
+                metask_renewal.registerRuntime();
+                metask_renewal.unregisterRuntime();
+            }
+        }
+    };
+    var threads: [4]?std.Thread = .{ null, null, null, null };
+    defer for (&threads) |*slot| if (slot.*) |t| {
+        slot.* = null;
+        t.join();
+    };
+    for (&threads) |*slot| {
+        slot.* = try std.Thread.spawn(.{}, Worker.run, .{});
+    }
+    for (&threads) |*slot| if (slot.*) |t| {
+        slot.* = null;
+        t.join();
+    };
+    try std.testing.expectEqual(start_count, metask_renewal.activeRuntimeCountForTest());
+}
+
 test {
     std.testing.refAllDecls(offer_catalog);
+    std.testing.refAllDecls(metask_renewal);
 }

@@ -615,7 +615,7 @@ fn makeWebSearchClient(
 
 fn installTokenRenewal(client: anytype, renewal: client_mod.TokenRenewal) void {
     client.token_refresh.setRenewal(renewal.before_send);
-    if (renewal.after_token_expired) |refresh| client.setRefreshCallback(refresh.ctx, refresh.run);
+    if (renewal.after_token_expired) |refresh| client.setAbortableRefreshCallback(refresh.ctx, refresh.run, refresh.run_abortable);
 }
 
 test "makeProvider:三 kind 各造对应 client + provider() 出中立 vtable" {

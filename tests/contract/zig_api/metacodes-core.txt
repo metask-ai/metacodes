@@ -9036,12 +9036,15 @@ metacodes-core.client.RetryReporter.failed: fn failed(self: RetryReporter, attem
 metacodes-core.client.RetryReporter.noteFailure: fn noteFailure(self: RetryReporter, failure: []const u8) void
 metacodes-core.client.RetryReporter.beforeAttempt: fn beforeAttempt(self: RetryReporter, attempt: u32, max: u32) bool
 metacodes-core.client.PreSendRenewFn: const = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8) anyerror!?[]u8
+metacodes-core.client.AbortablePreSendRenewFn: const = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8, abort: ?*const AbortSignal) anyerror!?[]u8
 metacodes-core.client.PreSendRenewal: struct
 metacodes-core.client.PreSendRenewal.ctx: *anyopaque
 metacodes-core.client.PreSendRenewal.run: PreSendRenewFn
+metacodes-core.client.PreSendRenewal.run_abortable: ?AbortablePreSendRenewFn = null
 metacodes-core.client.ExpiredTokenRefresh: struct
 metacodes-core.client.ExpiredTokenRefresh.ctx: *anyopaque
 metacodes-core.client.ExpiredTokenRefresh.run: Client.RefreshFn
+metacodes-core.client.ExpiredTokenRefresh.run_abortable: ?token_refresh_mod.AbortableRefreshFn = null
 metacodes-core.client.TokenRenewal: struct
 metacodes-core.client.TokenRenewal.before_send: ?PreSendRenewal = null
 metacodes-core.client.TokenRenewal.after_token_expired: ?ExpiredTokenRefresh = null
@@ -9049,6 +9052,7 @@ metacodes-core.client.cancelled: fn cancelled(abort: ?*const AbortSignal) bool
 metacodes-core.client.interruptibleSleepMs: fn interruptibleSleepMs(total_ms: u64, abort: ?*const AbortSignal) bool
 metacodes-core.client.Client: struct
 metacodes-core.client.Client.RefreshFn: const = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8) anyerror![]u8
+metacodes-core.client.Client.AbortableRefreshFn: const = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8, abort: ?*const AbortSignal) anyerror![]u8
 metacodes-core.client.Client.allocator: std.mem.Allocator
 metacodes-core.client.Client.http_client: http.Client
 metacodes-core.client.Client.credential: credential_mod.Credential
@@ -9084,6 +9088,7 @@ metacodes-core.client.Client.initWithBaseUrl: fn initWithBaseUrl( allocator: std
 metacodes-core.client.Client.deinit: fn deinit(client: *Client) void
 metacodes-core.client.Client.serverRequestId: fn serverRequestId(client: *const Client) []const u8
 metacodes-core.client.Client.setRefreshCallback: fn setRefreshCallback(client: *Client, ctx: *anyopaque, callback: RefreshFn) void
+metacodes-core.client.Client.setAbortableRefreshCallback: fn setAbortableRefreshCallback(client: *Client, ctx: *anyopaque, callback: RefreshFn, abortable: ?AbortableRefreshFn) void
 metacodes-core.client.Client.provider: fn provider(client: *Client) AnthropicProvider
 metacodes-core.client.Client.dialectFor: fn dialectFor(client: *const Client, model: []const u8) dialect_mod.Dialect
 metacodes-core.client.Client.supportsForModel: fn supportsForModel(client: *const Client, cap: provider_mod.Capability, model: []const u8) bool
@@ -9925,6 +9930,7 @@ metacodes-core.api_openai.DEFAULT_OPENAI_URL: const = "https://api.openai.com/v1
 metacodes-core.api_openai.DEFAULT_OPENAI_RESPONSES_URL: const = "https://api.openai.com/v1/responses"
 metacodes-core.api_openai.OpenAIClient: struct
 metacodes-core.api_openai.OpenAIClient.RefreshFn: const = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8) anyerror![]u8
+metacodes-core.api_openai.OpenAIClient.AbortableRefreshFn: const = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8, abort: ?*const AbortSignal) anyerror![]u8
 metacodes-core.api_openai.OpenAIClient.allocator: std.mem.Allocator
 metacodes-core.api_openai.OpenAIClient.credential: credential_mod.Credential
 metacodes-core.api_openai.OpenAIClient.base_url: ?[]const u8
@@ -9960,6 +9966,7 @@ metacodes-core.api_openai.OpenAIClient.init: fn init(allocator: std.mem.Allocato
 metacodes-core.api_openai.OpenAIClient.deinit: fn deinit(self: *OpenAIClient) void
 metacodes-core.api_openai.OpenAIClient.serverRequestId: fn serverRequestId(self: *const OpenAIClient) []const u8
 metacodes-core.api_openai.OpenAIClient.setRefreshCallback: fn setRefreshCallback(self: *OpenAIClient, ctx: *anyopaque, callback: RefreshFn) void
+metacodes-core.api_openai.OpenAIClient.setAbortableRefreshCallback: fn setAbortableRefreshCallback(self: *OpenAIClient, ctx: *anyopaque, callback: RefreshFn, abortable: ?AbortableRefreshFn) void
 metacodes-core.api_openai.OpenAIClient.provider: fn provider(self: *OpenAIClient) provider_mod.Provider
 metacodes-core.api_openai.OpenAIClient.outputBudgetFor: fn outputBudgetFor(self: *const OpenAIClient, model: []const u8) request_overrides.OutputBudget
 metacodes-core.api_openai.OpenAIClient.dialectFor: fn dialectFor(self: *const OpenAIClient, model: []const u8) dialect_mod.Dialect

@@ -2410,3 +2410,124 @@ test "L2 M1 suspected replay retry after pre-send connect failures keeps overloa
         try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(3).?.body(), "SIG-1") == null);
     }
 }
+
+test "L2 pre-send OAuth renewal abort interrupts hung token endpoint promptly for Anthropic and OpenAI clients" {
+    const a = std.testing.allocator;
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    const RenewalFixture = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        session: *cc.provider_oauth.Session,
+        token_url: []const u8,
+        timeout_ms: u32 = 3_500,
+
+        fn renewSync(ctx: *anyopaque, out: std.mem.Allocator, current: []const u8) anyerror!?[]u8 {
+            return renewAbortable(ctx, out, current, null);
+        }
+
+        fn renewAbortable(ctx: *anyopaque, out: std.mem.Allocator, current: []const u8, abort: ?*const cc.abort.AbortSignal) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var exchange = cc.api_oauth_exchange.HttpExchange{
+                .allocator = self.allocator,
+                .io = self.io,
+                .endpoint = .{ .token_url = self.token_url, .client_id = "test-client" },
+                .timeout_ms = self.timeout_ms,
+                .abort = abort,
+            };
+            const token = (try self.session.replacementAccessTokenAbortable(
+                cc.util_time.nowUnix(),
+                exchange.exchange(),
+                current,
+                cc.api_token_refresh.cancelCheck(abort),
+            )) orelse return null;
+            defer cc.provider_oauth.secureFree(self.allocator, token);
+            return try out.dupe(u8, token);
+        }
+    };
+
+    inline for ([_]Wire{ .anthropic, .openai_chat }) |wire| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+        var store_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const store_path = try std.fmt.bufPrint(&store_path_buf, "{s}/oauth.json", .{root});
+
+        var session = try cc.provider_oauth.Session.init(a, cc.api_oauth_exchange.Slug.lit("oauth-test"), store_path);
+        defer session.deinit();
+        try session.importOutcome(.{
+            .access_token = "expiring-access",
+            .refresh_token = "refresh-1",
+            .expires_in_seconds = 60,
+        }, cc.util_time.nowUnix());
+
+        const token_answer = "{\"access_token\":\"fresh-access\",\"refresh_token\":\"refresh-2\",\"expires_in\":3600}";
+        var token_srv = try harness.MockServer.startCassetteSilent(&.{token_answer}, 0, 0);
+        defer token_srv.stop();
+        var api_srv = try harness.MockServer.startCassette(&.{quietBody(wire)}, 0);
+        defer api_srv.stop();
+
+        var token_url_buf: [96]u8 = undefined;
+        const token_url = try std.fmt.bufPrint(&token_url_buf, "http://127.0.0.1:{d}/oauth/token", .{token_srv.port});
+        var api_url_buf: [96]u8 = undefined;
+        const api_url = if (wire == .anthropic)
+            try std.fmt.bufPrint(&api_url_buf, "http://127.0.0.1:{d}/v1/messages", .{api_srv.port})
+        else
+            try std.fmt.bufPrint(&api_url_buf, "http://127.0.0.1:{d}/v1/chat/completions", .{api_srv.port});
+
+        var fixture = RenewalFixture{
+            .allocator = a,
+            .io = io,
+            .session = &session,
+            .token_url = token_url,
+        };
+        const hook = cc.client_mod.PreSendRenewal{
+            .ctx = &fixture,
+            .run = RenewalFixture.renewSync,
+            .run_abortable = RenewalFixture.renewAbortable,
+        };
+
+        var abort = cc.abort.AbortSignal.init();
+        const Aborter = struct {
+            srv: *harness.MockServer,
+            abort: *cc.abort.AbortSignal,
+            sent_ms: std.atomic.Value(i64) = .init(0),
+
+            fn run(self: *@This()) void {
+                const start = cc.util_time.nowMs();
+                while (self.srv.requestCount() < 1 and cc.util_time.nowMs() - start < 5_000) {
+                    cc.util_time.sleepMs(10);
+                }
+                cc.util_time.sleepMs(60);
+                self.sent_ms.store(cc.util_time.nowMs(), .release);
+                self.abort.abort(.user_interrupt);
+            }
+        };
+        var aborter = Aborter{ .srv = token_srv, .abort = &abort };
+        const aborter_thread = try std.Thread.spawn(.{}, Aborter.run, .{&aborter});
+
+        var notices = RetryNoticeLog{};
+        const res = if (wire == .anthropic) blk: {
+            var client = cc.client_mod.Client.initWithBaseUrl(a, io, "expiring-access", "claude-3-5-haiku-20241022", api_url);
+            defer client.deinit();
+            client.token_refresh.setRenewal(hook);
+            break :blk try runBadNetTurn(a, client.provider(), &notices, null, .{ .abort = &abort });
+        } else blk: {
+            var client = cc.api_openai.OpenAIClient.init(a, io, "expiring-access", "gpt-5.2", api_url);
+            defer client.deinit();
+            client.token_refresh.setRenewal(hook);
+            break :blk try runBadNetTurn(a, client.provider(), &notices, null, .{ .abort = &abort });
+        };
+        const finished_ms = cc.util_time.nowMs();
+        aborter_thread.join();
+
+        const elapsed_ms = finished_ms - aborter.sent_ms.load(.acquire);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.aborted, res.stop_reason);
+        try std.testing.expect(elapsed_ms < 500);
+        try std.testing.expectEqual(@as(usize, 1), token_srv.requestCount());
+        try std.testing.expectEqual(@as(usize, 0), api_srv.requestCount());
+    }
+}
