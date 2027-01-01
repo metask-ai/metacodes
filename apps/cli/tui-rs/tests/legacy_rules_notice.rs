@@ -281,7 +281,7 @@ fn piped(config: Option<&str>, input: &str) -> (tempfile::TempDir, String, Strin
     if let Some(text) = config {
         std::fs::write(state.join("config.json"), text).unwrap();
     }
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .arg("--fake-script")
         .arg(&script)
         .arg("--state-dir")

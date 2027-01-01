@@ -972,7 +972,7 @@ fn a_termination_signal_ignored_by_the_parent_stays_ignored() {
     let mut args = vec![
         "-c".to_string(),
         "trap '' TERM HUP; exec \"$0\" \"$@\"".to_string(),
-        BIN.to_string(),
+        bin().to_string(),
     ];
     args.append(&mut spec.args);
     spec.program = "/bin/sh";

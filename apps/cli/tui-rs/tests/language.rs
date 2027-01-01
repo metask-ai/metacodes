@@ -97,7 +97,7 @@ fn piped(language: Option<&str>) -> (Vec<u8>, Vec<u8>) {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("demo.script");
     std::fs::write(&script, SCRIPT).unwrap();
-    let mut command = Command::new(BIN);
+    let mut command = Command::new(bin());
     command
         .arg("--fake-script")
         .arg(&script)

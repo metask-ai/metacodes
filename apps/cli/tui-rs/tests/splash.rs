@@ -369,7 +369,7 @@ fn the_wordmark_stays_above_the_banner_and_a_key_reaches_the_input() {
     let script = dir.path().join("demo.script");
     std::fs::write(&script, "user hi\n").unwrap();
     let spec = Spawn {
-        program: BIN,
+        program: bin(),
         args: vec![
             "--demo-script".into(),
             script.to_string_lossy().into_owned(),

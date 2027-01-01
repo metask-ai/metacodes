@@ -162,7 +162,7 @@ fn a_long_reply_in_line_mode_prints_every_row_without_slowing_down() {
 
 fn line_mode_output(path: &std::path::Path, limit: Duration) -> String {
     let dir = path.parent().unwrap();
-    let mut child = std::process::Command::new(BIN)
+    let mut child = std::process::Command::new(bin())
         .args(["--fake-script", path.to_str().unwrap(), "--pace", "instant"])
         .env_clear()
         .env("HOME", dir)

@@ -490,7 +490,11 @@ fn tmux_outcomes(
             "-f".into(),
             conf_path.to_string_lossy().into_owned(),
             "new-session".into(),
-            format!("{pane_prefix}exec {BIN} --fake-script {}", script.display()),
+            format!(
+                "{pane_prefix}exec {} --fake-script {}",
+                bin(),
+                script.display()
+            ),
         ],
         cols: 80,
         rows: 24,
@@ -787,9 +791,7 @@ fn python_replay(
     dir: &std::path::Path,
 ) -> Option<(Vec<String>, String)> {
     let python = which("python3")?;
-    let support_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("support");
+    let support_dir = manifest_dir().join("tests/support");
     if !support_dir.join("screen.py").is_file() {
         return None;
     }
@@ -1062,7 +1064,7 @@ fn a_resize_that_brings_no_event_still_lays_the_screen_out_again() {
          sigprocmask(SIG_BLOCK, POSIX::SigSet->new($n{WINCH})) or die; exec @ARGV or die"
             .to_string(),
         "--".to_string(),
-        BIN.to_string(),
+        bin().to_string(),
     ];
     args.append(&mut spec.args);
     spec.args = args;
