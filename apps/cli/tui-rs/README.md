@@ -178,13 +178,13 @@ cargo clippy --all-targets --features kernel -- -D warnings
 cargo test --features kernel
 ```
 
-Tests in `tests/` without a `kernel_` prefix run the real binary or the
-library against a `FakeKernel`: `dispatch.rs` drives `dispatch` directly,
-`render.rs` takes `TestBackend` and insta snapshots, `cli_args.rs`,
-`zig_interface.rs` and `line_mode.rs` start the binary, and `e2e.rs`,
-`single_screen.rs` and the other pty tests drive it in a pseudo-terminal
-parsed with vt100. The `kernel_*.rs` tests need the `kernel` feature and
-`METASK_AGENTCORE_BUNDLE_DIR`, and run a `RealKernel` against a loopback mock
+The default tests run the real binary or the library against a `FakeKernel`.
+`tests/consolidated_unit_suite.rs` includes `tests/consolidated/dispatch.rs`,
+which drives `dispatch` directly. `render.rs` takes `TestBackend` and insta
+snapshots, `cli_args.rs`, `zig_interface.rs` and `line_mode.rs` start the binary,
+and `e2e.rs`, `single_screen.rs` and the other pty tests drive it in a
+pseudo-terminal parsed with vt100. Tests gated by the `kernel` feature need
+`METASK_AGENTCORE_BUNDLE_DIR` and run a `RealKernel` against a loopback mock
 provider (`tests/kernel_support/`). Runtime settings are process-wide, so the
 kernel tests of one binary share one state root.
 
