@@ -61,6 +61,7 @@ DOC_STEPS = {
     "Stand down if the hosted legs took over",
 }
 ECHO_STEPS = {"Release fast path", "Change scope"}
+UNBUILT_SCRIPT_SUITE = "scripts/tests/test_lint.py"
 HOST_CACHE_STEP = "Keep the caches on the pool host"
 NIGHTLY_ONLY = "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}"
 # The jobs that do the work, one runner per leg or shard (doc/CI_DESIGN.md §4),
@@ -90,9 +91,9 @@ TEST_PARTS = {"test:units", "test:integration", "test:product"}
 # all twelve gate runners.
 SETUP_STEPS = {
     "gates-linux": {
-        "Release fast path", "Change scope", CHECKOUT,
+        "Release fast path", "Change scope",
         "Restore Lean toolchain and build products", "Install pinned elan", "Build pinned Lean kernel",
-        "Install ripgrep", "Install bubblewrap", "Install Python development dependencies",
+        "Install ripgrep", "Install bubblewrap",
         "Stand down if the hosted legs took over", "Keep the caches on the pool host",
     },
     "windows-gates": {
@@ -524,8 +525,6 @@ class CiChangeTest(unittest.TestCase):
         full = ci_scope.scope_outputs("full", ci_scope.select("full"))
         platforms = {"gates-linux": "Linux", "gates-macos": "macOS", "gates-macos-vm": "macOS",
                      "windows-gates": "Windows", "windows-gates-vm": "Windows"}
-        envs = {job: {name: re.fullmatch(r"\$\{\{ needs\.scope\.outputs\.(\w+) \}\}", str(value))
-                      for name, value in workflow["jobs"][job].get("env", {}).items()} for job in platforms}
         narrowed = 0
         for owner, users in (("gates-linux", ("gates-linux", "gates-macos", "gates-macos-vm")),
                              ("windows-gates", ("windows-gates", "windows-gates-vm"))):
@@ -543,9 +542,9 @@ class CiChangeTest(unittest.TestCase):
                 chosen = ci_scope.scope_outputs("ci", ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH)],
                                                                       requirement=requirement))
                 for job in users:
-                    def env(outputs: dict) -> dict:
-                        return {name: (outputs[match.group(1)] if match else "") for name, match in envs[job].items()}
                     for row in workflow["jobs"][job]["strategy"]["matrix"]["include"]:
+                        def env(outputs: dict) -> dict:
+                            return job_env(workflow["jobs"][job], row, outputs)
                         with self.subTest(step=name, job=job, row=row["leg"]):
                             if gate_step_selected(step, row, platforms[job], **env(full)):
                                 self.assertTrue(gate_step_selected(step, row, platforms[job], **env(chosen)))
@@ -564,7 +563,7 @@ class CiChangeTest(unittest.TestCase):
 
 
 GATE_ENV = ("FAST_PATH", "SUITES", "UNITS", "INTEGRATION", "PRODUCT", "RELEASE", "OFFLINE_EVAL",
-            "PACKAGE_TESTS", "SCRIPT_TESTS", "COMPLETE", "SCOPE_REPLAY", "DOC_REFERENCES",
+            "PACKAGE_TESTS", "PLATFORM_GATES", "SCRIPT_TESTS", "COMPLETE", "SCOPE_REPLAY", "DOC_REFERENCES",
             "RELEASE_DOCS", "POOL_JOB", "WARM_CACHE", "SDK")
 
 
@@ -1396,9 +1395,27 @@ def gate_step_selected(step: dict, leg: dict, os_name: str, **env: str) -> bool:
 def runner_selected(expression: str, values: dict) -> str:
     body = re.fullmatch(r"\$\{\{ (.*) \}\}", expression).group(1)
     condition = re.sub(r"\b(?:needs\.[\w-]+\.outputs|matrix)\.\w+",
-                       lambda match: repr(values.get(match.group(), None)), body)
+                       lambda match: repr(values.get(match.group(), "" if match.group().startswith("needs.") else None)), body)
     condition = re.sub(r"!(?!=)", " not ", condition)
     return eval(condition.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}}, {})
+
+
+def job_env(spec: dict, row: dict, outputs: dict, fast: str = "") -> dict:
+    values = {f"needs.scope.outputs.{key}": value for key, value in outputs.items()}
+    values.update({f"matrix.{key}": value for key, value in row.items()})
+    values["needs.release-fast-path.outputs.fast"] = fast
+    env = {}
+    for name, value in spec.get("env", {}).items():
+        if str(value).startswith("${{"):
+            value = runner_selected(value, values)
+        env[name] = "" if value is None else str(value).lower() if isinstance(value, bool) else str(value)
+    return env
+
+
+def selected_steps(spec: dict, row: dict, os_name: str, outputs: dict, fast: str = "") -> set:
+    env = job_env(spec, row, outputs, fast)
+    env.setdefault("FAST_PATH", env.get("RELEASE_FAST_PATH", ""))
+    return {step_label(step) for step in spec["steps"] if gate_step_selected(step, row, os_name, **env)}
 
 
 class WorkflowTest(unittest.TestCase):
@@ -1444,9 +1461,10 @@ class WorkflowTest(unittest.TestCase):
 
     def test_a_macos_leg_reports_from_linux_only_when_it_would_just_check_out(self) -> None:
         job = self.jobs["gates-macos"]
-        setup = {"Release fast path", "Change scope", CHECKOUT, "Install Python development dependencies"}
         scopes = {
             "docs": ci_scope.scope_outputs("docs", ci_scope.select("docs")),
+            "tui": self.selected([("M", RustTuiTest.RUST)]),
+            "script": self.selected([("M", UNBUILT_SCRIPT_SUITE)]),
             "full": ci_scope.scope_outputs("full", ci_scope.select("full")),
             "failed": {},
         }
@@ -1454,8 +1472,6 @@ class WorkflowTest(unittest.TestCase):
         for (name, outputs), fast in itertools.product(scopes.items(), ("", "true")):
             values = {f"needs.scope.outputs.{key}": value for key, value in outputs.items()}
             values["needs.release-fast-path.outputs.fast"] = fast
-            env = {key: outputs.get(key.lower(), "") for key in GATE_ENV}
-            env["FAST_PATH"] = fast
             for row in job["strategy"]["matrix"]["include"]:
                 with self.subTest(scope=name, fast=fast, leg=row["leg"]):
                     runner = runner_selected(job["runs-on"], {**values, **{f"matrix.{k}": v for k, v in row.items()}})
@@ -1463,15 +1479,14 @@ class WorkflowTest(unittest.TestCase):
                         continue
                     self.assertEqual(runner, "ubuntu-latest")
                     linux.add((name, fast, row["leg"]))
-                    steps = {step.get("name") or step["uses"] for step in job["steps"]
-                             if gate_step_selected(step, row, "macOS", **env)}
-                    self.assertLessEqual(steps, setup)
-                    self.assertEqual(steps, {step.get("name") or step["uses"] for step in job["steps"]
-                                             if gate_step_selected(step, row, "Linux", **env)})
+                    for os_name in ("macOS", "Linux"):
+                        self.assertEqual(selected_steps(job, row, os_name, outputs, fast), ECHO_STEPS)
         self.assertIn(("docs", "", "product"), linux)
         self.assertIn(("docs", "", "release"), linux)
         self.assertIn(("full", "true", "product"), linux)
-        self.assertFalse({key for key in linux if key[2] == "units-checks" or key[0] in ("full", "failed") and not key[1]})
+        self.assertEqual({key[0] for key in linux if key[2] == "units-checks"}, {"docs", "tui"})
+        self.assertIn(("script", "", "product"), linux)
+        self.assertFalse({key for key in linux if key[0] in ("full", "failed") and not key[1]})
 
     def test_the_sdk_macos_row_reports_from_linux_only_when_it_runs_nothing(self) -> None:
         for job in (self.jobs["sdk-bindings"], self.jobs["sdk-bindings-macos"]):
@@ -1491,7 +1506,101 @@ class WorkflowTest(unittest.TestCase):
                 # The macOS and Windows jobs also wait for where they run (test_ci_pool_plan.py).
                 self.assertLessEqual({"release-fast-path", "scope"}, set(spec["needs"]))
                 self.assertTrue(spec["if"].startswith("${{ !cancelled()"), spec["if"])
-                self.assertEqual(spec["env"][var], "${{ needs.scope.outputs.%s }}" % var.lower())
+                if var != "SUITES":
+                    self.assertEqual(spec["env"][var], "${{ needs.scope.outputs.%s }}" % var.lower())
+
+    def selected(self, changes: list) -> dict:
+        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
+        scope, _ = ci_scope.classify([path for _, path in changes], layout=layout)
+        return ci_scope.scope_outputs(scope, ci_scope.select(scope, changes, layout))
+
+    def legs_with_work(self, outputs: dict, fast: str = "") -> set:
+        active = set()
+        for job, os_name, _ in GATE_JOBS:
+            for row in self.jobs[job]["strategy"]["matrix"]["include"]:
+                steps = selected_steps(self.jobs[job], row, os_name, outputs, fast)
+                if "Install pinned elan" in steps:
+                    active.add((job, row["leg"]))
+                else:
+                    self.assertFalse({step for step in steps if "suite" in step.lower() or "gate" in step.lower()}
+                                     - DOC_STEPS, (job, row["leg"]))
+        return active
+
+    def test_a_leg_sets_up_only_when_one_of_its_suites_is_selected(self) -> None:
+        every = {(job, row["leg"]) for job, _, _ in GATE_JOBS
+                 for row in self.jobs[job]["strategy"]["matrix"]["include"]}
+        linux_checks = ("gates-linux", "checks")
+        full = ci_scope.scope_outputs("full", ci_scope.select("full"))
+        cases = {
+            "full": (full, every),
+            "failed": ({}, every),
+            "docs": (ci_scope.scope_outputs("docs", ci_scope.select("docs")), set()),
+            "tui": (self.selected([("M", RustTuiTest.RUST)]), {linux_checks}),
+            "tui text": (self.selected([("M", "apps/cli/tui-rs/l10n/en.json")]), {linux_checks, ("gates-linux", "units")}),
+            "script": (self.selected([("M", UNBUILT_SCRIPT_SUITE)]),
+                       {linux_checks, ("gates-macos", "units-checks"), ("gates-macos-vm", "all")}),
+            "agentcore": (self.selected([("M", "packages/agentcore/abi_v1.zig")]), every - {("gates-linux", "core")}),
+            "no release": ({**full, "release": "false"}, every - {(job, "release") for job, _, _ in GATE_JOBS}),
+            "packages without cli": (
+                {**full, "package_tests": "test:mid", "integration": "false", "product": "false", "release": "false"},
+                {linux_checks, ("gates-linux", "units"), ("gates-macos", "units-checks"), ("gates-macos-vm", "all"),
+                 ("windows-gates", "units"), ("windows-gates-vm", "all")}),
+        }
+        for name, (outputs, expected) in cases.items():
+            with self.subTest(change=name):
+                self.assertEqual(self.legs_with_work(outputs), expected)
+
+    def test_an_idle_leg_skips_every_step_but_the_linux_checks(self) -> None:
+        for name, changes in (("tui", [("M", RustTuiTest.RUST)]), ("docs", [("M", "doc/API.md")])):
+            outputs = self.selected(changes)
+            for job, os_name, _ in GATE_JOBS:
+                if job.endswith("-vm"):
+                    continue
+                for row in self.jobs[job]["strategy"]["matrix"]["include"]:
+                    if (job, row["leg"]) == ("gates-linux", "checks"):
+                        continue
+                    with self.subTest(change=name, job=job, leg=row["leg"]):
+                        self.assertEqual(selected_steps(self.jobs[job], row, os_name, outputs), ECHO_STEPS)
+
+    def test_the_linux_checks_leg_keeps_its_checks_on_a_rust_tui_change(self) -> None:
+        steps = selected_steps(self.jobs["gates-linux"], {"leg": "checks", "checks": True}, "Linux",
+                               self.selected([("M", RustTuiTest.RUST)]))
+        self.assertLessEqual({CHECKOUT, "Source-level guards", "Version state gate and release rehearsal", "Lint",
+                              "Contract snapshots", "Repository coverage audit", "Documentation link check",
+                              "Documentation fact check", "Gate manifest unit tests", "Change scope unit tests",
+                              "Third-party notices unit tests", "Diff whitespace check"}, steps)
+
+    def test_the_script_reads_each_gate_job_environment_as_github_does(self) -> None:
+        jobs = ci_scope.workflow_jobs(WORKFLOW.read_text(encoding="utf-8"))
+        scopes = [ci_scope.scope_outputs(scope, ci_scope.select(scope)) for scope in ("full", "docs", "eval")]
+        scopes += [self.selected([("M", path)]) for path in (RustTuiTest.RUST, "apps/cli/tui-rs/l10n/en.json",
+                                                            UNBUILT_SCRIPT_SUITE, "packages/agentcore/abi_v1.zig")]
+        for job, _, _ in GATE_JOBS:
+            parsed = dict(ci_scope.scope_env(ci_scope.job_header(jobs[job])))
+            for row in self.jobs[job]["strategy"]["matrix"]["include"]:
+                for outputs in scopes:
+                    expected = job_env(self.jobs[job], row, outputs)
+                    for name in ("SUITES", "UNITS", "PRODUCT", "RELEASE", "PACKAGE_TESTS"):
+                        with self.subTest(job=job, leg=row["leg"], env=name):
+                            self.assertEqual(ci_scope.scope_env_value(
+                                parsed[name], lambda key: row.get(key, False), outputs), expected[name])
+
+    def test_no_suite_is_selected_off_linux_without_platform_gates(self) -> None:
+        for changes in ([("M", RustTuiTest.RUST)], [("M", "apps/cli/tui-rs/l10n/en.json")], [("M", "doc/API.md")]):
+            outputs = self.selected(changes)
+            with self.subTest(changes=changes):
+                self.assertEqual(outputs["platform_gates"], "false")
+                self.assertEqual({outputs[name] for name in ("sdk", "integration", "product", "release")}, {"false"})
+        for changes in ([("M", UNBUILT_SCRIPT_SUITE)], [("M", "tests/component/auth_test.zig")],
+                        [("M", "apps/cli/src/main.zig")], [("M", "scripts/eval/run.py")],
+                        [("M", "apps/cli/tui-rs/l10n/en.json"), ("M", "apps/cli/src/main.zig")]):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.selected(changes)["platform_gates"], "true")
+        for leg in (*ci_scope.GATE_LEGS, "sdk"):
+            with self.subTest(requirement=leg):
+                chosen = ci_scope.with_requirement(ci_scope.select("docs"), frozenset({leg}))
+                self.assertTrue(chosen.platform_gates)
+        self.assertEqual(self.jobs["scope"]["outputs"]["platform_gates"], "${{ steps.decide.outputs.platform_gates }}")
 
     def test_only_the_documentation_checks_run_on_a_docs_change(self) -> None:
         running = set()
@@ -2137,9 +2246,10 @@ class WorkflowTest(unittest.TestCase):
                     self.assertTrue(step["if"].endswith(f"&& env.PRODUCT != 'false' && env.OFFLINE_EVAL {condition} 'false'"))
                     self.assertIn(f"zig build {target} ", step["run"])
                 # The lower packages' other unit runs skip with test:units.
-                self.assertTrue(steps["Native platform modules"]["if"].endswith("&& env.PACKAGE_TESTS == ''"))
+                self.assertTrue(steps["Native platform modules"]["if"].endswith(
+                    "&& env.UNITS != 'false' && env.PACKAGE_TESTS == ''"))
         core = next(step for step in self.jobs["gates-linux"]["steps"] if step.get("name") == "ReleaseSafe core gate")
-        self.assertTrue(core["if"].endswith("&& env.PACKAGE_TESTS == ''"))
+        self.assertTrue(core["if"].endswith("&& env.UNITS != 'false' && env.PACKAGE_TESTS == ''"))
         integration = next(step for step in self.jobs["windows-gates"]["steps"]
                            if step.get("name") == "Offline test suite (integration)")
         self.assertTrue(integration["if"].endswith("&& env.UNITS != 'false' && env.INTEGRATION != 'false'"))
@@ -2769,37 +2879,27 @@ class TuiCliTestInputTest(unittest.TestCase):
         chosen = ci_scope.select(scope, changes, self.layout, graph=self.graph)
         return scope, reason, chosen
 
-    def assert_selects_cli_and_preserves_tui(self, changes) -> None:
+    def assert_runs_the_readers_on_linux_and_preserves_tui(self, changes) -> None:
         scope, reason, chosen = self.decide_and_select(changes)
-        self.assertEqual(scope, "packages", reason)
-        self.assertEqual(chosen.packages, ("cli", "launcher"))
-        self.assertEqual(chosen.package_tests, ("test:cli", "test:launcher"))
-        self.assertTrue(chosen.suites and chosen.units and chosen.integration and chosen.product and chosen.release)
-        self.assertFalse(chosen.offline_eval)
-        self.assertFalse(chosen.sdk)
+        self.assertEqual(scope, "tests", reason)
+        self.assertIn("test:cli on Linux", reason)
+        self.assertEqual(chosen.package_tests, ("test:cli",))
+        self.assertTrue(chosen.suites and chosen.units)
+        self.assertFalse(chosen.integration or chosen.product or chosen.release or chosen.offline_eval
+                         or chosen.sdk or chosen.platform_gates, chosen)
         self.assertTrue(chosen.tui_kernel and chosen.tui_rs)
-        self.assertEqual(chosen.skip_tests, ())
+        ran = set(self.graph.suites) - set(chosen.skip_tests)
+        self.assertLessEqual(set(ci_scope.TUI_CLI_TEST_INPUT_READERS), ran)
+        self.assertEqual(ran, ci_scope.zig_closure.reaching(self.graph.suites, ci_scope.TUI_CLI_TEST_INPUT_READERS))
+        self.assertEqual(ci_scope.local_commands(scope, chosen), [["zig", "build", "test:cli", "test:contract"]])
         self.assertIn("apps/cli/tests/suite.zig", ci_scope.suites_run(chosen))
         outputs = ci_scope.scope_outputs(scope, chosen, reason=reason)
         workflow = load_workflow()
-        env = {key: outputs.get(key.lower(), "") for key in GATE_ENV}
-        env["FAST_PATH"] = "false"
-        for job_name, os_name, step_name in (
-            ("gates-linux", "Linux", "Offline test suite (affected packages and integration)"),
-            ("gates-macos", "macOS", "Offline test suite (affected packages and integration)"),
-            ("gates-macos-vm", "macOS", "Offline test suite (affected packages and integration)"),
-            ("windows-gates", "Windows", "Offline test suite (affected packages)"),
-            ("windows-gates-vm", "Windows", "Offline test suite (affected packages)"),
-        ):
-            job = workflow["jobs"][job_name]
-            step = next(s for s in job["steps"] if step_label(s) == step_name)
-            units_rows = [row for row in job["strategy"]["matrix"]["include"] if row.get("units")]
-            self.assertTrue(units_rows, job_name)
-            for row in units_rows:
-                with self.subTest(job=job_name, leg=row["leg"]):
-                    self.assertTrue(gate_step_selected(step, row, os_name, **env))
+        step = "Offline test suite (affected packages and integration)"
+        self.assertIn(step, selected_steps(workflow["jobs"]["gates-linux"], {"leg": "units", "units": True},
+                                           "Linux", outputs))
 
-    def test_tui_commands_rs_selects_cli_on_all_platforms_and_keeps_tui_jobs(self) -> None:
+    def test_tui_commands_rs_runs_its_readers_on_linux_and_keeps_tui_jobs(self) -> None:
         for changes in (
             [("M", "apps/cli/tui-rs/src/commands/x.rs")],
             [("A", "apps/cli/tui-rs/src/commands/new_cmd.rs")],
@@ -2807,12 +2907,41 @@ class TuiCliTestInputTest(unittest.TestCase):
             [("M", "apps/cli/tui-rs/src/commands/x.rs"), ("M", "apps/cli/tui-rs/src/view/mod.rs")],
         ):
             with self.subTest(changes=changes):
-                self.assert_selects_cli_and_preserves_tui(changes)
+                self.assert_runs_the_readers_on_linux_and_preserves_tui(changes)
 
-    def test_tui_l10n_en_json_selects_cli_on_all_platforms_and_keeps_tui_jobs(self) -> None:
+    def test_tui_l10n_en_json_runs_its_readers_on_linux_and_keeps_tui_jobs(self) -> None:
         for status in ("A", "M", "D"):
             with self.subTest(status=status):
-                self.assert_selects_cli_and_preserves_tui([(status, "apps/cli/tui-rs/l10n/en.json")])
+                self.assert_runs_the_readers_on_linux_and_preserves_tui([(status, "apps/cli/tui-rs/l10n/en.json")])
+
+    def test_a_cli_change_beside_a_tui_input_still_selects_every_cli_suite(self) -> None:
+        cli = [("M", "apps/cli/src/main.zig")]
+        scope, reason, chosen = self.decide_and_select(cli + [("M", "apps/cli/tui-rs/l10n/en.json")])
+        self.assertEqual(scope, "packages", reason)
+        self.assertEqual(chosen.package_tests, ("test:cli", "test:launcher"))
+        self.assertTrue(chosen.integration and chosen.product and chosen.release and chosen.platform_gates)
+        self.assertNotIn(ci_scope.TUI_CLI_TEST_INPUT_READERS[0], chosen.skip_tests)
+        beside_tests = [("M", "tests/component/auth_test.zig"), ("M", "apps/cli/tui-rs/l10n/en.json")]
+        scope, reason, chosen = self.decide_and_select(beside_tests)
+        self.assertEqual((scope, chosen.package_tests), ("tests", ()), reason)
+        self.assertTrue(chosen.units and chosen.integration and chosen.product and chosen.platform_gates)
+
+    def test_without_the_cli_test_step_every_platform_runs_the_unit_suite(self) -> None:
+        layout = dataclasses.replace(self.layout, test_steps=self.layout.test_steps - {ci_scope.TUI_CLI_TEST_STEP})
+        chosen = ci_scope.select("tests", [("M", "apps/cli/tui-rs/l10n/en.json")], layout)
+        self.assertEqual(chosen.package_tests, ())
+        self.assertTrue(chosen.units and chosen.platform_gates)
+
+    def test_the_readers_are_every_zig_file_that_reads_a_tui_input(self) -> None:
+        readers = set()
+        for rel_root in ZIG_TUI_SCAN_ROOTS:
+            for path in sorted((ROOT / rel_root).rglob("*.zig")):
+                if extract_zig_tui_rs_paths(path.read_text(encoding="utf-8", errors="replace")):
+                    readers.add(path.relative_to(ROOT).as_posix())
+        self.assertEqual(readers, set(ci_scope.TUI_CLI_TEST_INPUT_READERS))
+        self.assertLessEqual(readers, set(self.graph.suites))
+        for reader in readers:
+            self.assertEqual(self.layout.package(reader), "cli")
 
     def test_other_tui_rs_files_keep_baseline_selection_without_cli(self) -> None:
         changes = [("M", "apps/cli/tui-rs/src/view/mod.rs")]

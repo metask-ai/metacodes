@@ -32,9 +32,10 @@ def step_script(step):
     return ''
 
 
-def full_scope_env(header):
+def full_scope_env(header, row):
     outputs = ci_scope.scope_outputs('full', ci_scope.select('full'))
-    env = {name: outputs[key] for name, key in ci_scope.scope_env(header)}
+    env = {name: ci_scope.scope_env_value(tokens, lambda key: row.get(key, False if key in ci_scope.GATE_LEGS else None), outputs)
+           for name, tokens in ci_scope.scope_env(header)}
     env['FAST_PATH'] = 'false'
     return env
 
@@ -48,7 +49,7 @@ def leg_commands(workflow, leg):
     row = next((dict(row) for row in ci_scope.matrix_rows(header) if dict(row).get('leg') == leg), None)
     if row is None:
         raise InventoryError(f'{ci_scope.TEST_ID_JOB} has no {leg} leg')
-    env = full_scope_env(header)
+    env = full_scope_env(header, row)
     recorded = next((at for at, step in enumerate(steps) if any(ci_scope.TEST_ID_RECORD in line for line in step)), None)
     if recorded is None:
         raise InventoryError(f'{ci_scope.TEST_ID_JOB} no longer records test IDs')

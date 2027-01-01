@@ -110,7 +110,7 @@ class DecideTest(unittest.TestCase):
                                      doubt="bad json"),
             "not a member's pull request": decide(member_pr=False, author="someone is CONTRIBUTOR"),
             "release fast path": decide(fast_path="true"),
-            "documentation only": decide(suites="false"),
+            "no suite on this platform": decide(suites="false"),
             "unknown occupancy": decide(pool=None, doubt="HTTP 500"),
             "full": decide(plan.Occupancy(2, 0, 0.0)),
             "full with a waiter": decide(plan.Occupancy(1, 1, 10.0)),
@@ -565,7 +565,7 @@ class WorkflowTest(unittest.TestCase):
         step = next(s for s in spec["steps"] if s.get("id") == "plan")
         self.assertTrue(step["run"].startswith("python3 scripts/ci_pool_plan.py plan "))
         self.assertEqual(step["env"]["FAST_PATH"], "${{ needs.release-fast-path.outputs.fast }}")
-        self.assertEqual(step["env"]["SUITES"], "${{ needs.scope.outputs.suites }}")
+        self.assertEqual(step["env"]["SUITES"], "${{ needs.scope.outputs.platform_gates }}")
         self.assertEqual(step["env"]["AUTHOR_ASSOCIATION"], "${{ github.event.pull_request.author_association }}")
         for platform in plan.PLATFORMS:
             for name in ("mode", "label", "zig_build_jobs", "timeout_minutes", "pickup_timeout_minutes", "reason"):
