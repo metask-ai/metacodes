@@ -201,18 +201,10 @@ pub const ChatFallback = struct {
             if (rep.connect_not_sent_failures_out) |out| out.* += progress.not_sent;
         };
         return self.current().sendStreamRetry(messages, system, tools, abort, model_override, tool_choice, max_retries, retry_base_ms, tracked, user_query) catch |err| {
-            const used = progress.retries + 1;
-            tracked.physical_attempts_before += used;
-            tracked.attempts_before += if (tracked.connect_budget_enabled) used -| progress.not_sent else used;
-            if (tracked.attempts_before >= max_retries) return err;
             if (!self.reroute(model_override, abort)) return err;
             if (abort) |signal| try signal.throwIfAborted();
-            const attempt = tracked.physical_attempts_before;
-            const limit = attempt +| (max_retries - tracked.attempts_before);
-            tracked.noteFailure(UNSUPPORTED_ENDPOINT);
-            if (!tracked.failed(attempt, limit, 0)) return error.Aborted;
-            if (abort) |signal| try signal.throwIfAborted();
-            if (!tracked.beforeAttempt(attempt + 1, limit)) return error.Aborted;
+            tracked.physical_attempts_before += progress.retries;
+            tracked.attempts_before += if (tracked.connect_budget_enabled) progress.retries -| progress.not_sent else progress.retries;
             return self.current().sendStreamRetry(messages, system, tools, abort, model_override, tool_choice, max_retries, retry_base_ms, tracked, user_query);
         };
     }

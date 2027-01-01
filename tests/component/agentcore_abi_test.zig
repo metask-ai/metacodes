@@ -35865,7 +35865,7 @@ test "L2 Metask #1861: a 503 before switching from Messages to Chat does not can
     errdefer std.debug.print("503 across endpoints: stop={d}, aborted={}, chat notice={}, model errors={d}\n", .{ result.stop_reason_code, result.stop_reason_code == wire.STOP_ABORTED, move.probe.named_chat, move.probe.model_errors });
     try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions ", "POST /v1/chat/completions " });
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
-    try std.testing.expectEqual(@as(u32, 3), move.probe.retries);
+    try std.testing.expectEqual(@as(u32, 2), move.probe.retries);
     try std.testing.expect(move.probe.named_chat);
     try std.testing.expectEqual(@as(usize, 0), move.probe.model_errors);
 }
@@ -35879,13 +35879,13 @@ test "L2 Metask #1861: user cancellation during the Chat retry wait stops before
     const result = try move.run(1);
     try std.testing.expectEqual(wire.STATUS_OK, move.probe.abort_status orelse return error.MissingUserAbort);
     try std.testing.expectEqual(wire.STOP_ABORTED, result.stop_reason_code);
-    try std.testing.expectEqual(@as(u32, 3), move.probe.retries);
+    try std.testing.expectEqual(@as(u32, 2), move.probe.retries);
     try std.testing.expectEqual(@as(usize, 0), move.probe.model_errors);
     try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " });
 }
 
-test "L2 Metask #1861: Messages and Chat share the three-attempt limit" {
-    var attempts = try EnvOverride.set("CLAUDE_CODE_MAX_RETRIES", "3");
+test "L2 Metask #1861: Messages and Chat share one attempt limit" {
+    var attempts = try EnvOverride.set("CLAUDE_CODE_MAX_RETRIES", "2");
     defer attempts.restore();
     var move: EndpointMove = undefined;
     try startOverloadedMove(&move);
@@ -35893,9 +35893,26 @@ test "L2 Metask #1861: Messages and Chat share the three-attempt limit" {
     move.gateway.extra_response_headers = "retry-after: 0\r\n";
     const result = try move.run(1);
     try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
-    try std.testing.expectEqual(@as(u32, 2), move.probe.retries);
-    try std.testing.expectEqual(@as(u32, 3), move.probe.last_max);
+    try std.testing.expectEqual(@as(u32, 1), move.probe.retries);
+    try std.testing.expectEqual(@as(u32, 2), move.probe.last_max);
     try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " });
+}
+
+test "L2 Metask #1861: a request limited to one attempt still moves from Messages to Chat" {
+    var attempts = try EnvOverride.set("CLAUDE_CODE_MAX_RETRIES", "1");
+    defer attempts.restore();
+    var move: EndpointMove = undefined;
+    try move.start(
+        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, OPENAI_FINAL_SSE },
+        &.{ HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+        RENEWAL_ACCESS_1,
+    );
+    defer move.stop();
+    const result = try move.run(1);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " });
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 0), move.probe.retries);
+    try std.testing.expect(move.probe.named_chat);
 }
 
 const SIGNED_ANSWER_SSE =
