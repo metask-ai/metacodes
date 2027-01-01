@@ -1232,6 +1232,308 @@ test('terminating Workers waiting for JS releases their threads and leaves other
   workerChild(t, 'callbacks');
 });
 
+for (const phase of ['admission', 'host', 'stream', 'requestToolStream']) {
+  test(`terminating a Worker during synchronous ${phase} callback aborts before waking the Run thread`, { skip, timeout: TIMEOUT }, (t) => {
+    workerChild(t, `escape:${phase}`);
+  });
+}
+
+test('terminating a Worker during an async dynamic MCP callback applied after Session creation sends no Turn 2 request, while normal MCP replacement preserves active Sessions', { skip, timeout: TIMEOUT }, async (t) => {
+  workerChild(t, 'dynamic_mcp');
+
+  const root = workspace(t);
+  const oldPeer = mcpFixture('old_dyn', 1);
+  const nextPeer = mcpFixture('next_dyn', 2);
+  let releaseHold;
+  let enteredHold;
+  const holdEntered = new Promise((resolve) => { enteredHold = resolve; });
+  const holdGate = new Promise((resolve) => { releaseHold = resolve; });
+  const holdTool = metacodes.tool({
+    name: 'sibling_hold',
+    handler: async () => {
+      enteredHold();
+      await holdGate;
+      return 'sibling-ok';
+    },
+  });
+  const mcpStep = ['tool', '', {}];
+  const provider = await withProvider(t, [
+    ['tool', 'sibling_hold', {}],
+    mcpStep,
+    ['echo'],
+    ['echo'],
+  ]);
+  const runtime = new metacodes.Runtime({ tools: [], hostTools: [holdTool] });
+  t.after(() => runtime.close());
+  const sibling = runtime.session('mock-model', {
+    baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access', tools: ['sibling_hold'],
+  });
+  const mcpSession = runtime.session('mock-model', {
+    baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access', tools: [],
+  });
+  await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [oldPeer.server] });
+  mcpSession.updateMcpSelection(oldPeer.select('echo'));
+  mcpStep[1] = mcpSession.describe().mcp.tools[0].model_name;
+
+  const siblingRun = sibling.run('hold sibling');
+  await holdEntered;
+  const mcpRes = await mcpSession.run('use old mcp');
+  assert.equal(mcpRes.stopReason, 'end_turn');
+  await runtime.applyMcpConfiguration({ desiredRevision: 2n, servers: [nextPeer.server] });
+  mcpSession.updateMcpSelection(nextPeer.select('other'));
+  assert.equal(await oldPeer.firstClose, oldPeer.opened[0]);
+  releaseHold();
+  const siblingRes = await siblingRun;
+  assert.equal(siblingRes.stopReason, 'end_turn');
+  assert.match(siblingRes.text, /sibling-ok/);
+});
+
+test('terminating a Worker during pre-admission manual compaction cancels compaction without sending a summary request or stalling teardown', { skip, timeout: TIMEOUT }, (t) => {
+  workerChild(t, 'compact_early:in_kernel');
+});
+
+test('normal synchronous throws and async rejections in JS callbacks preserve error semantics without aborting turns', { skip, timeout: TIMEOUT }, async (t) => {
+  const { Worker } = require('node:worker_threads');
+  const root = workspace(t);
+  const runChecks = async () => {
+    for (const asyncMode of [false, true]) {
+      const hostTool = metacodes.tool({
+        name: 'broken_host',
+        handler: () => {
+          if (asyncMode) return Promise.reject(new Error('host boom'));
+          throw new Error('host boom');
+        },
+      });
+      const hostProvider = await startMockProvider([['tool', 'broken_host', {}], ['echo']]);
+      const hostRuntime = new metacodes.Runtime({ tools: [], hostTools: [hostTool] });
+      try {
+        const session = hostRuntime.session('mock-model', {
+          baseUrl: hostProvider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access',
+        });
+        const res = await session.run('run host');
+        assert.equal(res.stopReason, 'end_turn');
+        assert.equal(res.turns, 2);
+        assert.match(res.text, /host boom/);
+        assert.equal(hostProvider.requests.length, 2);
+      } finally {
+        hostRuntime.close();
+        await hostProvider.close();
+      }
+
+      const streamSpec = {
+        name: 'broken_stream',
+        handler(args, { sink }) {
+          sink.write(Buffer.from('partial'));
+          if (asyncMode) return Promise.reject(new Error('stream boom'));
+          throw new Error('stream boom');
+        },
+      };
+      const streamProvider = await startMockProvider([['tool', 'broken_stream', {}], ['echo']]);
+      const streamRuntime = new metacodes.Runtime({ tools: [], hostStreamTools: [streamSpec] });
+      try {
+        const session = streamRuntime.session('mock-model', {
+          baseUrl: streamProvider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access',
+        });
+        const res = await session.run('run stream');
+        assert.equal(res.stopReason, 'end_turn');
+        assert.equal(res.turns, 2);
+        assert.match(res.text, /stream boom/);
+        assert.equal(streamProvider.requests.length, 2);
+      } finally {
+        streamRuntime.close();
+        await streamProvider.close();
+      }
+
+      const peer = mcpFixture('err', 9, {
+        requestToolStream({ sink }) {
+          sink.write(Buffer.from('{'));
+          if (asyncMode) return Promise.reject(new Error('mcp boom'));
+          throw new Error('mcp boom');
+        },
+      });
+      const mcpCall = ['tool', '', {}];
+      const mcpProvider = await startMockProvider([mcpCall, ['echo']]);
+      const mcpRuntime = new metacodes.Runtime({ tools: [], mcpServers: [peer.server] });
+      try {
+        await mcpRuntime.refreshMcp();
+        const session = mcpRuntime.session('mock-model', {
+          baseUrl: mcpProvider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access',
+          mcpSelection: peer.select('echo'),
+        });
+        mcpCall[1] = session.describe().mcp.tools[0].model_name;
+        const res = await session.run('run mcp');
+        assert.equal(res.stopReason, 'end_turn');
+        assert.equal(res.turns, 2);
+        assert.equal(mcpProvider.requests.length, 2);
+      } finally {
+        mcpRuntime.close();
+        await mcpProvider.close();
+      }
+
+      const askTool = metacodes.tool({ name: 'needs_perm', handler: () => 'ok' });
+      const uiProvider = await startMockProvider([['tool', 'needs_perm', {}], ['echo'], ['text', 'recovered']]);
+      const uiRuntime = new metacodes.Runtime({ tools: [], hostTools: [askTool] });
+      try {
+        const session = uiRuntime.session('mock-model', {
+          baseUrl: uiProvider.baseUrl, apiKey: 'test-key', workspace: root,
+          onUiRequest: () => {
+            if (asyncMode) return Promise.reject(new Error('ui boom'));
+            throw new Error('ui boom');
+          },
+        });
+        await assert.rejects(session.run('ask'), /ui boom/);
+        const after = await session.run('next');
+        assert.equal(after.stopReason, 'end_turn');
+        assert.equal(after.text, 'recovered');
+      } finally {
+        uiRuntime.close();
+        await uiProvider.close();
+      }
+    }
+
+    const evProvider = await startMockProvider([['text', 'survived'], ['text', 'survived']]);
+    const evRuntime = new metacodes.Runtime({ tools: [] });
+    try {
+      const session = evRuntime.session('mock-model', {
+        baseUrl: evProvider.baseUrl, apiKey: 'test-key', workspace: root,
+      });
+      await assert.rejects(session.run('first', { onEvent: () => { throw new Error('event boom'); } }), /event boom/);
+      const second = await session.run('second');
+      assert.equal(second.stopReason, 'end_turn');
+      assert.equal(second.text, 'survived');
+    } finally {
+      evRuntime.close();
+      await evProvider.close();
+    }
+
+    const gateProvider = await startMockProvider([]);
+    const gateRuntime = new metacodes.Runtime({ tools: [] });
+    try {
+      const s1 = gateRuntime.session('mock-model', { baseUrl: gateProvider.baseUrl, apiKey: 'test-key', workspace: root });
+      await assert.rejects(s1.run('gate sync', { requestGate: () => { throw new Error('gate sync boom'); } }), /gate sync boom/);
+      const s2 = gateRuntime.session('mock-model', { baseUrl: gateProvider.baseUrl, apiKey: 'test-key', workspace: root });
+      await assert.rejects(s2.run('gate async', { requestGate: () => Promise.resolve(true) }), TypeError);
+    } finally {
+      gateRuntime.close();
+      await gateProvider.close();
+    }
+
+    for (const asyncPending of [false, true]) {
+      const pendProvider = await startMockProvider([
+        ['tool', 'Bash', { command: 'sleep 30', run_in_background: true }], ['text', 'after'],
+      ]);
+      const pendRuntime = new metacodes.Runtime({ tools: ['Bash'] });
+      try {
+        const session = pendRuntime.session('mock-model', {
+          baseUrl: pendProvider.baseUrl, apiKey: 'test-key', workspace: root,
+          permissionMode: 'full_access', shell: 'unrestricted',
+          hasPendingInput: () => {
+            if (asyncPending) return Promise.resolve(false);
+            throw new Error('pending sync boom');
+          },
+        });
+        session.setRunPolicy({ background_job_notifications: true });
+        await assert.rejects(session.run('bg'), asyncPending ? TypeError : /pending sync boom/);
+      } finally {
+        pendRuntime.close();
+        await pendProvider.close();
+      }
+    }
+
+    for (const rawThrown of [new Error('raw boundary error'), null]) {
+      let releaseSibling;
+      let siblingEntered;
+      const siblingReady = new Promise((resolve) => { siblingEntered = resolve; });
+      const siblingGate = new Promise((resolve) => { releaseSibling = resolve; });
+      const rawTool = metacodes.tool({ name: 'raw_throw', handler: () => 'unreachable' });
+      const keepTool = metacodes.tool({
+        name: 'keep_alive',
+        handler: async () => {
+          siblingEntered();
+          await siblingGate;
+          return 'sibling-survived';
+        },
+      });
+      const rawProvider = await startMockProvider([
+        ['tool', 'keep_alive', {}],
+        ['tool', 'raw_throw', {}],
+        ['echo'],
+        ['echo'],
+      ]);
+      const rawRuntime = new metacodes.Runtime({ tools: [], hostTools: [rawTool, keepTool] });
+      rawRuntime._dispatchTool = function (handle, index, args, context) {
+        if (index === 0) throw rawThrown;
+        return metacodes.Runtime.prototype._dispatchTool.call(this, handle, index, args, context);
+      };
+      try {
+        const siblingSession = rawRuntime.session('mock-model', {
+          baseUrl: rawProvider.baseUrl, apiKey: 'test-key', workspace: root,
+          permissionMode: 'full_access', tools: ['keep_alive'],
+        });
+        const throwingSession = rawRuntime.session('mock-model', {
+          baseUrl: rawProvider.baseUrl, apiKey: 'test-key', workspace: root,
+          permissionMode: 'full_access', tools: ['raw_throw'],
+        });
+        const siblingRun = siblingSession.run('hold sibling');
+        await siblingReady;
+        const throwRes = await throwingSession.run('hit native boundary');
+        assert.equal(throwRes.stopReason, 'end_turn');
+        assert.equal(throwRes.turns, 2);
+        assert.match(throwRes.text, /tool dispatch failed/);
+        releaseSibling();
+        const siblingRes = await siblingRun;
+        assert.equal(siblingRes.stopReason, 'end_turn');
+        assert.match(siblingRes.text, /sibling-survived/);
+      } finally {
+        rawRuntime.close();
+        await rawProvider.close();
+      }
+    }
+  };
+
+  await runChecks();
+
+  const workerScript = `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const assert = require('node:assert/strict');
+    const metacodes = require(workerData.sdk);
+    const { startMockProvider } = require(workerData.mockProvider);
+    const { mcpFixture } = require(workerData.mockMcp);
+    const root = workerData.root;
+    (${runChecks.toString()})()
+      .then(() => parentPort.postMessage({ ok: true }))
+      .catch((err) => parentPort.postMessage({ ok: false, stack: String((err && err.stack) || err) }));
+  `;
+  const w = new Worker(workerScript, {
+    eval: true,
+    workerData: {
+      sdk: path.resolve(__dirname, '..'),
+      mockProvider: path.resolve(__dirname, 'mock_provider.js'),
+      mockMcp: path.resolve(__dirname, 'mock_mcp.js'),
+      root: workspace(t),
+    },
+  });
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error('worker callback check timeout')), 20_000);
+  try {
+    const [msg] = await Promise.race([
+      require('node:events').once(w, 'message', { signal: ac.signal }),
+      require('node:events').once(w, 'exit', { signal: ac.signal }).then(([c]) => [{ ok: false, stack: `exited ${c}` }]),
+    ]);
+    assert.equal(msg.ok, true, msg.stack);
+  } finally {
+    clearTimeout(timer);
+    ac.abort();
+    await w.terminate();
+  }
+});
+
+test('Worker Runtime creation rollback, concurrent cold Worker loads and stream sink teardown leave no leaked handles', { skip, timeout: TIMEOUT }, (t) => {
+  workerChild(t, 'rollback');
+  workerChild(t, 'stream_write');
+  workerChild(t, 'cold_load');
+});
+
 // -- results a handler cannot serialize ------------------------------------
 
 test('a tool result JSON.stringify throws on is a model-visible error, not a crash', { skip, timeout: TIMEOUT }, async (t) => {

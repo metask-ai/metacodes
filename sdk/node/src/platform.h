@@ -16,6 +16,7 @@
 typedef SRWLOCK mutex_t;
 typedef CONDITION_VARIABLE cond_t;
 typedef HMODULE library_t;
+#define MUTEX_INITIALIZER SRWLOCK_INIT
 #define THREAD_RESULT unsigned __stdcall
 #define THREAD_DONE 0
 
@@ -26,6 +27,7 @@ static inline void mutex_unlock(mutex_t *mutex) { ReleaseSRWLockExclusive(mutex)
 static inline void cond_init(cond_t *cond) { InitializeConditionVariable(cond); }
 static inline void cond_destroy(cond_t *cond) { (void)cond; }
 static inline void cond_signal(cond_t *cond) { WakeConditionVariable(cond); }
+static inline void cond_broadcast(cond_t *cond) { WakeAllConditionVariable(cond); }
 static inline void cond_wait(cond_t *cond, mutex_t *mutex) { SleepConditionVariableSRW(cond, mutex, INFINITE, 0); }
 static inline uint64_t monotonic_ms(void) { return GetTickCount64(); }
 static inline void cond_wait_ms(cond_t *cond, mutex_t *mutex, uint32_t ms) {
@@ -69,6 +71,7 @@ static inline void close_library(library_t library) { FreeLibrary(library); }
 typedef pthread_mutex_t mutex_t;
 typedef pthread_cond_t cond_t;
 typedef void *library_t;
+#define MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
 #define THREAD_RESULT void *
 #define THREAD_DONE NULL
 
@@ -89,6 +92,7 @@ static inline void cond_init(cond_t *cond) {
 }
 static inline void cond_destroy(cond_t *cond) { pthread_cond_destroy(cond); }
 static inline void cond_signal(cond_t *cond) { pthread_cond_signal(cond); }
+static inline void cond_broadcast(cond_t *cond) { pthread_cond_broadcast(cond); }
 static inline void cond_wait(cond_t *cond, mutex_t *mutex) { pthread_cond_wait(cond, mutex); }
 static inline uint64_t monotonic_ms(void) {
     struct timespec now;
