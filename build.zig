@@ -8,6 +8,7 @@ const release = @import("build/release.zig");
 const release_contract = @import("release/manifest_contract.zig");
 const docs = @import("build/docs.zig");
 const spawn_serial = @import("build/spawn_serial.zig");
+const test_git_env = @import("build/test_git_env.zig");
 pub const checks = @import("build/checks.zig");
 pub const eval = @import("build/eval.zig");
 
@@ -353,11 +354,17 @@ fn runnerModule(b: *std.Build, mod: *std.Build.Module, internal: *std.Build.Modu
     return runner;
 }
 
+pub fn scrubTestGitEnv(run: *std.Build.Step.Run) void {
+    const b = run.step.owner;
+    test_git_env.scrubTestGitMap(b.allocator, b.graph.io, run.getEnvMap()) catch @panic("OOM");
+}
+
 pub fn addTestRunArtifact(
     b: *std.Build,
     artifact: *std.Build.Step.Compile,
 ) *std.Build.Step.Run {
     const run = b.addRunArtifact(artifact);
+    scrubTestGitEnv(run);
     // A test gate must execute on every invocation; a warm build cache may
     // skip recompilation but never test execution. Zig 0.16 re-runs .zig_test
     // steps regardless, but state the doctrine here so a future caching change
@@ -2449,7 +2456,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const core_shard_harness_step = b.step("test:lib-shard-harness", "Test core shard partition and aggregate fail-closed checks");
-    core_shard_harness_step.dependOn(&b.addRunArtifact(shard_runner_tests).step);
+    const shard_runner_run = b.addRunArtifact(shard_runner_tests);
+    scrubTestGitEnv(shard_runner_run);
+    core_shard_harness_step.dependOn(&shard_runner_run.step);
     core_shard_harness_step.dependOn(&addTestRunArtifact(b, shard_reporter_tests).step);
 
     // Diagnostic companion to test:lib. It runs the identical test graph and
@@ -3642,7 +3651,18 @@ pub fn build(b: *std.Build) void {
     agentcore.requireIsolatedHomes(b, agentcore_outputs.agentcore_gate_step);
     addLayerCheck(b, gate_static_step, units_test_step);
     agentcore.relativizeCCompilePaths(b);
+    scrubSystemTestCommands(b, affected_cmd);
     addScriptSuiteInventoryCheck(b, gate_static_step);
+}
+
+fn scrubSystemTestCommands(b: *std.Build, repository_scan: *std.Build.Step.Run) void {
+    for (b.top_level_steps.keys(), b.top_level_steps.values()) |name, top| {
+        if (!std.mem.startsWith(u8, name, "test:")) continue;
+        for (top.step.dependencies.items) |step| {
+            const run = step.cast(std.Build.Step.Run) orelse continue;
+            if (run != repository_scan and run.argv.items[0] == .bytes) scrubTestGitEnv(run);
+        }
+    }
 }
 
 fn scriptSuiteModule(run: *std.Build.Step.Run) ?[]const u8 {
