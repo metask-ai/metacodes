@@ -535,7 +535,7 @@ test('a stream cut after thinking is sent again under the budget (Revision 28)',
   assert.deepEqual(payloads('thinking_discarded'), [{ index: 0, turn: 1, group: 0, bytes: 17 }]);
   // One failed stream of at most three: the first attempt, the request's own
   // re-issue (#461) and the budget's one, after the short backoff.
-  assert.deepEqual(payloads('retry_notice'), [{ attempt: 1, max: 3, delay_ms: 500 }]);
+  assert.deepEqual(payloads('retry_notice'), [{ attempt: 1, max: 3, delay_ms: 1000 }]);
   assert.deepEqual(result.segments.map((segment) => segment.disposition), ['discarded', 'final']);
 });
 
@@ -555,7 +555,7 @@ test('without a budget a request cut twice after thinking ends the Run', { skip 
   assert.deepEqual(provider.requests[1], withRestartRequest(provider.requests[0]));
   const payloads = (tag) => events.filter((event) => tag in event).map((event) => event[tag]);
   assert.deepEqual(payloads('thinking_discarded'), [{ index: 0, turn: 1, group: 0, bytes: 17 }]);
-  assert.deepEqual(payloads('retry_notice'), [{ attempt: 1, max: 2, delay_ms: 500 }]);
+  assert.deepEqual(payloads('retry_notice'), [{ attempt: 1, max: 2, delay_ms: 1000 }]);
   assert.equal(result.modelError.attempts, 2);
   await assert.rejects(session.run('think', { streamRetryBudget: 9 }), RangeError);
   assert.equal(provider.requests.length, 2);

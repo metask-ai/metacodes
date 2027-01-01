@@ -72,22 +72,38 @@ pub const StreamResult = struct {
     credential: ?model_error.SecretPrint,
 };
 
+fn isConnectNotSentError(err: anyerror) bool {
+    return switch (err) {
+        error.ConnectionRefused,
+        error.ConnectFailed,
+        error.ConnectionResetByPeer,
+        error.HttpConnectionClosing,
+        error.BrokenPipe,
+        error.TemporaryNameServerFailure,
+        error.NameServerFailure,
+        error.UnknownHostName,
+        error.NoAddressReturned,
+        error.NetworkUnreachable,
+        error.HostUnreachable,
+        error.AddressNotAvailable,
+        error.AddressUnavailable,
+        error.NetworkDown,
+        error.ConnectionTimedOut,
+        error.Timeout,
+        => true,
+        else => false,
+    };
+}
+
 /// 网络瞬态错误判定:服务端关连接(keep-alive 回收/LB 断连)、连接重置、读到 EOF 等。
 /// 这些是**建连/收头阶段**的可重试错误(请求未产生副作用,从头重发安全)。
 /// 已实测:MockServer 断连时 std.http receiveHead 抛 error.HttpConnectionClosing。
 pub fn isTransientNetworkError(err: anyerror) bool {
+    if (isConnectNotSentError(err)) return true;
     return switch (err) {
-        error.HttpConnectionClosing,
-        error.ConnectionResetByPeer,
-        error.ConnectionTimedOut,
-        error.BrokenPipe,
         error.EndOfStream,
         error.UnexpectedReadFailure,
         error.UnexpectedWriteFailure,
-        error.NetworkUnreachable,
-        error.ConnectionRefused,
-        error.ConnectFailed,
-        error.TemporaryNameServerFailure,
         // std.http folds TLS certificate loading/handshake setup resource failures into this
         // concrete error. At request-setup time no response body has been consumed, so a bounded
         // retry is safe; permanent failures still terminate at max_retries with the original
@@ -134,6 +150,7 @@ pub fn isRetriableError(err: anyerror) bool {
     if (isTransientNetworkError(err)) return true;
     return switch (err) {
         error.TransientNetwork,
+        error.HeadTimeout,
         error.StreamStalled,
         error.RateLimited,
         error.ServerError,
@@ -211,17 +228,51 @@ pub fn ConnectRetryFor(comptime module: []const u8) type {
         abort: ?*const AbortSignal,
         /// Attempts that have failed so far.
         failed: u32 = 0,
+        connect_not_sent_failed: u32 = 0,
+        head_timeout_failed: u32 = 0,
+        tls_failed: u32 = 0,
+        sent_transient_failed: u32 = 0,
+        explicit_env: bool = false,
+        connect_budget_enabled: bool = false,
+        connect_budget_ms: u64 = CONNECT_RETRY_BUDGET_MS,
+        connect_budget_started_ms: ?u64 = null,
+        awake_clock_ms: ?*const fn () u64 = null,
 
         /// `retry_base_ms` 0 = `RETRY_BASE_MS` (tests pass a small value).
         pub fn init(max_retries: u32, retry_base_ms: u64, reporter: ?RetryReporter, abort: ?*const AbortSignal) Self {
+            return initWithBudget(max_retries, retry_base_ms, reporter, abort, CONNECT_RETRY_BUDGET_MS);
+        }
+
+        pub fn initWithBudget(
+            max_retries: u32,
+            retry_base_ms: u64,
+            reporter: ?RetryReporter,
+            abort: ?*const AbortSignal,
+            connect_budget_ms: u64,
+        ) Self {
             clearProxyDiagnosis();
+            const explicit_env = hasExplicitMaxRetriesEnv();
+            const attempts_before = if (reporter) |rep| rep.attempts_before else 0;
+            const physical_attempts_before = if (reporter) |rep| @max(rep.physical_attempts_before, rep.attempts_before) else 0;
+            const normalized_max = @max(max_retries, 1);
+            const connect_budget_enabled = !explicit_env and
+                (if (reporter) |rep| rep.connect_budget_enabled else false);
             return .{
-                .max_attempts = max_retries,
+                .max_attempts = normalized_max,
                 .base_ms = if (retry_base_ms > 0) retry_base_ms else RETRY_BASE_MS,
                 .reporter = reporter,
                 .abort = abort,
-                .failed = if (reporter) |rep| rep.attempts_before else 0,
+                .failed = physical_attempts_before,
+                .sent_transient_failed = attempts_before,
+                .explicit_env = explicit_env,
+                .connect_budget_enabled = connect_budget_enabled,
+                .connect_budget_ms = connect_budget_ms,
+                .connect_budget_started_ms = null,
             };
+        }
+
+        fn nowAwakeMs(self: *const Self) u64 {
+            return if (self.awake_clock_ms) |clock| clock() else awakeTimestampMs();
         }
 
         /// The attempt just made failed with `err`: back off and return, so
@@ -233,20 +284,83 @@ pub fn ConnectRetryFor(comptime module: []const u8) type {
             // A cancel is the caller's answer, not a failure to diagnose or retry.
             if (any_err == error.Aborted) return err;
             if (self.abort) |a| if (a.isAborted()) return error.Aborted;
-            // TlsInitializationFailed can hide both transient resource pressure and permanent
-            // certificate/protocol failures. Retrying is safe before body send, but cap it
-            // tighter than generic network/HTTP retries to avoid minutes of deterministic pain.
-            const max_attempts = if (any_err == error.TlsInitializationFailed)
-                @min(self.max_attempts, TLS_SETUP_MAX_ATTEMPTS)
-            else
-                self.max_attempts;
-            if (!isRetriableError(any_err) or self.failed >= max_attempts) {
+
+            const connect_not_sent = isConnectNotSentError(any_err);
+            if (connect_not_sent) {
+                self.connect_not_sent_failed += 1;
+                if (self.reporter) |rep| {
+                    if (rep.connect_not_sent_failures_out) |out| out.* += 1;
+                }
+                if (self.connect_budget_enabled) {
+                    const now_ms = self.nowAwakeMs();
+                    const started_ms = self.connect_budget_started_ms orelse blk: {
+                        self.connect_budget_started_ms = now_ms;
+                        break :blk now_ms;
+                    };
+                    const elapsed_ms = now_ms -| started_ms;
+                    if (elapsed_ms >= self.connect_budget_ms or self.connect_not_sent_failed >= CONNECT_RETRY_MAX_ATTEMPTS) {
+                        log.err(module, "stream connect failed after {d} attempt(s): {s}", .{ self.failed, @errorName(any_err) });
+                        noteConnectRetryEnd(any_err, self.failed);
+                        return err;
+                    }
+                    const remaining_in_category = CONNECT_RETRY_MAX_ATTEMPTS - self.connect_not_sent_failed;
+                    const reported_max = self.failed + remaining_in_category;
+                    const raw_delay = retry_after_ms orelse connectRetryDelayMs(self.connect_not_sent_failed, self.base_ms);
+                    const delay = @min(raw_delay, self.connect_budget_ms - elapsed_ms);
+                    try backOffBeforeRetry(self.reporter, self.failed, reported_max, delay, self.abort, @errorName(any_err));
+                    clearProxyDiagnosis();
+                    model_error.nextSendIs(.transient_retry);
+                    return;
+                }
+            } else {
+                self.connect_not_sent_failed = 0;
+                self.connect_budget_started_ms = null;
+            }
+
+            if (!isRetriableError(any_err)) {
                 log.err(module, "stream connect failed after {d} attempt(s): {s}", .{ self.failed, @errorName(any_err) });
                 noteConnectRetryEnd(any_err, self.failed);
                 return err;
             }
-            const delay = retry_after_ms orelse retryDelayMs(self.failed, self.base_ms);
-            try backOffBeforeRetry(self.reporter, self.failed, max_attempts, delay, self.abort, @errorName(any_err));
+
+            // TlsInitializationFailed can hide both transient resource pressure and permanent
+            // certificate/protocol failures. Retrying is safe before body send, but cap it
+            // tighter than generic network/HTTP retries to avoid minutes of deterministic pain.
+            const category_limit: u32 = if (any_err == error.TlsInitializationFailed)
+                @min(self.max_attempts, TLS_SETUP_MAX_ATTEMPTS)
+            else if (any_err == error.HeadTimeout and !self.explicit_env)
+                @min(self.max_attempts, HEAD_TIMEOUT_MAX_ATTEMPTS)
+            else
+                self.max_attempts;
+            const category_failed: u32 = if (connect_not_sent)
+                self.connect_not_sent_failed
+            else if (any_err == error.TlsInitializationFailed) blk: {
+                self.tls_failed += 1;
+                break :blk self.tls_failed;
+            } else if (any_err == error.HeadTimeout) blk: {
+                self.head_timeout_failed += 1;
+                break :blk self.head_timeout_failed;
+            } else blk: {
+                self.sent_transient_failed += 1;
+                break :blk self.sent_transient_failed;
+            };
+
+            const category_remaining = category_limit -| category_failed;
+            const remaining = if (self.connect_budget_enabled)
+                category_remaining
+            else
+                @min(category_remaining, self.max_attempts -| self.failed);
+            if (remaining == 0) {
+                log.err(module, "stream connect failed after {d} attempt(s): {s}", .{ self.failed, @errorName(any_err) });
+                noteConnectRetryEnd(any_err, self.failed);
+                return err;
+            }
+            const reported_max = self.failed + remaining;
+            const delay = retry_after_ms orelse if (connect_not_sent)
+                connectRetryDelayMs(category_failed, self.base_ms)
+            else
+                retryDelayMs(category_failed, self.base_ms);
+            try backOffBeforeRetry(self.reporter, self.failed, reported_max, delay, self.abort, @errorName(any_err));
             clearProxyDiagnosis();
             model_error.nextSendIs(.transient_retry);
         }
@@ -263,12 +377,12 @@ fn clearProxyDiagnosis() void {
 fn noteConnectRetryEnd(err: anyerror, attempts: u32) void {
     switch (err) {
         // HTTP 状态类:失败现场(body)已记,只补尝试次数。
-        error.Unauthorized, error.RateLimited, error.ServerError, error.BadGateway, error.ServiceUnavailable, error.HttpError, error.ContextWindowExceeded => last_error.noteAttempts(attempts),
+        error.Unauthorized, error.RateLimited, error.ServerError, error.BadGateway, error.ServiceUnavailable, error.HttpError, error.ContextWindowExceeded, error.ProxyRejected => last_error.noteAttempts(attempts),
         // 连接类:无 HTTP 响应没走 HTTP 失败报告,现场在这里补记。
         else => {
             // doRequest 已记录具体底层错误（例如 TlsInitializationFailed）；
-            // TransientNetwork 是对 send/receive 错误的分类壳，不能在这里覆盖现场。
-            if (err != error.TransientNetwork and !last_error.holdsProxyDiagnosis()) {
+            // TransientNetwork 与 HeadTimeout 是对 send/receive 错误的分类壳，不能在这里覆盖现场。
+            if (err != error.TransientNetwork and err != error.HeadTimeout and !last_error.holdsProxyDiagnosis()) {
                 last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
                 model_error.noteRequestError(err);
             }
@@ -277,10 +391,7 @@ fn noteConnectRetryEnd(err: anyerror, attempts: u32) void {
     }
 }
 
-/// 重试退避(对齐 CC getRetryDelay):min(base * 2^(attempt-1), 32000) + 真随机 jitter(0~25%)。
-/// attempt 从 1 起。若系统熵源罕见失败，以单调时间 + 栈地址混合作为降级，避免退回所有
-/// session 按 attempt 同步重试的确定性羊群行为。
-pub fn retryDelayMs(attempt: u32, base_ms: u64) u64 {
+fn randomSample(attempt: u32) u64 {
     var bytes: [8]u8 = undefined;
     var sample: u64 = 0;
     if (rng.randomBytes(&bytes)) {
@@ -288,11 +399,43 @@ pub fn retryDelayMs(attempt: u32, base_ms: u64) u64 {
     } else {
         sample = @as(u64, @intCast(@max(time.nowMs(), 0))) ^ @as(u64, @intCast(@intFromPtr(&bytes))) ^ attempt;
     }
-    return retryDelayMsWithSample(attempt, base_ms, sample);
+    return sample;
+}
+
+/// 重试退避(对齐 CC getRetryDelay):min(base * 2^(attempt-1), 32000) + 真随机 jitter(0~25%)。
+/// attempt 从 1 起。若系统熵源罕见失败，以单调时间 + 栈地址混合作为降级，避免退回所有
+/// session 按 attempt 同步重试的确定性羊群行为。
+pub fn retryDelayMs(attempt: u32, base_ms: u64) u64 {
+    return retryDelayMsWithSample(attempt, base_ms, randomSample(attempt));
+}
+
+fn connectRetryDelayMsWithSample(attempt: u32, base_ms: u64, sample: u64) u64 {
+    const shift: u6 = @min(@as(u6, @intCast(@min(attempt -| 1, 16))), 6);
+    const base = if (base_ms >= CONNECT_RETRY_CAP_MS or base_ms > (CONNECT_RETRY_CAP_MS >> shift))
+        CONNECT_RETRY_CAP_MS
+    else
+        base_ms << shift;
+    const jitter_max = base / 5;
+    const jitter = if (jitter_max == 0) 0 else sample % (jitter_max + 1);
+    return base + jitter;
+}
+
+fn connectRetryDelayMs(attempt: u32, base_ms: u64) u64 {
+    return connectRetryDelayMsWithSample(attempt, base_ms, randomSample(attempt));
 }
 
 pub const MAX_RETRY_AFTER_MS: u64 = 60_000;
 pub const TLS_SETUP_MAX_ATTEMPTS: u32 = 3;
+pub const HEAD_TIMEOUT_MAX_ATTEMPTS: u32 = 3;
+pub const CONNECT_RETRY_BUDGET_MS: u64 = 600_000;
+pub const CONNECT_RETRY_MAX_ATTEMPTS: u32 = 64;
+pub const CONNECT_RETRY_CAP_MS: u64 = 10_000;
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = http_connection.DEFAULT_CONNECT_TIMEOUT_MS;
+const DEFAULT_MAX_RETRIES: u32 = 10;
+
+pub fn effectiveConnectTimeoutMs(stream_idle_timeout_ms: u64, connect_timeout_ms: u64) u64 {
+    return if (stream_idle_timeout_ms == 0) 0 else connect_timeout_ms;
+}
 
 /// RFC 9110 Retry-After: delta-seconds or IMF-fixdate. Values are capped so a hostile/mistyped
 /// header cannot pin an agent indefinitely. `now_unix` is injectable for deterministic tests.
@@ -389,19 +532,28 @@ pub fn retryAfterFromHead(head: http.Client.Response.Head) ?u64 {
     return null;
 }
 
+fn explicitMaxRetriesFromEnv() ?u32 {
+    var buf: [64]u8 = undefined;
+    const parsed = switch (platform_paths.envRaw("CLAUDE_CODE_MAX_RETRIES", &buf)) {
+        .value => |v| std.fmt.parseInt(u32, v, 10) catch return null,
+        .unset, .empty, .too_long => return null,
+    };
+    return @max(parsed, 1);
+}
+
+pub fn hasExplicitMaxRetriesEnv() bool {
+    return explicitMaxRetriesFromEnv() != null;
+}
+
 /// 默认重试次数(对齐 CC DEFAULT_MAX_RETRIES=10;env CLAUDE_CODE_MAX_RETRIES 覆盖)。
 pub fn defaultMaxRetries() u32 {
-    var buf: [64]u8 = undefined;
-    return switch (platform_paths.envRaw("CLAUDE_CODE_MAX_RETRIES", &buf)) {
-        .value => |v| std.fmt.parseInt(u32, v, 10) catch 10,
-        .unset, .empty, .too_long => 10,
-    };
+    return explicitMaxRetriesFromEnv() orelse DEFAULT_MAX_RETRIES;
 }
 
 pub const RETRY_BASE_MS: u64 = 500;
 
 /// **收头阶段**的空闲上限:请求发出后这么久对端一个字节都不回,注册表的监视线程 shutdown 该连接,
-/// 阻塞在内核里的读立即返回,归为 TransientNetwork 走重试(请求尚无副作用)。
+/// 阻塞在内核里的读立即返回,归为 HeadTimeout 走重试(默认最多 3 次,请求尚无副作用)。
 /// 之前没有这一层:一个 ESTABLISHED 但对端沉默的连接能让子 agent 线程永远卡在 readv,
 /// 看门狗/Ctrl+C 的 abort 标志只在事件之间被检查,整个 TUI 冻死 40 分钟。0 = 整个活性监视关闭。
 ///
@@ -587,12 +739,21 @@ fn noteProxyUnreachable(variable: []const u8, err: anyerror) void {
 pub fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, proxied: ?*const http_proxy.ProxiedClient, raw_err: anyerror) anyerror {
     const p = proxied orelse return requestSetupFailure(module, rid, raw_err);
     if (raw_err == error.Aborted) return error.Aborted;
+    if (p.tunnel) |*tunnel| if (tunnel.rejected_status) |status| {
+        var buf: [96]u8 = undefined;
+        const kind = "Proxy rejected CONNECT";
+        const detail = std.fmt.bufPrint(&buf, kind ++ ": HTTP {d}, set by {s}", .{ status, p.variable }) catch unreachable;
+        log.errId(module, rid, "{s}", .{detail});
+        last_error.recordNamed(kind, detail[kind.len + 2 ..]);
+        model_error.noteTransportFailure(.connection, .not_retryable, detail);
+        return error.ProxyRejected;
+    };
     const err = requestSetupError(raw_err, builtin.os.tag);
     log.errId(module, rid, "proxy request setup failed ({s}): {s}", .{ p.variable, @errorName(err) });
     if (!isTransientNetworkError(err)) return error.RequestFailed;
     if (err == error.TlsInitializationFailed) return err;
     noteProxyUnreachable(p.variable, err);
-    return error.TransientNetwork;
+    return if (isConnectNotSentError(err)) err else error.TransientNetwork;
 }
 
 pub fn noteConnectFailure(err: anyerror) void {
@@ -874,6 +1035,10 @@ pub const Client = struct {
     stream_idle_timeout_ms: u64 = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     /// 正文阶段空闲上限的平覆盖;null = 按 max_tokens 自动(bodyIdleLimitMs)。init 时从 env 取。
     stream_body_idle_timeout_ms: ?u64 = null,
+    connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS,
+    connect_retry_budget_ms: u64 = CONNECT_RETRY_BUDGET_MS,
+    connect_budget_clock_ms: ?*const fn () u64 = null,
+    retry_base_ms: u64 = 0,
     request_setup_failure_injector: ?*RequestSetupFailureInjector = null,
     last_request_id: log.RequestId = .{ .bytes = .{0} ** 12 },
     last_http_status: u16 = 0,
@@ -1358,7 +1523,9 @@ pub const Client = struct {
         retry_base_ms: u64,
         reporter: ?RetryReporter,
     ) !StreamResponse {
-        var retry = ConnectRetryFor("client").init(max_retries, retry_base_ms, reporter, abort);
+        const effective_base = if (retry_base_ms > 0) retry_base_ms else client.retry_base_ms;
+        var retry = ConnectRetryFor("client").initWithBudget(max_retries, effective_base, reporter, abort, client.connect_retry_budget_ms);
+        retry.awake_clock_ms = client.connect_budget_clock_ms;
         while (true) {
             var retry_hint = RetryHint{};
             if (client.sendMessageStreamFullAttempt(messages, system, tools, abort, model_override, tool_choice, &retry_hint)) |stream| {
@@ -1465,7 +1632,7 @@ pub const Client = struct {
         } else null;
         errdefer http_proxy.releaseClient(proxied);
         const transport = manager orelse if (proxied) |p| &p.client else &client.http_client;
-        req_ptr.* = http_connection.openRequest(transport, .POST, uri, .{
+        req_ptr.* = http_connection.openRequestWithTimeout(transport, .POST, uri, .{
             .keep_alive = false,
             // The key rides in a header; a redirect would carry it to another host.
             .redirect_behavior = no_redirects,
@@ -1479,7 +1646,7 @@ pub const Client = struct {
                 .{ .name = "content-type", .value = "application/json" },
                 .{ .name = auth.name, .value = auth.value },
             },
-        }, abort) catch |raw_err| {
+        }, abort, effectiveConnectTimeoutMs(client.stream_idle_timeout_ms, client.connect_timeout_ms)) catch |raw_err| {
             if (raw_err == error.Aborted or cancelled(abort)) {
                 log.warnId("client", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
                 return error.Aborted;
@@ -1507,6 +1674,10 @@ pub const Client = struct {
         http_connection.sendBodyComplete(req_ptr, body) catch |err| {
             // 取消优先于传输层错误分类:cancel 关闭了 socket,写才失败的。
             if (cancelled(abort)) return error.Aborted;
+            if (client.abort_registry.stalled(req_ptr)) |stall| {
+                reportHeadStall("client", rid, stall);
+                return error.HeadTimeout;
+            }
             log.errId("client", rid, "sendBody failed: {s}", .{@errorName(err)});
             if (isTransientNetworkError(err)) {
                 last_error.recordNamed("Connection failed", @errorName(err));
@@ -1526,9 +1697,8 @@ pub const Client = struct {
                 return error.Aborted;
             }
             if (client.abort_registry.stalled(req_ptr)) |stall| {
-                // 监视线程因沉默 shutdown 了连接:请求没有副作用(还没收到响应头),按瞬态错误重试。
                 reportHeadStall("client", rid, stall);
-                return error.TransientNetwork;
+                return error.HeadTimeout;
             }
             log.errId("client", rid, "receiveHead failed: {s}", .{@errorName(err)});
             // 网络瞬态错误(服务端关连接等)上抛区分性 error,让重试层识别;非瞬态塌缩 RequestFailed。
@@ -1815,6 +1985,11 @@ fn secureFree(allocator: std.mem.Allocator, buf: []u8) void {
 /// 毫秒时间戳（monotonic），用于测量请求延迟。失败返 0。可移植走 util/time。
 fn timestampMs() u64 {
     const ms = time.nowMs();
+    return if (ms < 0) 0 else @intCast(ms);
+}
+
+fn awakeTimestampMs() u64 {
+    const ms = time.awakeNowMs();
     return if (ms < 0) 0 else @intCast(ms);
 }
 
@@ -2570,7 +2745,7 @@ pub fn withRetry(
 
         const result = client.sendMessage(messages, system, tools);
         switch (result) {
-            error.TransientNetwork, error.RateLimited, error.ServerError, error.BadGateway, error.ServiceUnavailable => |err| {
+            error.TransientNetwork, error.HeadTimeout, error.RateLimited, error.ServerError, error.BadGateway, error.ServiceUnavailable => |err| {
                 const delay_ms = retryDelayMs(retries + 1, RETRY_BASE_MS);
                 log.warn("client", "retry {d}/{d} after {s}; sleeping {d}ms", .{
                     retries + 1,
@@ -2773,7 +2948,7 @@ test "Client: aborting during stalled DNS resolution returns Aborted promptly wi
 
     var io_rt = platform.signal.threadedIo(a, .{});
     defer io_rt.deinit();
-    var client = Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", "http://stalled.invalid/v1/messages");
+    var client = Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", "http://stalled.localhost/v1/messages");
     defer client.deinit();
 
     var err_capture: model_error.Capture = .{};
@@ -2817,6 +2992,63 @@ test "Client: aborting during stalled DNS resolution returns Aborted promptly wi
         if (waited_ms >= 10_000) return error.TestUnexpectedResult;
         try io_rt.io().sleep(.fromMilliseconds(5), .awake);
     }
+}
+
+test "connectRetryDelayMsWithSample ramps to 10s cap with 0..20% jitter and saturates safely" {
+    try std.testing.expectEqual(@as(u64, 500), connectRetryDelayMsWithSample(1, RETRY_BASE_MS, 0));
+    try std.testing.expectEqual(@as(u64, 600), connectRetryDelayMsWithSample(1, RETRY_BASE_MS, 100));
+    try std.testing.expectEqual(@as(u64, 1_000), connectRetryDelayMsWithSample(2, RETRY_BASE_MS, 0));
+    try std.testing.expectEqual(@as(u64, 2_000), connectRetryDelayMsWithSample(3, RETRY_BASE_MS, 0));
+    try std.testing.expectEqual(@as(u64, 4_000), connectRetryDelayMsWithSample(4, RETRY_BASE_MS, 0));
+    try std.testing.expectEqual(@as(u64, 8_000), connectRetryDelayMsWithSample(5, RETRY_BASE_MS, 0));
+    try std.testing.expectEqual(@as(u64, 10_000), connectRetryDelayMsWithSample(6, RETRY_BASE_MS, 0));
+    try std.testing.expectEqual(@as(u64, 12_000), connectRetryDelayMsWithSample(6, RETRY_BASE_MS, 2_000));
+    try std.testing.expectEqual(@as(u64, 500), connectRetryDelayMsWithSample(0, RETRY_BASE_MS, 0));
+    const saturated = connectRetryDelayMsWithSample(99, std.math.maxInt(u64), 2_000);
+    try std.testing.expect(saturated >= CONNECT_RETRY_CAP_MS and saturated <= CONNECT_RETRY_CAP_MS + CONNECT_RETRY_CAP_MS / 5);
+}
+
+test "isConnectNotSentError classifies phase-1 DNS and route failures without pulling in post-send or non-retriable errors" {
+    const phase1 = [_]anyerror{
+        error.ConnectionRefused,
+        error.ConnectFailed,
+        error.ConnectionResetByPeer,
+        error.HttpConnectionClosing,
+        error.BrokenPipe,
+        error.TemporaryNameServerFailure,
+        error.NameServerFailure,
+        error.UnknownHostName,
+        error.NoAddressReturned,
+        error.NetworkUnreachable,
+        error.HostUnreachable,
+        error.AddressNotAvailable,
+        error.AddressUnavailable,
+        error.NetworkDown,
+        error.ConnectionTimedOut,
+        error.Timeout,
+    };
+    for (phase1) |err| {
+        try std.testing.expect(isConnectNotSentError(err));
+        try std.testing.expect(isTransientNetworkError(err));
+        try std.testing.expect(isRetriableError(err));
+    }
+    try std.testing.expect(!isConnectNotSentError(error.HeadTimeout));
+    try std.testing.expect(isRetriableError(error.HeadTimeout));
+    try std.testing.expect(!isConnectNotSentError(error.TransientNetwork));
+    try std.testing.expect(isRetriableError(error.TransientNetwork));
+    try std.testing.expect(!isConnectNotSentError(error.TlsInitializationFailed));
+    try std.testing.expect(isTransientNetworkError(error.TlsInitializationFailed));
+    try std.testing.expect(!isConnectNotSentError(error.InvalidUrl));
+    try std.testing.expect(!isRetriableError(error.InvalidUrl));
+    try std.testing.expect(!isConnectNotSentError(error.Unauthorized));
+    try std.testing.expect(!isRetriableError(error.Unauthorized));
+    try std.testing.expect(!isConnectNotSentError(error.HttpError));
+    try std.testing.expect(!isRetriableError(error.HttpError));
+    try std.testing.expect(!isConnectNotSentError(error.CertificateBundleLoadFailure));
+    try std.testing.expect(!isRetriableError(error.CertificateBundleLoadFailure));
+    try std.testing.expectEqual(@as(u64, 0), effectiveConnectTimeoutMs(0, DEFAULT_CONNECT_TIMEOUT_MS));
+    try std.testing.expectEqual(DEFAULT_CONNECT_TIMEOUT_MS, effectiveConnectTimeoutMs(DEFAULT_STREAM_IDLE_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_MS));
+    try std.testing.expectEqual(@as(u64, 80), effectiveConnectTimeoutMs(1_000, 80));
 }
 
 test "getModelsList shares one monotonic deadline across continuation pages" {
@@ -2916,4 +3148,36 @@ test "a request that starts after a proxy failure reports its own failure" {
     const said = last_error.take(&buf) orelse "";
     try std.testing.expect(std.mem.indexOf(u8, said, "RequestFailed") != null);
     try std.testing.expect(std.mem.indexOf(u8, said, "Proxy") == null);
+}
+
+test "proxy connect timeouts use the pre-send budget and keep only the final diagnosis" {
+    var host = "localhost".*;
+    var proxied = http_proxy.ProxiedClient{
+        .client = .{ .allocator = std.testing.allocator, .io = std.testing.io },
+        .proxy = .{ .protocol = .plain, .host = .{ .bytes = &host }, .authorization = null, .port = 8080, .supports_connect = true },
+        .host_bytes = &host,
+        .authorization = null,
+        .variable = "HTTPS_PROXY",
+    };
+    defer proxied.client.deinit();
+    last_error.clear();
+    defer last_error.clear();
+    var retry = ConnectRetryFor("client").init(1, 1, null, null);
+    retry.connect_budget_enabled = true;
+    const rid = log.genRequestId();
+    const timeout = requestSetupFailureVia("client", rid, &proxied, error.ConnectionTimedOut);
+    try std.testing.expectEqual(error.ConnectionTimedOut, timeout);
+    try retry.afterFailure(timeout, 0);
+    try std.testing.expectEqual(@as(u32, 1), retry.connect_not_sent_failed);
+    try std.testing.expectEqual(@as(u32, 0), retry.sent_transient_failed);
+    try std.testing.expect(!last_error.holdsProxyDiagnosis());
+
+    retry.connect_budget_ms = 0;
+    const refused = requestSetupFailureVia("client", rid, &proxied, error.ConnectionRefused);
+    try std.testing.expectError(error.ConnectionRefused, retry.afterFailure(refused, null));
+    var buf: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
+    const said = last_error.take(&buf) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, said, "HTTPS_PROXY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "ConnectionRefused") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "ConnectionTimedOut") == null);
 }

@@ -1084,7 +1084,10 @@ pub const RetryReporter = struct {
     failedFn: *const fn (state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool,
     beforeAttemptFn: *const fn (state: *anyopaque, attempt: u32, max: u32) bool,
     attempts_before: u32 = 0,
+    physical_attempts_before: u32 = 0,
     failureFn: ?*const fn (state: *anyopaque, failure: []const u8) void = null,
+    connect_budget_enabled: bool = false,
+    connect_not_sent_failures_out: ?*u32 = null,
 
     pub fn failed(self: RetryReporter, attempt: u32, max: u32, delay_ms: u64) bool {
         return self.failedFn(self.state, attempt, max, delay_ms);

@@ -1086,9 +1086,9 @@ typedef struct {
      * ended before its stop report, a dropped connection) after it showed
      * output, 0..MAX_STREAM_RETRY_BUDGET_V1, beyond the one re-issue every
      * request has of its own while it started no tool call (#461). Each
-     * re-issue of an attempt that showed output closes its segment
-     * `discarded`, withdraws its thinking with `thinking_discarded` and is
-     * announced by `retry_notice`. Zero grants nothing beyond that one. */
+     * re-issue closes its segment `discarded`, withdraws any thinking with
+     * `thinking_discarded`, and emits `retry_notice` before a cancellable
+     * 1000 ms then 3000 ms backoff. Zero grants nothing beyond that one. */
     uint32_t stream_retry_budget;
     uint32_t reserved0;
 } metask_agentcore_run_options_v1;

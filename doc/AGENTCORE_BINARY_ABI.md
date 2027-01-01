@@ -710,7 +710,7 @@ The v1 observation set is:
 | Model reasoning-channel observation | `thinking_chunk` | Model reasoning delta, outside visible-output segments and final-output reconstruction |
 | Model reasoning-channel observation | `thinking_discarded` | The `thinking_chunk`s delivered while segment `index` was open belong to an attempt the Run withdrew and re-issues (the request's own re-issue or its stream retry budget); carries the segment's `index`, `turn`, `group` and the withdrawn thinking `bytes` (see "Stream retry budget") |
 | Provider stream boundary and retry | `stream_done` | One Provider stream completed; not a segment, turn, or Run completion signal |
-| Provider stream boundary and retry | `retry_notice` | Provider retry attempt and delay: a connection retry, or a same-turn re-issue of an attempt that showed output (the request's own, or under the Run's stream retry budget) |
+| Provider stream boundary and retry | `retry_notice` | Provider retry attempt and delay: a connection retry, or any same-turn re-issue after a stream broke off without an answer (the request's own, or under the Run's stream retry budget) |
 | Tool execution observation | `tool_start` | Tool invocation identity, name, and input |
 | Tool execution observation | `tool_progress` | Incremental progress text for one tool call |
 | Tool execution observation | `tool_result` | Completed tool result, error flag, elapsed time, and optional successful file observations |
@@ -1481,21 +1481,23 @@ the Run id stays reusable and nothing is sent.
   visible failure of the same request share it. Each re-issue is the
   identical request, byte for byte, with its own connection retries (the same
   limit and backoff as the first attempt's).
-- **What the Host sees.** When an attempt that showed output is re-issued,
-  its segment closes `discarded` as on any stream error; if it delivered
-  thinking, `thinking_discarded` follows with that segment's `index`, `turn`
-  and `group` and the thinking `bytes` it delivered; then `retry_notice`
-  reports `attempt` as the number of this request's streams that broke off so
-  far, this one included, `max` as the most attempts the request may make (the
-  first, its own re-issue, and what is left of the budget), and `delay_ms` as
-  the short backoff (500 ms) the Run waits before sending the re-issue. An
-  abort during that wait ends the Run `STOP_ABORTED`, and nothing more is
-  sent. The `run_state` phase is `retrying` until the next attempt's stream
-  opens, and its output arrives in a new segment (the next `index`, the same
-  `group`). A Host removes or ignores everything the withdrawn attempt showed:
-  the segment's text and the thinking `thinking_discarded` names. An attempt
-  that showed nothing is re-issued at once, without any of these events. The
-  last attempt, once the request's re-issue and the budget are spent, closes
+- **What the Host sees.** When an attempt is re-issued, its segment closes
+  `discarded` as on any stream error; if it delivered thinking,
+  `thinking_discarded` follows with that segment's `index`, `turn` and `group`
+  and the thinking `bytes` it delivered; then `retry_notice` reports `attempt`
+  as the number of this request's streams that broke off so far, this one
+  included, `max` as the most attempts the request may make (the first, its
+  own re-issue, and what is left of the budget), and `delay_ms` as the backoff
+  (1000 ms before the first re-issue, then 3000 ms for later ones) the Run
+  waits before sending the re-issue. An abort during that wait ends the Run
+  `STOP_ABORTED`, and nothing more is sent. The `run_state` phase is
+  `retrying` until the next attempt's stream opens, and its output arrives in
+  a new segment (the next `index`, the same `group`). A Host removes or
+  ignores everything the withdrawn attempt showed: the segment's text and the
+  thinking `thinking_discarded` names. An attempt that showed nothing still
+  emits `retry_notice`, transitions `run_state` to `retrying`, and waits the
+  same 1000 ms / 3000 ms backoff (with no `thinking_discarded`). The last
+  attempt, once the request's re-issue and the budget are spent, closes
   `discarded` and the Run ends with `STOP_API_ERROR` and its `model_error`.
 - **What it does not show.** No tool call of a withdrawn attempt is announced
   or executed: `tool_start` follows a completed stream. A read-only call the

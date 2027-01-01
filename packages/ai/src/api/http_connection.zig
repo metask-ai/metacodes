@@ -63,13 +63,18 @@ const http_status = @import("http_status.zig");
 const Request = std.http.Client.Request;
 const Response = std.http.Client.Response;
 
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
+
 pub const OpenRequestError = std.http.Client.RequestError || error{Aborted};
+pub const OpenRequestTimeoutError = OpenRequestError || error{ConnectionTimedOut};
 
 const ABORT_POLL_MS: i64 = 20;
 
+const WaitOutcome = enum { aborted, timed_out };
+
 const OpenRace = union(enum) {
     request: std.http.Client.RequestError!Request,
-    aborted: std.Io.Cancelable!void,
+    stopped: std.Io.Cancelable!WaitOutcome,
 };
 
 /// Open an HTTP request, racing `transport.request` against `abort` when an
@@ -88,41 +93,58 @@ pub fn openRequest(
     options: std.http.Client.RequestOptions,
     abort: ?*const AbortSignal,
 ) OpenRequestError!Request {
-    const signal = abort orelse return transport.request(method, uri, options);
-    try signal.throwIfAborted();
+    return openRequestWithTimeout(transport, method, uri, options, abort, 0) catch |err| switch (err) {
+        error.ConnectionTimedOut => unreachable,
+        else => |e| return e,
+    };
+}
+
+pub fn openRequestWithTimeout(
+    transport: *std.http.Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+    abort: ?*const AbortSignal,
+    timeout_ms: u64,
+) OpenRequestTimeoutError!Request {
+    if (abort) |signal| try signal.throwIfAborted();
+    if (abort == null and timeout_ms == 0) return transport.request(method, uri, options);
 
     var results: [2]OpenRace = undefined;
     var race = std.Io.Select(OpenRace).init(transport.io, &results);
-    race.concurrent(.aborted, waitForAbort, .{ transport.io, signal }) catch {
-        return openRequestDirect(transport, method, uri, options, signal);
+    race.concurrent(.stopped, waitForAbortOrTimeout, .{ transport.io, abort, timeout_ms }) catch {
+        return openRequestDirect(transport, method, uri, options, abort);
     };
     race.concurrent(.request, openRequestTask, .{ transport, method, uri, options }) catch {
         race.cancelDiscard();
-        return openRequestDirect(transport, method, uri, options, signal);
+        return openRequestDirect(transport, method, uri, options, abort);
     };
 
     const first = race.await() catch |err| {
         drainOpenRace(&race);
-        if (signal.isAborted()) return error.Aborted;
+        if (abort) |signal| if (signal.isAborted()) return error.Aborted;
         return err;
     };
     switch (first) {
-        .aborted => |aborted_res| {
+        .stopped => |stopped_res| {
             drainOpenRace(&race);
-            if (signal.isAborted()) return error.Aborted;
-            aborted_res catch |err| return err;
-            return error.Aborted;
+            if (abort) |signal| if (signal.isAborted()) return error.Aborted;
+            const outcome = stopped_res catch |err| return err;
+            return switch (outcome) {
+                .aborted => error.Aborted,
+                .timed_out => error.ConnectionTimedOut,
+            };
         },
         .request => |req_res| {
             race.cancelDiscard();
             if (req_res) |req| {
-                if (signal.isAborted()) {
+                if (abort) |signal| if (signal.isAborted()) {
                     closeDiscardedRequest(req);
                     return error.Aborted;
-                }
+                };
                 return req;
             } else |err| {
-                if (signal.isAborted()) return error.Aborted;
+                if (abort) |signal| if (signal.isAborted()) return error.Aborted;
                 return err;
             }
         },
@@ -143,30 +165,54 @@ fn openRequestDirect(
     method: std.http.Method,
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
-    signal: *const AbortSignal,
+    abort: ?*const AbortSignal,
 ) OpenRequestError!Request {
-    try signal.throwIfAborted();
+    if (abort) |signal| try signal.throwIfAborted();
     const req = transport.request(method, uri, options) catch |err| {
-        if (signal.isAborted()) return error.Aborted;
+        if (abort) |signal| if (signal.isAborted()) return error.Aborted;
         return err;
     };
-    if (signal.isAborted()) {
+    if (abort) |signal| if (signal.isAborted()) {
         closeDiscardedRequest(req);
         return error.Aborted;
-    }
+    };
     return req;
 }
 
-fn waitForAbort(io: std.Io, signal: *const AbortSignal) std.Io.Cancelable!void {
-    while (!signal.isAborted()) {
-        try util_time.sleepAtLeast(io, .{ .raw = .fromMilliseconds(ABORT_POLL_MS), .clock = .awake });
+fn waitForAbortOrTimeout(
+    io: std.Io,
+    abort: ?*const AbortSignal,
+    timeout_ms: u64,
+) std.Io.Cancelable!WaitOutcome {
+    if (abort) |signal| {
+        if (signal.isAborted()) return .aborted;
+        if (timeout_ms == 0) {
+            while (!signal.isAborted()) {
+                try util_time.sleepAtLeast(io, .{ .raw = .fromMilliseconds(ABORT_POLL_MS), .clock = .awake });
+            }
+            return .aborted;
+        }
+        const deadline_ns = util_time.nowNs() + @as(i128, timeout_ms) * std.time.ns_per_ms;
+        while (!signal.isAborted()) {
+            const remaining_ns = deadline_ns - util_time.nowNs();
+            if (remaining_ns <= 0) return .timed_out;
+            const remaining_ms: i64 = @intCast(@min(
+                @as(i128, ABORT_POLL_MS),
+                @divTrunc(remaining_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms),
+            ));
+            try util_time.sleepAtLeast(io, .{ .raw = .fromMilliseconds(remaining_ms), .clock = .awake });
+        }
+        return .aborted;
     }
+    const sleep_ms: i64 = @intCast(@min(timeout_ms, @as(u64, std.math.maxInt(i64))));
+    try util_time.sleepAtLeast(io, .{ .raw = .fromMilliseconds(sleep_ms), .clock = .awake });
+    return .timed_out;
 }
 
 fn drainOpenRace(race: *std.Io.Select(OpenRace)) void {
     while (race.cancel()) |late| switch (late) {
         .request => |req_res| if (req_res) |req| closeDiscardedRequest(req) else |_| {},
-        .aborted => {},
+        .stopped => {},
     };
 }
 
@@ -407,6 +453,83 @@ test "openRequest: aborting during stalled DNS resolution returns Aborted prompt
     req.deinit();
 
     waited_ms = 0;
+    while (platform.name_lookup.inFlight() != 0) : (waited_ms += 5) {
+        if (waited_ms >= 10_000) return error.TestUnexpectedResult;
+        try io_rt.io().sleep(.fromMilliseconds(5), .awake);
+    }
+}
+
+test "openRequestWithTimeout: stalled DNS with abort == null returns ConnectionTimedOut promptly" {
+    const platform = @import("platform");
+    var stalled = platform.test_support.StalledNameLookup.install();
+    defer stalled.remove();
+
+    var io_rt = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+    var client: std.http.Client = .{
+        .allocator = std.testing.allocator,
+        .io = platform.name_lookup.cancelable(io_rt.io()),
+    };
+    defer client.deinit();
+
+    const uri = try std.Uri.parse("http://stalled.invalid/v1/messages");
+    const started_ms = util_time.nowMs();
+    try std.testing.expectError(
+        error.ConnectionTimedOut,
+        openRequestWithTimeout(&client, .POST, uri, .{ .keep_alive = false }, null, 60),
+    );
+    const elapsed_ms = util_time.nowMs() - started_ms;
+    try std.testing.expect(elapsed_ms >= 50 and elapsed_ms < 2_000);
+    try std.testing.expectEqual(@as(u32, 1), stalled.asked());
+
+    stalled.remove();
+    var waited_ms: u32 = 0;
+    while (platform.name_lookup.inFlight() != 0) : (waited_ms += 5) {
+        if (waited_ms >= 10_000) return error.TestUnexpectedResult;
+        try io_rt.io().sleep(.fromMilliseconds(5), .awake);
+    }
+}
+
+test "openRequestWithTimeout: abort interrupts immediately even when connect timeout is long" {
+    const platform = @import("platform");
+    var stalled = platform.test_support.StalledNameLookup.install();
+    defer stalled.remove();
+
+    var io_rt = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+    var client: std.http.Client = .{
+        .allocator = std.testing.allocator,
+        .io = platform.name_lookup.cancelable(io_rt.io()),
+    };
+    defer client.deinit();
+
+    var abort = AbortSignal.init();
+    const Aborter = struct {
+        stalled: *const platform.test_support.StalledNameLookup,
+        abort: *AbortSignal,
+        io: std.Io,
+        abort_sent_ms: std.atomic.Value(i64) = .init(0),
+
+        fn run(ctx: *@This()) void {
+            ctx.stalled.awaitAsked(ctx.io, 1) catch return;
+            ctx.abort_sent_ms.store(util_time.nowMs(), .release);
+            ctx.abort.abort(.user_interrupt);
+        }
+    };
+    var aborter = Aborter{ .stalled = &stalled, .abort = &abort, .io = io_rt.io() };
+    const thread = try std.Thread.spawn(.{}, Aborter.run, .{&aborter});
+
+    const uri = try std.Uri.parse("http://stalled.invalid/v1/messages");
+    try std.testing.expectError(
+        error.Aborted,
+        openRequestWithTimeout(&client, .POST, uri, .{ .keep_alive = false }, &abort, DEFAULT_CONNECT_TIMEOUT_MS),
+    );
+    const ended_ms = util_time.nowMs();
+    thread.join();
+    try std.testing.expect(ended_ms - aborter.abort_sent_ms.load(.acquire) < 500);
+
+    stalled.remove();
+    var waited_ms: u32 = 0;
     while (platform.name_lookup.inFlight() != 0) : (waited_ms += 5) {
         if (waited_ms >= 10_000) return error.TestUnexpectedResult;
         try io_rt.io().sleep(.fromMilliseconds(5), .awake);

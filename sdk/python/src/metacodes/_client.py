@@ -1257,10 +1257,10 @@ class Session(_NativeHandle):
         without an answer (a stall, a dropped connection, a stream that ended
         early) before any tool call started. ``stream_retry_budget`` (0 to 8,
         default 0) is how many more times the Run may send a request again
-        after that, a started tool call included. Each retry of an attempt
-        that showed output is announced: the attempt's segment ends
-        ``discarded``, a ``thinking_discarded`` event takes back its thinking,
-        and a ``retry_notice`` follows before a short wait.
+        after that, a started tool call included. Each retry is announced: the
+        attempt's segment ends ``discarded``, a ``thinking_discarded`` event
+        takes back any thinking that was shown, and a ``retry_notice`` follows
+        before a cancellable 1000 ms then 3000 ms backoff.
 
         The Run executes on its own thread (``RUN_STACK_BYTES`` of stack);
         this call waits for it. An interrupt while waiting (Ctrl+C) aborts the

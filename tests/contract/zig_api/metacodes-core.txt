@@ -8975,6 +8975,12 @@ metacodes-core.client.ConnectRetryFor: fn ConnectRetryFor(comptime module: []con
 metacodes-core.client.retryDelayMs: fn retryDelayMs(attempt: u32, base_ms: u64) u64
 metacodes-core.client.MAX_RETRY_AFTER_MS: const u64 = 60_000
 metacodes-core.client.TLS_SETUP_MAX_ATTEMPTS: const u32 = 3
+metacodes-core.client.HEAD_TIMEOUT_MAX_ATTEMPTS: const u32 = 3
+metacodes-core.client.CONNECT_RETRY_BUDGET_MS: const u64 = 600_000
+metacodes-core.client.CONNECT_RETRY_MAX_ATTEMPTS: const u32 = 64
+metacodes-core.client.CONNECT_RETRY_CAP_MS: const u64 = 10_000
+metacodes-core.client.DEFAULT_CONNECT_TIMEOUT_MS: const u64 = http_connection.DEFAULT_CONNECT_TIMEOUT_MS
+metacodes-core.client.effectiveConnectTimeoutMs: fn effectiveConnectTimeoutMs(stream_idle_timeout_ms: u64, connect_timeout_ms: u64) u64
 metacodes-core.client.parseRetryAfterMsAt: fn parseRetryAfterMsAt(value_raw: []const u8, now_unix: i64) ?u64
 metacodes-core.client.RetryHint: struct
 metacodes-core.client.RetryHint.delay_ms: ?u64 = null
@@ -8983,6 +8989,7 @@ metacodes-core.client.RequestSetupFailureInjector.remaining: u32
 metacodes-core.client.RequestSetupFailureInjector.failure: anyerror
 metacodes-core.client.RequestSetupFailureInjector.os_tag: std.Target.Os.Tag = builtin.os.tag
 metacodes-core.client.retryAfterFromHead: fn retryAfterFromHead(head: http.Client.Response.Head) ?u64
+metacodes-core.client.hasExplicitMaxRetriesEnv: fn hasExplicitMaxRetriesEnv() bool
 metacodes-core.client.defaultMaxRetries: fn defaultMaxRetries() u32
 metacodes-core.client.RETRY_BASE_MS: const u64 = 500
 metacodes-core.client.DEFAULT_STREAM_IDLE_TIMEOUT_MS: const u64 = 120_000
@@ -9021,7 +9028,10 @@ metacodes-core.client.RetryReporter.state: *anyopaque
 metacodes-core.client.RetryReporter.failedFn: *const fn (state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool
 metacodes-core.client.RetryReporter.beforeAttemptFn: *const fn (state: *anyopaque, attempt: u32, max: u32) bool
 metacodes-core.client.RetryReporter.attempts_before: u32 = 0
+metacodes-core.client.RetryReporter.physical_attempts_before: u32 = 0
 metacodes-core.client.RetryReporter.failureFn: ?*const fn (state: *anyopaque, failure: []const u8) void = null
+metacodes-core.client.RetryReporter.connect_budget_enabled: bool = false
+metacodes-core.client.RetryReporter.connect_not_sent_failures_out: ?*u32 = null
 metacodes-core.client.RetryReporter.failed: fn failed(self: RetryReporter, attempt: u32, max: u32, delay_ms: u64) bool
 metacodes-core.client.RetryReporter.noteFailure: fn noteFailure(self: RetryReporter, failure: []const u8) void
 metacodes-core.client.RetryReporter.beforeAttempt: fn beforeAttempt(self: RetryReporter, attempt: u32, max: u32) bool
@@ -9056,6 +9066,10 @@ metacodes-core.client.Client.declared_dialect: dialect_mod.DialectDeclaration = 
 metacodes-core.client.Client.abort_registry: provider_mod.RequestAbortRegistry = .{}
 metacodes-core.client.Client.stream_idle_timeout_ms: u64 = DEFAULT_STREAM_IDLE_TIMEOUT_MS
 metacodes-core.client.Client.stream_body_idle_timeout_ms: ?u64 = null
+metacodes-core.client.Client.connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
+metacodes-core.client.Client.connect_retry_budget_ms: u64 = CONNECT_RETRY_BUDGET_MS
+metacodes-core.client.Client.connect_budget_clock_ms: ?*const fn () u64 = null
+metacodes-core.client.Client.retry_base_ms: u64 = 0
 metacodes-core.client.Client.request_setup_failure_injector: ?*RequestSetupFailureInjector = null
 metacodes-core.client.Client.last_request_id: log.RequestId = .{ .bytes = .{0} ** 12 }
 metacodes-core.client.Client.last_http_status: u16 = 0
@@ -9920,6 +9934,9 @@ metacodes-core.api_openai.OpenAIClient.http_client: http.Client
 metacodes-core.api_openai.OpenAIClient.abort_registry: provider_mod.RequestAbortRegistry = .{}
 metacodes-core.api_openai.OpenAIClient.stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS
 metacodes-core.api_openai.OpenAIClient.stream_body_idle_timeout_ms: ?u64 = null
+metacodes-core.api_openai.OpenAIClient.connect_timeout_ms: u64 = client_mod.DEFAULT_CONNECT_TIMEOUT_MS
+metacodes-core.api_openai.OpenAIClient.connect_retry_budget_ms: u64 = client_mod.CONNECT_RETRY_BUDGET_MS
+metacodes-core.api_openai.OpenAIClient.retry_base_ms: u64 = 0
 metacodes-core.api_openai.OpenAIClient.max_tokens: u32 = 4096
 metacodes-core.api_openai.OpenAIClient.max_tokens_override: ?u32 = null
 metacodes-core.api_openai.OpenAIClient.context_window: u32 = 128_000
@@ -9969,6 +9986,9 @@ metacodes-core.api_gemini.GeminiClient.http_client: http.Client
 metacodes-core.api_gemini.GeminiClient.abort_registry: provider_mod.RequestAbortRegistry = .{}
 metacodes-core.api_gemini.GeminiClient.stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS
 metacodes-core.api_gemini.GeminiClient.stream_body_idle_timeout_ms: ?u64 = null
+metacodes-core.api_gemini.GeminiClient.connect_timeout_ms: u64 = client_mod.DEFAULT_CONNECT_TIMEOUT_MS
+metacodes-core.api_gemini.GeminiClient.connect_retry_budget_ms: u64 = client_mod.CONNECT_RETRY_BUDGET_MS
+metacodes-core.api_gemini.GeminiClient.retry_base_ms: u64 = 0
 metacodes-core.api_gemini.GeminiClient.max_tokens: u32 = 8192
 metacodes-core.api_gemini.GeminiClient.max_tokens_override: ?u32 = null
 metacodes-core.api_gemini.GeminiClient.model_context: ?*const model_context_mod.ModelContext = null
@@ -10009,6 +10029,9 @@ metacodes-core.api_bedrock.BedrockClient.http_client: http.Client
 metacodes-core.api_bedrock.BedrockClient.abort_registry: provider_mod.RequestAbortRegistry = .{}
 metacodes-core.api_bedrock.BedrockClient.stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS
 metacodes-core.api_bedrock.BedrockClient.stream_body_idle_timeout_ms: ?u64 = null
+metacodes-core.api_bedrock.BedrockClient.connect_timeout_ms: u64 = client_mod.DEFAULT_CONNECT_TIMEOUT_MS
+metacodes-core.api_bedrock.BedrockClient.connect_retry_budget_ms: u64 = client_mod.CONNECT_RETRY_BUDGET_MS
+metacodes-core.api_bedrock.BedrockClient.retry_base_ms: u64 = 0
 metacodes-core.api_bedrock.BedrockClient.max_tokens_override: ?u32 = null
 metacodes-core.api_bedrock.BedrockClient.model_context: ?*const model_context_mod.ModelContext = null
 metacodes-core.api_bedrock.BedrockClient.context_window: u32 = 200_000
@@ -15026,6 +15049,8 @@ metacodes-core.util_time.Millis: const = i64
 metacodes-core.util_time.Nanos: const = i128
 metacodes-core.util_time.nowMs: fn nowMs() Millis
 metacodes-core.util_time.nowNs: fn nowNs() Nanos
+metacodes-core.util_time.awakeNowMs: fn awakeNowMs() Millis
+metacodes-core.util_time.awakeNowNs: fn awakeNowNs() Nanos
 metacodes-core.util_time.nowWallNs: fn nowWallNs() Nanos
 metacodes-core.util_time.unix_override_for_test: var ?i64 = null
 metacodes-core.util_time.nowUnix: fn nowUnix() i64

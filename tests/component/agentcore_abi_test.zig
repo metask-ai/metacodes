@@ -19309,7 +19309,7 @@ test "L2 Revision 28 stream_retry_budget re-issues the issue #452 reproduction a
             "thinking 17\n" ++
             "end 0 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 0 turn 1 group 0 17\n" ++
-            "retry 1/3 after 500\n" ++
+            "retry 1/3 after 1000\n" ++
             "begin 1\n" ++
             "text 4\n" ++
             "end 1 turn 1 group 0 final 4\n",
@@ -19356,7 +19356,7 @@ test "L2 issue #461 with zeroed RunOptions the reproduction is re-issued once an
             "thinking 17\n" ++
             "end 0 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 0 turn 1 group 0 17\n" ++
-            "retry 1/2 after 500\n" ++
+            "retry 1/2 after 1000\n" ++
             "begin 1\n" ++
             "text 4\n" ++
             "end 1 turn 1 group 0 final 4\n",
@@ -19398,7 +19398,7 @@ test "L2 issue #461 with zeroed RunOptions a request cut twice ends api_error af
             "thinking 17\n" ++
             "end 0 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 0 turn 1 group 0 17\n" ++
-            "retry 1/2 after 500\n" ++
+            "retry 1/2 after 1000\n" ++
             "begin 1\n" ++
             "thinking 17\n" ++
             // The second failure is not re-issued: no withdrawal, no notice.
@@ -19462,17 +19462,17 @@ test "L2 Revision 28 an exhausted budget ends the Run, and model_error counts ev
             "thinking 17\n" ++
             "end 0 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 0 turn 1 group 0 17\n" ++
-            "retry 1/4 after 500\n" ++
+            "retry 1/4 after 1000\n" ++
             "begin 1\n" ++
             "thinking 17\n" ++
             "end 1 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 1 turn 1 group 0 17\n" ++
-            "retry 2/4 after 500\n" ++
+            "retry 2/4 after 3000\n" ++
             "begin 2\n" ++
             "thinking 17\n" ++
             "end 2 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 2 turn 1 group 0 17\n" ++
-            "retry 3/4 after 500\n" ++
+            "retry 3/4 after 3000\n" ++
             "begin 3\n" ++
             "thinking 17\n" ++
             // The last attempt is not re-issued: no withdrawal, no notice.
@@ -19608,7 +19608,7 @@ fn runSkillWithRetryBudget(context_line: []const u8, budget: u32) !void {
     try expectReissuedRequestBodies(server);
     const log = probe.logText();
     var expected_buf: [128]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buf, "end 0 turn 1 group 0 discarded 0\nthinking_discarded 0 turn 1 group 0 17\nretry 1/{d} after 500\n", .{2 + budget});
+    const expected = try std.fmt.bufPrint(&expected_buf, "end 0 turn 1 group 0 discarded 0\nthinking_discarded 0 turn 1 group 0 17\nretry 1/{d} after 1000\n", .{2 + budget});
     try std.testing.expect(std.mem.indexOf(u8, log, expected) != null);
     try std.testing.expectEqualStrings("done", probe.answer[0..probe.answer_len]);
 }
@@ -35676,15 +35676,34 @@ const HTTP_BAD_REQUEST = "HTTP/1.1 400 Bad Request";
 const HTTP_SERVER_ERROR = "HTTP/1.1 500 Internal Server Error";
 
 const EndpointMoveProbe = struct {
+    abort_chat_retry: ?sdk.Api = null,
+    abort_status: ?u32 = null,
+    retries: u32 = 0,
+    last_max: u32 = 0,
     notifications: usize = 0,
     named_chat: bool = false,
     named_web_search: bool = false,
     model_errors: usize = 0,
     unsupported_endpoint: bool = false,
 
-    fn event(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+    fn event(ctx: ?*anyopaque, run_ptr: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
         const self: *EndpointMoveProbe = @ptrCast(@alignCast(ctx.?));
         const json = if (event_json.ptr) |ptr| ptr[0..event_json.len] else "";
+        if (std.mem.startsWith(u8, json, "{\"retry_notice\"")) {
+            const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, json) catch return wire.EVENT_FATAL;
+            defer parsed.deinit();
+            const notice = parsed.value.known.retry_notice;
+            self.retries += 1;
+            if (notice.attempt != self.retries) return wire.EVENT_FATAL;
+            self.last_max = notice.max;
+            if (self.named_chat and notice.delay_ms > 0) {
+                const api = self.abort_chat_retry orelse return wire.EVENT_CONTINUE;
+                const run = sdk.validateRunContext(run_ptr) catch return wire.EVENT_FATAL;
+                var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+                defer api.bufferRelease()(&diagnostic);
+                self.abort_status = api.session().abort()(run.session, run.run_id, wire.ABORT_USER_REQUEST, &diagnostic);
+            }
+        }
         if (std.mem.startsWith(u8, json, "{\"model_error\"")) {
             self.model_errors += 1;
             if (std.mem.indexOf(u8, json, "unsupported_endpoint") != null) self.unsupported_endpoint = true;
@@ -35825,6 +35844,75 @@ test "L2 Metask #1571: a turn on a kept Messages route that the gateway refuses 
     try std.testing.expectEqualStrings("openai_chat", offer.get("protocol").?.string);
     try std.testing.expect(std.mem.endsWith(u8, offer.get("endpoint").?.string, "/v1/chat/completions"));
     try std.testing.expectEqual(@as(usize, 5), move.gateway.requestCount());
+}
+
+fn startOverloadedMove(move: *EndpointMove) !void {
+    const unavailable = "HTTP/1.1 503 Service Unavailable";
+    const overload = "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"temporary overload\"}}";
+    try move.start(
+        &.{ STALE_MESSAGES_LISTING, overload, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, overload, OPENAI_FINAL_SSE },
+        &.{ HTTP_OK, unavailable, HTTP_BAD_REQUEST, HTTP_OK, unavailable, HTTP_OK },
+        RENEWAL_ACCESS_1,
+    );
+}
+
+test "L2 Metask #1861: a 503 before switching from Messages to Chat does not cancel the retry of a second 503" {
+    var move: EndpointMove = undefined;
+    try startOverloadedMove(&move);
+    defer move.stop();
+    move.gateway.extra_response_headers = "retry-after: 0\r\n";
+    const result = try move.run(1);
+    errdefer std.debug.print("503 across endpoints: stop={d}, aborted={}, chat notice={}, model errors={d}\n", .{ result.stop_reason_code, result.stop_reason_code == wire.STOP_ABORTED, move.probe.named_chat, move.probe.model_errors });
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions ", "POST /v1/chat/completions " });
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 2), move.probe.retries);
+    try std.testing.expect(move.probe.named_chat);
+    try std.testing.expectEqual(@as(usize, 0), move.probe.model_errors);
+}
+
+test "L2 Metask #1861: user cancellation during the Chat retry wait stops before another request" {
+    var move: EndpointMove = undefined;
+    try startOverloadedMove(&move);
+    defer move.stop();
+    move.gateway.extra_response_headers = "retry-after: 1\r\n";
+    move.probe.abort_chat_retry = move.fixture.api;
+    const result = try move.run(1);
+    try std.testing.expectEqual(wire.STATUS_OK, move.probe.abort_status orelse return error.MissingUserAbort);
+    try std.testing.expectEqual(wire.STOP_ABORTED, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 2), move.probe.retries);
+    try std.testing.expectEqual(@as(usize, 0), move.probe.model_errors);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " });
+}
+
+test "L2 Metask #1861: Messages and Chat share one attempt limit" {
+    var attempts = try EnvOverride.set("CLAUDE_CODE_MAX_RETRIES", "2");
+    defer attempts.restore();
+    var move: EndpointMove = undefined;
+    try startOverloadedMove(&move);
+    defer move.stop();
+    move.gateway.extra_response_headers = "retry-after: 0\r\n";
+    const result = try move.run(1);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), move.probe.retries);
+    try std.testing.expectEqual(@as(u32, 2), move.probe.last_max);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " });
+}
+
+test "L2 Metask #1861: a request limited to one attempt still moves from Messages to Chat" {
+    var attempts = try EnvOverride.set("CLAUDE_CODE_MAX_RETRIES", "1");
+    defer attempts.restore();
+    var move: EndpointMove = undefined;
+    try move.start(
+        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, OPENAI_FINAL_SSE },
+        &.{ HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+        RENEWAL_ACCESS_1,
+    );
+    defer move.stop();
+    const result = try move.run(1);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " });
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 0), move.probe.retries);
+    try std.testing.expect(move.probe.named_chat);
 }
 
 const SIGNED_ANSWER_SSE =

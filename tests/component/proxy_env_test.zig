@@ -370,3 +370,121 @@ test "L2 proxy: a user cancel reaches a proxy that accepts and never answers CON
     const second = proxy.requestAt(1).?.raw;
     try std.testing.expect(std.mem.startsWith(u8, second, "CONNECT api.example.test:443 HTTP/1.1\r\n"));
 }
+
+test "L2 proxy #1861: a CONNECT 407 does not spend the pre-send retry budget" {
+    const RetryProbe = struct {
+        max_attempts: u32 = 0,
+        pre_send: u32 = 0,
+
+        fn failed(ctx: *anyopaque, attempt: u32, max: u32, _: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.max_attempts = max;
+            return attempt < 2;
+        }
+
+        fn beforeAttempt(_: *anyopaque, _: u32, _: u32) bool {
+            return true;
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+    var proxy = try harness.MockServer.startRepeatingStatus("", "HTTP/1.1 407 Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"test\"\r\n");
+    defer proxy.stop();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "HTTPS_PROXY", try std.fmt.allocPrint(arena, "http://alice:hunter2@127.0.0.1:{d}", .{proxy.port}));
+    var capture = cc.api_model_error.Capture{};
+    const scope = cc.api_model_error.Scope.enter(&capture);
+    defer scope.exit();
+    var client = cc.client_mod.Client.initWithBaseUrl(arena, io_runtime.io(), "proxy-test-key", "claude-sonnet-4-20250514", TLS_TARGET_URL);
+    defer client.deinit();
+    var probe = RetryProbe{};
+    const reporter = cc.api_provider.RetryReporter{
+        .state = &probe,
+        .failedFn = RetryProbe.failed,
+        .beforeAttemptFn = RetryProbe.beforeAttempt,
+        .connect_budget_enabled = true,
+        .connect_not_sent_failures_out = &probe.pre_send,
+    };
+    const result = client.provider().sendStreamRetry(&MESSAGES, null, null, null, null, null, 10, 1, reporter, "");
+    if (result) |response| {
+        var opened = response;
+        opened.deinit();
+        return error.TestExpectedFailure;
+    } else |err| {
+        errdefer std.debug.print("407: CONNECT requests={d}, pre-send failures={d}, retry max={d}, result={s}\n", .{ proxy.requestCount(), probe.pre_send, probe.max_attempts, @errorName(err) });
+        const first = proxy.requestAt(0) orelse return error.MissingConnect;
+        try std.testing.expect(std.mem.startsWith(u8, first.raw, "CONNECT api.example.test:443 HTTP/1.1\r\n"));
+        try std.testing.expectEqual(@as(usize, 1), proxy.requestCount());
+        try std.testing.expectEqual(@as(u32, 0), probe.max_attempts);
+        try std.testing.expectEqual(@as(u32, 0), probe.pre_send);
+        try std.testing.expectEqual(error.ProxyRejected, err);
+        try std.testing.expectEqual(.not_retryable, capture.failure.retry);
+        var summary: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        for ([_][]const u8{ lastFailureSummary(&summary), capture.failure.view().message }) |said| {
+            try std.testing.expect(namesVariable(said, "HTTPS_PROXY"));
+            for ([_][]const u8{ "Proxy rejected", "407" }) |part| try std.testing.expect(std.mem.indexOf(u8, said, part) != null);
+            for ([_][]const u8{ "127.0.0.1", "alice", "hunter2" }) |part| try std.testing.expect(std.mem.indexOf(u8, said, part) == null);
+        }
+    }
+}
+
+test "L2 proxy #1861: all four providers stop on a CONNECT 403" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+    var proxy = try harness.MockServer.startRepeatingStatus("", "HTTP/1.0 403 Forbidden", "");
+    defer proxy.stop();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    try setProxyEnv(arena, "ALL_PROXY", try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{proxy.port}));
+    for (PROVIDERS, 1..) |provider, count| {
+        const url = try std.fmt.allocPrint(arena, "https:{s}", .{baseUrlFor(provider)["http:".len..]});
+        try std.testing.expect(!(try retryOnce(arena, io_runtime.io(), provider, url)));
+        try std.testing.expectEqual(count, proxy.requestCount());
+        var summary: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        const said = lastFailureSummary(&summary);
+        try std.testing.expect(namesVariable(said, "ALL_PROXY"));
+        try std.testing.expect(std.mem.indexOf(u8, said, "403") != null);
+    }
+}
+
+test "L2 proxy #1861: a CONNECT 503, 408 or 429 retries and opens the tunnel" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io_runtime = platform.signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+    var normal = std.http.Client{ .allocator = arena, .io = io_runtime.io() };
+    defer normal.deinit();
+    clearProxyEnv();
+    defer clearProxyEnv();
+    const uri = try std.Uri.parse(TLS_TARGET_URL);
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = try uri.getHost(&host_buf);
+    for ([_][]const u8{ "HTTP/1.1 503 Unavailable", "HTTP/1.1 408 Timeout", "HTTP/1.1 429 Too Many Requests" }) |status| {
+        var proxy = try harness.MockServer.startHttpCassette(&.{ "", "" }, &.{ status, "HTTP/1.1 200 OK" });
+        defer proxy.stop();
+        try setProxyEnv(arena, "HTTPS_PROXY", try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{proxy.port}));
+        var retry = cc.client_mod.ConnectRetryFor("client").init(2, 1, null, null);
+        while (true) {
+            var diag = cc.api_http_proxy.Diagnostic{};
+            const proxied = (try cc.api_http_proxy.openClient(&normal, uri, &diag)) orelse return error.MissingProxy;
+            defer cc.api_http_proxy.releaseClient(proxied);
+            const stream = host.connect(proxied.client.io, 443, .{ .mode = .stream }) catch |err| {
+                try retry.afterFailure(cc.client_mod.requestSetupFailureVia("client", cc.util_log.genRequestId(), proxied, err), 0);
+                continue;
+            };
+            stream.close(proxied.client.io);
+            break;
+        }
+        try std.testing.expectEqual(@as(u32, 1), retry.connect_not_sent_failed);
+        try std.testing.expectEqual(@as(usize, 2), proxy.requestCount());
+        for (0..2) |i| try std.testing.expect(std.mem.startsWith(u8, proxy.requestAt(i).?.raw, "CONNECT api.example.test:443 HTTP/1.1\r\n"));
+    }
+}

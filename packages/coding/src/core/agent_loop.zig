@@ -110,12 +110,19 @@ const LEAKED_TOOL_CALLS_EXHAUSTED = "The model kept writing tool calls as plain 
 const MAX_LEAKED_CALL_RESENDS: u32 = 3;
 pub const RESTART_AFTER_STREAM_CUT = "Your previous response was cut off mid-stream and none of it was kept. Answer again from the start and get to the point: reason briefly, then give the response or make a tool call.";
 
-/// How long a re-issue of an attempt that showed output waits after its
-/// `retry_notice` (#461). Short: the connection already died once, and the
-/// wait is there so a gateway that is restarting is not hit at once. The wait
+/// Sentinel default for `Options.stream_retry_backoff_ms`: when left at this
+/// value, every mid-stream re-issue waits 1 s then 3 s after its
+/// `retry_notice` (#461); any other value overrides the delay flat. The wait
 /// is a cancellation point; an abort during it ends the Run `aborted` and
 /// sends nothing.
 pub const STREAM_RETRY_BACKOFF_MS: u32 = 500;
+const STREAM_RETRY_DELAYS_MS = [_]u32{ 1_000, 3_000 };
+
+fn streamRetryDelayMs(configured_backoff_ms: u32, failed_streams: u32) u32 {
+    if (configured_backoff_ms != STREAM_RETRY_BACKOFF_MS) return configured_backoff_ms;
+    const index: usize = @min(failed_streams -| 1, STREAM_RETRY_DELAYS_MS.len - 1);
+    return STREAM_RETRY_DELAYS_MS[index];
+}
 
 /// 哪些流内失败算"连接没给出答复",可以在零可见输出时兜底重发:监视线程判的 stall(进展沉默或
 /// 连接已死)、没报告停止原因就结束的流、以及流中途断连(`RequestFailed`——三个 provider client
@@ -790,15 +797,15 @@ pub const Options = struct {
     /// (`providerAttemptLimit`). 0, the default, leaves the per-request
     /// allowance alone.
     ///
-    /// Every re-issue of an attempt that showed something is announced, under
-    /// any allowance: the attempt's segment closes `discarded` (as on any
-    /// stream error), its thinking is withdrawn with `thinking_discarded`,
-    /// `retry_notice` follows, and the next attempt waits
-    /// `stream_retry_backoff_ms`. An attempt that showed nothing is re-issued
-    /// silently and at once.
+    /// Every re-issue is announced, under any allowance: the attempt's segment
+    /// closes `discarded` (as on any stream error), its thinking is withdrawn
+    /// with `thinking_discarded` when thinking was shown, `retry_notice`
+    /// follows, and the next attempt waits 1 s then 3 s by default (or the
+    /// explicit `stream_retry_backoff_ms` override).
     retractable_stream_retries: u8 = 0,
-    /// The wait before re-issuing an attempt that showed output (#461). Tests
-    /// shorten or lengthen it; every product path keeps the default.
+    /// Backoff override before a mid-stream re-issue (#461). At the default
+    /// sentinel `STREAM_RETRY_BACKOFF_MS`, re-issues wait 1 s then 3 s; tests
+    /// set another value to shorten or lengthen the wait.
     stream_retry_backoff_ms: u32 = STREAM_RETRY_BACKOFF_MS,
     /// 统一 UI 请求回调(替代旧 ask_question 等多套;ctx 指 *TuiBackend)。
     /// 仅顶层 TUI 接(agent_depth==0)——子 agent 无 tty。见 UiRequester。
@@ -3884,6 +3891,7 @@ const TurnDriver = struct {
             context_generation: u32 = 0,
             active_attempt: u32 = 0,
             max_attempts: u32 = 0,
+            max_attempts_ceiling: u32 = 0,
 
             fn prepare(
                 self: *@This(),
@@ -3891,13 +3899,15 @@ const TurnDriver = struct {
                 logical_turn: u32,
                 context_generation: u32,
                 max_attempts: u32,
+                max_attempts_ceiling: u32,
                 first_attempt: u32,
             ) bool {
-                if (self.active_attempt != 0 or max_attempts == 0) return false;
+                if (self.active_attempt != 0 or max_attempts == 0 or max_attempts_ceiling < max_attempts) return false;
                 self.request_sha256 = request_sha256;
                 self.logical_turn = logical_turn;
                 self.context_generation = context_generation;
                 self.max_attempts = max_attempts;
+                self.max_attempts_ceiling = max_attempts_ceiling;
                 return self.startAttempt(first_attempt);
             }
 
@@ -3909,7 +3919,7 @@ const TurnDriver = struct {
             fn failed(state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool {
                 const self: *@This() = @ptrCast(@alignCast(state));
                 if (attempt != self.active_attempt or max == 0 or
-                    max > self.max_attempts or attempt >= max) return false;
+                    max > self.max_attempts_ceiling or attempt >= max) return false;
                 if (!self.finishAttempt(.api_error, .unknown)) return false;
                 // TLS setup failures can tighten the generic retry ceiling.
                 self.max_attempts = max;
@@ -3931,7 +3941,7 @@ const TurnDriver = struct {
 
             fn beforeAttempt(state: *anyopaque, attempt: u32, max: u32) bool {
                 const self: *@This() = @ptrCast(@alignCast(state));
-                if (self.active_attempt != 0 or max == 0 or max > self.max_attempts)
+                if (self.active_attempt != 0 or max == 0 or max > self.max_attempts_ceiling)
                     return false;
                 self.max_attempts = max;
                 return self.startAttempt(attempt);
@@ -4017,7 +4027,10 @@ const TurnDriver = struct {
         var malformed_call_retries: u8 = 0;
         var suspected_replay: model_error.ReplayedReasoning = .none;
         var request_attempts_spent: u32 = 0;
+        var physical_attempts_spent: u32 = 0;
         var stream_attempts: u32 = 0;
+        var stream_physical_attempts: u32 = 0;
+        var connect_not_sent_failures: u32 = 0;
         // The Run's count when this request started: the Run allowance this
         // request may still draw on, and how many of its re-issues it made.
         const run_stream_retries_at_request = stream_turn_retries;
@@ -4304,8 +4317,21 @@ const TurnDriver = struct {
                 );
             }
 
-            const max_provider_attempts = if (suspected_replay != .none) request_attempts_spent + 1 else providerAttemptLimit(opts.request_gate != null);
+            const evaluation_gated = opts.request_gate != null;
+            const max_provider_attempts = if (suspected_replay != .none) request_attempts_spent + 1 else providerAttemptLimit(evaluation_gated);
+            const connect_budget_enabled = !evaluation_gated and
+                suspected_replay == .none and
+                !client_mod.hasExplicitMaxRetriesEnv();
+            const initial_max_attempts = physical_attempts_spent +| (max_provider_attempts -| request_attempts_spent);
+            const max_provider_attempts_ceiling = if (connect_budget_enabled)
+                physical_attempts_spent +| (max_provider_attempts +| client_mod.HEAD_TIMEOUT_MAX_ATTEMPTS +| client_mod.TLS_SETUP_MAX_ATTEMPTS) *| client_mod.CONNECT_RETRY_MAX_ATTEMPTS
+            else
+                initial_max_attempts;
+            connect_not_sent_failures = 0;
             reporter.attempts_before = request_attempts_spent;
+            reporter.physical_attempts_before = physical_attempts_spent;
+            reporter.connect_budget_enabled = connect_budget_enabled;
+            reporter.connect_not_sent_failures_out = &connect_not_sent_failures;
             const request_sha256 = if (opts.execution_boundary != null)
                 canonicalAgentRequestSha256(
                     allocator,
@@ -4343,8 +4369,9 @@ const TurnDriver = struct {
                 request_sha256,
                 turns + 1,
                 @intCast(@min(attempt_generation, std.math.maxInt(u32))),
-                max_provider_attempts,
-                request_attempts_spent + 1,
+                initial_max_attempts,
+                max_provider_attempts_ceiling,
+                physical_attempts_spent + 1,
             )) return .{ .stop = finishRun(backend, sess, trace_id, depth, .{
                 .stop_reason = .api_error,
                 .turns = turns,
@@ -4535,7 +4562,12 @@ const TurnDriver = struct {
             rid_for_turn = stream.requestId();
             const rid = rid_for_turn;
             log.infoId("agent", rid, "stream opened, reading events", .{});
-            stream_attempts = retry_ui.active_attempt;
+            stream_physical_attempts = retry_ui.active_attempt;
+            const round_physical = retry_ui.active_attempt -| physical_attempts_spent;
+            stream_attempts = if (connect_budget_enabled)
+                request_attempts_spent +| (round_physical -| connect_not_sent_failures)
+            else
+                request_attempts_spent +| round_physical;
 
             // This is a semantic model-attempt boundary, not only an ANSI
             // color hint. Consumers that observe lifecycle state must see it
@@ -5048,14 +5080,17 @@ const TurnDriver = struct {
                     }
                     if (allowance == .overload) {
                         request_attempts_spent = attempts_used;
+                        physical_attempts_spent = stream_physical_attempts;
+                        const display_attempt = stream_physical_attempts;
+                        const display_max = display_attempt +| (overload_attempts -| attempts_used);
                         const delay_ms = model_error.responseRetryAfterMs() orelse client_mod.retryDelayMs(attempts_used, client_mod.RETRY_BASE_MS);
-                        log.warnId("agent", rid_for_turn, "stream overloaded → same-turn retry {d}/{d}; sleeping {d}ms", .{ attempts_used, overload_attempts, delay_ms });
+                        log.warnId("agent", rid_for_turn, "stream overloaded → same-turn retry {d}/{d}; sleeping {d}ms", .{ display_attempt, display_max, delay_ms });
                         if (showed_output and !stream_cut_nudged) {
                             stream_cut_nudged = true;
                             try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                         }
-                        announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, attempts_used, overload_attempts, @intCast(delay_ms));
-                        retry_ui.announce(attempts_used, overload_attempts, streamFailureName(stream_failure), delay_ms);
+                        announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, display_attempt, display_max, @intCast(delay_ms));
+                        retry_ui.announce(display_attempt, display_max, streamFailureName(stream_failure), delay_ms);
                         if (!client_mod.interruptibleSleepMs(delay_ms, opts.abort)) {
                             log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
                             return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
@@ -5079,32 +5114,32 @@ const TurnDriver = struct {
                     const own: u8 = if (request_retry_eligible) STREAM_RETRIES_PER_REQUEST else request_stream_retries;
                     const max_streams: u32 = 1 + @as(u32, own) +
                         @as(u32, run_retry_cap -| run_stream_retries_at_request);
+                    const retry_max = @max(max_streams, failed_streams + 1);
+                    const retry_delay_ms = streamRetryDelayMs(opts.stream_retry_backoff_ms, failed_streams);
                     retry_ui.announce(
                         failed_streams,
-                        @max(max_streams, failed_streams + 1),
+                        retry_max,
                         streamFailureName(stream_failure),
-                        if (showed_output) opts.stream_retry_backoff_ms else 0,
+                        retry_delay_ms,
                     );
-                    if (showed_output) {
-                        announceRetractedAttempt(
-                            backend,
-                            sess,
-                            discarded_segment,
-                            thinking_bytes,
-                            failed_streams,
-                            @max(max_streams, failed_streams + 1),
-                            opts.stream_retry_backoff_ms,
-                        );
-                        if (!waitStreamRetryBackoff(opts.abort, opts.stream_retry_backoff_ms)) {
-                            log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
-                            return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
-                        }
+                    announceRetractedAttempt(
+                        backend,
+                        sess,
+                        discarded_segment,
+                        if (showed_output) thinking_bytes else 0,
+                        failed_streams,
+                        retry_max,
+                        retry_delay_ms,
+                    );
+                    if (!waitStreamRetryBackoff(opts.abort, retry_delay_ms)) {
+                        log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
+                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
                     }
                     continue :request_recovery;
                 }
                 if (overloaded and !abort_pending) {
-                    log.errId("agent", rid_for_turn, "stream failed after {d} attempt(s): {s}", .{ attempts_used, @errorName(error.ServiceUnavailable) });
-                    last_error.noteAttempts(attempts_used);
+                    log.errId("agent", rid_for_turn, "stream failed after {d} attempt(s): {s}", .{ stream_physical_attempts, @errorName(error.ServiceUnavailable) });
+                    last_error.noteAttempts(stream_physical_attempts);
                 }
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
             }
@@ -8457,11 +8492,11 @@ fn settleCandidate(
     if (observer) |installed| installed.settle(candidate, settlement);
 }
 
-/// A re-issue of an attempt that showed output (#452, #461). The attempt's
-/// text segment has already closed `discarded`; what it showed in thinking is
-/// withdrawn under the same segment identity, then the next attempt is
-/// announced the way a connection retry is: `failed_streams` of at most
-/// `max_streams` failed, and the next starts after `delay_ms`.
+/// A mid-stream re-issue (#452, #461). The attempt's text segment has already
+/// closed `discarded`; if it showed thinking, that thinking is withdrawn under
+/// the same segment identity, then the next attempt is announced the way a
+/// connection retry is: `failed_streams` of at most `max_streams` failed, and
+/// the next starts after `delay_ms`.
 fn announceRetractedAttempt(
     backend: *const UiBackend,
     sess: @import("metacodes-kernel").session_id.SessionId,
@@ -13744,6 +13779,16 @@ test "a recovered call leaves both counts where they were, so alternating with i
             try std.testing.expect(fixture.wrote());
         }
     }
+}
+
+test "streamRetryDelayMs uses 1s then 3s schedule by default and honors explicit overrides" {
+    try std.testing.expectEqual(@as(u32, 1_000), streamRetryDelayMs(STREAM_RETRY_BACKOFF_MS, 1));
+    try std.testing.expectEqual(@as(u32, 3_000), streamRetryDelayMs(STREAM_RETRY_BACKOFF_MS, 2));
+    try std.testing.expectEqual(@as(u32, 3_000), streamRetryDelayMs(STREAM_RETRY_BACKOFF_MS, 3));
+    try std.testing.expectEqual(@as(u32, 3_000), streamRetryDelayMs(STREAM_RETRY_BACKOFF_MS, 10));
+    try std.testing.expectEqual(@as(u32, 0), streamRetryDelayMs(0, 1));
+    try std.testing.expectEqual(@as(u32, 5), streamRetryDelayMs(5, 2));
+    try std.testing.expectEqual(@as(u32, 60_000), streamRetryDelayMs(60_000, 1));
 }
 
 test "imageAllowance deducts non-image bytes and headroom from caps below 16 MiB" {

@@ -155,12 +155,12 @@ its stream broke off without an answer (a stall, a dropped connection, a stream
 that ended before its stop reason) and no tool call had started.
 `run(prompt, stream_retry_budget=n)` (and `stream(...)`, 0 to 8, default 0)
 lets the run send a request again up to `n` more times, after a started tool
-call too; a server's error is never re-sent. Before each retry of an attempt
-that showed output the run tells you what to take back: the attempt's
-`output_segment_end` has disposition `"discarded"` (its text is not part of
-`RunResult.text`), a `thinking_discarded` event
-`{"index", "turn", "group", "bytes"}` names the thinking shown while that
-segment was open, and a `retry_notice` follows before a short wait.
+call too; a server's error is never re-sent. Before each retry the run closes the attempt's
+`output_segment_end` with disposition `"discarded"` (its text is not part of
+`RunResult.text`), emits a `thinking_discarded` event
+`{"index", "turn", "group", "bytes"}` when thinking was shown while that
+segment was open, and emits `retry_notice` before waiting a cancellable
+1000 ms then 3000 ms backoff.
 
 `session.set_run_policy({"request_overrides": {...}})` sets `temperature`,
 `top_p`, `prompt_cache_key`, `parallel_tool_calls` and `response_format`. Those
