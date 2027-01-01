@@ -1927,6 +1927,156 @@ class RehearseTest(Tree):
         self.assertEqual(calls[1][3], "agentcore:runner-archive")
         self.assertIn(f"-Dlean-kernel-sha256={'a' * 64}", calls[1])
 
+    def test_rehearsal_zig_env_resolves_relative_cache_dirs_outside_warm_cache(self) -> None:
+        expected = str((self.root / ".zig-cache").resolve())
+        with mock.patch.dict(os.environ, {
+            "ZIG_LOCAL_CACHE_DIR": ".zig-cache",
+            "ZIG_GLOBAL_CACHE_DIR": ".zig-cache",
+            "WARM_CACHE": "false",
+        }, clear=False):
+            env = release._rehearsal_zig_env(self.root)
+            self.assertEqual(env["ZIG_LOCAL_CACHE_DIR"], expected)
+            self.assertEqual(env["ZIG_GLOBAL_CACHE_DIR"], expected)
+        with mock.patch.dict(os.environ, {
+            "ZIG_LOCAL_CACHE_DIR": ".zig-cache",
+            "ZIG_GLOBAL_CACHE_DIR": ".zig-cache",
+            "WARM_CACHE": "true",
+        }, clear=False):
+            env = release._rehearsal_zig_env(self.root)
+            self.assertEqual(env["ZIG_LOCAL_CACHE_DIR"], ".zig-cache")
+            self.assertEqual(env["ZIG_GLOBAL_CACHE_DIR"], ".zig-cache")
+        abs_cache = str((Path(self._tmp.name) / "abs-cache").resolve())
+        with mock.patch.dict(os.environ, {
+            "ZIG_LOCAL_CACHE_DIR": abs_cache,
+            "ZIG_GLOBAL_CACHE_DIR": abs_cache,
+            "WARM_CACHE": "false",
+        }, clear=False):
+            env = release._rehearsal_zig_env(self.root)
+            self.assertEqual(env["ZIG_LOCAL_CACHE_DIR"], abs_cache)
+            self.assertEqual(env["ZIG_GLOBAL_CACHE_DIR"], abs_cache)
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("ZIG_LOCAL_CACHE_DIR", "ZIG_GLOBAL_CACHE_DIR", "WARM_CACHE")}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            env_missing = release._rehearsal_zig_env(self.root)
+            self.assertNotIn("ZIG_LOCAL_CACHE_DIR", env_missing)
+            (self.root / ".zig-cache").mkdir(exist_ok=True)
+            env_present = release._rehearsal_zig_env(self.root)
+            self.assertEqual(env_present["ZIG_LOCAL_CACHE_DIR"], expected)
+
+    def test_sdk_bindings_script_modes_partition_linux_steps(self) -> None:
+        if os.name == "nt":
+            self.skipTest("the local stub uses a POSIX shell")
+        script = ROOT / "scripts" / "ci_sdk_bindings.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            log = root / "calls.log"
+            fake_zig = bin_dir / "zig"
+            fake_zig.write_text(
+                f"#!/bin/sh\nprintf 'zig %s\\n' \"$*\" >> '{log}'\n"
+                "if [ \"$2\" = agentcore:bundle ]; then exit 9; fi\nexit 0\n",
+                encoding="utf-8",
+            )
+            fake_zig.chmod(0o755)
+            fake_rg = bin_dir / "rg"
+            fake_rg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_rg.chmod(0o755)
+            fake_py = bin_dir / "python3"
+            fake_py.write_text(f"#!/bin/sh\nprintf 'python3 %s\\n' \"$*\" >> '{log}'\nexit 0\n", encoding="utf-8")
+            fake_py.chmod(0o755)
+            env = {**os.environ, "PATH": os.pathsep.join([str(bin_dir), "/usr/bin", "/bin"]), "RUNNER_TEMP": tmp}
+
+            ran_unit = subprocess.run(["bash", str(script), "x86_64-linux-gnu", "abi-unit"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_unit.returncode, 0, ran_unit.stderr)
+            unit_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(unit_lines), 1)
+            self.assertIn("zig build test:agentcore -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseSafe", unit_lines[0])
+
+            log.unlink()
+            ran_pkg = subprocess.run(["bash", str(script), "x86_64-linux-gnu", "packages"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_pkg.returncode, 9, ran_pkg.stderr)
+            pkg_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(pkg_lines), 2)
+            self.assertIn("zig build agentcore:abi-contract -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseSafe", pkg_lines[0])
+            self.assertIn("zig build agentcore:bundle -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseSafe", pkg_lines[1])
+
+            log.unlink()
+            ran_reh = subprocess.run(["bash", str(script), "x86_64-linux-gnu", "rehearsal"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_reh.returncode, 0, ran_reh.stderr)
+            reh_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(reh_lines), 1)
+            self.assertIn("python3 scripts/agentcore_release.py rehearse --target x86_64-linux-gnu --work ", reh_lines[0])
+
+            ran_win = subprocess.run(["bash", str(script), "x86_64-windows-msvc", "abi-unit"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_win.returncode, 2)
+
+            ran_bad = subprocess.run(["bash", str(script), "x86_64-linux-gnu", "bogus"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_bad.returncode, 2)
+
+            log.unlink()
+            ran_agentcore_test = subprocess.run(["bash", str(script), "aarch64-macos", "agentcore-test"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_agentcore_test.returncode, 0, ran_agentcore_test.stderr)
+            agentcore_test_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(agentcore_test_lines), 1)
+            self.assertIn("zig build agentcore:test -Dtarget=aarch64-macos -Doptimize=ReleaseSafe", agentcore_test_lines[0])
+
+            log.unlink()
+            ran_pkg_reh = subprocess.run(["bash", str(script), "aarch64-macos", "packages-rehearsal"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_pkg_reh.returncode, 9, ran_pkg_reh.stderr)
+            pkg_reh_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(pkg_reh_lines), 1)
+            self.assertIn("zig build agentcore:bundle -Dtarget=aarch64-macos -Doptimize=ReleaseSafe", pkg_reh_lines[0])
+
+            fake_repo = root / "repo"
+            fake_scripts = fake_repo / "scripts"
+            fake_scripts.mkdir(parents=True)
+            fake_script = fake_scripts / "ci_sdk_bindings.sh"
+            shutil.copyfile(script, fake_script)
+            fake_script.chmod(0o755)
+            log_path = root / "pkg_reh.log"
+            fake_wheel = fake_scripts / "ci_python_wheel.sh"
+            fake_wheel.write_text(f"#!/bin/sh\nprintf 'wheel %s\\n' \"$*\" >> '{log_path}'\nexit 0\n", encoding="utf-8")
+            fake_wheel.chmod(0o755)
+            fake_py.write_text(
+                f"#!/bin/sh\nprintf 'python3 %s\\n' \"$*\" >> '{log_path}'\n"
+                "case \"$*\" in *manifest.json*) echo lib/libmetask_agentcore.dylib ;; esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_py.chmod(0o755)
+            fake_zig.write_text(
+                f"#!/bin/sh\nprintf 'zig %s\\n' \"$*\" >> '{log_path}'\n"
+                "if [ \"$2\" = agentcore:bundle ]; then\n"
+                "  prev=''\n"
+                "  for a in \"$@\"; do\n"
+                "    if [ \"$prev\" = --prefix ]; then mkdir -p \"$a/agentcore/aarch64-macos/lib\"; fi\n"
+                "    prev=$a\n"
+                "  done\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_zig.chmod(0o755)
+            fake_node = bin_dir / "node"
+            fake_node.write_text(f"#!/bin/sh\nprintf 'node %s\\n' \"$*\" >> '{log_path}'\nexit 0\n", encoding="utf-8")
+            fake_node.chmod(0o755)
+            env_reh = {**env, "GITHUB_ACTIONS": "false"}
+            ran_full_pkg_reh = subprocess.run(["bash", str(fake_script), "aarch64-macos", "packages-rehearsal"], env=env_reh, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_full_pkg_reh.returncode, 0, ran_full_pkg_reh.stderr)
+            full_lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertFalse(any("agentcore:test" in line or "agentcore:abi-contract" in line for line in full_lines), full_lines)
+            self.assertTrue(any("zig build agentcore:bundle -Dtarget=aarch64-macos -Doptimize=ReleaseSafe" in line for line in full_lines), full_lines)
+            self.assertTrue(any("python3 -m unittest discover -s sdk/python/tests -v" in line for line in full_lines), full_lines)
+            self.assertTrue(any("python3 sdk/python/build_wheel.py --bundle " in line for line in full_lines), full_lines)
+            self.assertTrue(any(line.startswith("wheel ") for line in full_lines), full_lines)
+            self.assertTrue(any("node --test sdk/node/test/metacodes.test.js" in line for line in full_lines), full_lines)
+            self.assertTrue(any("python3 scripts/agentcore_release.py rehearse --target aarch64-macos --work " in line for line in full_lines), full_lines)
+
+            ran_win_test = subprocess.run(["bash", str(script), "x86_64-windows-msvc", "agentcore-test"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_win_test.returncode, 2)
+            ran_win_pkg_reh = subprocess.run(["bash", str(script), "x86_64-windows-msvc", "packages-rehearsal"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_win_pkg_reh.returncode, 2)
+
     def test_rehearse_runs_strict_doctor_on_unpacked_bundle(self) -> None:
         self.release_built()
         rc.apply_version(self.root, "0.10.1-dev")
@@ -2102,6 +2252,49 @@ class WorkflowTest(unittest.TestCase):
         self.assertLess(door, self.text.index("gh release create"))
         self.assertLess(door, self.text.index("gh release upload"))
 
+    def test_rehearsals_share_a_cancellable_concurrency_group_while_releases_never_cancel(self) -> None:
+        import yaml
+        workflow = yaml.safe_load(self.text)
+        triggers = workflow.get(True, workflow.get("on"))
+        self.assertEqual(triggers["workflow_dispatch"]["inputs"]["dry_run"]["type"], "boolean")
+        concurrency = workflow["concurrency"]
+        group_expr = concurrency["group"]
+        cancel_expr = concurrency["cancel-in-progress"]
+        self.assertTrue(group_expr.startswith("${{") and group_expr.endswith("}}"))
+        self.assertTrue(cancel_expr.startswith("${{") and cancel_expr.endswith("}}"))
+
+        def eval_expr(raw: str, event_name: str, dry_run: bool | None, tag: str, ref_name: str):
+            body = raw.strip()[3:-2].strip()
+            py = (
+                body.replace("&&", " and ")
+                .replace("||", " or ")
+                .replace("github.event_name", "event_name")
+                .replace("inputs.dry_run", "dry_run")
+                .replace("inputs.tag", "tag")
+                .replace("github.ref_name", "ref_name")
+            )
+            return eval(
+                py,
+                {"__builtins__": {}, "format": lambda tmpl, *args: tmpl.format(*args)},
+                {"event_name": event_name, "dry_run": dry_run, "tag": tag, "ref_name": ref_name},
+            )
+
+        for event_name, dry_run, tag, ref_name, expect_group, expect_cancel in (
+            ("push", None, "", "0.19.3", "release-0.19.3", False),
+            ("push", None, "", "agentcore-v0.25.0", "release-agentcore-v0.25.0", False),
+            ("workflow_dispatch", False, "0.19.3", "0.19.3", "release-0.19.3", False),
+            ("workflow_dispatch", False, "0.19.3", "main", "release-0.19.3", False),
+            ("workflow_dispatch", False, "agentcore-v0.25.0", "main", "release-agentcore-v0.25.0", False),
+            ("workflow_dispatch", True, "0.19.3", "main", "release-rehearsal", True),
+            ("workflow_dispatch", True, "agentcore-v0.25.0", "main", "release-rehearsal", True),
+            ("workflow_dispatch", True, "main", "main", "release-rehearsal", True),
+            ("workflow_dispatch", True, "a" * 40, "main", "release-rehearsal", True),
+            ("schedule", None, "", "main", "release-rehearsal", True),
+        ):
+            with self.subTest(event=event_name, dry_run=dry_run, tag=tag, ref=ref_name):
+                self.assertEqual(eval_expr(group_expr, event_name, dry_run, tag, ref_name), expect_group)
+                self.assertIs(bool(eval_expr(cancel_expr, event_name, dry_run, tag, ref_name)), expect_cancel)
+
     def node_removal(self) -> tuple[list[dict], dict]:
         import yaml
         steps = yaml.safe_load(self.text)["jobs"]["publish"]["steps"]
@@ -2269,6 +2462,36 @@ if argv[:2] == ["release", "list"]:
                                     env=env, capture_output=True, text=True, check=False)
             self.assertNotEqual(result.returncode, 0)
             return log.read_text(encoding="utf-8").splitlines()
+
+    @unittest.skipIf(os.name == "nt", "the local stub uses a POSIX shell")
+    def test_sdk_bindings_repeated_runs_ignore_stale_runner_temp_and_preserve_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_temp = root / "runner temp"
+            runner_temp.mkdir()
+            stale = runner_temp / "sdk-bindings.previous"
+            stale.mkdir()
+            (stale / "prior-job").write_text("preserve", encoding="utf-8")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake = bin_dir / "zig"
+            fake.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$ZIG_CALLS"\nexit 7\n', encoding="utf-8")
+            fake.chmod(0o755)
+            calls = root / "zig.calls"
+            env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                       RUNNER_TEMP=str(runner_temp), ZIG_CALLS=str(calls),
+                       HOME=str(root / "home"), METACODES_HOME=str(root / "metacodes-home"))
+            prefixes = []
+            for _ in range(2):
+                result = subprocess.run(["bash", str(ROOT / "scripts/ci_sdk_bindings.sh"), "x86_64-windows-msvc"],
+                                        env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                command = calls.read_text(encoding="utf-8").splitlines()[-1]
+                prefixes.append(Path(command.split(" --prefix ", 1)[1]))
+            self.assertNotEqual(prefixes[0], prefixes[1])
+            self.assertTrue(all(prefix.parent.parent == runner_temp for prefix in prefixes))
+            self.assertTrue(all(not prefix.parent.exists() for prefix in prefixes))
+            self.assertEqual((stale / "prior-job").read_text(encoding="utf-8"), "preserve")
 
     @unittest.skipIf(os.name == "nt", "the SDK job runs the script in bash")
     def test_the_sdk_jobs_run_the_abi_suite_on_linux_and_macos(self) -> None:
@@ -2686,24 +2909,46 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
         cls.jobs = workflow["jobs"]
 
-    def test_intel_tests_run_alongside_packaging_and_gate_the_draft(self) -> None:
-        intel = self.jobs["test-macos-intel"]
+    def test_release_tests_run_alongside_packaging_and_gate_the_draft(self) -> None:
+        test_posix = self.jobs["test-posix"]
+        test_win = self.jobs["test-windows"]
         posix = self.jobs["build-posix"]
+        win = self.jobs["build-windows"]
         publish = self.jobs["publish"]
-        self.assertEqual(intel["runs-on"], "macos-15-intel")
-        self.assertNotIn("if", intel)
-        self.assertEqual(intel["needs"], posix["needs"])
-        self.assertNotIn("continue-on-error", intel)
+        self.assertEqual(
+            {(r["os"], r["arch"], r["runner"], r["zig_target"]) for r in test_posix["strategy"]["matrix"]["include"]},
+            {(r["os"], r["arch"], r["runner"], r["zig_target"]) for r in posix["strategy"]["matrix"]["include"]},
+        )
+        self.assertIs(test_posix["strategy"]["fail-fast"], False)
+        self.assertEqual(test_posix["env"]["ZIG_TARGET"], "${{ matrix.zig_target }}")
+        self.assertEqual(test_win["runs-on"], win["runs-on"])
+        for job in (test_posix, test_win):
+            self.assertNotIn("if", job)
+            self.assertEqual(job["needs"], posix["needs"])
+            self.assertNotIn("continue-on-error", job)
         self.assertNotIn("continue-on-error", posix)
         self.assertEqual(set(publish["needs"]), {
-            "release-source", "test-macos-intel", "build-posix", "build-windows", "windows-arm-cross",
-            "test-windows-arm",
+            "release-source", "test-posix", "test-windows", "build-posix", "build-windows",
+            "windows-arm-cross", "test-windows-arm",
         })
         self.assertNotRegex(publish["if"], r"\b(always|failure)\s*\(")
         for need in publish["needs"]:
             self.assertIn(f"needs.{need}.result == 'success'", publish["if"])
 
-        for job in ("build-posix", "test-macos-intel", "build-windows"):
+        for job in ("build-posix", "build-windows"):
+            with self.subTest(job=job):
+                steps = self.jobs[job]["steps"]
+                self.assertFalse([s for s in steps if s.get("run", "").startswith("zig build test ")])
+                cleans = [s for s in steps if "git status --porcelain" in s.get("run", "")]
+                self.assertTrue(cleans)
+                for each in cleans:
+                    self.assertNotIn("if", each)
+                gate, = [s for s in steps if "agentcore:gate" in s.get("run", "")]
+                archive, = [s for s in steps if s.get("name") == "Archive (CLI unit)"]
+                clean_positions = [i for i, step in enumerate(steps) if step in cleans]
+                self.assertTrue(any(steps.index(gate) < i < steps.index(archive) for i in clean_positions))
+
+        for job in ("test-posix", "test-windows"):
             with self.subTest(job=job):
                 steps = self.jobs[job]["steps"]
                 suite, = [s for s in steps if s.get("run", "").startswith("zig build test ")]
@@ -2713,23 +2958,13 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
                 self.assertIn("-Doptimize=ReleaseSafe", suite["run"])
                 self.assertIn("--test-timeout 5m", suite["run"])
                 self.assertIn("-Dlean-kernels=on", suite["run"])
+                self.assertIn("--summary all", suite["run"])
                 self.assertNotIn("continue-on-error", suite)
-                for each in cleans:
-                    self.assertNotIn("if", each)
-                if job == "build-posix":
-                    self.assertEqual(suite["if"], "matrix.runner != 'macos-15-intel'")
-                    self.assertEqual(sum(row["runner"] == "macos-15-intel"
-                                         for row in posix["strategy"]["matrix"]["include"]), 1)
-                else:
-                    self.assertNotIn("if", suite)
-                if job != "test-macos-intel":
-                    gate, = [s for s in steps if "agentcore:gate" in s.get("run", "")]
-                    archive, = [s for s in steps if s.get("name") == "Archive (CLI unit)"]
-                    clean_positions = [i for i, step in enumerate(steps) if step in cleans]
-                    self.assertTrue(any(steps.index(gate) < i < steps.index(archive) for i in clean_positions))
-                if job == "test-macos-intel":
-                    self.assertLess(steps.index(suite), steps.index(clean))
-                    self.assertIn("--summary all", suite["run"])
+                self.assertNotIn("if", suite)
+                self.assertNotIn("if", clean)
+                self.assertLess(steps.index(suite), steps.index(clean))
+                if job == "test-windows":
+                    self.assertEqual(suite.get("shell"), "cmd")
 
     def test_windows_arm64_sdk_checks_remain_a_release_gate(self) -> None:
         job = self.jobs["windows-arm-cross"]
@@ -2773,12 +3008,12 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
                 self.assertIn(need, self.jobs[name]["needs"])
                 self.assertIn(f"(needs.{need}.result == 'success' || needs.release-source.outputs.product == 'metacodes')", self.jobs[name]["if"])
 
-    def test_only_the_packaging_leg_produces_intel_release_archives(self) -> None:
-        tests = self.jobs["test-macos-intel"]["steps"]
+    def test_only_the_packaging_legs_produce_release_archives(self) -> None:
         posix = self.jobs["build-posix"]["steps"]
-        for step in tests:
-            self.assertNotIn("release:archive", step.get("run", ""))
-            self.assertFalse(step.get("uses", "").startswith("actions/upload-artifact@"))
+        for test_job in ("test-posix", "test-windows"):
+            for step in self.jobs[test_job]["steps"]:
+                self.assertNotIn("release:archive", step.get("run", ""))
+                self.assertFalse(step.get("uses", "").startswith("actions/upload-artifact@"))
         upload, = [s for s in posix if s.get("uses", "").startswith("actions/upload-artifact@")]
         self.assertEqual(upload["with"]["name"], "archives-${{ matrix.os }}-${{ matrix.arch }}")
         self.assertNotIn("if", upload)
@@ -2795,7 +3030,7 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
     def test_builds_tests_and_the_draft_check_out_the_same_source_commit(self) -> None:
         pin = "${{ needs.release-source.outputs.sha }}"
         self.assertIn("sha", self.jobs["release-source"]["outputs"])
-        for name in ("build-posix", "test-macos-intel", "build-windows", "windows-arm-cross", "build-windows-arm", "test-windows-arm", "publish"):
+        for name in ("build-posix", "test-posix", "build-windows", "test-windows", "windows-arm-cross", "build-windows-arm", "test-windows-arm", "publish"):
             with self.subTest(job=name):
                 job = self.jobs[name]
                 needs = job["needs"]

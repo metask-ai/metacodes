@@ -1,10 +1,12 @@
 use super::complete::Args;
+use super::complete::Desc;
 use super::complete::SlashCmd;
+use crate::l10n::english;
 
 pub const TABLE: &[SlashCmd] = &[
     SlashCmd {
         name: "/add-dir",
-        desc: "Add a working directory",
+        desc: Desc::Key(english::CMD_ADD_DIR),
         hint: "<path>",
         args: Args::Required,
         hidden: false,
@@ -13,7 +15,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/agents",
-        desc: "List available subagents",
+        desc: Desc::Key(english::CMD_AGENTS),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -22,7 +24,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/bug",
-        desc: "Report a bug, optionally with this session attached",
+        desc: Desc::Key(english::CMD_BUG),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -31,7 +33,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/clear",
-        desc: "Start a new session with empty context",
+        desc: Desc::Key(english::CMD_CLEAR),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -40,7 +42,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/commit",
-        desc: "Create a git commit",
+        desc: Desc::Key(english::CMD_COMMIT),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -49,7 +51,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/compact",
-        desc: "Free up context by dropping the oldest messages",
+        desc: Desc::Key(english::CMD_COMPACT),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -58,7 +60,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/effort",
-        desc: "Show or set reasoning effort",
+        desc: Desc::Key(english::CMD_EFFORT),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -67,7 +69,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/exit",
-        desc: "Exit metacodes",
+        desc: Desc::Key(english::CMD_EXIT),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -76,7 +78,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/feedback",
-        desc: "Send us a suggestion, optionally with this session attached",
+        desc: Desc::Key(english::CMD_FEEDBACK),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -85,7 +87,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/goal",
-        desc: "View or manage the session goal",
+        desc: Desc::Key(english::CMD_GOAL),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -94,7 +96,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/help",
-        desc: "Show help and available commands",
+        desc: Desc::Key(english::CMD_HELP),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -103,7 +105,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/hooks",
-        desc: "List hooks and hook configuration problems",
+        desc: Desc::Key(english::CMD_HOOKS),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -112,7 +114,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/init",
-        desc: "Write a CLAUDE.md that documents the codebase",
+        desc: Desc::Key(english::CMD_INIT),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -120,8 +122,17 @@ pub const TABLE: &[SlashCmd] = &[
         needs_preview: 0,
     },
     SlashCmd {
+        name: "/language",
+        desc: Desc::Raw("Language / 语言"),
+        hint: "",
+        args: Args::Optional,
+        hidden: false,
+        arg_of: "",
+        needs_preview: 0,
+    },
+    SlashCmd {
         name: "/login",
-        desc: "Sign in to Metask, or to a provider: /login <provider>",
+        desc: Desc::Key(english::CMD_LOGIN),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -130,7 +141,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/logout",
-        desc: "Sign out of Metask, or forget a provider's key",
+        desc: Desc::Key(english::CMD_LOGOUT),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -139,7 +150,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/mcp",
-        desc: "List MCP servers, or connect new and failed ones: /mcp reconnect [server]",
+        desc: Desc::Key(english::CMD_MCP),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -148,7 +159,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/memory",
-        desc: "List or edit memory files",
+        desc: Desc::Key(english::CMD_MEMORY),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -157,7 +168,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/mode",
-        desc: "Show or set the permission mode; /mode and a space lists the five modes",
+        desc: Desc::Key(english::CMD_MODE),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -166,7 +177,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/model",
-        desc: "Choose a provider, model, and channel (Ctrl+O)",
+        desc: Desc::Key(english::CMD_MODEL),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -175,7 +186,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/permissions",
-        desc: "Show permission rules and mode",
+        desc: Desc::Key(english::CMD_PERMISSIONS),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -184,7 +195,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/release",
-        desc: "Release this session so another app can continue it",
+        desc: Desc::Raw("Release this session so another app can continue it"),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -193,7 +204,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/resume",
-        desc: "Resume a previous session",
+        desc: Desc::Key(english::CMD_RESUME),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -202,7 +213,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/retry",
-        desc: "Resend the last message",
+        desc: Desc::Key(english::CMD_RETRY),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -211,7 +222,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/review",
-        desc: "Review the current diff",
+        desc: Desc::Key(english::CMD_REVIEW),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -220,7 +231,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/rewind",
-        desc: "Move your unanswered messages back to the input box; answered turns stay",
+        desc: Desc::Key(english::CMD_REWIND),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -229,7 +240,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/skills",
-        desc: "List available skills",
+        desc: Desc::Key(english::CMD_SKILLS),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -238,7 +249,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/status",
-        desc: "Show the model, route, credential and context in use",
+        desc: Desc::Key(english::CMD_STATUS),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -247,7 +258,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/teamwork",
-        desc: "Interview, approve and run a teamwork task (preview)",
+        desc: Desc::Key(english::CMD_TEAMWORK),
         hint: "[skip-interview] <request> | status",
         args: Args::Required,
         hidden: false,
@@ -256,7 +267,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/terminal-setup",
-        desc: "Make Shift+Enter insert a newline in this terminal",
+        desc: Desc::Key(english::CMD_TERMINAL_SETUP),
         hint: "",
         args: Args::Optional,
         hidden: false,
@@ -265,7 +276,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/transcript",
-        desc: "Browse the conversation",
+        desc: Desc::Key(english::CMD_TRANSCRIPT),
         hint: "",
         args: Args::None,
         hidden: false,

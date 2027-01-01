@@ -67,11 +67,19 @@ pub fn capabilityFor(ctx: *const ToolContext, file: []const u8) Capability {
 /// `capabilityFor` 的纯函数内核(不碰 ctx):注册表命中 **且** 二进制此刻可解析,才算能力在位。
 /// 独立成 pub 是为了测试能传合成 `ServerDef`——server-absent 那一侧因此可以无条件在 CI 跑到,
 /// 不必"机器上恰好没装某个 language server"(那正是这个 bug 当初躲过测试的方式)。
+pub fn capabilityForBinaryStatus(def: ?*const servers.ServerDef, status: servers.BinaryStatus) Capability {
+    const d = def orelse return .{ .unavailable = .{ .reason = .no_server_for_language } };
+    return switch (status) {
+        .launchable => .{ .available = d },
+        .unsupported_wrapper => .{ .unavailable = .{ .reason = .unsupported_windows_wrapper, .detail = d.binary } },
+        .not_found => .{ .unavailable = .{ .reason = .server_not_installed, .detail = d.binary } },
+    };
+}
+
 pub fn capabilityForDef(def: ?*const servers.ServerDef) Capability {
     const d = def orelse return .{ .unavailable = .{ .reason = .no_server_for_language } };
-    if (!servers.binaryAvailable(d))
-        return .{ .unavailable = .{ .reason = .server_not_installed, .detail = d.binary } };
-    return .{ .available = d };
+    var buf: [@import("platform").exe_lookup.max_exe_path_bytes]u8 = undefined;
+    return capabilityForBinaryStatus(d, servers.binaryStatus(d, &buf));
 }
 
 /// 逐文件循环用的能力记忆化器。**调用方持有,无全局状态**——生命周期只有那一次扫描,所以既
@@ -311,4 +319,20 @@ test "CapabilityCache: 槽位按不同扩展名增长,重复扩展名不再增�
     const direct = capabilityFor(&ctx, "/p/a.zig");
     try testing.expectEqual(std.meta.activeTag(direct), std.meta.activeTag(first));
     try testing.expectEqual(std.meta.activeTag(direct), std.meta.activeTag(cache.get("/p/e.zig")));
+}
+
+test "capabilityForBinaryStatus: Windows wrapper reports unsupported_windows_wrapper, not server_not_installed or available" {
+    const def = fakeDef("typescript-language-server");
+    const cap = capabilityForBinaryStatus(&def, .{ .unsupported_wrapper = "C:\\npm\\typescript-language-server.cmd" });
+    switch (cap) {
+        .available => return error.TestUnexpectedResult,
+        .unavailable => |u| {
+            try testing.expectEqual(capability.Reason.unsupported_windows_wrapper, u.reason);
+            try testing.expectEqualStrings("typescript-language-server", u.detail);
+            var buf: [capability.WHY_BUF]u8 = undefined;
+            const msg = u.why(&buf);
+            try testing.expect(std.mem.indexOf(u8, msg, "found on PATH") != null);
+            try testing.expect(std.mem.indexOf(u8, msg, "not installed") == null);
+        },
+    }
 }

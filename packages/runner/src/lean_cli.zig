@@ -4,6 +4,7 @@ const platform_paths = @import("metacodes-internal").platform.paths;
 const state_root_mod = @import("metacodes-internal").util.state_root;
 const lean_config = @import("metacodes-internal").formal.lean_config;
 const lean_installer = @import("metacodes-internal").formal.lean_installer;
+const lean_trigger = @import("metacodes-internal").formal.lean_trigger;
 const project_rule_activation = @import("metacodes-internal").core.project_rule_activation;
 const version_mod = @import("metacodes-internal").version;
 const build_options = @import("build_info");
@@ -14,7 +15,7 @@ pub const help =
     \\Commands:
     \\  status [--json]           Show Lean kernel installation status, path, digest, and source
     \\  install [--from <path>]   Download and verify the pinned Lean kernel, or install from a local path
-    \\  remove                    Remove the installed Lean kernel without deleting project-rules/
+    \\  remove                    Remove the installed Lean kernel without deleting projects/<hash>/project-rules
     \\
     \\Options for install:
     \\  --from <path>             Install from an unpacked directory or an archive matching this build's pin
@@ -39,6 +40,10 @@ pub const Config = struct {
     total_budget_ms: u64 = lean_installer.default_total_budget_ms,
     primary_budget_ms: u64 = lean_installer.default_primary_budget_ms,
     inject_fallback_path: bool = false,
+    progress_write_fn: ?*const fn (?*anyopaque, []const u8) void = null,
+    progress_write_ctx: ?*anyopaque = null,
+    progress_interval_ms: ?u64 = null,
+    progress_min_interval_ms: i64 = 1_000,
 };
 
 pub fn writePrintable(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
@@ -146,6 +151,7 @@ pub fn run(
     var cfg = configFor(prefix, state_dir, build_pins);
     cfg.sessions_root = sessions_dir;
     cfg.legacy_root = state_root_mod.legacySessionsRoot();
+    cfg.progress_write_fn = writeLiveStderr;
     const code = runWithWriters(
         allocator,
         io,
@@ -392,7 +398,12 @@ fn runInstall(
             writeFailureHint(allocator, cfg, error.ArchivePinMissing, stderr);
             return 1;
         }
-        break :blk lean_installer.ensureInstalled(allocator, io, .{
+        var progress = lean_trigger.StderrProgress{
+            .write_fn = cfg.progress_write_fn orelse writeWriterLine,
+            .ctx = if (cfg.progress_write_fn != null) cfg.progress_write_ctx else @ptrCast(stderr),
+            .min_interval_ms = cfg.progress_min_interval_ms,
+        };
+        var ensure_opts: lean_installer.Options = .{
             .prefix_dir = cfg.prefix_dir,
             .state_root = cfg.state_root,
             .pin = pin,
@@ -401,9 +412,13 @@ fn runInstall(
             .use_env_overrides = cfg.use_env_overrides,
             .total_budget_ms = cfg.total_budget_ms,
             .primary_budget_ms = cfg.primary_budget_ms,
+            .progress_ctx = &progress,
+            .progress_cb = lean_trigger.StderrProgress.callback,
             .inject_fallback_path = cfg.inject_fallback_path,
             .location_failure = &failure,
-        });
+        };
+        if (cfg.progress_interval_ms) |ms| ensure_opts.progress_interval_ms = ms;
+        break :blk lean_installer.ensureInstalled(allocator, io, ensure_opts);
     }) catch |err| {
         stderr.print("error: lean install failed ({s}): ", .{@errorName(err)}) catch {};
         writeFailureHint(allocator, cfg, err, stderr);
@@ -416,6 +431,16 @@ fn runInstall(
     writePrintable(stdout, outcome.path) catch return 1;
     stdout.print("\nsource: {s}\n", .{if (from_path != null) "local" else if (outcome.used_fallback_source) "fallback" else "primary"}) catch return 1;
     return 0;
+}
+
+fn writeLiveStderr(_: ?*anyopaque, line: []const u8) void {
+    std.debug.print("{s}\n", .{line});
+}
+
+fn writeWriterLine(ctx: ?*anyopaque, line: []const u8) void {
+    const writer: *std.Io.Writer = @ptrCast(@alignCast(ctx orelse return));
+    writer.writeAll(line) catch return;
+    writer.writeByte('\n') catch return;
 }
 
 fn writeFailureHint(allocator: std.mem.Allocator, cfg: Config, err: lean_installer.Error, stderr: *std.Io.Writer) void {
@@ -480,7 +505,7 @@ fn runRemove(
     if (removed.removed_fallback) stdout.writeAll("removed: state fallback Lean kernel\n") catch return 1;
     if (!removed.removed_prefix and !removed.removed_fallback) stdout.writeAll("removed: nothing installed\n") catch return 1;
     if (removed.prefix_read_only) stdout.writeAll("note: install prefix is read-only; prefix files were not modified\n") catch return 1;
-    stdout.writeAll("preserved: project-rules/\n") catch return 1;
+    stdout.writeAll("preserved: projects/<hash>/project-rules\n") catch return 1;
     return 0;
 }
 
@@ -645,7 +670,7 @@ test "lean_cli status, install from loopback server, remove, and project-rules p
     out.clearRetainingCapacity();
     err_out.clearRetainingCapacity();
     try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{"remove"}, cfg, &out.writer, &err_out.writer));
-    try testing.expect(std.mem.indexOf(u8, out.written(), "preserved: project-rules/") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "preserved: projects/<hash>/project-rules") != null);
 
     out.clearRetainingCapacity();
     err_out.clearRetainingCapacity();
@@ -878,4 +903,163 @@ test "lean install in a development build without a published Lean archive print
     const from = try std.fs.path.join(arena, &.{ checkout, "zig-out", "dev-unit-lean" });
     try testing.expect(std.mem.indexOf(u8, err_out.written(), "this development build's Lean archive is not published") != null);
     try testing.expect(std.mem.indexOf(u8, err_out.written(), from) != null);
+}
+
+test "lean_cli install reports download progress during slow transfers and stays quiet when already installed" {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (@import("metacodes-internal").platform.exe_lookup.lookup(if (@import("builtin").os.tag == .windows) "curl.exe" else "curl", &buf) == null) {
+        return error.SkipZigTest;
+    }
+    const sync = @import("metacodes-internal").platform.sync;
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+
+    const bundle = try buildBundle(arena, "0.19.0", "lean-cli-slow-progress-binary");
+
+    const SlowServer = struct {
+        listener: net.Listener,
+        body: []const u8,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        mu: sync.Mutex = .{},
+        cond: sync.Condition = .{},
+        released: bool = false,
+        handle: ?std.Thread = null,
+
+        fn start(self: *@This()) !void {
+            self.listener = try net.listenLoopback(0, 16);
+            self.handle = try thread.spawn(.waiter, serve, .{self});
+        }
+
+        fn deinit(self: *@This()) void {
+            self.stop.store(true, .release);
+            self.release();
+            if (net.connectLoopback(self.listener.port)) |s| net.closeSocket(s) else |_| {}
+            if (self.handle) |t| t.join();
+            net.closeSocket(self.listener.sock);
+        }
+
+        fn release(self: *@This()) void {
+            self.mu.lock();
+            self.released = true;
+            self.cond.broadcast();
+            self.mu.unlock();
+        }
+
+        fn sendAll(conn: net.Socket, bytes: []const u8) bool {
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const w = net.send(conn, bytes[off..]);
+                if (w <= 0) return false;
+                off += @intCast(w);
+            }
+            return true;
+        }
+
+        fn serve(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const conn = net.acceptConn(self.listener.sock) orelse continue;
+                defer net.closeSocket(conn);
+                if (self.stop.load(.acquire)) return;
+                net.setRecvTimeoutMs(conn, 2000);
+                var req_buf: [2048]u8 = undefined;
+                if (net.recv(conn, &req_buf) <= 0) continue;
+
+                self.mu.lock();
+                if (!self.released and !self.stop.load(.acquire)) {
+                    _ = self.cond.timedWait(&self.mu, 1_500 * std.time.ns_per_ms);
+                }
+                self.mu.unlock();
+                if (self.stop.load(.acquire)) return;
+
+                var hdr_buf: [256]u8 = undefined;
+                const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.body.len}) catch return;
+                if (!sendAll(conn, hdr)) continue;
+                _ = sendAll(conn, self.body);
+            }
+        }
+    };
+
+    var server: SlowServer = .{ .listener = undefined, .body = bundle.archive_bytes };
+    try server.start();
+    defer server.deinit();
+    const base_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
+
+    const Capture = struct {
+        server: *SlowServer,
+        lines: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        saw_prefix: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        saw_while_blocked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn write(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.lines.fetchAdd(1, .monotonic);
+            if (std.mem.indexOf(u8, line, "Preparing the Lean component (") != null) {
+                self.saw_prefix.store(true, .release);
+                self.server.mu.lock();
+                const was_blocked = !self.server.released;
+                self.server.released = true;
+                self.server.cond.broadcast();
+                self.server.mu.unlock();
+                if (was_blocked) self.saw_while_blocked.store(true, .release);
+            }
+        }
+    };
+
+    var cap: Capture = .{ .server = &server };
+    var cfg: Config = .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .version = "0.19.0",
+        .binary_sha256 = &bundle.binary_sha,
+        .binary_bytes = "lean-cli-slow-progress-binary".len,
+        .archive = bundle.archive_pin,
+        .primary_base_override = base_url,
+        .fallback_base_override = base_url,
+        .use_env_overrides = false,
+        .progress_write_fn = Capture.write,
+        .progress_write_ctx = &cap,
+        .progress_interval_ms = 20,
+        .progress_min_interval_ms = 0,
+    };
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err_out.deinit();
+
+    try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{"install"}, cfg, &out.writer, &err_out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "status: installed") != null);
+    try testing.expect(cap.lines.load(.acquire) >= 1);
+    try testing.expect(cap.saw_prefix.load(.acquire));
+    try testing.expect(cap.saw_while_blocked.load(.acquire));
+
+    var cap_cached: Capture = .{ .server = &server };
+    cfg.progress_write_ctx = &cap_cached;
+    out.clearRetainingCapacity();
+    err_out.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{"install"}, cfg, &out.writer, &err_out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "status: already_installed") != null);
+    try testing.expectEqual(@as(usize, 0), cap_cached.lines.load(.acquire));
+
+    out.clearRetainingCapacity();
+    err_out.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{"remove"}, cfg, &out.writer, &err_out.writer));
+
+    server.release();
+    cfg.progress_write_fn = null;
+    cfg.progress_write_ctx = null;
+    out.clearRetainingCapacity();
+    err_out.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{"install"}, cfg, &out.writer, &err_out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "status: installed") != null);
+    try testing.expect(std.mem.indexOf(u8, err_out.written(), "Preparing the Lean component (") != null);
 }

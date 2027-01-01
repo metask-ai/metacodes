@@ -244,6 +244,7 @@ const Provider = struct {
 const Leftover = struct { id: []const u8, key_path: ?[]const u8 = null, login_path: ?[]const u8 = null };
 
 const Listing = struct {
+    config_warning: ?[]const u8 = null,
     config_path: []const u8,
     custom_providers_error: ?[]const u8 = null,
     providers: []const Provider,
@@ -862,6 +863,9 @@ const Cli = struct {
         if (listing.custom_providers_error) |err| {
             std.debug.print("custom_providers in {s} does not load ({s}): `{s} --check-providers` says more.\n", .{ listing.config_path, err, self.command });
             return 1;
+        }
+        if (listing.config_warning) |why| {
+            std.debug.print("warning: part of custom_providers in {s} was skipped ({s}): `{s} --check-providers` says more.\n", .{ listing.config_path, why, self.command });
         }
 
         var out: std.Io.Writer.Allocating = .init(self.arena);

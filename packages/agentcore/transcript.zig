@@ -32,13 +32,17 @@ const DEFAULT_PAGE: usize = 100;
 const MAX_PAGE: usize = 1000;
 
 const ListRequest = struct {
-    cwd: []const u8,
+    cwd: ?[]const u8 = null,
     scope: []const u8 = "project",
     query: []const u8 = "",
     match_mode: []const u8 = "picker",
     source: []const u8 = "all",
     sort: []const u8 = "updated_desc",
     include_archived: bool = false,
+    modified_after_ms: ?i64 = null,
+    modified_before_ms: ?i64 = null,
+    only_archived: ?bool = null,
+    limit: ?usize = null,
 };
 
 const ResolveRequest = struct {
@@ -138,14 +142,66 @@ pub fn importSession(copies: *session_copies.ActiveCopies, request_json: []const
         error.NoSpace => insufficientSpace(failure),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the imported session cannot be saved", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };
-    const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
-    const label_info = (findDisplayLabelForSession(arena, sessions, imported_id.bytes[0..]) catch return auth.outOfMemory(failure)) orelse
-        return unreadable(failure);
-    const entry = sessions[label_info.entry_index];
+    var entry: transcript.SessionListEntry = undefined;
+    var label_info: session_query.DisplayLabelInfo = undefined;
+    if (transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena)) |sessions| {
+        if (findDisplayLabelForSession(arena, sessions, imported_id.bytes[0..]) catch return auth.outOfMemory(failure)) |found| {
+            entry = sessions[found.entry_index];
+            label_info = found;
+        } else {
+            entry = try importedFallbackEntry(arena, root, cwd.canonical, imported_id.bytes[0..]);
+            label_info = fallbackDisplayLabel(entry);
+        }
+    } else |_| {
+        entry = try importedFallbackEntry(arena, root, cwd.canonical, imported_id.bytes[0..]);
+        label_info = fallbackDisplayLabel(entry);
+    }
     var out = Writer.init();
     defer out.deinit();
     writeImported(&out, entry, label_info, tool_results) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn importedFallbackEntry(
+    arena: std.mem.Allocator,
+    root: transcript.StateRoot,
+    canonical_cwd: []const u8,
+    id: []const u8,
+) Error!transcript.SessionListEntry {
+    const project_dir = transcript.projectDir(arena, root, canonical_cwd) catch return .{ .id = id, .path = "", .title = "", .last_modified_ns = 0, .message_count = 0, .model = "" };
+    const session_dir = std.fmt.allocPrint(arena, "{s}/{s}", .{ project_dir, id }) catch return .{ .id = id, .path = "", .title = "", .last_modified_ns = 0, .message_count = 0, .model = "" };
+    const meta = transcript.readSessionMeta(session_dir, arena) catch return .{ .id = id, .path = session_dir, .title = "", .last_modified_ns = 0, .message_count = 0, .model = "" };
+    const title = if (meta.custom_title.len > 0) meta.custom_title else if (meta.auto_title.len > 0) meta.auto_title else meta.title_guess;
+    return .{
+        .id = id,
+        .path = session_dir,
+        .title = title,
+        .last_modified_ns = meta.last_modified_ns,
+        .message_count = meta.message_count,
+        .model = meta.model,
+        .format_version = meta.format_version,
+        .writer_product = meta.writer_product,
+        .kernel_version = meta.kernel_version,
+        .creator_product = meta.creator_product,
+        .title_guess = meta.title_guess,
+        .auto_title = meta.auto_title,
+        .custom_title = meta.custom_title,
+        .created_at_ms = meta.created_at_ms,
+        .archived = meta.archived,
+        .byte_size = meta.byte_size,
+    };
+}
+
+fn fallbackDisplayLabel(entry: transcript.SessionListEntry) session_query.DisplayLabelInfo {
+    const eff = session_query.entryEffectiveTitle(entry);
+    return .{
+        .entry_index = 0,
+        .display_label = eff.text,
+        .time_suffix = "",
+        .has_time_suffix = false,
+        .source = eff.text,
+        .title_source = eff.source,
+    };
 }
 
 fn importForeign(root: transcript.StateRoot, cwd: []const u8, source: session_import.Source, path: []const u8, writer_product: []const u8) !SessionId {
@@ -215,10 +271,11 @@ fn unsupportedImportRefused(arena: std.mem.Allocator, failure: *Failure, request
         transcript.readFormatInfo(dir, arena) catch .{ .format_version = transcript.FORMAT_VERSION + 1 }
     else
         .{ .format_version = transcript.FORMAT_VERSION + 1 };
-    const msg = transcript.formatUnsupportedDiagnostic(arena, info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
+    const owned_msg = transcript.formatUnsupportedDiagnostic(allocator, info) catch null;
+    const msg = owned_msg orelse "saved session uses a newer format version than this build supports; upgrade before continuing";
     const fmt_ver = std.fmt.allocPrint(arena, "{d}", .{info.format_version}) catch "2";
     const max_ver = std.fmt.allocPrint(arena, "{d}", .{transcript.FORMAT_VERSION}) catch "1";
-    return provider.reject(
+    const err = provider.reject(
         failure,
         wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
         msg,
@@ -232,6 +289,8 @@ fn unsupportedImportRefused(arena: std.mem.Allocator, failure: *Failure, request
             .{ .key = "kernel_version", .value = info.kernel_version },
         },
     );
+    failure.owned_message = owned_msg;
+    return err;
 }
 
 fn mutationRoots(root: transcript.StateRoot) session_migrate.MutationRoots {
@@ -296,7 +355,8 @@ pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(ListRequest, arena, request_json, failure);
-    if (!std.mem.eql(u8, request.scope, "project")) {
+    const all_scope = std.mem.eql(u8, request.scope, "all");
+    if (!all_scope and !std.mem.eql(u8, request.scope, "project")) {
         return provider.invalid(failure, "invalid_scope", &.{.{ .key = "scope", .value = request.scope }});
     }
     const match_mode: session_query.MatchMode = if (std.mem.eql(u8, request.match_mode, "picker"))
@@ -312,20 +372,71 @@ pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
     else
         return provider.invalid(failure, "invalid_sort", &.{.{ .key = "sort", .value = request.sort }});
 
-    const cwd = try canonicalCwd(arena, request.cwd, failure);
+    if (!all_scope) {
+        if (request.modified_after_ms != null or request.modified_before_ms != null or request.only_archived != null or request.limit != null) {
+            return provider.invalid(failure, "invalid_filter_for_scope", &.{.{ .key = "scope", .value = request.scope }});
+        }
+        const raw_cwd = request.cwd orelse return provider.invalid(failure, "invalid_cwd", &.{});
+        const cwd = try canonicalCwd(arena, raw_cwd, failure);
+        const root = try stateRoot(failure);
+        const project_dir = transcript.projectDir(arena, root, cwd.canonical) catch return auth.outOfMemory(failure);
+        const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
+        const listed = session_query.list(arena, sessions, .{
+            .query = request.query,
+            .match_mode = match_mode,
+            .source = request.source,
+            .sort = sort,
+            .include_archived = request.include_archived,
+        }) catch return auth.outOfMemory(failure);
+        var out = Writer.init();
+        defer out.deinit();
+        writeListed(&out, project_dir, listed) catch return auth.outOfMemory(failure);
+        return out.finish() catch auth.outOfMemory(failure);
+    }
+
+    if (request.modified_after_ms) |after_ms| {
+        if (after_ms < 0) return provider.invalid(failure, "invalid_modified_after_ms", &.{});
+    }
+    if (request.modified_before_ms) |before_ms| {
+        if (before_ms < 0) return provider.invalid(failure, "invalid_modified_before_ms", &.{});
+    }
+    const limit = request.limit orelse MAX_PAGE;
+    if (limit == 0 or limit > MAX_PAGE) {
+        return provider.invalid(failure, "invalid_limit", &.{});
+    }
+
+    var cwd_pair: ?CwdPair = null;
+    if (request.cwd) |raw_cwd| {
+        cwd_pair = try canonicalCwd(arena, raw_cwd, failure);
+    }
+
     const root = try stateRoot(failure);
-    const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
-    const listed = session_query.list(arena, sessions, .{
+    const cwd_raw: ?[]const u8 = if (cwd_pair) |pair| pair.raw else null;
+    const project_dir: []const u8 = if (cwd_pair) |pair|
+        transcript.projectDir(arena, root, pair.canonical) catch return auth.outOfMemory(failure)
+    else
+        "";
+
+    const all = transcript.listSessionsAllFolders(cwd_raw, root, legacyRoot(), .{
+        .modified_after_ms = request.modified_after_ms,
+        .modified_before_ms = request.modified_before_ms,
+    }, arena) catch |err| return switch (err) {
+        error.OutOfMemory => auth.outOfMemory(failure),
+        error.RootUnreadable => unreadable(failure),
+    };
+    const listed = session_query.list(arena, all.sessions, .{
         .query = request.query,
         .match_mode = match_mode,
         .source = request.source,
         .sort = sort,
         .include_archived = request.include_archived,
+        .only_archived = request.only_archived orelse false,
     }) catch return auth.outOfMemory(failure);
-    const project_dir = transcript.projectDir(arena, root, cwd.canonical) catch return auth.outOfMemory(failure);
+    const truncated = listed.len > limit;
+    const capped = if (truncated) listed[0..limit] else listed;
     var out = Writer.init();
     defer out.deinit();
-    writeListed(&out, project_dir, listed) catch return auth.outOfMemory(failure);
+    writeListedAll(&out, arena, project_dir, capped, truncated, all.unreadable_folders) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
@@ -448,7 +559,7 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(RenameRequest, arena, request_json, failure);
-    const cwd = try canonicalCwd(arena, request.cwd, failure);
+    _ = try lexicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
     transcript.validateCustomTitle(request.custom_title) catch {
         return provider.reject(
@@ -459,8 +570,14 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
             &.{},
         );
     };
-    const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
-    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return sessionNotFound(failure, request.session_id);
+    const id = SessionId.fromSlice(request.session_id) orelse {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    };
+    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    }
 
     const reserved = core_runtime.tryReserveSessionId(id) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
@@ -477,12 +594,11 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
-        return sessionNotFound(failure, request.session_id);
-    const dir = found.path;
+    const lookup = try resolveSessionLexicalFirst(arena, root, request.cwd, id, failure);
+    const dir = lookup.found.path;
 
     var move_reason: ?[]const u8 = null;
-    session_migrate.renameSessionMigrating(arena, mutationRoots(root), cwd.raw, id, request.custom_title, &move_reason) catch |err| return if (move_reason) |why| moveRefused(arena, failure, dir, request.session_id, why, err, "transcript_rename_failed") else switch (err) {
+    session_migrate.renameSessionMigratingForHashes(arena, mutationRoots(root), lookup.hashes, id, request.custom_title, &move_reason) catch |err| return if (move_reason) |why| moveRefused(arena, failure, dir, request.session_id, why, err, "transcript_rename_failed") else switch (err) {
         error.InvalidCustomTitle, error.TitleTooLong => provider.reject(
             failure,
             wire.STATUS_INVALID_ARGUMENT,
@@ -504,13 +620,13 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,
-            "the saved session cannot be renamed",
+            renameFailureMessage(err),
             "transcript_rename_failed",
             &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } },
         ),
     };
 
-    const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
+    const sessions = transcript.listSessionsMergedForHashes(lookup.hashes, root, legacyRoot(), arena) catch return unreadable(failure);
     const label_info = (findDisplayLabelForSession(arena, sessions, request.session_id) catch return auth.outOfMemory(failure)) orelse
         return unreadable(failure);
     const entry = sessions[label_info.entry_index];
@@ -526,10 +642,16 @@ pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failur
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(SetArchivedRequest, arena, request_json, failure);
-    const cwd = try canonicalCwd(arena, request.cwd, failure);
+    _ = try lexicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
-    const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
-    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return sessionNotFound(failure, request.session_id);
+    const id = SessionId.fromSlice(request.session_id) orelse {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    };
+    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    }
 
     const reserved = core_runtime.tryReserveSessionId(id) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
@@ -546,12 +668,11 @@ pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failur
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
-        return sessionNotFound(failure, request.session_id);
-    const dir = found.path;
+    const lookup = try resolveSessionLexicalFirst(arena, root, request.cwd, id, failure);
+    const dir = lookup.found.path;
 
     var move_reason: ?[]const u8 = null;
-    session_migrate.setArchivedMigrating(arena, mutationRoots(root), cwd.raw, id, request.archived, &move_reason) catch |err| return if (move_reason) |why| moveRefused(arena, failure, dir, request.session_id, why, err, "transcript_archive_failed") else switch (err) {
+    session_migrate.setArchivedMigratingForHashes(arena, mutationRoots(root), lookup.hashes, id, request.archived, &move_reason) catch |err| return if (move_reason) |why| moveRefused(arena, failure, dir, request.session_id, why, err, "transcript_archive_failed") else switch (err) {
         error.NotFound => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
         error.SessionOpen => provider.reject(
@@ -566,7 +687,7 @@ pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failur
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,
-            "the saved session archive state cannot be updated",
+            archiveFailureMessage(err),
             "transcript_archive_failed",
             &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } },
         ),
@@ -634,14 +755,19 @@ pub fn readMessages(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(ReadRequest, arena, request_json, failure);
-    const cwd = try canonicalCwd(arena, request.cwd, failure);
+    _ = try lexicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
     if (request.limit == 0 or request.limit > MAX_PAGE) return provider.invalid(failure, "invalid_limit", &.{});
-    const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
-    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return sessionNotFound(failure, request.session_id);
-    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
+    const id = SessionId.fromSlice(request.session_id) orelse {
+        _ = try canonicalCwd(arena, request.cwd, failure);
         return sessionNotFound(failure, request.session_id);
-    const dir = found.path;
+    };
+    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    }
+    const lookup = try resolveSessionLexicalFirst(arena, root, request.cwd, id, failure);
+    const dir = lookup.found.path;
 
     const file = std.fmt.allocPrintSentinel(arena, "{s}/transcript.jsonl", .{dir}, 0) catch return auth.outOfMemory(failure);
     if (!pfs.exists(file.ptr)) return sessionNotFound(failure, request.session_id);
@@ -667,10 +793,16 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     const request = try provider.parse(DeleteRequest, arena, request_json, failure);
     const expected: ?content_id.ContentId = if (request.expected_content_id) |text| content_id.ContentId.parse(text) orelse
         return provider.invalid(failure, "invalid_content_id", &.{.{ .key = "content_id", .value = text }}) else null;
-    const cwd = try canonicalCwd(arena, request.cwd, failure);
+    _ = try lexicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
-    const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
-    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return sessionNotFound(failure, request.session_id);
+    const id = SessionId.fromSlice(request.session_id) orelse {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    };
+    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) {
+        _ = try canonicalCwd(arena, request.cwd, failure);
+        return sessionNotFound(failure, request.session_id);
+    }
 
     const reserved = core_runtime.tryReserveSessionId(id) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
@@ -687,9 +819,11 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
+    const hashes = try resolveLookupHashes(arena, root, request.cwd, &.{id}, .any_copy, failure);
+
     var on_disk: content_id.ContentId = .none;
     const condition: ?transcript.ExpectedContent = if (expected) |wanted| .{ .id = wanted, .found = &on_disk } else null;
-    const outcome = transcript.deleteSessionIfUnchanged(arena, root, legacyRoot(), cwd.raw, id, condition) catch |err| return switch (err) {
+    const outcome = transcript.deleteSessionIfUnchangedForHashes(arena, root, legacyRoot(), hashes, id, condition) catch |err| return switch (err) {
         error.ContentChanged => contentChanged(failure, request.session_id, on_disk),
         error.NotFound => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
@@ -742,13 +876,25 @@ pub fn exportSession(request_json: []const u8, failure: *Failure) Error![]u8 {
     session_bundle.writeNew(allocator, &bundle, request.dest_dir) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.DestinationOccupied => provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "dest_dir already holds a session file; an export never replaces one", "dest_dir_occupied", &.{.{ .key = "dest_dir", .value = request.dest_dir }}),
-        error.WriteFailed => provider.reject(failure, wire.STATUS_CORE_ERROR, "the session files cannot be written to dest_dir", "export_unwritable", &.{.{ .key = "dest_dir", .value = request.dest_dir }}),
+        error.NoSpace, error.WriteFailed => provider.reject(failure, wire.STATUS_CORE_ERROR, exportFailureMessage(err), "export_unwritable", &.{.{ .key = "dest_dir", .value = request.dest_dir }}),
     };
 
     var out = Writer.init();
     defer out.deinit();
     writeExported(&out, request, &bundle) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn renameFailureMessage(err: anyerror) []const u8 {
+    return if (err == error.NoSpace) "the saved session cannot be renamed because the disk is full" else "the saved session cannot be renamed";
+}
+
+fn archiveFailureMessage(err: anyerror) []const u8 {
+    return if (err == error.NoSpace) "the saved session archive state cannot be updated because the disk is full" else "the saved session archive state cannot be updated";
+}
+
+fn exportFailureMessage(err: anyerror) []const u8 {
+    return if (err == error.NoSpace) "the session files cannot be written to dest_dir because the disk is full" else "the session files cannot be written to dest_dir";
 }
 
 fn isExistingDir(arena: std.mem.Allocator, path: []const u8) bool {
@@ -813,6 +959,82 @@ pub const CwdPair = struct {
     raw: []const u8,
 };
 
+pub fn lexicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failure) Error![]const u8 {
+    const cwd = try host_path.fromJson(arena, failure, "cwd", host_cwd);
+    if (cwd.len == 0 or !std.fs.path.isAbsolute(cwd))
+        return provider.invalid(failure, "invalid_cwd", &.{.{ .key = "cwd", .value = cwd }});
+    return cwd;
+}
+
+pub const ResolvedLookup = struct {
+    hashes: transcript.CwdHashes,
+    found: transcript.ResolvedSessionPath,
+};
+
+pub const LexicalHitMode = enum {
+    existing_session,
+    any_copy,
+    existing_or_deleted,
+};
+
+pub fn resolveLookupHashes(
+    arena: std.mem.Allocator,
+    root: transcript.StateRoot,
+    host_cwd: []const u8,
+    ids: []const SessionId,
+    mode: LexicalHitMode,
+    failure: *Failure,
+) Error!transcript.CwdHashes {
+    const raw_cwd = try lexicalCwd(arena, host_cwd, failure);
+    if (ids.len > 0) {
+        const lex_hashes = transcript.lexicalSessionCwdHashes(arena, raw_cwd) catch return auth.outOfMemory(failure);
+        var all_hit = true;
+        for (ids) |id| {
+            const hit = switch (mode) {
+                .existing_session => (transcript.resolveExistingSessionDirForHashes(arena, root, legacyRoot(), lex_hashes, id) catch return auth.outOfMemory(failure)) != null,
+                .any_copy => transcript.hasAnySessionCopyForHashes(arena, root, legacyRoot(), lex_hashes, id) catch return auth.outOfMemory(failure),
+                .existing_or_deleted => (transcript.resolveExistingSessionDirForHashes(arena, root, legacyRoot(), lex_hashes, id) catch return auth.outOfMemory(failure)) != null or
+                    (transcript.isDeletionCompleteForHashes(arena, root, lex_hashes, id) catch return auth.outOfMemory(failure)),
+            };
+            if (!hit) {
+                all_hit = false;
+                break;
+            }
+        }
+        if (all_hit) {
+            const verified_canonical = transcript.hasVerifiedCanonicalFolderRecord(arena, root, lex_hashes.canonical[0..]) catch return auth.outOfMemory(failure);
+            if (verified_canonical) return lex_hashes;
+
+            var any_marked_deleted = false;
+            for (ids) |id| {
+                if (transcript.isSessionDeleted(root.path, id.asSlice())) {
+                    any_marked_deleted = true;
+                    break;
+                }
+            }
+            if (!any_marked_deleted) {
+                const exists_elsewhere = transcript.hasAnySessionInOtherProjectDir(arena, root, legacyRoot(), lex_hashes, ids) catch return auth.outOfMemory(failure);
+                if (!exists_elsewhere) return lex_hashes;
+            }
+        }
+    }
+    const cwd = try canonicalCwd(arena, host_cwd, failure);
+    return transcript.sessionCwdHashes(arena, cwd.raw) catch return auth.outOfMemory(failure);
+}
+
+pub fn resolveSessionLexicalFirst(
+    arena: std.mem.Allocator,
+    root: transcript.StateRoot,
+    host_cwd: []const u8,
+    id: SessionId,
+    failure: *Failure,
+) Error!ResolvedLookup {
+    const hashes = try resolveLookupHashes(arena, root, host_cwd, &.{id}, .existing_session, failure);
+    const found = (transcript.resolveExistingSessionDirForHashes(arena, root, legacyRoot(), hashes, id) catch return auth.outOfMemory(failure)) orelse
+        return sessionNotFound(failure, id.asSlice());
+    return .{ .hashes = hashes, .found = found };
+}
+
 pub fn canonicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failure) Error!CwdPair {
     const cwd = try host_path.fromJson(arena, failure, "cwd", host_cwd);
     if (cwd.len == 0 or !std.fs.path.isAbsolute(cwd))
@@ -872,6 +1094,44 @@ fn writeListed(out: *Writer, project_dir: []const u8, sessions: []const session_
         try writeSessionEntry(out, item.entry, item.display_label, item.title_source);
     }
     try out.raw("]}");
+}
+
+fn hostFolderSpelling(arena: std.mem.Allocator, folder: []const u8, windows: bool) error{OutOfMemory}![]const u8 {
+    if (!windows) return folder;
+    const spelled = try arena.dupe(u8, folder);
+    std.mem.replaceScalar(u8, spelled, '/', '\\');
+    return spelled;
+}
+
+fn writeListedAll(
+    out: *Writer,
+    arena: std.mem.Allocator,
+    project_dir: []const u8,
+    sessions: []const session_query.ListedSession,
+    truncated: bool,
+    unreadable_folders: usize,
+) !void {
+    try out.raw("{\"project_dir\":");
+    try out.string(project_dir);
+    try out.raw(",\"sessions\":[");
+    for (sessions, 0..) |item, index| {
+        if (index > 0) try out.raw(",");
+        try out.raw("{");
+        try writeSessionFields(out, item.entry, item.display_label, item.title_source);
+        try out.raw(",\"folder\":");
+        const folder = if (item.entry.folder) |path| try hostFolderSpelling(arena, path, @import("builtin").os.tag == .windows) else null;
+        try out.optionalString(folder);
+        try out.raw(",\"folder_source\":");
+        try out.string(@tagName(item.entry.folder_source));
+        try out.raw(",\"in_current_folder\":");
+        try out.boolean(item.entry.in_current_folder);
+        try out.raw("}");
+    }
+    try out.raw("],\"truncated\":");
+    try out.boolean(truncated);
+    try out.raw(",\"unreadable_folders\":");
+    try out.number(unreadable_folders);
+    try out.raw("}");
 }
 
 fn writeSessionEntry(out: *Writer, entry: transcript.SessionListEntry, display_label: []const u8, title_source: session_query.TitleSource) !void {
@@ -1306,4 +1566,560 @@ test "import_session refuses a copy id that is malformed or already used, and na
     defer allocator.free(full.result.?);
     try std.testing.expectEqual(wire.STATUS_CORE_ERROR, full.status);
     try std.testing.expectEqualStrings("{\"error\":\"insufficient_space\"}", full.result.?);
+}
+
+test "rename, archive, and export failures name a full disk explicitly" {
+    try std.testing.expect(std.mem.indexOf(u8, renameFailureMessage(error.NoSpace), "disk is full") != null);
+    try std.testing.expect(std.mem.indexOf(u8, archiveFailureMessage(error.NoSpace), "disk is full") != null);
+    try std.testing.expect(std.mem.indexOf(u8, exportFailureMessage(error.NoSpace), "disk is full") != null);
+    try std.testing.expect(std.mem.indexOf(u8, renameFailureMessage(error.WriteFailed), "disk is full") == null);
+    try std.testing.expect(std.mem.indexOf(u8, archiveFailureMessage(error.WriteFailed), "disk is full") == null);
+    try std.testing.expect(std.mem.indexOf(u8, exportFailureMessage(error.WriteFailed), "disk is full") == null);
+}
+
+test "agentcore listSessions scope all returns folder metadata, honors limit and modified_after_ms, and leaves project scope unchanged" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const sessions_dir = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_dir);
+    const work_a = try std.fmt.allocPrint(a, "{s}/work-a", .{base});
+    defer a.free(work_a);
+    const work_b = try std.fmt.allocPrint(a, "{s}/work-b", .{base});
+    defer a.free(work_b);
+    const util_fs = @import("metacodes-base").util.fs;
+    try util_fs.mkdirParents(sessions_dir);
+    try util_fs.mkdirParents(work_a);
+    try util_fs.mkdirParents(work_b);
+
+    const root_sr: transcript.StateRoot = .{ .path = sessions_dir };
+    const sid_a = transcript.genSessionId();
+    {
+        var w = try transcript.Writer.init(a, work_a, root_sr, "m-a", sid_a);
+        defer w.deinit();
+        var c = Conversation.init(a);
+        defer c.deinit();
+        try c.appendText(.user, "alpha task");
+        w.flush(&c);
+    }
+    const sid_b = transcript.genSessionId();
+    {
+        var w = try transcript.Writer.init(a, work_b, root_sr, "m-b", sid_b);
+        defer w.deinit();
+        var c = Conversation.init(a);
+        defer c.deinit();
+        try c.appendText(.user, "beta task");
+        w.flush(&c);
+    }
+
+    state_root_mod.resetForTest();
+    defer state_root_mod.resetForTest();
+    try state_root_mod.setFlagOverride(sessions_dir);
+    try state_root_mod.setSessionsFlagOverride(sessions_dir);
+
+    var failure: Failure = undefined;
+    const proj_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_a }, .{});
+    defer a.free(proj_req);
+    const proj_json = try listSessions(proj_req, &failure);
+    defer allocator.free(proj_json);
+    try std.testing.expect(std.mem.indexOf(u8, proj_json, sid_a.asSlice()) != null);
+    try std.testing.expect(std.mem.indexOf(u8, proj_json, sid_b.asSlice()) == null);
+    try std.testing.expect(std.mem.indexOf(u8, proj_json, "\"truncated\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, proj_json, "\"folder_source\"") == null);
+
+    const proj_explicit_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_a, .scope = "project" }, .{});
+    defer a.free(proj_explicit_req);
+    const proj_explicit_json = try listSessions(proj_explicit_req, &failure);
+    defer allocator.free(proj_explicit_json);
+    try std.testing.expectEqualStrings(proj_json, proj_explicit_json);
+
+    const all_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_a, .scope = "all" }, .{});
+    defer a.free(all_req);
+    const all_json = try listSessions(all_req, &failure);
+    defer allocator.free(all_json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, all_json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(false, obj.get("truncated").?.bool);
+    try std.testing.expectEqual(@as(i64, 0), obj.get("unreadable_folders").?.integer);
+    const items = obj.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), items.len);
+
+    const lim_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_a, .scope = "all", .limit = 1 }, .{});
+    defer a.free(lim_req);
+    const lim_json = try listSessions(lim_req, &failure);
+    defer allocator.free(lim_json);
+    var lim_parsed = try std.json.parseFromSlice(std.json.Value, a, lim_json, .{});
+    defer lim_parsed.deinit();
+    try std.testing.expectEqual(true, lim_parsed.value.object.get("truncated").?.bool);
+    try std.testing.expectEqual(@as(usize, 1), lim_parsed.value.object.get("sessions").?.array.items.len);
+
+    const bad_limit = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_a, .scope = "all", .limit = 0 }, .{});
+    defer a.free(bad_limit);
+    try std.testing.expectError(error.Refused, listSessions(bad_limit, &failure));
+    if (failure.result) |r| allocator.free(r);
+
+    const over_limit = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_a, .scope = "all", .limit = 1001 }, .{});
+    defer a.free(over_limit);
+    try std.testing.expectError(error.Refused, listSessions(over_limit, &failure));
+    if (failure.result) |r| allocator.free(r);
+
+    const bad_scope = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_a, .scope = "invalid" }, .{});
+    defer a.free(bad_scope);
+    try std.testing.expectError(error.Refused, listSessions(bad_scope, &failure));
+    if (failure.result) |r| allocator.free(r);
+
+    const no_cwd_all = try listSessions("{\"scope\":\"all\"}", &failure);
+    defer allocator.free(no_cwd_all);
+    var no_cwd_parsed = try std.json.parseFromSlice(std.json.Value, a, no_cwd_all, .{});
+    defer no_cwd_parsed.deinit();
+    for (no_cwd_parsed.value.object.get("sessions").?.array.items) |item| {
+        try std.testing.expectEqual(false, item.object.get("in_current_folder").?.bool);
+    }
+
+    const bad_proj_filter = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_a, .scope = "project", .modified_before_ms = 1000 }, .{});
+    defer a.free(bad_proj_filter);
+    try std.testing.expectError(error.Refused, listSessions(bad_proj_filter, &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.result.?, "invalid_filter_for_scope") != null);
+    allocator.free(failure.result.?);
+
+    const bad_proj_archived = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_a, .scope = "project", .only_archived = true }, .{});
+    defer a.free(bad_proj_archived);
+    try std.testing.expectError(error.Refused, listSessions(bad_proj_archived, &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.result.?, "invalid_filter_for_scope") != null);
+    allocator.free(failure.result.?);
+
+    try std.testing.expectError(error.Refused, listSessions("{\"scope\":\"project\"}", &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.result.?, "invalid_cwd") != null);
+    allocator.free(failure.result.?);
+
+    var runtime = try AgentRuntime.create(a, .{});
+    defer runtime.destroy() catch {};
+    const arch_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = work_b, .session_id = sid_b.asSlice(), .archived = true }, .{});
+    defer a.free(arch_req);
+    const arch_json = try setArchived(runtime, arch_req, &failure);
+    defer allocator.free(arch_json);
+
+    const only_arch_json = try listSessions("{\"scope\":\"all\",\"only_archived\":true}", &failure);
+    defer allocator.free(only_arch_json);
+    var only_arch_parsed = try std.json.parseFromSlice(std.json.Value, a, only_arch_json, .{});
+    defer only_arch_parsed.deinit();
+    const arch_items = only_arch_parsed.value.object.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), arch_items.len);
+    try std.testing.expectEqualStrings(sid_b.asSlice(), arch_items[0].object.get("session_id").?.string);
+
+    const zero_before_json = try listSessions("{\"scope\":\"all\",\"modified_before_ms\":0}", &failure);
+    defer allocator.free(zero_before_json);
+    var zero_before_parsed = try std.json.parseFromSlice(std.json.Value, a, zero_before_json, .{});
+    defer zero_before_parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), zero_before_parsed.value.object.get("sessions").?.array.items.len);
+}
+
+test "lexical-first lookup allows read, rename, archive, occupancy, handoff and delete after cwd deletion and returns invalid_cwd when missing" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const sessions_dir = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_dir);
+    const gone_work = try std.fmt.allocPrint(a, "{s}/gone-work", .{base});
+    defer a.free(gone_work);
+    const util_fs = @import("metacodes-base").util.fs;
+    try util_fs.mkdirParents(sessions_dir);
+    try util_fs.mkdirParents(gone_work);
+
+    const root_sr: transcript.StateRoot = .{ .path = sessions_dir };
+    const sid = transcript.genSessionId();
+    {
+        var w = try transcript.Writer.init(a, gone_work, root_sr, "m", sid);
+        defer w.deinit();
+        var c = Conversation.init(a);
+        defer c.deinit();
+        try c.appendText(.user, "hello deleted folder");
+        w.flush(&c);
+    }
+
+    const gone_z = try a.dupeZ(u8, gone_work);
+    defer a.free(gone_z);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(gone_z.ptr));
+
+    state_root_mod.resetForTest();
+    defer state_root_mod.resetForTest();
+    try state_root_mod.setFlagOverride(sessions_dir);
+    try state_root_mod.setSessionsFlagOverride(sessions_dir);
+
+    var runtime = try AgentRuntime.create(a, .{});
+    defer runtime.destroy() catch {};
+    const sharing = @import("session_sharing.zig");
+    var outbox: sharing.Outbox = .{};
+    var failure: Failure = undefined;
+
+    const read_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice() }, .{});
+    defer a.free(read_req);
+    const read_json = try readMessages(read_req, &failure);
+    defer allocator.free(read_json);
+    try std.testing.expect(std.mem.indexOf(u8, read_json, "hello deleted folder") != null);
+
+    const occ_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_ids = &[_][]const u8{sid.asSlice()} }, .{});
+    defer a.free(occ_req);
+    const occ_json = try sharing.occupancy(runtime, &outbox, occ_req, &failure);
+    defer allocator.free(occ_json);
+    try std.testing.expect(std.mem.indexOf(u8, occ_json, "\"exists\":true") != null);
+
+    const handoff_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice(), .action = "request" }, .{});
+    defer a.free(handoff_req);
+    const handoff_json = try sharing.requestHandoff(runtime, &outbox, handoff_req, &failure);
+    defer allocator.free(handoff_json);
+    try std.testing.expect(std.mem.indexOf(u8, handoff_json, "\"outcome\":\"free\"") != null);
+
+    const ren_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice(), .custom_title = "Renamed After Delete" }, .{});
+    defer a.free(ren_req);
+    const ren_json = try renameSession(runtime, ren_req, &failure);
+    defer allocator.free(ren_json);
+    try std.testing.expect(std.mem.indexOf(u8, ren_json, "Renamed After Delete") != null);
+
+    const arch_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice(), .archived = true }, .{});
+    defer a.free(arch_req);
+    const arch_json = try setArchived(runtime, arch_req, &failure);
+    defer allocator.free(arch_json);
+    try std.testing.expect(std.mem.indexOf(u8, arch_json, "\"archived\":true") != null);
+
+    const missing_sid = transcript.genSessionId();
+    const missing_read = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = missing_sid.asSlice() }, .{});
+    defer a.free(missing_read);
+    try std.testing.expectError(error.Refused, readMessages(missing_read, &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.result.?, "invalid_cwd") != null);
+    allocator.free(failure.result.?);
+
+    const del_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice() }, .{});
+    defer a.free(del_req);
+    const del_json = try deleteSession(runtime, del_req, &failure);
+    defer allocator.free(del_json);
+    try std.testing.expect(std.mem.indexOf(u8, del_json, "\"deleted\":true") != null);
+}
+
+test "symlink cwd with canonical and legacy copies selects canonical across all six RPCs, hides deleted legacy copy, and refuses invalid_cwd when ambiguous" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const sessions_dir = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_dir);
+    const real_work = try std.fmt.allocPrint(a, "{s}/real-proj", .{base});
+    defer a.free(real_work);
+    const link_work = try std.fmt.allocPrint(a, "{s}/link-proj", .{base});
+    defer a.free(link_work);
+    const util_fs = @import("metacodes-base").util.fs;
+    try util_fs.mkdirParents(sessions_dir);
+    try util_fs.mkdirParents(real_work);
+    try tmp.dir.symLink(std.testing.io, real_work, "link-proj", .{ .is_directory = true });
+
+    const root_sr: transcript.StateRoot = .{ .path = sessions_dir };
+    const real_hash = transcript.hashCwd(real_work);
+    const link_hash = transcript.hashCwd(link_work);
+    const sid = transcript.genSessionId();
+    const real_dir = try transcript.sessionDirForHash(a, root_sr, real_hash[0..], sid);
+    defer a.free(real_dir);
+    const link_dir = try transcript.sessionDirForHash(a, root_sr, link_hash[0..], sid);
+    defer a.free(link_dir);
+    try util_fs.mkdirParents(real_dir);
+    try util_fs.mkdirParents(link_dir);
+
+    const writePair = struct {
+        fn run(alloc: std.mem.Allocator, dir: []const u8, meta: []const u8, body: []const u8) !void {
+            const mp = try std.fmt.allocPrintSentinel(alloc, "{s}/meta.json", .{dir}, 0);
+            defer alloc.free(mp);
+            const fd = pfs.open(mp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+            try std.testing.expect(fd >= 0);
+            defer pfs.close(fd);
+            try std.testing.expect(pfs.writeAll(fd, meta));
+            const tp = try std.fmt.allocPrintSentinel(alloc, "{s}/transcript.jsonl", .{dir}, 0);
+            defer alloc.free(tp);
+            const tfd = pfs.open(tp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+            try std.testing.expect(tfd >= 0);
+            defer pfs.close(tfd);
+            try std.testing.expect(pfs.writeAll(tfd, body));
+        }
+    }.run;
+
+    try writePair(
+        a,
+        real_dir,
+        "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":2000,\"message_count\":1,\"title_guess\":\"Canonical Real\",\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"canonical-real-copy\"}]}\n",
+    );
+    try writePair(
+        a,
+        link_dir,
+        "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1000,\"message_count\":1,\"title_guess\":\"Stale Link\",\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"stale-link-copy\"}]}\n",
+    );
+
+    state_root_mod.resetForTest();
+    defer state_root_mod.resetForTest();
+    try state_root_mod.setFlagOverride(sessions_dir);
+    try state_root_mod.setSessionsFlagOverride(sessions_dir);
+
+    const runtime = try AgentRuntime.create(a, .{});
+    defer runtime.destroy() catch {};
+    const sharing = @import("session_sharing.zig");
+    const session_handoff = @import("core_imports.zig").session_handoff;
+    var outbox: sharing.Outbox = .{};
+    var failure: Failure = undefined;
+
+    const read_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = link_work, .session_id = sid.asSlice() }, .{});
+    defer a.free(read_req);
+    const read_json = try readMessages(read_req, &failure);
+    defer allocator.free(read_json);
+    try std.testing.expect(std.mem.indexOf(u8, read_json, "canonical-real-copy") != null);
+    try std.testing.expect(std.mem.indexOf(u8, read_json, "stale-link-copy") == null);
+
+    const occ_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = link_work, .session_ids = &[_][]const u8{sid.asSlice()} }, .{});
+    defer a.free(occ_req);
+    const occ_json = try sharing.occupancy(runtime, &outbox, occ_req, &failure);
+    defer allocator.free(occ_json);
+    try std.testing.expect(std.mem.indexOf(u8, occ_json, "Canonical Real") != null);
+    try std.testing.expect(std.mem.indexOf(u8, occ_json, "Stale Link") == null);
+
+    const sent = try session_handoff.submit(real_dir, .init("metawork"));
+    const handoff_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = link_work, .session_id = sid.asSlice(), .action = "request" }, .{});
+    defer a.free(handoff_req);
+    try std.testing.expectError(error.Refused, sharing.requestHandoff(runtime, &outbox, handoff_req, &failure));
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, failure.status);
+    if (failure.result) |r| allocator.free(r);
+    session_handoff.withdraw(real_dir, sent);
+
+    const ren_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = link_work, .session_id = sid.asSlice(), .custom_title = "Canonical Renamed" }, .{});
+    defer a.free(ren_req);
+    const ren_json = try renameSession(runtime, ren_req, &failure);
+    defer allocator.free(ren_json);
+    try std.testing.expect(std.mem.indexOf(u8, ren_json, "Canonical Renamed") != null);
+    const real_meta = try transcript.readSessionMeta(real_dir, a);
+    defer real_meta.deinit(a);
+    const link_meta = try transcript.readSessionMeta(link_dir, a);
+    defer link_meta.deinit(a);
+    try std.testing.expectEqualStrings("Canonical Renamed", real_meta.custom_title);
+    try std.testing.expectEqualStrings("", link_meta.custom_title);
+
+    const arch_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = link_work, .session_id = sid.asSlice(), .archived = true }, .{});
+    defer a.free(arch_req);
+    const arch_json = try setArchived(runtime, arch_req, &failure);
+    defer allocator.free(arch_json);
+    const real_meta_arch = try transcript.readSessionMeta(real_dir, a);
+    defer real_meta_arch.deinit(a);
+    const link_meta_arch = try transcript.readSessionMeta(link_dir, a);
+    defer link_meta_arch.deinit(a);
+    try std.testing.expect(real_meta_arch.archived);
+    try std.testing.expect(!link_meta_arch.archived);
+
+    const del_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = link_work, .session_id = sid.asSlice() }, .{});
+    defer a.free(del_req);
+    const del_json = try deleteSession(runtime, del_req, &failure);
+    defer allocator.free(del_json);
+    try std.testing.expect(std.mem.indexOf(u8, del_json, "\"deleted\":true") != null);
+    const real_dir_z = try a.dupeZ(u8, real_dir);
+    defer a.free(real_dir_z);
+    const link_dir_z = try a.dupeZ(u8, link_dir);
+    defer a.free(link_dir_z);
+    try std.testing.expect(!pfs.exists(real_dir_z.ptr));
+    try std.testing.expect(!pfs.exists(link_dir_z.ptr));
+
+    const sid_del = transcript.genSessionId();
+    const del_link_dir = try transcript.sessionDirForHash(a, root_sr, link_hash[0..], sid_del);
+    defer a.free(del_link_dir);
+    try util_fs.mkdirParents(del_link_dir);
+    try writePair(
+        a,
+        del_link_dir,
+        "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1000,\"message_count\":1,\"title_guess\":\"Deleted Legacy\",\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"deleted-legacy-copy\"}]}\n",
+    );
+    const markers_dir = try std.fmt.allocPrint(a, "{s}/.deleted-sessions", .{sessions_dir});
+    defer a.free(markers_dir);
+    try util_fs.mkdirParents(markers_dir);
+    const marker_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ markers_dir, sid_del.asSlice() }, 0);
+    defer a.free(marker_path);
+    {
+        const mfd = pfs.open(marker_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(mfd >= 0);
+        defer pfs.close(mfd);
+        const rec = try std.json.Stringify.valueAlloc(a, .{ .session_id = sid_del.asSlice(), .deleted_at_ms = @as(i64, 1000) }, .{});
+        defer a.free(rec);
+        try std.testing.expect(pfs.writeAll(mfd, rec));
+    }
+    try std.testing.expect(transcript.isSessionDeleted(sessions_dir, sid_del.asSlice()));
+
+    const read_del_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = link_work, .session_id = sid_del.asSlice() }, .{});
+    defer a.free(read_del_req);
+    try std.testing.expectError(error.Refused, readMessages(read_del_req, &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.result.?, "session_not_found") != null);
+    allocator.free(failure.result.?);
+
+    const sid_amb = transcript.genSessionId();
+    const amb_real = try transcript.sessionDirForHash(a, root_sr, real_hash[0..], sid_amb);
+    defer a.free(amb_real);
+    const amb_link = try transcript.sessionDirForHash(a, root_sr, link_hash[0..], sid_amb);
+    defer a.free(amb_link);
+    try util_fs.mkdirParents(amb_real);
+    try util_fs.mkdirParents(amb_link);
+    try writePair(
+        a,
+        amb_real,
+        "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":2000,\"message_count\":1,\"title_guess\":\"Amb Real\",\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"amb-real\"}]}\n",
+    );
+    try writePair(
+        a,
+        amb_link,
+        "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1000,\"message_count\":1,\"title_guess\":\"Amb Link\",\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"amb-link\"}]}\n",
+    );
+    const link_work_z = try a.dupeZ(u8, link_work);
+    defer a.free(link_work_z);
+    try pfs.unlinkPath(link_work_z.ptr);
+
+    const read_amb_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = link_work, .session_id = sid_amb.asSlice() }, .{});
+    defer a.free(read_amb_req);
+    try std.testing.expectError(error.Refused, readMessages(read_amb_req, &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.result.?, "invalid_cwd") != null);
+    allocator.free(failure.result.?);
+}
+
+test "single copy without folder.json stays readable and deletable after cwd deletion" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const sessions_dir = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_dir);
+    const gone_work = try std.fmt.allocPrint(a, "{s}/gone-no-meta", .{base});
+    defer a.free(gone_work);
+    const util_fs = @import("metacodes-base").util.fs;
+    try util_fs.mkdirParents(sessions_dir);
+    try util_fs.mkdirParents(gone_work);
+
+    const root_sr: transcript.StateRoot = .{ .path = sessions_dir };
+    const sid = transcript.genSessionId();
+    const h = try transcript.sessionCwdHash(a, gone_work);
+    const sess_dir = try transcript.sessionDirForHash(a, root_sr, h[0..], sid);
+    defer a.free(sess_dir);
+    try util_fs.mkdirParents(sess_dir);
+    {
+        const mp = try std.fmt.allocPrintSentinel(a, "{s}/meta.json", .{sess_dir}, 0);
+        defer a.free(mp);
+        const fd = pfs.open(mp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1000,\"message_count\":1,\"title_guess\":\"Solo Deleted Folder\",\"compact_boundary\":0,\"compact_summary\":null}\n"));
+        const tp = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{sess_dir}, 0);
+        defer a.free(tp);
+        const tfd = pfs.open(tp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(tfd >= 0);
+        defer pfs.close(tfd);
+        try std.testing.expect(pfs.writeAll(tfd, "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"solo-without-folder-json\"}]}\n"));
+    }
+
+    const gone_z = try a.dupeZ(u8, gone_work);
+    defer a.free(gone_z);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(gone_z.ptr));
+
+    state_root_mod.resetForTest();
+    defer state_root_mod.resetForTest();
+    try state_root_mod.setFlagOverride(sessions_dir);
+    try state_root_mod.setSessionsFlagOverride(sessions_dir);
+
+    var failure: Failure = undefined;
+    const read_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice() }, .{});
+    defer a.free(read_req);
+    const read_json = try readMessages(read_req, &failure);
+    defer allocator.free(read_json);
+    try std.testing.expect(std.mem.indexOf(u8, read_json, "solo-without-folder-json") != null);
+
+    const runtime = try AgentRuntime.create(a, .{});
+    defer runtime.destroy() catch {};
+    const del_req = try std.json.Stringify.valueAlloc(a, .{ .cwd = gone_work, .session_id = sid.asSlice() }, .{});
+    defer a.free(del_req);
+    const del_json = try deleteSession(runtime, del_req, &failure);
+    defer allocator.free(del_json);
+    try std.testing.expect(std.mem.indexOf(u8, del_json, "\"deleted\":true") != null);
+}
+
+test "importSession keeps unsupported format refusal message owned after returning" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const work_dir = try std.fs.path.join(a, &.{ base, "work" });
+    defer a.free(work_dir);
+    const state_dir = try std.fs.path.join(a, &.{ base, "state" });
+    defer a.free(state_dir);
+    const bundle_dir = try std.fs.path.join(a, &.{ base, "bundle" });
+    defer a.free(bundle_dir);
+
+    const util_fs = @import("metacodes-base").util.fs;
+    try util_fs.mkdirParents(work_dir);
+    try util_fs.mkdirParents(state_dir);
+    try util_fs.mkdirParents(bundle_dir);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "bundle/transcript.jsonl",
+        .data = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hello\"}]}\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "bundle/meta.json",
+        .data = "{\"format_version\":99,\"writer_product\":\"future-client\",\"kernel_version\":\"9.9.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1}\n",
+    });
+    const transcript_path = try std.fs.path.join(a, &.{ bundle_dir, "transcript.jsonl" });
+    defer a.free(transcript_path);
+
+    state_root_mod.resetForTest();
+    defer state_root_mod.resetForTest();
+    try state_root_mod.setFlagOverride(state_dir);
+    try state_root_mod.setSessionsFlagOverride(state_dir);
+
+    const request = try std.json.Stringify.valueAlloc(a, .{
+        .cwd = work_dir,
+        .source = session_bundle.source_name,
+        .path = transcript_path,
+    }, .{});
+    defer a.free(request);
+
+    var copies: session_copies.ActiveCopies = .{};
+    var failure: Failure = .{ .status = 0, .message = "" };
+    try std.testing.expectError(error.Refused, importSession(&copies, request, &failure));
+    defer if (failure.result) |res| allocator.free(res);
+    defer if (failure.owned_message) |msg| allocator.free(msg);
+
+    try std.testing.expectEqual(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, failure.status);
+    const owned = failure.owned_message orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@intFromPtr(owned.ptr), @intFromPtr(failure.message.ptr));
+    try std.testing.expectEqual(owned.len, failure.message.len);
+    try std.testing.expect(std.mem.indexOf(u8, failure.message, "format_version 99") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failure.message, "future-client") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failure.message, "9.9.0") != null);
+
+    const result_json = failure.result orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, result_json, "\"unsupported_transcript_format\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result_json, "\"format_version\":\"99\"") != null);
+}
+
+test "listSessions spells a folder the way the host system writes paths" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("C:\\Users\\dev\\repo", try hostFolderSpelling(arena, "C:/Users/dev/repo", true));
+    try std.testing.expectEqualStrings("\\\\server\\share\\repo", try hostFolderSpelling(arena, "//server/share/repo", true));
+    try std.testing.expectEqualStrings("/home/dev/a\\b", try hostFolderSpelling(arena, "/home/dev/a\\b", false));
 }

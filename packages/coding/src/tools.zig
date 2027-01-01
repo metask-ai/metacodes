@@ -544,10 +544,10 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "CronCreate",
         .category = .read,
-        .description = "Schedule a prompt to fire at a future time. Recurring (cron) or one-shot (delaySeconds). Args: cron (5-field 'M H DoM Mon DoW') OR delaySeconds; prompt (required); recurring (default true). Session-scoped, fires when you return to the prompt. Returns job id.",
+        .description = "Schedule a prompt to fire at a future time. Recurring (cron) or one-shot (delaySeconds). Args: cron (5-field 'M H DoM Mon DoW', evaluated in local time; UTC if the system timezone is unavailable) OR delaySeconds; prompt (required); recurring (default true when cron is given; must be false or omitted with delaySeconds only). Session-scoped, fires when you return to the prompt. Returns job id.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "prompt", .type = "string", .description = "The prompt to enqueue at each fire time" },
-            .{ .name = "cron", .type = "string", .description = "5-field cron expression 'M H DoM Mon DoW'" },
+            .{ .name = "cron", .type = "string", .description = "5-field cron expression 'M H DoM Mon DoW' in local time (UTC if the system timezone is unavailable)" },
             .{ .name = "delaySeconds", .type = "integer", .description = "One-shot delay in seconds (alternative to cron)" },
             .{ .name = "recurring", .type = "boolean", .description = "Fire repeatedly (default true) vs once" },
         }, .required = &.{"prompt"} },
@@ -2036,6 +2036,19 @@ test "dispatch: 模糊近似名**不**自动执行,仍 UnknownTool(诚实报错�
     // "Wrote"(≈Write,0.8)→ resolveToolNameExact 不中 → UnknownTool(不静默路由到 Write 真跑)。
     var ctx = ToolContext.simple(std.testing.allocator);
     try std.testing.expectError(error.UnknownTool, dispatch(&ctx, "Wrote", "{}"));
+}
+
+test "CronCreate tool description states local time with UTC fallback" {
+    const def = for (registry) |tool| {
+        if (std.mem.eql(u8, tool.name, "CronCreate")) break tool;
+    } else return error.MissingCronCreate;
+    try std.testing.expect(std.mem.indexOf(u8, def.description, "local time") != null);
+    try std.testing.expect(std.mem.indexOf(u8, def.description, "UTC") != null);
+    const cron_prop = for (def.input_schema.prop_specs.?) |prop| {
+        if (std.mem.eql(u8, prop.name, "cron")) break prop;
+    } else return error.MissingCronProp;
+    try std.testing.expect(std.mem.indexOf(u8, cron_prop.description, "local time") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cron_prop.description, "UTC") != null);
 }
 
 test {

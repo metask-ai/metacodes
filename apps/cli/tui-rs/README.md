@@ -28,11 +28,29 @@ through its C ABI; without it, it only runs against a scripted fake kernel.
 | `src/view/` | Pure rendering of a `UiState` into a ratatui frame; dialogs; theme |
 | `src/term/` | Terminal setup and restore, keyboard protocol, input, clipboard, Windows console, the newline key the launcher handed over (`newline.rs`) |
 | `src/text/` | Display width, wrapping, Markdown |
+| `src/l10n.rs`, `l10n/*.json`, `build/l10n.rs` | The interface's texts by language and the language of this start |
 | `agentcore-sys/` | Build-time shim over an AgentCore bundle's `bindings/rust` sources; links the bundle's static library |
 
 State changes only in `dispatch`; rendering only reads `UiState`. Side effects
 (kernel calls, redraws, quitting) are returned as `Effect` values and executed
 by the run loop.
+
+## Texts
+
+`l10n/en.json` holds the English and `l10n/zh-CN.json` the Chinese. The build
+turns each key into a function: `"permission.allow_in_project"` with a `{tool}`
+in its text is `l10n::permission_allow_in_project(&tool)`. A text that counts
+is a pair of `one` and `other` in English and takes `n`; Chinese has one form.
+A key without Chinese is shown in English. A constant table names
+`l10n::english::MODE_AUTO_RULES` and the screen shows `l10n::here(text)`.
+`zig build test:tui-l10n` compares
+the two tables and counts the texts still written in the files it lists.
+
+Most texts are not in the tables yet, so the language stays out of the user
+documentation. The full screen takes it from `METACODES_LANG`, then from
+`language` in `config.json`; line mode, the logs and everything the model reads
+stay English. `tests/kernel_l10n.rs` holds one conversation in each language and
+compares every byte the model was sent.
 
 ## Arguments
 
@@ -160,13 +178,13 @@ cargo clippy --all-targets --features kernel -- -D warnings
 cargo test --features kernel
 ```
 
-Tests in `tests/` without a `kernel_` prefix run the real binary or the
-library against a `FakeKernel`: `dispatch.rs` drives `dispatch` directly,
-`render.rs` takes `TestBackend` and insta snapshots, `cli_args.rs`,
-`zig_interface.rs` and `line_mode.rs` start the binary, and `e2e.rs`,
-`single_screen.rs` and the other pty tests drive it in a pseudo-terminal
-parsed with vt100. The `kernel_*.rs` tests need the `kernel` feature and
-`METASK_AGENTCORE_BUNDLE_DIR`, and run a `RealKernel` against a loopback mock
+The default tests run the real binary or the library against a `FakeKernel`.
+`tests/consolidated_unit_suite.rs` includes `tests/consolidated/dispatch.rs`,
+which drives `dispatch` directly. `render.rs` takes `TestBackend` and insta
+snapshots, `cli_args.rs`, `zig_interface.rs` and `line_mode.rs` start the binary,
+and `e2e.rs`, `single_screen.rs` and the other pty tests drive it in a
+pseudo-terminal parsed with vt100. Tests gated by the `kernel` feature need
+`METASK_AGENTCORE_BUNDLE_DIR` and run a `RealKernel` against a loopback mock
 provider (`tests/kernel_support/`). Runtime settings are process-wide, so the
 kernel tests of one binary share one state root.
 

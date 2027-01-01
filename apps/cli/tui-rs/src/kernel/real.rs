@@ -344,6 +344,14 @@ impl ShellPolicy {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LaunchBlueprint {
+    pub cli_permission_mode: Option<String>,
+    pub cli_permissions: crate::app::settings::CliPermissions,
+    pub cli_flags: crate::route::start::Flags,
+    pub cli_add_dirs: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RealConfig {
     pub state_dir: PathBuf,
@@ -362,6 +370,7 @@ pub struct RealConfig {
     pub allowed_tools: Vec<String>,
     pub persist_transcript: bool,
     pub resume_session_id: Option<String>,
+    pub resume_include_archived: bool,
     pub resume_latest: bool,
     pub announce_resume: bool,
     pub open_resume_picker: bool,
@@ -385,6 +394,7 @@ pub struct RealConfig {
     pub kg_service: Option<PathBuf>,
     pub install_layout: bool,
     pub workspace_home: Option<PathBuf>,
+    pub launch: LaunchBlueprint,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -420,6 +430,7 @@ impl RealConfig {
             allowed_tools: tools,
             persist_transcript: true,
             resume_session_id: None,
+            resume_include_archived: false,
             resume_latest: false,
             announce_resume: false,
             open_resume_picker: false,
@@ -443,6 +454,7 @@ impl RealConfig {
             kg_service: None,
             install_layout: false,
             workspace_home: super::home_dir(),
+            launch: LaunchBlueprint::default(),
         }
     }
 
@@ -616,13 +628,19 @@ pub fn status_name(status: u32) -> String {
     name.to_string()
 }
 
-fn unsaved_turn(outcome: u32, error: u32) -> Option<String> {
-    let what = match outcome {
-        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED => "This turn was not saved in the session",
+fn unsaved_save(
+    failed_what: &str,
+    written_what: &str,
+    failed_tail: &str,
+    outcome: u32,
+    error: u32,
+) -> Option<String> {
+    let (what, tail) = match outcome {
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED => (failed_what, failed_tail),
         raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN
             if error != raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE =>
         {
-            "This turn is saved in the session. The session's title and other details are not up to date yet"
+            (written_what, "")
         }
         _ => return None,
     };
@@ -635,9 +653,46 @@ fn unsaved_turn(outcome: u32, error: u32) -> Option<String> {
         raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT => {
             "a newer version wrote the session's files"
         }
-        _ => return Some(format!("{what}. The disk may be full.")),
+        _ => return Some(format!("{what}. The disk may be full.{tail}")),
     };
-    Some(format!("{what}: {reason}."))
+    Some(format!("{what}: {reason}.{tail}"))
+}
+
+fn unsaved_turn(outcome: u32, error: u32) -> Option<String> {
+    unsaved_save(
+        "This turn was not saved in the session",
+        "This turn is saved in the session. The session's title and other details are not up to date yet",
+        "",
+        outcome,
+        error,
+    )
+}
+
+fn unsaved_compaction(outcome: u32, error: u32) -> Option<String> {
+    unsaved_save(
+        "The compaction was not saved in the session",
+        "The compaction is saved in the session. The session's title and other details are not up to date yet",
+        " metacodes will try again with the next save.",
+        outcome,
+        error,
+    )
+}
+
+fn note_save_outcome(unsaved_save: &AtomicBool, outcome: u32, error: u32) {
+    match outcome {
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED => {
+            unsaved_save.store(true, Ordering::SeqCst);
+        }
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN
+            if error != raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE =>
+        {
+            unsaved_save.store(true, Ordering::SeqCst);
+        }
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN => {
+            unsaved_save.store(false, Ordering::SeqCst);
+        }
+        _ => {}
+    }
 }
 
 fn stop_reason(code: u32) -> StopReason {
@@ -671,6 +726,8 @@ struct Bridge {
     abandoned: Mutex<AbandonedNotice>,
     root_run: AtomicU64,
     moved_run: AtomicU64,
+    unsaved_save: AtomicBool,
+    queued_input: AtomicBool,
 }
 
 impl Bridge {
@@ -832,6 +889,20 @@ unsafe extern "C" fn release_response(
     });
 }
 
+unsafe extern "C" fn on_pending_input(
+    ctx: *mut c_void,
+    _: *const raw::metask_agentcore_run_context_v1,
+) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    crate::term::catch_quietly(|| {
+        let bridge = unsafe { &*(ctx as *const Bridge) };
+        u32::from(bridge.queued_input.load(Ordering::Acquire))
+    })
+    .unwrap_or(0)
+}
+
 fn view(text: &str) -> raw::metask_agentcore_bytes_view_v1 {
     sys::bytes_view(text.as_bytes())
 }
@@ -907,8 +978,14 @@ struct Worker {
 }
 
 const COMPACT_ABORT_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
+const SHELL_ABORT_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
 
 struct Compaction {
+    id: u64,
+    handle: JoinHandle<bool>,
+}
+
+struct ShellRun {
     id: u64,
     handle: JoinHandle<bool>,
 }
@@ -940,9 +1017,17 @@ struct OnceRoute {
     used: bool,
 }
 
+#[derive(Default)]
+struct AllSessionsListState {
+    busy: bool,
+    pending: Option<(u64, super::SessionListQuery)>,
+}
+
 pub struct RealKernel {
     api: sys::Api,
     config: RealConfig,
+    host_sink: KernelSink,
+    muted: Arc<AtomicBool>,
     bridge: Arc<Bridge>,
     session: *mut raw::metask_agentcore_session,
     runtime: RuntimeHandle,
@@ -960,12 +1045,15 @@ pub struct RealKernel {
     rebound_skills: Option<Result<String, String>>,
     interview: Option<JoinHandle<()>>,
     compaction: Option<Compaction>,
+    shell: Option<ShellRun>,
     once: Option<OnceRoute>,
     notices: Vec<String>,
     failure_route: Option<crate::app::next_step::Route>,
     refresher: Option<(super::OffersAsk, JoinHandle<()>)>,
     offers_asked: u64,
     listing: Option<JoinHandle<()>>,
+    all_sessions_worker: Option<JoinHandle<()>>,
+    all_sessions_state: Arc<Mutex<AllSessionsListState>>,
     binding: Option<Binding>,
     hooks: Option<Result<String, String>>,
     mcp_connected: bool,
@@ -997,6 +1085,7 @@ struct Binding {
     notices: Vec<String>,
     endpoint_override: Option<(String, String)>,
     preset: Option<String>,
+    start_model_source: Option<crate::route::start::StartModelSource>,
 }
 
 impl RealKernel {
@@ -1006,6 +1095,16 @@ impl RealKernel {
             detail: format!("{e:?}"),
         })?;
         let runtime = create_runtime(api, &config)?;
+        let host_sink = sink;
+        let muted = Arc::new(AtomicBool::new(false));
+        let sink: KernelSink = {
+            let (host_sink, muted) = (host_sink.clone(), muted.clone());
+            Arc::new(move |msg| {
+                if !muted.load(Ordering::Acquire) {
+                    host_sink(msg);
+                }
+            })
+        };
         let bridge = Arc::new(Bridge {
             sink,
             pending: Mutex::new(None),
@@ -1014,10 +1113,14 @@ impl RealKernel {
             abandoned: Mutex::new(AbandonedNotice::default()),
             root_run: AtomicU64::new(0),
             moved_run: AtomicU64::new(0),
+            unsaved_save: AtomicBool::new(false),
+            queued_input: AtomicBool::new(false),
         });
         let mut kernel = RealKernel {
             api,
             config,
+            host_sink,
+            muted,
             bridge,
             session: ptr::null_mut(),
             runtime,
@@ -1035,12 +1138,15 @@ impl RealKernel {
             rebound_skills: None,
             interview: None,
             compaction: None,
+            shell: None,
             once: None,
             notices: Vec::new(),
             failure_route: None,
             refresher: None,
             offers_asked: 0,
             listing: None,
+            all_sessions_worker: None,
+            all_sessions_state: Arc::new(Mutex::new(AllSessionsListState::default())),
             binding: None,
             hooks: None,
             mcp_connected: false,
@@ -1059,22 +1165,34 @@ impl RealKernel {
             )
         } else if let Some(query) = kernel.config.resume_session_id.take() {
             match kernel
-                .resolve_session(&query, false, false)
+                .resolve_session(&query, false, kernel.config.resume_include_archived)
                 .map_err(explain_query)
             {
                 Ok(entry) => Some(entry),
-                Err(err) if kernel.config.pick_when_refused => {
-                    kernel.failed_start = Some(FailedStart::Unresolved {
-                        query,
-                        detail: if err.detail.is_empty() {
-                            err.to_string()
-                        } else {
-                            err.detail
-                        },
-                    });
-                    None
+                Err(mut err) => {
+                    let missing_here = !err.detail.contains("multiple sessions")
+                        && !err.detail.contains("ambiguous")
+                        && (err.detail.contains("no session")
+                            || err.detail.contains("no saved sessions")
+                            || err.detail.contains("no_matching_session")
+                            || err.detail.contains("no_sessions"));
+                    if missing_here && let Some(hint) = kernel.hint_other_folder_matches(&query) {
+                        err.detail = hint;
+                    }
+                    if kernel.config.pick_when_refused {
+                        kernel.failed_start = Some(FailedStart::Unresolved {
+                            query,
+                            detail: if err.detail.is_empty() {
+                                err.to_string()
+                            } else {
+                                err.detail
+                            },
+                        });
+                        None
+                    } else {
+                        return Err(err);
+                    }
                 }
-                Err(err) => return Err(err),
             }
         } else {
             None
@@ -1136,12 +1254,16 @@ impl RealKernel {
                 notices: chosen.notices,
                 endpoint_override: chosen.endpoint_override,
                 preset: chosen.preset,
+                start_model_source: chosen.start_model_source,
             });
         }
         let mut resume = kernel.config.resume_session_id.clone();
         kernel.persisted = resume.is_some();
         let fresh = kernel.config.new_session_id.clone();
         kernel.connect_mcp();
+        if kernel.config.resume_session_id.is_none() {
+            kernel.backfill_folder_record();
+        }
         if kernel.deferred().is_some() {
             kernel.config.resume_session_id = None;
             *kernel.bridge.session_id.lock().unwrap() = resume;
@@ -1192,10 +1314,100 @@ impl RealKernel {
             *kernel.bridge.session_id.lock().unwrap() = Some(id);
         }
         kernel.prepare_session()?;
+        kernel.backfill_folder_record();
         kernel.note_abandoned();
         kernel.startup_alerts();
         kernel.note_failure_route();
         Ok(kernel)
+    }
+
+    fn backfill_folder_record(&self) {
+        if self.failed_start.is_some() {
+            return;
+        }
+        let Some(project_dir) = self.library().project_directory() else {
+            return;
+        };
+        if !project_dir.is_dir() {
+            return;
+        }
+        let raw = self.config.workspace_root.display().to_string();
+        let Some(canonical) = super::lean_wait::canonical_session_cwd(&raw) else {
+            return;
+        };
+        let expected_hash = super::lean_wait::cwd_hash_hex(&canonical);
+        let matches_dir = project_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name == expected_hash);
+        if !matches_dir {
+            return;
+        }
+        let path = project_dir.join("folder.json");
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_file()
+            && meta.len() <= 16 * 1024
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+            && val["schema_version"].as_str() == Some("metacodes.project_folder.v1")
+            && val["path"].as_str() == Some(canonical.as_str())
+        {
+            return;
+        }
+        let payload = serde_json::json!({
+            "schema_version": "metacodes.project_folder.v1",
+            "path": canonical,
+        })
+        .to_string();
+        let mut bytes = payload.into_bytes();
+        bytes.push(b'\n');
+        let _ = write_private_file(&path, &bytes);
+    }
+
+    fn hint_other_folder_matches(&self, query: &str) -> Option<String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let call = self.api.transcript().list_sessions()?;
+        let cwd = self.config.workspace_root.display().to_string();
+        let request = serde_json::json!({
+            "cwd": cwd,
+            "scope": "all",
+            "query": trimmed,
+            "match_mode": "exact_or_substring",
+            "source": "all",
+            "sort": "updated_desc",
+            "include_archived": false,
+            "limit": 1000,
+        })
+        .to_string();
+        let json = self.runtime_json(call, &request).ok()?;
+        let entries = crate::app::sessions::parse(&json).ok()?;
+        let mut folders: Vec<String> = Vec::new();
+        for entry in entries.iter().filter(|e| !e.in_current_folder) {
+            let label = if crate::app::sessions::is_metawork_automatic(entry) {
+                "MetaWork (no folder)".to_string()
+            } else if let Some(path) = entry.folder.as_deref().filter(|p| !p.is_empty()) {
+                crate::term::title::sanitize(path)
+            } else {
+                "unknown folder".to_string()
+            };
+            if !folders.contains(&label) {
+                folders.push(label);
+                if folders.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if folders.is_empty() {
+            return None;
+        }
+        let clean_query = crate::term::title::sanitize(trimmed);
+        Some(format!(
+            "error: --resume: no session matching '{clean_query}' in this directory. Found in another folder: {}. Run `metacodes --resume` to pick and switch folders.",
+            folders.join(", ")
+        ))
     }
 
     fn startup_alerts(&mut self) {
@@ -1634,6 +1846,7 @@ impl RealKernel {
         self.join_worker();
         self.join_interview();
         self.finish_compaction();
+        self.finish_shell();
         let mut reopen = self.reopen;
         let result = reopen.run(self);
         self.reopen = reopen;
@@ -1764,6 +1977,7 @@ impl RealKernel {
         match self.destroy_session() {
             Ok(()) => {
                 self.session = fresh;
+                self.bridge.unsaved_save.store(false, Ordering::SeqCst);
                 Ok(())
             }
             Err(err) => {
@@ -1892,6 +2106,7 @@ impl RealKernel {
         self.join_worker();
         self.join_interview();
         self.finish_compaction();
+        self.finish_shell();
         let call = self
             .api
             .teamwork()
@@ -2009,6 +2224,7 @@ impl RealKernel {
         self.join_session_job();
         self.join_worker();
         self.finish_compaction();
+        self.finish_shell();
         self.session_changes();
         let mcp_describe = self
             .follow_mcp()
@@ -2127,6 +2343,11 @@ impl RealKernel {
                         bridge.note_abandoned(&buffer_text(&out));
                     }
                 }
+                note_save_outcome(
+                    &bridge.unsaved_save,
+                    result.transcript_outcome_code,
+                    result.transcript_error_code,
+                );
                 if let Some(warning) =
                     unsaved_turn(result.transcript_outcome_code, result.transcript_error_code)
                 {
@@ -2292,7 +2513,7 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
         });
     }
     settings.signal_policy_code = raw::METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED;
-    settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_OFF;
+    settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_ON;
     settings.install_layout_code = if config.install_layout {
         raw::METASK_AGENTCORE_INSTALL_LAYOUT_RELEASE
     } else {
@@ -2395,6 +2616,14 @@ impl Kernel for RealKernel {
         self.finish_compaction();
     }
 
+    fn shell_finished(&mut self) {
+        self.finish_shell();
+    }
+
+    fn set_pending_input(&mut self, pending: bool) {
+        self.bridge.queued_input.store(pending, Ordering::Release);
+    }
+
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
         self.failure_route.clone()
     }
@@ -2490,6 +2719,18 @@ impl Kernel for RealKernel {
 
     fn route_summary(&self) -> Option<crate::route::RouteSummary> {
         self.config.route.as_ref().map(crate::route::Route::summary)
+    }
+
+    fn start_model_source(&self) -> Option<crate::route::start::StartModelSource> {
+        self.binding
+            .as_ref()
+            .and_then(|b| b.start_model_source.clone())
+    }
+
+    fn has_endpoint_override(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|b| b.endpoint_override.is_some())
     }
 
     fn select_offer(&mut self, commit: &crate::app::model_picker::Commit) -> Result<(), String> {
@@ -2588,12 +2829,25 @@ impl Kernel for RealKernel {
     }
 
     fn adopt_metask_sign_out(&mut self) -> super::MetaskSignOut {
+        use crate::route::credentials::AuthPrecedence;
+        use crate::route::credentials::Origin;
         use crate::route::start::METASK;
+        let has_metask_env_key = self
+            .binding
+            .as_ref()
+            .and_then(|b| b.credentials.metask_env_key(b.file_key_counts));
+        let kept_metask_route = self.config.route.as_ref().is_some_and(|r| {
+            r.provider == METASK
+                && (r.origin == Origin::Flag
+                    || (r.origin == Origin::Metask
+                        && has_metask_env_key.as_ref().is_some_and(|k| k == &r.key)))
+        });
         let on_metask = self
             .config
             .route
             .as_ref()
-            .is_some_and(|r| r.provider == METASK);
+            .is_some_and(|r| r.provider == METASK)
+            && !kept_metask_route;
         if !on_metask {
             return super::MetaskSignOut::Kept;
         }
@@ -2601,6 +2855,36 @@ impl Kernel for RealKernel {
             let _ = self.abort_run();
         }
         self.join_worker();
+        if has_metask_env_key.is_some() {
+            let env_chosen = self.start_input.clone().and_then(|mut input| {
+                input.flags.auth_precedence = Some(AuthPrecedence::ApiKeyFirst);
+                input.now = crate::route::start::now_seconds();
+                crate::route::start::choose(input, self).ok()
+            });
+            if let Some(chosen) = env_chosen {
+                let env_key = chosen.credentials.metask_env_key(chosen.file_key_counts);
+                if let Some(route) = chosen.route.filter(|r| {
+                    r.provider == METASK
+                        && r.origin == Origin::Metask
+                        && env_key.as_ref().is_some_and(|k| k == &r.key)
+                }) {
+                    let label = format!("{} · {}", route.provider_name, route.model);
+                    let credentials = chosen.credentials;
+                    let file_key_counts = chosen.file_key_counts;
+                    let metask_key_requested = chosen.metask_key_requested;
+                    let preset = chosen.preset;
+                    if self.switch_route(route).is_ok() {
+                        if let Some(binding) = &mut self.binding {
+                            binding.credentials = credentials;
+                            binding.file_key_counts = file_key_counts;
+                            binding.metask_key_requested = metask_key_requested;
+                            binding.preset = preset;
+                        }
+                        return super::MetaskSignOut::Switched(label);
+                    }
+                }
+            }
+        }
         let chosen = self.start_input.clone().and_then(|mut input| {
             input.flags = input.flags.session_wide();
             input.env = input
@@ -2645,6 +2929,8 @@ impl Kernel for RealKernel {
     fn abort(&mut self) {
         if self.compaction_active() {
             self.abort_compaction();
+        } else if self.shell_active() {
+            self.abort_shell();
         } else {
             let _ = self.abort_run();
         }
@@ -2665,6 +2951,7 @@ impl Kernel for RealKernel {
         self.join_worker();
         self.join_interview();
         self.finish_compaction();
+        self.finish_shell();
         self.save_goal_before_leaving();
         let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.replace_with_prepared(fresh, Self::prepare_session)
@@ -2701,6 +2988,278 @@ impl Kernel for RealKernel {
             self.join_worker();
         }
         self.dispatch_call(call).map_err(|e| e.to_string())
+    }
+
+    fn start_all_sessions_list(&mut self, seq: u64, query: &super::SessionListQuery) {
+        let Some(call) = self.api.transcript().list_sessions() else {
+            return;
+        };
+        let need_spawn = {
+            let mut state = self
+                .all_sessions_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.pending = Some((seq, query.clone()));
+            if state.busy {
+                false
+            } else {
+                state.busy = true;
+                true
+            }
+        };
+        if !need_spawn {
+            return;
+        }
+        if let Some(handle) = self.all_sessions_worker.take() {
+            let _ = handle.join();
+        }
+        let cwd = self.config.workspace_root.display().to_string();
+        let api = Shared(self.api);
+        let runtime = Shared(self.runtime.raw);
+        let sink = self.bridge.sink.clone();
+        let state = self.all_sessions_state.clone();
+        match std::thread::Builder::new()
+            .name("agentcore-list-all".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let api = api;
+                let runtime = runtime;
+                loop {
+                    let next = {
+                        let mut guard = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match guard.pending.take() {
+                            Some(item) => Some(item),
+                            None => {
+                                guard.busy = false;
+                                None
+                            }
+                        }
+                    };
+                    let Some((seq, query)) = next else {
+                        break;
+                    };
+                    let request = serde_json::json!({
+                        "cwd": cwd,
+                        "scope": "all",
+                        "query": query.query,
+                        "match_mode": "picker",
+                        "source": query.source,
+                        "sort": query.sort,
+                        "include_archived": query.include_archived,
+                        "limit": 1000,
+                    })
+                    .to_string();
+                    let mut out = api.0.owned_buffer();
+                    let mut error = api.0.owned_buffer();
+                    let status = unsafe {
+                        call(
+                            runtime.0,
+                            view(&request),
+                            out.as_mut_ptr(),
+                            error.as_mut_ptr(),
+                        )
+                    };
+                    let listed = check(status, &error)
+                        .map(|()| buffer_text(&out))
+                        .map_err(|err| err.to_string());
+                    sink(KernelMsg::AllSessionsListed { seq, listed });
+                }
+            }) {
+            Ok(handle) => {
+                self.all_sessions_worker = Some(handle);
+            }
+            Err(_) => {
+                let mut guard = self
+                    .all_sessions_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.busy = false;
+                guard.pending = None;
+            }
+        }
+    }
+
+    fn switch_folder(
+        &mut self,
+        folder: &Path,
+        target: &super::OpenTarget,
+    ) -> Result<super::SwitchOutcome, String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        if !folder.is_dir() {
+            return Err(format!("folder no longer exists ({})", folder.display()));
+        }
+        let new_workspace = crate::kernel::real_path(folder)
+            .map_err(|e| format!("cannot resolve {}: {e}", folder.display()))?;
+        let places = crate::app::settings::PermissionPlaces::discover(
+            &new_workspace,
+            self.config.workspace_home.clone(),
+        )
+        .with_cli(self.config.launch.cli_permissions.clone());
+        let permission_rules = places.load_checked()?;
+        let startup = places.startup(self.config.launch.cli_permission_mode.as_deref());
+
+        let mut next_config = self.config.clone();
+        next_config.workspace_root = new_workspace.clone();
+        next_config.permission_mode = startup.mode.to_string();
+        next_config.bypass_disabled = places.bypass_disabled();
+        next_config.auto_disabled = places.auto_disabled();
+        next_config.startup_notices = startup.notices;
+        next_config.permission_rules = permission_rules;
+        next_config.additional_dirs = self.config.launch.cli_add_dirs.clone();
+        next_config.resume_session_id = Some(target.id.clone());
+        next_config.resume_include_archived = true;
+        next_config.resume_latest = false;
+        next_config.announce_resume = false;
+        next_config.open_resume_picker = false;
+        next_config.new_session_id = None;
+        next_config.view_when_held = self.shares();
+        next_config.pick_when_refused = false;
+        if self.start_input.is_some() {
+            next_config.route = None;
+            next_config.startup = Some(crate::route::start::StartInput {
+                state_root: self.config.state_dir.clone(),
+                cwd: new_workspace.clone(),
+                flags: self.config.launch.cli_flags.clone(),
+                env: crate::route::credentials::Env::process(),
+                now: crate::route::start::now_seconds(),
+            });
+        } else {
+            next_config.startup = None;
+        }
+
+        struct CwdRestore(Option<PathBuf>, KernelSink);
+        impl Drop for CwdRestore {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take()
+                    && let Err(why) = std::env::set_current_dir(&prev)
+                {
+                    (self.1)(KernelMsg::Warning(format!(
+                        "The working directory could not be set back to {}: {why}",
+                        crate::app::sessions::shown(&prev.display().to_string())
+                    )));
+                }
+            }
+        }
+        let mut cwd_restore = CwdRestore(std::env::current_dir().ok(), self.host_sink.clone());
+        std::env::set_current_dir(&new_workspace)
+            .map_err(|e| format!("cannot enter {}: {e}", new_workspace.display()))?;
+
+        struct SwitchSinkState {
+            live: Option<super::KernelSink>,
+            buffered: Vec<KernelMsg>,
+        }
+        let switch_sink_state = Arc::new(Mutex::new(SwitchSinkState {
+            live: None,
+            buffered: Vec::new(),
+        }));
+        let buffered_state = switch_sink_state.clone();
+        let buffered_sink: super::KernelSink = Arc::new(move |msg| {
+            let live = {
+                let mut guard = buffered_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(live) = &guard.live {
+                    Some(live.clone())
+                } else {
+                    guard.buffered.push(msg);
+                    return;
+                }
+            };
+            if let Some(live) = live {
+                live(msg);
+            }
+        });
+
+        let mut next = RealKernel::start(next_config, buffered_sink).map_err(|e| {
+            if e.detail.is_empty() {
+                e.to_string()
+            } else {
+                e.detail
+            }
+        })?;
+        if self.shares() {
+            next.begin();
+        }
+        let (messages, deferred_target) = if let Some(deferred) = next.deferred() {
+            let held = next
+                .probe(std::slice::from_ref(&deferred.id))
+                .ok()
+                .and_then(|mut probes| probes.pop())
+                .and_then(|p| p.found.there())
+                .is_some_and(|p| matches!(p.occupant, super::share::Occupant::Held(_)));
+            if held {
+                (Vec::new(), Some(deferred))
+            } else {
+                next.open_deferred()?;
+                let msgs = next.read_session(&target.id);
+                (msgs, None)
+            }
+        } else {
+            let msgs = next.read_session(&target.id);
+            (msgs, None)
+        };
+
+        cwd_restore.0 = None;
+        if let Ok(mut state) = self.all_sessions_state.lock() {
+            state.pending = None;
+        }
+        if let Some(worker) = self.all_sessions_worker.take() {
+            let _ = worker.join();
+        }
+        self.join_session_job();
+        self.join_interview();
+        self.stop_compaction();
+        self.stop_shell();
+        self.save_goal_before_leaving();
+        let live_sink = self.host_sink.clone();
+        self.muted.store(true, Ordering::Release);
+        let _ = self.kill_background_jobs();
+        *self = next;
+        {
+            let mut guard = switch_sink_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for msg in std::mem::take(&mut guard.buffered) {
+                live_sink(msg);
+            }
+            guard.live = Some(live_sink);
+        }
+        Ok(super::SwitchOutcome {
+            messages,
+            deferred_target,
+        })
+    }
+
+    fn rename_session_in(
+        &mut self,
+        cwd: Option<&str>,
+        session_id: &str,
+        custom_title: &str,
+    ) -> Result<String, String> {
+        let Some(other_cwd) = cwd else {
+            return self
+                .call(&super::Call::RenameSession {
+                    session_id: session_id.to_string(),
+                    custom_title: custom_title.to_string(),
+                })
+                .map(|reply| match reply {
+                    super::Reply::Json(json) => json,
+                    _ => String::new(),
+                });
+        };
+        let call = sys::transcript_rename(self.api.transcript())
+            .ok_or_else(|| Self::unsupported("renaming a saved session").to_string())?;
+        let request = serde_json::json!({
+            "cwd": other_cwd,
+            "session_id": session_id,
+            "custom_title": custom_title,
+        });
+        self.runtime_json(call, &request.to_string())
+            .map_err(|e| e.to_string())
     }
 
     fn state_root(&self) -> Option<PathBuf> {
@@ -2788,6 +3347,10 @@ impl Kernel for RealKernel {
         stop: &mut dyn FnMut(std::time::Duration) -> bool,
     ) -> super::share::Exit {
         self.settle(clock, stop)
+    }
+
+    fn save_unsaved(&self) -> bool {
+        self.bridge.unsaved_save.load(Ordering::SeqCst)
     }
 
     fn wind_down(
@@ -3136,6 +3699,7 @@ impl Kernel for RealKernel {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
         self.join_session_job();
+        self.finish_shell();
         let call = self
             .api
             .session()
@@ -3156,6 +3720,72 @@ impl Kernel for RealKernel {
         self.persisted = true;
         self.persist_current_goal();
         Ok(buffer_text(&out))
+    }
+
+    fn start_shell(&mut self, command: &str) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_session_job();
+        self.join_worker();
+        self.join_interview();
+        self.finish_compaction();
+        self.finish_shell();
+        let call = self
+            .api
+            .session()
+            .run_shell()
+            .ok_or_else(|| "run_shell slot missing".to_string())?;
+        self.session_changes();
+        let shell_id = self.next_run;
+        self.next_run += 1;
+        let request = if self.api.session().abort_shell().is_some() {
+            serde_json::json!({ "command": command, "operation_id": shell_id }).to_string()
+        } else {
+            serde_json::json!({ "command": command }).to_string()
+        };
+        self.running.store(true, Ordering::SeqCst);
+        let api = Shared(self.api);
+        let session = Shared(self.session);
+        let bridge = self.bridge.clone();
+        let running = self.running.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("agentcore-shell-{shell_id}"))
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let session = session;
+                let mut out = api.0.owned_buffer();
+                let mut error = api.0.owned_buffer();
+                let status = unsafe {
+                    call(
+                        session.0,
+                        view(&request),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                let outcome = check(status, &error)
+                    .map(|()| buffer_text(&out))
+                    .map_err(|err| err.to_string());
+                let succeeded = outcome.is_ok();
+                running.store(false, Ordering::SeqCst);
+                (bridge.sink)(KernelMsg::ShellDone(outcome));
+                succeeded
+            });
+        match spawned {
+            Ok(handle) => {
+                self.shell = Some(ShellRun {
+                    id: shell_id,
+                    handle,
+                });
+                Ok(())
+            }
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(err.to_string())
+            }
+        }
     }
 
     fn resume_id(&self) -> Option<String> {
@@ -3246,9 +3876,21 @@ impl Drop for RealKernel {
         }
         self.release_login();
         self.stop_compaction();
+        self.stop_shell();
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
+        if let Ok(mut state) = self.all_sessions_state.lock() {
+            state.pending = None;
+        }
+        if let Some(handle) = self.all_sessions_worker.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                std::mem::forget(handle);
+                self.runtime.leak = true;
+            }
+        }
         if let Some((_, handle)) = self.refresher.take() {
             if handle.is_finished() {
                 let _ = handle.join();
@@ -3266,8 +3908,8 @@ impl Drop for RealKernel {
             let _ = handle.join();
         }
         self.persist_current_goal();
-        let _ = self.destroy_session();
-        if !self.end_jobs() {
+        let session_open = self.destroy_session().is_err();
+        if !self.end_jobs() || session_open {
             self.runtime.leak = true;
             std::mem::forget(self.bridge.clone());
         }
@@ -3595,6 +4237,7 @@ impl RealKernel {
                 self.join_session_job();
                 self.join_interview();
                 self.stop_compaction();
+                self.stop_shell();
                 self.save_goal_before_leaving();
                 let created = self.create_session(Some(id), None);
                 let (fresh, journal) = match created {
@@ -4162,6 +4805,7 @@ impl RealKernel {
         self.join_worker();
         self.join_interview();
         self.finish_compaction();
+        self.finish_shell();
         let call = self
             .api
             .session_control()
@@ -4195,11 +4839,24 @@ impl RealKernel {
                 let mut error = api.0.owned_buffer();
                 let status =
                     unsafe { call(session.0, compact_id, &mut result, error.as_mut_ptr()) };
+                let warning = if status == raw::METASK_AGENTCORE_STATUS_OK {
+                    note_save_outcome(
+                        &bridge.unsaved_save,
+                        result.transcript_outcome_code,
+                        result.transcript_error_code,
+                    );
+                    unsaved_compaction(result.transcript_outcome_code, result.transcript_error_code)
+                } else {
+                    None
+                };
                 let outcome = check(status, &error)
                     .map(|()| compact_report(&result, messages, buffer_text(&error)))
                     .map_err(|err| err.to_string());
                 let succeeded = outcome.is_ok();
                 running.store(false, Ordering::SeqCst);
+                if let Some(warning) = warning {
+                    (bridge.sink)(KernelMsg::Warning(warning));
+                }
                 (bridge.sink)(KernelMsg::Compacted(outcome));
                 succeeded
             });
@@ -4261,6 +4918,47 @@ impl RealKernel {
             self.abort_compaction();
         }
         self.finish_compaction();
+    }
+
+    fn shell_active(&self) -> bool {
+        self.shell
+            .as_ref()
+            .is_some_and(|job| !job.handle.is_finished())
+    }
+
+    fn abort_shell(&mut self) {
+        let Some(job) = self.shell.as_ref() else {
+            return;
+        };
+        let Some(abort) = self.api.session().abort_shell() else {
+            return;
+        };
+        loop {
+            let mut diagnostic = self.api.owned_buffer();
+            let status = unsafe { abort(self.session, job.id, diagnostic.as_mut_ptr()) };
+            let not_yet_running = status == raw::METASK_AGENTCORE_STATUS_INVALID_STATE;
+            if !not_yet_running || job.handle.is_finished() {
+                return;
+            }
+            std::thread::sleep(SHELL_ABORT_RETRY);
+        }
+    }
+
+    fn finish_shell(&mut self) {
+        let Some(job) = self.shell.take() else {
+            return;
+        };
+        if job.handle.join().unwrap_or(false) {
+            self.persisted = true;
+            self.persist_current_goal();
+        }
+    }
+
+    fn stop_shell(&mut self) {
+        if self.shell_active() {
+            self.abort_shell();
+        }
+        self.finish_shell();
     }
 
     fn goal(&mut self, goal: &super::GoalCall) -> Result<super::Reply, KernelError> {
@@ -4517,6 +5215,7 @@ impl Opener {
         callbacks.on_ui_request = Some(on_ui_request);
         callbacks.release_response = Some(release_response);
         callbacks.flags = raw::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
+        callbacks.on_pending_input = Some(on_pending_input);
         let initial_goal = match saved {
             Some(id) if cfg.persist_transcript && journal.run_control() => {
                 self.load_goal_document(id)
@@ -4887,6 +5586,47 @@ mod tests {
                 "This turn is saved in the session. The session's title and other details are not up to date yet. The disk may be full."
             )
         );
+        assert_eq!(
+            unsaved_compaction(
+                failed,
+                raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_PERMISSION_DENIED
+            )
+            .as_deref(),
+            Some(
+                "The compaction was not saved in the session: permission denied. metacodes will try again with the next save."
+            )
+        );
+        assert_eq!(
+            unsaved_compaction(failed, raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE).as_deref(),
+            Some(
+                "The compaction was not saved in the session. The disk may be full. metacodes will try again with the next save."
+            )
+        );
+        let flag = AtomicBool::new(false);
+        note_save_outcome(
+            &flag,
+            failed,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE,
+        );
+        assert!(flag.load(Ordering::SeqCst));
+        note_save_outcome(
+            &flag,
+            raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE,
+        );
+        assert!(!flag.load(Ordering::SeqCst));
+        note_save_outcome(
+            &flag,
+            raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE,
+        );
+        assert!(flag.load(Ordering::SeqCst));
+        note_save_outcome(
+            &flag,
+            raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE,
+        );
+        assert!(!flag.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -4899,6 +5639,8 @@ mod tests {
             abandoned: Mutex::new(AbandonedNotice::default()),
             root_run: AtomicU64::new(0),
             moved_run: AtomicU64::new(0),
+            unsaved_save: AtomicBool::new(false),
+            queued_input: AtomicBool::new(false),
         };
         let deliver = |run_id: u64, json: &str| {
             let mut run: raw::metask_agentcore_run_context_v1 = unsafe { std::mem::zeroed() };
@@ -4920,6 +5662,37 @@ mod tests {
         bridge.moved_run.store(0, Ordering::SeqCst);
         bridge.end_root_run(3);
         assert_eq!(deliver(3, notice), 0, "after the Run ended");
+    }
+
+    #[test]
+    fn on_pending_input_reflects_queued_input_flag() {
+        let bridge = Bridge {
+            sink: Arc::new(|_| {}),
+            pending: Mutex::new(None),
+            session_id: Mutex::new(None),
+            aborting: AtomicBool::new(false),
+            abandoned: Mutex::new(AbandonedNotice::default()),
+            root_run: AtomicU64::new(0),
+            moved_run: AtomicU64::new(0),
+            unsaved_save: AtomicBool::new(false),
+            queued_input: AtomicBool::new(false),
+        };
+        let mut run: raw::metask_agentcore_run_context_v1 = unsafe { std::mem::zeroed() };
+        run.struct_size = size_of::<raw::metask_agentcore_run_context_v1>() as u32;
+        assert_eq!(
+            unsafe { on_pending_input(&bridge as *const Bridge as *mut c_void, &run) },
+            0
+        );
+        bridge.queued_input.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { on_pending_input(&bridge as *const Bridge as *mut c_void, &run) },
+            1
+        );
+        bridge.queued_input.store(false, Ordering::Release);
+        assert_eq!(
+            unsafe { on_pending_input(&bridge as *const Bridge as *mut c_void, &run) },
+            0
+        );
     }
 
     #[test]

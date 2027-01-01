@@ -418,19 +418,13 @@ const MaxRetriesEnv = struct {
     previous: ?[:0]u8,
 
     fn set(value: [*:0]const u8) !MaxRetriesEnv {
-        const previous = if (std.c.getenv("CLAUDE_CODE_MAX_RETRIES")) |raw|
-            try std.testing.allocator.dupeZ(u8, std.mem.span(raw))
-        else
-            null;
+        const previous = try @import("platform").paths.envUtf8(std.testing.allocator, "CLAUDE_CODE_MAX_RETRIES");
         @import("platform").paths.setEnv("CLAUDE_CODE_MAX_RETRIES", value);
         return .{ .previous = previous };
     }
 
     fn clear() !MaxRetriesEnv {
-        const previous = if (std.c.getenv("CLAUDE_CODE_MAX_RETRIES")) |raw|
-            try std.testing.allocator.dupeZ(u8, std.mem.span(raw))
-        else
-            null;
+        const previous = try @import("platform").paths.envUtf8(std.testing.allocator, "CLAUDE_CODE_MAX_RETRIES");
         @import("platform").paths.unsetEnv("CLAUDE_CODE_MAX_RETRIES");
         return .{ .previous = previous };
     }
@@ -765,8 +759,8 @@ test "L2 K1b: phase-1 DNS and connect failures recover under budget across wires
         defer wire_srv.stop();
         var host_url_buf: [96]u8 = undefined;
         const wire_url = switch (wire) {
-            .anthropic, .openai_chat => try std.fmt.bufPrint(&host_url_buf, "http://recover.invalid:{d}/v1/messages", .{wire_srv.port}),
-            .gemini, .bedrock => try std.fmt.bufPrint(&host_url_buf, "http://recover.invalid:{d}", .{wire_srv.port}),
+            .anthropic, .openai_chat => try std.fmt.bufPrint(&host_url_buf, "http://recover.localhost:{d}/v1/messages", .{wire_srv.port}),
+            .gemini, .bedrock => try std.fmt.bufPrint(&host_url_buf, "http://recover.localhost:{d}", .{wire_srv.port}),
         };
         FlakyDnsLookup.remaining_failures.store(2, .release);
         var notices = RetryNoticeLog{};
@@ -1432,8 +1426,8 @@ test "L2 connect timeout: stalled DNS recovers across all four wires with abort 
             defer wire_srv.stop();
             var host_url_buf: [96]u8 = undefined;
             const wire_url = switch (wire) {
-                .anthropic, .openai_chat => try std.fmt.bufPrint(&host_url_buf, "http://stalled-dns.invalid:{d}/v1/messages", .{wire_srv.port}),
-                .gemini, .bedrock => try std.fmt.bufPrint(&host_url_buf, "http://stalled-dns.invalid:{d}", .{wire_srv.port}),
+                .anthropic, .openai_chat => try std.fmt.bufPrint(&host_url_buf, "http://stalled-dns.localhost:{d}/v1/messages", .{wire_srv.port}),
+                .gemini, .bedrock => try std.fmt.bufPrint(&host_url_buf, "http://stalled-dns.localhost:{d}", .{wire_srv.port}),
             };
             StalledThenLoopbackLookup.reset(1);
             var notices = RetryNoticeLog{};
@@ -1488,7 +1482,7 @@ test "L2 connect timeout: stalled DNS recovers across all four wires with abort 
         var env_guard = try MaxRetriesEnv.set("2");
         defer env_guard.restore();
         StalledThenLoopbackLookup.reset(10);
-        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.invalid:1/v1/messages");
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.localhost:1/v1/messages");
         defer client.deinit();
         client.connect_timeout_ms = 60;
         client.connect_retry_budget_ms = 10_000;
@@ -1507,7 +1501,7 @@ test "L2 connect timeout: stalled DNS recovers across all four wires with abort 
         var env_guard = try MaxRetriesEnv.clear();
         defer env_guard.restore();
         StalledThenLoopbackLookup.reset(10);
-        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.invalid:1/v1/messages");
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.localhost:1/v1/messages");
         defer client.deinit();
         client.connect_timeout_ms = 60;
         client.connect_retry_budget_ms = 10_000;
@@ -1543,7 +1537,7 @@ test "L2 connect timeout: stream_idle_timeout_ms == 0 disables connect timeout a
         var srv = try harness.MockServer.start(quietBody(.anthropic), 0);
         defer srv.stop();
         var host_url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&host_url_buf, "http://slow-dns.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&host_url_buf, "http://slow-dns.localhost:{d}/v1/messages", .{srv.port});
         StalledThenLoopbackLookup.resetDelayed(150);
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
         defer client.deinit();
@@ -1565,7 +1559,7 @@ test "L2 connect timeout: stream_idle_timeout_ms == 0 disables connect timeout a
 
     {
         StalledThenLoopbackLookup.reset(5);
-        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.invalid:1/v1/messages");
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.localhost:1/v1/messages");
         defer client.deinit();
         client.connect_timeout_ms = cc.client_mod.DEFAULT_CONNECT_TIMEOUT_MS;
         client.retry_base_ms = 1;
@@ -1883,7 +1877,7 @@ test "L2 S1 connect budget starts on first connect failure, uses awake clock acr
         var srv = try harness.MockServer.startCassetteSilent(&bodies, 0, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://p6-budget.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://p6-budget.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(1, 6));
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
@@ -1961,7 +1955,7 @@ test "L2 S1 connect budget starts on first connect failure, uses awake clock acr
         var srv = try harness.MockServer.startHttpCassette(&bodies, &statuses);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://s1-reset.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://s1-reset.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(0, 8) | bitRange(9, 8));
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
@@ -2003,7 +1997,7 @@ test "L2 M1 in-stream overload excludes pre-send connect failures and keeps 10-m
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://p3-overload.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://p3-overload.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(0, 12));
 
         var tmp = std.testing.tmpDir(.{});
@@ -2044,7 +2038,7 @@ test "L2 M1 in-stream overload excludes pre-send connect failures and keeps 10-m
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://p4-overload.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://p4-overload.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(1, 11));
 
         var tmp = std.testing.tmpDir(.{});
@@ -2090,7 +2084,7 @@ test "L2 M1 in-stream overload excludes pre-send connect failures and keeps 10-m
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://p4-monotonic.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://p4-monotonic.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(0, 2) | bitRange(3, 1));
 
         var tmp = std.testing.tmpDir(.{});
@@ -2156,7 +2150,7 @@ test "L2 M1 explicit CLAUDE_CODE_MAX_RETRIES and evaluation_gated never exceed t
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://cap-env2.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://cap-env2.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(0, 1) | bitRange(2, 1));
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
@@ -2177,7 +2171,7 @@ test "L2 M1 explicit CLAUDE_CODE_MAX_RETRIES and evaluation_gated never exceed t
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://cap-env3.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://cap-env3.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(mask);
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
@@ -2198,7 +2192,7 @@ test "L2 M1 explicit CLAUDE_CODE_MAX_RETRIES and evaluation_gated never exceed t
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://cap-eval.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://cap-eval.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(mask);
 
         var gate = CountingGate{};
@@ -2336,7 +2330,7 @@ test "L2 M1 suspected replay retry after pre-send connect failures keeps overloa
         var srv = try harness.MockServer.startHttpCassette(&bodies, &statuses);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://m1-replay-default.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://m1-replay-default.localhost:{d}/v1/messages", .{srv.port});
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
         defer client.deinit();
@@ -2386,7 +2380,7 @@ test "L2 M1 suspected replay retry after pre-send connect failures keeps overloa
         var srv = try harness.MockServer.startHttpCassette(&bodies, &statuses);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://m1-replay-env3.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://m1-replay-env3.localhost:{d}/v1/messages", .{srv.port});
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
         defer client.deinit();

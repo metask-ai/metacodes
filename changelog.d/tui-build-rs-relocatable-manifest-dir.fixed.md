@@ -1,0 +1,1 @@
+- Fixed unnecessary `tui-rs` rebuilds and tests using paths from the previous workspace when reusing a Cargo `target/` directory.

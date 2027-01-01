@@ -47,7 +47,7 @@ def _write_signed_in(state, model=MODEL, effort="low"):
     os.chmod(path, 0o600)
 
 
-def _metask_offer_id(model, endpoint="https://napi.metask-ai.com/v1/messages"):
+def _metask_offer_id(model, endpoint="https://www.metask-ai.com/v1/messages"):
     digest = hashlib.sha256(b"metacodes.offer.v1")
     for field in ("metask", "default", "anthropic_messages", endpoint, model, ""):
         raw = field.encode()

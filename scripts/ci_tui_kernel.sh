@@ -27,7 +27,7 @@ test -n "$bundle"
 echo "::endgroup::"
 
 echo "::group::Build session_peer, the second application kernel_share runs beside the TUI"
-zig build session-peer -Dtarget="$target" -Doptimize=ReleaseSafe --prefix "$(native_path "$temp/tui-kernel-peer")"
+zig build session-peer -Dtarget="$target" --prefix "$(native_path "$temp/tui-kernel-peer")"
 peer="$temp/tui-kernel-peer/bin/session_peer"
 if [ "$windows" = 1 ]; then peer="$peer.exe"; fi
 if [ ! -f "$peer" ]; then

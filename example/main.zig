@@ -119,23 +119,21 @@ pub fn main(init: std.process.Init) !void {
         .{ @intFromEnum(generation), current_inventory },
     );
 
-    const api_key = if (std.c.getenv("METACODES_API_KEY")) |value|
-        std.mem.span(value)
-    else {
+    const api_key_owned = try @import("platform").paths.envOwnedZ(allocator, "METACODES_API_KEY");
+    defer if (api_key_owned) |value| allocator.free(value);
+    const api_key = api_key_owned orelse {
         std.debug.print(
             "plugin composition succeeded; set METACODES_API_KEY to run a live AgentSession\n",
             .{},
         );
         return;
     };
-    const model = if (std.c.getenv("METACODES_MODEL")) |value|
-        std.mem.span(value)
-    else
-        "claude-3-5-haiku-20241022";
-    const base_url: ?[]const u8 = if (std.c.getenv("METACODES_BASE_URL")) |value|
-        std.mem.span(value)
-    else
-        null;
+    const model_owned = try @import("platform").paths.envOwnedZ(allocator, "METACODES_MODEL");
+    defer if (model_owned) |value| allocator.free(value);
+    const model = model_owned orelse "claude-3-5-haiku-20241022";
+    const base_url_owned = try @import("platform").paths.envOwnedZ(allocator, "METACODES_BASE_URL");
+    defer if (base_url_owned) |value| allocator.free(value);
+    const base_url: ?[]const u8 = base_url_owned;
     const cwd = try mc.util_fs.getCwd(allocator);
 
     const session = try runtime_host.createSession(.{

@@ -21,6 +21,7 @@
 const std = @import("std");
 const time = @import("metacodes-base").util.time;
 const pfs = @import("platform").fs;
+const exe_lookup = @import("platform").exe_lookup;
 const sync = @import("platform").sync;
 const client_mod = @import("client.zig");
 const servers = @import("servers.zig");
@@ -74,6 +75,7 @@ const ClientEntry = struct {
 pub const Service = struct {
     allocator: std.mem.Allocator,
     cwd: []const u8, // owned;git workspace 门用
+    retired_cwds: std.ArrayList([]const u8) = .empty,
     abort: ?transport.AbortCheck = null, // M2:透传给每个 client 的等待,Ctrl+C 可中断
     waits: DiagnosticsWaits = .{},
 
@@ -131,10 +133,22 @@ pub const Service = struct {
         outside_workspace,
     };
 
+    pub fn setCwd(self: *Service, new_cwd: []const u8) !void {
+        const owned = try self.allocator.dupe(u8, new_cwd);
+        errdefer self.allocator.free(owned);
+        self.lock();
+        defer self.unlock();
+        try self.retired_cwds.append(self.allocator, self.cwd);
+        self.cwd = owned;
+    }
+
     /// 该文件是否应启动 LSP:git workspace 内 + 有对应 server。
     fn resolve(self: *Service, path: []const u8, git_buf: []u8, root_buf: []u8) Resolution {
         const def = servers.findServerForFile(path) orelse return .no_server;
-        const wsr = workspace.resolveWorkspaceForFile(path, self.cwd, git_buf);
+        self.lock();
+        const cwd = self.cwd;
+        self.unlock();
+        const wsr = workspace.resolveWorkspaceForFile(path, cwd, git_buf);
         if (!wsr.gated_in) return .outside_workspace; // 不在 git 仓 → 不启动
         const server_root = servers.resolveServerRoot(def, path, wsr.root, root_buf) orelse
             return .outside_workspace;
@@ -178,11 +192,13 @@ pub const Service = struct {
             self.unlock();
         }
 
-        // 解析 binary。
-        var bin_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const bin = servers.which(def.binary, &bin_buf) orelse {
-            self.markBroken(key);
-            return null;
+        var bin_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+        const bin = switch (servers.resolveBinary(def.binary, &bin_buf)) {
+            .launchable => |found| found,
+            .unsupported_wrapper, .not_found => {
+                self.markBroken(key);
+                return null;
+            },
         };
 
         // 构造 argv(binary + args,null 结尾)。
@@ -221,12 +237,12 @@ pub const Service = struct {
             return null;
         };
         // initialize(root → file:// URI)。失败 → shutdown + broken。
-        var uri_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-        const root_uri = std.fmt.bufPrint(&uri_buf, "file://{s}", .{root}) catch {
+        const root_uri = client_mod.pathToUri(self.allocator, root) catch {
             cl.shutdown();
             self.markBroken(key);
             return null;
         };
+        defer self.allocator.free(root_uri);
         cl.initialize(root_uri) catch {
             cl.shutdown();
             self.markBroken(key);
@@ -341,12 +357,12 @@ pub const Service = struct {
             .outside_workspace => return .{ .unavailable = .{ .reason = .outside_workspace } },
         };
         const cl = self.getOrSpawn(r.def, r.server_root) orelse {
-            // getOrSpawn 把所有失败都折成 null。用它自己第一步用的那个谓词(which)区分
-            // "根本没装" vs "装了但起不来/满员"——两者给用户的下一步动作完全不同。
-            return .{ .unavailable = if (servers.binaryAvailable(r.def))
-                .{ .reason = .server_unavailable, .detail = r.def.server_id }
-            else
-                .{ .reason = .server_not_installed, .detail = r.def.binary } };
+            var bin_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+            return .{ .unavailable = switch (servers.binaryStatus(r.def, &bin_buf)) {
+                .launchable => .{ .reason = .server_unavailable, .detail = r.def.server_id },
+                .unsupported_wrapper => .{ .reason = .unsupported_windows_wrapper, .detail = r.def.binary },
+                .not_found => .{ .reason = .server_not_installed, .detail = r.def.binary },
+            } };
         };
         // 同步文档 → server 有 overlay。失败=server 侧异常,不是"没符号"。
         _ = cl.openFile(path, text) catch
@@ -449,6 +465,8 @@ pub const Service = struct {
             e.value_ptr.deinit();
         }
         self.baselines.deinit();
+        for (self.retired_cwds.items) |old| self.allocator.free(old);
+        self.retired_cwds.deinit(self.allocator);
         self.allocator.free(self.cwd);
         const a = self.allocator;
         a.destroy(self);
@@ -635,4 +653,123 @@ test "Service e2e: 真 zls documentSymbol 抽 struct/function 符号(需装 zls)
     }
     try testing.expect(found_point);
     try testing.expect(found_add);
+}
+
+test "Service.setCwd updates workspace root and frees retired roots on shutdown" {
+    const a = testing.allocator;
+    var svc = try Service.create(a, "/tmp/old-root", null);
+    defer svc.shutdown();
+    try svc.setCwd("/tmp/new-worktree");
+    svc.lock();
+    const current = svc.cwd;
+    const retired = svc.retired_cwds.items.len;
+    svc.unlock();
+    try testing.expectEqualStrings("/tmp/new-worktree", current);
+    try testing.expectEqual(@as(usize, 1), retired);
+}
+
+fn copyBinaryForTest(src_path: []const u8, dst_path: []const u8) !void {
+    var src_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var dst_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const src_z = try std.fmt.bufPrintZ(&src_buf, "{s}", .{src_path});
+    const dst_z = try std.fmt.bufPrintZ(&dst_buf, "{s}", .{dst_path});
+    const in_fd = pfs.open(src_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (in_fd < 0) return error.OpenMockLspFailed;
+    defer pfs.close(in_fd);
+    const out_fd = pfs.open(dst_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o755);
+    if (out_fd < 0) return error.CreateMockLspCopyFailed;
+    defer pfs.close(out_fd);
+    var buf: [16 * 1024]u8 = undefined;
+    while (true) {
+        const n = pfs.read(in_fd, &buf);
+        if (n < 0) return error.ReadMockLspFailed;
+        if (n == 0) break;
+        if (!pfs.writeAll(out_fd, buf[0..@intCast(n)])) return error.WriteMockLspFailed;
+    }
+}
+
+test "Service e2e Windows: backslash workspace spawns mock LSP exe for diagnostics and symbols" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const paths = @import("platform").paths;
+    const util_fs = @import("metacodes-base").util.fs;
+
+    const mock_bin = (try paths.envOwned(a, "METACODES_TEST_MOCK_LSP_BIN")) orelse return error.MissingMockLspBin;
+    defer a.free(mock_bin);
+
+    var base_raw_buf: [512]u8 = undefined;
+    const base_raw = util_fs.testing.uniqueDir(&base_raw_buf, "cc-zig-lsp-win");
+    const base = try a.alloc(u8, base_raw.len);
+    defer a.free(base);
+    for (base_raw, base) |c, *out| out.* = if (c == '/') '\\' else c;
+    defer util_fs.removeTreeNoFollow(a, base, .{}) catch {};
+
+    const bin_dir = try std.fmt.allocPrint(a, "{s}\\bin", .{base});
+    defer a.free(bin_dir);
+    const fake_zls = try std.fmt.allocPrint(a, "{s}\\zls.exe", .{bin_dir});
+    defer a.free(fake_zls);
+    const repo = try std.fmt.allocPrint(a, "{s}\\Repo", .{base});
+    defer a.free(repo);
+    const gitdir = try std.fmt.allocPrint(a, "{s}\\.git", .{repo});
+    defer a.free(gitdir);
+    const build_zig = try std.fmt.allocPrint(a, "{s}\\build.zig", .{repo});
+    defer a.free(build_zig);
+    const src_dir = try std.fmt.allocPrint(a, "{s}\\src", .{repo});
+    defer a.free(src_dir);
+    const file = try std.fmt.allocPrint(a, "{s}\\main.zig", .{src_dir});
+    defer a.free(file);
+    const file_mixed = try std.fmt.allocPrint(a, "{s}/src\\main.zig", .{repo});
+    defer a.free(file_mixed);
+
+    try util_fs.mkdirParents(bin_dir);
+    try util_fs.mkdirParents(gitdir);
+    try util_fs.mkdirParents(src_dir);
+    writeFileZ(build_zig, "");
+    try copyBinaryForTest(mock_bin, fake_zls);
+
+    const saved_path = try paths.envOwned(a, "PATH");
+    defer {
+        paths.setEnvUtf8Alloc(a, "PATH", saved_path) catch {};
+        if (saved_path) |p| a.free(p);
+    }
+    const new_path = if (saved_path) |old|
+        try std.fmt.allocPrint(a, "{s};{s}", .{ bin_dir, old })
+    else
+        try a.dupe(u8, bin_dir);
+    defer a.free(new_path);
+    try paths.setEnvUtf8Alloc(a, "PATH", new_path);
+
+    const clean = "pub fn main() void {}\n";
+    const buggy = "pub fn main() void {\n    _ = MOCK_BAD;\n}\n";
+    writeFileZ(file, clean);
+
+    var svc = try Service.create(a, repo, null);
+    defer svc.shutdown();
+
+    svc.snapshotBaseline(file, clean);
+    writeFileZ(file, buggy);
+    const diag = svc.getDiagnostics(a, file, buggy);
+    defer a.free(diag);
+    try testing.expect(std.mem.indexOf(u8, diag, "<diagnostics") != null);
+    try testing.expect(std.mem.indexOf(u8, diag, "main.zig") != null);
+    try testing.expect(std.mem.indexOf(u8, diag, "ERROR") != null);
+    try testing.expect(std.mem.indexOf(u8, diag, "MOCK_LSP_DIAG") != null);
+
+    for ([_][]const u8{ file, file_mixed }) |target_file| {
+        const fetched = svc.fetchSymbols(a, target_file, clean);
+        var syms = switch (fetched) {
+            .ok => |s| s,
+            .unavailable => return error.SymbolCapabilityUnavailable,
+        };
+        defer syms.deinit();
+        try testing.expect(syms.items.len >= 2);
+        var found_point = false;
+        var found_add = false;
+        for (syms.items) |s| {
+            if (std.mem.eql(u8, s.name, "Point") and s.line_start == 1) found_point = true;
+            if (std.mem.eql(u8, s.name, "add") and s.kind == 12 and s.line_start == 6) found_add = true;
+        }
+        try testing.expect(found_point);
+        try testing.expect(found_add);
+    }
 }

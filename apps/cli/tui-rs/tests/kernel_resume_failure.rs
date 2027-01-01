@@ -13,7 +13,6 @@ use std::process::Output;
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::BIN;
 use common::CTRL_C;
 use common::ENTER;
 use common::MARKS_ENV;
@@ -163,7 +162,7 @@ impl World {
         args.extend(["--no-kitty", "--permission", "bypass"].map(str::to_string));
         args.extend(extra.iter().map(|a| a.to_string()));
         let spec = Spawn {
-            program: BIN,
+            program: common::bin(),
             args,
             cols: 100,
             rows: 30,
@@ -184,7 +183,7 @@ impl World {
     }
 
     fn piped(&self, extra: &[&str], stdin: &[u8]) -> Output {
-        let mut child = Command::new(BIN)
+        let mut child = Command::new(common::bin())
             .args(self.args())
             .args(extra)
             .env_clear()

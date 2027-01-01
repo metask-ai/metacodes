@@ -54,7 +54,7 @@ pub const EnsureOptions = struct {
     total_budget_ms: u64 = default_budget_ms,
     primary_budget_ms: u64 = default_primary_budget_ms,
     abort: ?*const abort_util.AbortSignal = null,
-    progress_ctx: ?*const anyopaque = null,
+    progress_ctx: ?*anyopaque = null,
     progress_cb: ?curl_download.ProgressFn = null,
     progress_interval_ms: u64 = curl_download.default_progress_interval_ms,
     inject_fallback_path: bool = true,
@@ -152,8 +152,8 @@ pub const StderrProgress = struct {
         std.debug.print("{s}\n", .{line});
     }
 
-    pub fn callback(raw: ?*const anyopaque, received_bytes: u64, total_bytes: u64) void {
-        const self: *StderrProgress = @ptrCast(@alignCast(@constCast(raw orelse return)));
+    pub fn callback(raw: ?*anyopaque, received_bytes: u64, total_bytes: u64) void {
+        const self: *StderrProgress = @ptrCast(@alignCast(raw orelse return));
         const now = self.now_ms_fn();
         const is_complete = total_bytes > 0 and received_bytes >= total_bytes;
         if (!self.announced.swap(true, .acq_rel)) {

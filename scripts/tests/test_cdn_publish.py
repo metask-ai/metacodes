@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import socketserver
 import subprocess
 import sys
 import tarfile
@@ -616,7 +617,14 @@ class PublishTests(unittest.TestCase):
         )
         env.start()
         self.addCleanup(env.stop)
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
+        class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+            def server_bind(self) -> None:
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = str(host)
+                self.server_port = int(port)
+
+        self.server = _LoopbackHTTPServer(("127.0.0.1", 0), LoopbackHandler)
         self.server.root = self.fake_root
         self.server.fallback = False
         self.server.forced = {}

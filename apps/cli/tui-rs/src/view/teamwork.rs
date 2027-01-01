@@ -2,6 +2,7 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
 use serde_json::Value;
+use unicode_width::UnicodeWidthStr;
 
 use super::pane::Pane;
 use super::theme;
@@ -13,16 +14,29 @@ use crate::app::teamwork::Stage;
 use crate::text::truncate_to_width;
 
 pub fn dialog_lines(p: &Pending, cols: u16) -> Vec<Line<'static>> {
+    dialog_lines_and_cursor(p, cols).0
+}
+
+pub fn dialog_lines_and_cursor(p: &Pending, cols: u16) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
     let mut pane = Pane::new(cols as usize);
     pane.rule();
     pane.blank();
     pane.text(APPROVE_PROMPT.trim_end());
+    let mut cursor = None;
     if p.stage == Stage::Editing {
         pane.text(EDIT_PROMPT);
         pane.paragraph(Style::default(), &format!("{}▏", p.edit));
+        if let Some(last) = pane.lines.last() {
+            let y = pane.lines.len() - 1;
+            let line_w: usize = last.spans.iter().map(|s| s.content.width()).sum();
+            let x = line_w
+                .saturating_sub("▏".width())
+                .min(pane.cols.saturating_sub(1));
+            cursor = Some((x as u16, y as u16));
+        }
     }
     pane.blank();
-    pane.lines
+    (pane.lines, cursor)
 }
 
 pub struct Row {

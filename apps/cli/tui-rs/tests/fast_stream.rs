@@ -162,7 +162,7 @@ fn a_long_reply_in_line_mode_prints_every_row_without_slowing_down() {
 
 fn line_mode_output(path: &std::path::Path, limit: Duration) -> String {
     let dir = path.parent().unwrap();
-    let mut child = std::process::Command::new(BIN)
+    let mut child = std::process::Command::new(bin())
         .args(["--fake-script", path.to_str().unwrap(), "--pace", "instant"])
         .env_clear()
         .env("HOME", dir)
@@ -175,7 +175,18 @@ fn line_mode_output(path: &std::path::Path, limit: Duration) -> String {
         .unwrap();
     {
         use std::io::Write;
-        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        match stdin.write_all(b"go\n") {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(err) => panic!("write: {err}"),
+        }
+        match stdin.flush() {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(err) => panic!("flush: {err}"),
+        }
+        drop(stdin);
     }
     let mut stdout = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {

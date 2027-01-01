@@ -166,6 +166,10 @@ pub fn release_held_escape() -> bool {
     lock_internal_event_reader().release_held_escape()
 }
 
+pub fn set_lone_esc_wait(wait: Duration) {
+    lock_internal_event_reader().set_lone_esc_wait(wait);
+}
+
 /// Checks if there is an [`Event`](enum.Event.html) available.
 ///
 /// Returns `Ok(true)` if an [`Event`](enum.Event.html) is available otherwise it returns `Ok(false)`.

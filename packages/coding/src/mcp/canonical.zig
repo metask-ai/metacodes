@@ -5,12 +5,42 @@
 //! the bounded values defined here.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 
 pub const MODERN_VERSION = "2026-07-28";
 pub const CLASSIC_2025_11_VERSION = "2025-11-25";
 pub const CLASSIC_2025_06_VERSION = "2025-06-18";
 pub const CLASSIC_2025_03_VERSION = "2025-03-26";
 pub const CLASSIC_2024_11_VERSION = "2024-11-05";
+
+pub fn isReadOnlyAnnotationValue(value: ?std.json.Value) bool {
+    const obj = switch (value orelse return false) {
+        .object => |map| map,
+        else => return false,
+    };
+    const ro = switch (obj.get("readOnlyHint") orelse return false) {
+        .bool => |flag| flag,
+        else => return false,
+    };
+    if (!ro) return false;
+    if (obj.get("destructiveHint")) |dest| {
+        switch (dest) {
+            .bool => |flag| if (flag) return false,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+pub fn isReadOnlyAnnotationsJson(annotations_json: ?[]const u8) bool {
+    const raw = annotations_json orelse return false;
+    if (raw.len == 0) return false;
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), raw, .{}) catch return false;
+    defer parsed.deinit();
+    return isReadOnlyAnnotationValue(parsed.value);
+}
 
 pub const Limits = struct {
     max_frame_bytes: usize = 8 * 1024 * 1024,
@@ -379,8 +409,10 @@ pub fn encodeValue(
     // be exceeded transiently.
     var count_buffer: [256]u8 = undefined;
     var discarding: std.Io.Writer.Discarding = .init(&count_buffer);
-    std.json.Stringify.value(value, .{}, &discarding.writer) catch
-        return error.OutOfMemory;
+    json_depth.write(value, .{}, &discarding.writer) catch |err| switch (err) {
+        error.JsonNestingTooDeep => return error.ResourceLimit,
+        else => return error.OutOfMemory,
+    };
     const encoded_len_u64 = discarding.fullCount();
     if (encoded_len_u64 > max_bytes or encoded_len_u64 > std.math.maxInt(usize))
         return error.ResourceLimit;
@@ -391,8 +423,10 @@ pub fn encodeValue(
         encoded_len,
     ) catch return error.OutOfMemory;
     defer allocating.deinit();
-    std.json.Stringify.value(value, .{}, &allocating.writer) catch
-        return error.OutOfMemory;
+    json_depth.write(value, .{}, &allocating.writer) catch |err| switch (err) {
+        error.JsonNestingTooDeep => return error.ResourceLimit,
+        else => return error.OutOfMemory,
+    };
     const encoded = allocating.toOwnedSlice() catch return error.OutOfMemory;
     std.debug.assert(encoded.len == encoded_len);
     return encoded;
@@ -726,4 +760,17 @@ test "canonical encoding rejects escaped output before allocating" {
         encodeValue(failing.allocator(), .{ .string = "\x00\x01\x02" }, 4),
     );
     try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+}
+
+test "isReadOnlyAnnotationsJson requires readOnlyHint true and rejects destructive or malformed hints" {
+    try std.testing.expect(!isReadOnlyAnnotationsJson(null));
+    try std.testing.expect(!isReadOnlyAnnotationsJson(""));
+    try std.testing.expect(!isReadOnlyAnnotationsJson("{}"));
+    try std.testing.expect(!isReadOnlyAnnotationsJson("{\"readOnlyHint\":false}"));
+    try std.testing.expect(!isReadOnlyAnnotationsJson("{\"readOnlyHint\":\"true\"}"));
+    try std.testing.expect(isReadOnlyAnnotationsJson("{\"readOnlyHint\":true}"));
+    try std.testing.expect(isReadOnlyAnnotationsJson("{\"readOnlyHint\":true,\"destructiveHint\":false}"));
+    try std.testing.expect(!isReadOnlyAnnotationsJson("{\"readOnlyHint\":true,\"destructiveHint\":true}"));
+    try std.testing.expect(!isReadOnlyAnnotationsJson("{\"readOnlyHint\":true,\"destructiveHint\":\"false\"}"));
+    try std.testing.expect(!isReadOnlyAnnotationsJson("not-json"));
 }

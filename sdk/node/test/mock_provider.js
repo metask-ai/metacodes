@@ -15,12 +15,12 @@ function sse(events) {
   return events.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join('');
 }
 
-function start(index) {
+function start(index, inputTokens = 11) {
   return ['message_start', {
     type: 'message_start',
     message: {
       id: `msg_${index}`, type: 'message', role: 'assistant', model: 'mock-model', content: [],
-      stop_reason: null, stop_sequence: null, usage: { input_tokens: 11, output_tokens: 1 },
+      stop_reason: null, stop_sequence: null, usage: { input_tokens: inputTokens, output_tokens: 1 },
     },
   }];
 }
@@ -32,9 +32,9 @@ function finish(stopReason) {
   ];
 }
 
-function textResponse(index, text) {
+function textResponse(index, text, inputTokens) {
   return sse([
-    start(index),
+    start(index, inputTokens),
     ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
     ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }],
     ['content_block_stop', { type: 'content_block_stop', index: 0 }],
@@ -109,12 +109,18 @@ async function startMockProvider(script) {
   const server = http.createServer((request, response) => {
     const chunks = [];
     request.on('data', (chunk) => chunks.push(chunk));
-    request.on('end', () => {
+    request.on('end', async () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       requests.push(body);
       authorizations.push(request.headers.authorization || '');
       const index = requests.length;
-      const step = steps.shift() || ['text', 'script exhausted'];
+      const next = steps.shift() || ['text', 'script exhausted'];
+      const step = typeof next === 'function' ? await next(body) : next;
+      if (step[0] === 'hold') {
+        response.setTimeout(5000, () => response.destroy());
+        step[1]();
+        return;
+      }
       if (step[0] === 'status') {
         const failure = JSON.stringify(step[3]);
         response.writeHead(step[1], { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(failure), ...step[2] });
@@ -129,7 +135,7 @@ async function startMockProvider(script) {
       else if (step[0] === 'tools') payload = toolsResponse(index, step[1]);
       else if (step[0] === 'echo') payload = textResponse(index, `saw: ${lastToolResult(body)}`);
       else if (step[0] === 'thinking_cut') payload = thinkingCutResponse(index, step[1]);
-      else payload = textResponse(index, step[1]);
+      else payload = textResponse(index, step[1], step[2]);
       response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Length': Buffer.byteLength(payload) });
       response.end(payload);
     });

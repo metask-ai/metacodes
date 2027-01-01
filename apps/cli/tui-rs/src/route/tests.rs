@@ -2007,3 +2007,43 @@ fn a_metask_messages_route_moves_only_to_a_model_offered_on_chat_completions_alo
         None
     );
 }
+
+fn retired_default_case() -> Case {
+    Case::new()
+        .stored_default("metask", "DeepSeek-V4.1-Flash-1017")
+        .gateway_lists(&["DeepSeek-V4.1-Flash-1017", "glm-5"])
+        .state_file(
+            "oauth/metask.json",
+            &json!({"schema_version": 1, "access_token": "sk-unit-stored", "refresh_token": "r", "expires_at": 1_000_000 + 3600, "gateway_url": "https://gw.example"}).to_string(),
+        )
+}
+
+#[test]
+fn a_stored_default_may_be_replaced_later_only_when_no_model_was_named() {
+    let unnamed = retired_default_case().chosen();
+    assert_eq!(unnamed.decision, Decision::StoredDefault);
+    assert!(matches!(
+        unnamed.start_model_source,
+        Some(crate::route::start::StartModelSource::StoredGlobal { .. })
+    ));
+
+    let mut by_flag = retired_default_case();
+    by_flag.flags.model = Some("glm-5".into());
+    let by_shell = retired_default_case().env("METACODES_MODEL", "glm-5");
+    for case in [by_flag, by_shell] {
+        let named = case.chosen();
+        assert_eq!(named.decision, Decision::StoredDefault);
+        assert_eq!(bound(&named), bound(&unnamed));
+        assert_eq!(
+            named.start_model_source,
+            Some(crate::route::start::StartModelSource::StoredKept {
+                model: "DeepSeek-V4.1-Flash-1017".into()
+            })
+        );
+    }
+
+    let by_file = retired_default_case()
+        .state_file(".env", "METACODES_MODEL=glm-5\n")
+        .chosen();
+    assert_eq!(by_file.start_model_source, unnamed.start_model_source);
+}

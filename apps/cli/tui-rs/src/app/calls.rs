@@ -20,6 +20,7 @@ pub enum Ask {
     RenameSession {
         session_id: String,
         custom_title: String,
+        folder: Option<String>,
     },
     Resume {
         id: String,
@@ -31,6 +32,9 @@ pub enum Ask {
     GoalRun(u32),
     GoalContinue,
     GoalRefresh {
+        epoch: u64,
+    },
+    RouteRefresh {
         epoch: u64,
     },
     SessionTitle {
@@ -70,6 +74,7 @@ impl Ask {
             Ask::RenameSession {
                 session_id,
                 custom_title,
+                folder: _,
             } => Call::RenameSession {
                 session_id: session_id.clone(),
                 custom_title: custom_title.clone(),
@@ -80,6 +85,7 @@ impl Ask {
             Ask::GoalRun(_) => Call::Goal(GoalCall::Get),
             Ask::GoalContinue => Call::GoalContinue,
             Ask::GoalRefresh { .. } => Call::Goal(GoalCall::Get),
+            Ask::RouteRefresh { .. } => Call::Json(crate::kernel::Slot::Describe, "{}".into()),
             Ask::Skill { run, .. } => Call::RunSkill(run.clone()),
             Ask::TeamworkInterview(request) => Call::TeamworkInterview(request.clone()),
             Ask::Mode(_) | Ask::Rebind { .. } => {
@@ -118,24 +124,25 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
         let title = super::sessions::current_title(kernel, id.as_deref());
         return Event::SessionTitle { epoch, title };
     }
+    if let Ask::RouteRefresh { epoch } = ask {
+        let route = bound_route(&*kernel);
+        return Event::KernelReply {
+            ask: Ask::RouteRefresh { epoch },
+            result: Ok(Reply::Json(route)),
+        };
+    }
     if matches!(ask, Ask::Rewind) {
         return Event::Rewound(super::oversize::rewind(kernel));
     }
     if let Ask::RenameSession {
         session_id,
         custom_title,
+        folder,
     } = ask
     {
-        let active_match = kernel.resume_id().as_deref() == Some(session_id.as_str());
-        let result = kernel
-            .call(&Call::RenameSession {
-                session_id,
-                custom_title,
-            })
-            .map(|reply| match reply {
-                Reply::Json(json) => json,
-                _ => String::new(),
-            });
+        let active_match =
+            folder.is_none() && kernel.resume_id().as_deref() == Some(session_id.as_str());
+        let result = kernel.rename_session_in(folder.as_deref(), &session_id, &custom_title);
         return Event::SessionRenamed {
             active_match,
             result,
@@ -385,28 +392,21 @@ pub fn approx_tokens(tokens: u64) -> String {
 
 pub fn compact_report(r: &CompactReport) -> String {
     match r.outcome {
-        CompactOutcome::Compacted => format!(
-            "Compacted the conversation: {} → {} context tokens.",
-            r.before_tokens, r.after_tokens
-        ),
-        CompactOutcome::NoChange if r.messages == 0 => "Nothing to compact: 0 messages.".into(),
-        CompactOutcome::NoChange if r.before_tokens > r.threshold => format!(
-            "Nothing to compact: {} messages, too few to compact.",
-            r.messages
-        ),
-        CompactOutcome::NoChange => format!(
-            "Nothing to compact: {} messages use about {} of {} tokens, and /compact acts past {}. Nearer the limit, metacodes compacts on its own and keeps a summary.",
-            r.messages,
-            approx_tokens(r.before_tokens),
-            approx_tokens(r.window_tokens),
-            approx_tokens(r.threshold)
-        ),
-        CompactOutcome::Degraded => {
-            "Compaction fell back to dropping older messages; the summary could not be made.".into()
+        CompactOutcome::Compacted => {
+            crate::l10n::compact_compacted(&r.before_tokens, &r.after_tokens)
         }
-        CompactOutcome::Aborted if r.reason.is_empty() => {
-            "Compaction cancelled; history was not changed.".into()
+        CompactOutcome::NoChange if r.messages == 0 => crate::l10n::compact_none_messages().into(),
+        CompactOutcome::NoChange if r.before_tokens > r.threshold => {
+            crate::l10n::compact_none_too_few(&r.messages)
         }
+        CompactOutcome::NoChange => crate::l10n::compact_none_threshold(
+            &r.messages,
+            &approx_tokens(r.before_tokens),
+            &approx_tokens(r.window_tokens),
+            &approx_tokens(r.threshold),
+        ),
+        CompactOutcome::Degraded => crate::l10n::compact_degraded().into(),
+        CompactOutcome::Aborted if r.reason.is_empty() => crate::l10n::compact_cancelled().into(),
         CompactOutcome::Aborted => compact_failure(&r.reason),
     }
 }
@@ -416,15 +416,12 @@ fn compact_failure(reason: &str) -> String {
     let reason = reason
         .strip_suffix("; the Conversation is unchanged")
         .unwrap_or(reason);
-    let retry = if reason.contains("checkpoint budget") {
-        ""
+    let inert = super::lines::inert(reason);
+    if reason.contains("checkpoint budget") {
+        crate::l10n::compact_failed(&inert)
     } else {
-        " Run /compact to try again."
-    };
-    format!(
-        "Compaction failed: {}; history was not changed.{retry}",
-        super::lines::inert(reason)
-    )
+        crate::l10n::compact_failed_retry(&inert)
+    }
 }
 
 fn result(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
@@ -487,7 +484,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             Err(err) => result(
                 state,
                 CellKind::ResultDanger,
-                &format!("/compact failed: {err}"),
+                &crate::l10n::compact_rpc_failed(&err),
             ),
         },
         Ask::SessionsQuery(q) => match outcome {
@@ -503,7 +500,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 }
                 result(
                     state,
-                    CellKind::CommandResult,
+                    CellKind::ResultDanger,
                     &super::sessions::unlisted_line(&err),
                 )
             }
@@ -540,15 +537,33 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                     .unwrap_or_else(|| state.info.permission_mode.clone()),
                 _ => state.info.permission_mode.clone(),
             };
-            let text = format!("permission mode: {}", crate::permission_mode::title(&mode));
+            let text = crate::l10n::mode_current(&crate::permission_mode::shown_title(&mode));
             result(state, CellKind::CommandResult, &text)
         }
         Ask::Mode(Some(mode)) => match outcome {
             Ok(_) => {
                 state.info.permission_mode = super::reports::internal_mode(&mode).to_string();
                 state.pending_mode = None;
-                let text = format!("permission mode → {}", crate::permission_mode::title(&mode));
+                let text = crate::l10n::mode_changed(&crate::permission_mode::shown_title(&mode));
                 result(state, CellKind::CommandResult, &text)
+            }
+            Err(err) if err.starts_with(super::BUSY) => {
+                let internal = super::reports::internal_mode(&mode);
+                if internal == state.info.permission_mode {
+                    state.pending_mode = None;
+                    let text = format!(
+                        "permission mode is already {}",
+                        crate::permission_mode::title(internal)
+                    );
+                    result(state, CellKind::CommandResult, &text)
+                } else {
+                    state.pending_mode = Some(internal.to_string());
+                    let text = format!(
+                        "Will switch permission mode to {} after the current action finishes.",
+                        crate::permission_mode::title(internal)
+                    );
+                    result(state, CellKind::Notice, &text)
+                }
             }
             Err(err) => result(state, CellKind::ResultDanger, &err),
         },
@@ -578,6 +593,13 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         Ask::TeamworkInterview(_) => super::teamwork::interview_started(state, outcome.map(|_| ())),
         Ask::GoalContinue => match outcome {
             Ok(_) => {
+                if let Some(left) = state.loop_remaining {
+                    state.transcript.push(
+                        CellKind::ResultDim,
+                        &format!("[loop continuation: {left} remaining]"),
+                    );
+                    state.transcript.scroll_to_bottom();
+                }
                 state.start_generating();
                 vec![Effect::RedrawNow]
             }
@@ -592,8 +614,116 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             }
             Vec::new()
         }
+        Ask::RouteRefresh { epoch } => {
+            if epoch == state.session_epoch
+                && let Ok(Reply::Json(json)) = outcome
+                && route_changed(state, &json)
+            {
+                let reload = super::reports::adopt_route(state, &json);
+                return vec![reload, Effect::Redraw];
+            }
+            Vec::new()
+        }
         Ask::SessionTitle { .. } => Vec::new(),
     }
+}
+
+pub fn perform_switch_folder<K: Kernel + ?Sized>(
+    state: &UiState,
+    kernel: &mut K,
+    folder: &str,
+    folder_label: String,
+    target: crate::kernel::OpenTarget,
+) -> Event {
+    let result = kernel
+        .switch_folder(std::path::Path::new(folder), &target)
+        .map(|outcome| {
+            let info = kernel.session_info();
+            let home = state.permission_places.home.clone();
+            let permission_places = super::settings::PermissionPlaces::discover(
+                std::path::Path::new(&info.cwd),
+                home.clone(),
+            )
+            .with_cli(state.permission_places.cli.clone());
+            let route = kernel.route_summary();
+            let offer_in_use = kernel.current_offer();
+            let failure_route = kernel.failure_route();
+            let offers_json = kernel.model_offers().ok();
+            let skills_bound = super::skills::catalog_request(
+                &info.cwd,
+                home.as_deref(),
+                state.state_root.as_deref(),
+            )
+            .map(|request| {
+                kernel
+                    .call(&Call::Json(crate::kernel::Slot::SkillBind, request))
+                    .and_then(|reply| match reply {
+                        Reply::Json(json) => Ok(json),
+                        _ => Err("InvalidResponse".to_string()),
+                    })
+            });
+            let goal_json = if outcome.deferred_target.is_none() {
+                kernel
+                    .call(&Call::Goal(GoalCall::Get))
+                    .ok()
+                    .and_then(|reply| match reply {
+                        Reply::Json(json) => Some(json),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            Box::new(super::SwitchedFolder {
+                start_model_source: kernel.start_model_source(),
+                has_endpoint_override: kernel.has_endpoint_override(),
+                info,
+                messages: outcome.messages,
+                deferred_target: outcome.deferred_target,
+                permission_places,
+                route,
+                offer_in_use,
+                failure_route,
+                offers_json,
+                skills_bound,
+                goal_json,
+            })
+        });
+    Event::FolderSwitched {
+        folder_label,
+        target,
+        result,
+    }
+}
+
+fn route_changed(state: &UiState, json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    let model = v["model"].as_str();
+    let model_line = v["model_line"].as_str();
+    let offer = v["offer"].as_str();
+    let provider = v["provider"].as_str();
+    let route_model = match (
+        v["provider_id"].as_str().filter(|s| !s.is_empty()),
+        v["model_id"].as_str().filter(|s| !s.is_empty()),
+    ) {
+        (Some(p), Some(m)) => Some(super::model_picker::ModelKey::new(p, m)),
+        _ => None,
+    };
+    let endpoint = v["endpoint"].as_str();
+    let credential = v["credential"].as_str();
+    let effort = v["effort"].as_str().filter(|e| !e.is_empty());
+    if route_model.is_none() {
+        return false;
+    }
+    model.is_some_and(|m| m != state.info.model)
+        || model_line.is_some_and(|l| l != state.info.model_line)
+        || offer != state.offer_in_use.as_deref()
+        || provider != state.route_provider.as_deref()
+        || route_model != state.route_model
+        || endpoint != state.route_endpoint.as_deref()
+        || credential != state.credential_label.as_deref()
+        || effort != state.effort.as_deref()
 }
 
 pub fn push_spans(state: &mut UiState, rows: Vec<crate::text::markdown::Spans>) {

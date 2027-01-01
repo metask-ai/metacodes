@@ -6,6 +6,7 @@
 //! M1.5 起加入 AbortSignal + SIGINT 绑定。signal handler 只做 atomic store，async-signal-safe。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const session_auth = @import("metacodes-base").app.session_auth;
 const session_host = @import("metacodes-base").app.session_host;
 const reports = @import("metacodes-base").app.config_reports;
@@ -126,6 +127,7 @@ const model_listing_mod = @import("model_listing.zig");
 const route_strings_mod = @import("app/route_strings.zig");
 pub const route_state_mod = @import("app/route_state.zig");
 pub const metask_session_list_mod = @import("app/metask_session_list.zig");
+const routing_mod = @import("routing.zig");
 pub const metask_listing_mod = @import("metacodes-internal").api.metask_listing;
 const sign_out_mod = @import("app/sign_out.zig");
 const presets_mod = @import("app/presets.zig");
@@ -405,11 +407,24 @@ pub const SessionFactory = struct {
     pub const Source = struct {
         config: types.Config,
         api_key: []const u8,
+        metask_custom_base_url: bool = false,
+        check_retired_stored_global: bool = false,
+        cli_reasoning_effort_explicit: bool = false,
+        model_named: bool = false,
     };
 
     config: types.Config,
     api_key: []const u8,
     first: ?*App = null,
+    sync_mutex: sync.Mutex = .{},
+    retired_model_owned: ?[]u8 = null,
+    retired_base_url_owned: ?[]u8 = null,
+    retired_web_search_url_owned: ?[]u8 = null,
+    retired_web_search_model_owned: ?[]u8 = null,
+    metask_custom_base_url: bool = false,
+    check_retired_stored_global: bool = false,
+    cli_reasoning_effort_explicit: bool = false,
+    model_named: bool = false,
 
     pub fn take(gpa: std.mem.Allocator, source: Source, first: ?*App, keep_first: bool) !SessionFactory {
         if (first) |app| app.detachSigintAbort();
@@ -429,17 +444,77 @@ pub const SessionFactory = struct {
 
     pub fn init(gpa: std.mem.Allocator, source: Source, first: ?*const App) !SessionFactory {
         var config = source.config;
-        config.state_root = try gpa.dupe(u8, if (first) |app| app.stateRoot() else config.state_root);
-        errdefer gpa.free(config.state_root);
-        const sessions = if (first) |app| app.sessionsRoot() else if (config.sessions_root.len > 0) config.sessions_root else config.state_root;
-        config.sessions_root = try gpa.dupe(u8, sessions);
+        const state_root = try gpa.dupe(u8, if (first) |app| app.stateRoot() else config.state_root);
+        errdefer gpa.free(state_root);
+        const sessions = if (first) |app| app.sessionsRoot() else if (config.sessions_root.len > 0) config.sessions_root else state_root;
+        const sessions_root = try gpa.dupe(u8, sessions);
+        errdefer gpa.free(sessions_root);
+        config.state_root = state_root;
+        config.sessions_root = sessions_root;
         config.session_id = null;
         config.resume_session = null;
-        return .{ .config = config, .api_key = source.api_key };
+        var factory: SessionFactory = .{
+            .config = config,
+            .api_key = source.api_key,
+            .metask_custom_base_url = source.metask_custom_base_url,
+            .check_retired_stored_global = source.check_retired_stored_global,
+            .cli_reasoning_effort_explicit = source.cli_reasoning_effort_explicit,
+            .model_named = source.model_named,
+        };
+        if (first) |app| {
+            if (app.retired_built_in_global_switched) {
+                try factory.adoptRetiredSwitchLocked(gpa, app);
+            }
+            if (app.retired_built_in_global_checked) {
+                factory.check_retired_stored_global = false;
+            }
+        }
+        return factory;
+    }
+
+    fn adoptRetiredSwitchLocked(self: *SessionFactory, gpa: std.mem.Allocator, app: *const App) std.mem.Allocator.Error!void {
+        if (self.retired_model_owned != null) return;
+        const owned_model = try gpa.dupe(u8, app.activeModel());
+        errdefer gpa.free(owned_model);
+        const owned_base_url: ?[]u8 = if (app.config.base_url) |url| try gpa.dupe(u8, url) else null;
+        errdefer if (owned_base_url) |url| gpa.free(url);
+        var owned_ws_url: ?[]u8 = null;
+        errdefer if (owned_ws_url) |url| gpa.free(url);
+        var owned_ws_model: ?[]u8 = null;
+        errdefer if (owned_ws_model) |model| gpa.free(model);
+        var next_web_search = app.config.web_search;
+        if (next_web_search) |*ws| {
+            const url = try gpa.dupe(u8, ws.url);
+            owned_ws_url = url;
+            const model = try gpa.dupe(u8, ws.model);
+            owned_ws_model = model;
+            ws.url = url;
+            ws.model = model;
+        }
+        self.retired_model_owned = owned_model;
+        self.retired_base_url_owned = owned_base_url;
+        self.retired_web_search_url_owned = owned_ws_url;
+        self.retired_web_search_model_owned = owned_ws_model;
+        self.config.model = owned_model;
+        self.config.reasoning_effort = app.config.reasoning_effort;
+        self.config.provider_kind = app.config.provider_kind;
+        self.config.openai_protocol = app.config.openai_protocol;
+        self.config.auth_scheme = app.config.auth_scheme;
+        self.config.dialect = app.config.dialect;
+        self.config.base_url = owned_base_url;
+        self.config.web_search = next_web_search;
+    }
+
+    fn freeRetiredOwned(self: *const SessionFactory, gpa: std.mem.Allocator) void {
+        if (self.retired_model_owned) |m| gpa.free(m);
+        if (self.retired_base_url_owned) |url| gpa.free(url);
+        if (self.retired_web_search_url_owned) |url| gpa.free(url);
+        if (self.retired_web_search_model_owned) |m| gpa.free(m);
     }
 
     pub fn deinit(self: *const SessionFactory, gpa: std.mem.Allocator) void {
         if (self.first) |app| app.deinit();
+        self.freeRetiredOwned(gpa);
         gpa.free(self.config.sessions_root);
         gpa.free(self.config.state_root);
     }
@@ -470,36 +545,72 @@ pub const SessionFactory = struct {
             error.OutOfMemory => return error.CreateFailed,
         };
         const persisted = SessionFiles.hasTranscript(saved.dir);
-        if (restore and !persisted) {
+        if (!persisted) {
             const raw_cwd = @import("metacodes-base").util.fs.getCwd(gpa) catch return error.CreateFailed;
             defer gpa.free(raw_cwd);
             const legacy_root: ?transcript.StateRoot = if (@import("metacodes-base").util.state_root.legacySessionsRoot()) |p| .{ .path = p } else null;
-            const found = (transcript.resolveExistingSessionDirWithLegacyRoot(gpa, .{ .path = self.config.sessions_root }, legacy_root, raw_cwd, id) catch return error.CreateFailed) orelse return error.TranscriptNotFound;
-            defer found.deinit(gpa);
-            transcript.checkWritableFormat(found.path, gpa) catch |err| switch (err) {
-                error.UnsupportedTranscriptFormat => {
-                    diagnostic.* = SessionFiles.diagnosticAt(found.path, gpa);
-                    return error.UnsupportedTranscriptFormat;
-                },
-                error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return error.RestoreFailed,
-                error.OutOfMemory => return error.CreateFailed,
-            };
-            if (!SessionFiles.hasTranscript(found.path)) return error.TranscriptNotFound;
+            const found_opt = transcript.resolveExistingSessionDirWithLegacyRoot(gpa, .{ .path = self.config.sessions_root }, legacy_root, raw_cwd, id) catch return error.CreateFailed;
+            if (found_opt) |found| {
+                defer found.deinit(gpa);
+                if (!restore) {
+                    if (SessionFiles.hasTranscript(found.path)) return error.TranscriptExists;
+                    return saved;
+                }
+                transcript.checkWritableFormat(found.path, gpa) catch |err| switch (err) {
+                    error.UnsupportedTranscriptFormat => {
+                        diagnostic.* = SessionFiles.diagnosticAt(found.path, gpa);
+                        return error.UnsupportedTranscriptFormat;
+                    },
+                    error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return error.RestoreFailed,
+                    error.OutOfMemory => return error.CreateFailed,
+                };
+                if (!SessionFiles.hasTranscript(found.path)) return error.TranscriptNotFound;
+                return saved;
+            }
+            if (restore) return error.TranscriptNotFound;
             return saved;
         }
-        if (!restore and persisted) return error.TranscriptExists;
+        if (!restore) return error.TranscriptExists;
         return saved;
     }
 
-    pub fn open(self: *const SessionFactory, gpa: std.mem.Allocator, io: std.Io, id: *const Id, restore: bool) !*App {
+    pub fn open(self: *SessionFactory, gpa: std.mem.Allocator, io: std.Io, id: *const Id, restore: bool) !*App {
+        self.sync_mutex.lock();
         var config = self.config;
+        const check_retired = self.check_retired_stored_global;
+        const metask_custom_base_url = self.metask_custom_base_url;
+        const cli_reasoning_effort_explicit = self.cli_reasoning_effort_explicit;
+        self.sync_mutex.unlock();
+
         config.session_id = id.asSlice();
         if (restore) config.resume_session = .{ .query = id.asSlice() };
-        const app = try App.init(gpa, io, config, self.api_key);
+        const app = try App.initWithOptions(gpa, io, config, self.api_key, .{
+            .metask_custom_base_url = metask_custom_base_url,
+            .check_retired_stored_global = check_retired,
+            .cli_reasoning_effort_explicit = cli_reasoning_effort_explicit,
+            .model_named = self.model_named,
+        });
         if (app.transcript_meta_error) |err| if (err == error.MigrationLockBusy) {
             app.deinit();
             return error.MigrationLockBusy;
         };
+        if (check_retired and app.retired_built_in_global_checked) {
+            const adopt_err: ?std.mem.Allocator.Error = blk: {
+                self.sync_mutex.lock();
+                defer self.sync_mutex.unlock();
+                if (self.check_retired_stored_global) {
+                    if (app.retired_built_in_global_switched) {
+                        self.adoptRetiredSwitchLocked(gpa, app) catch |err| break :blk err;
+                    }
+                    self.check_retired_stored_global = false;
+                }
+                break :blk null;
+            };
+            if (adopt_err) |err| {
+                app.deinit();
+                return err;
+            }
+        }
         return app;
     }
 };
@@ -640,6 +751,14 @@ pub const App = struct {
     openrouter_retry_pause_ms: u32 = 2000,
     metask_session_list: metask_session_list_mod.Schedule = .{},
     metask_listed_beside: bool = false,
+    metask_live_listing_complete: bool = false,
+    metask_custom_base_url: bool = false,
+    model_named: bool = false,
+    retired_built_in_global_checked: bool = false,
+    retired_built_in_global_switched: bool = false,
+    metask_live_gateway: ?[]u8 = null,
+    metask_live_previous_kept: ?[]u8 = null,
+    startup_warned_model: ?[]const u8 = null,
     /// The REPL hosts this App: catalogs may refresh in the background
     /// (`InitOptions.models_cache`).
     background_catalogs: bool = false,
@@ -967,7 +1086,7 @@ pub const App = struct {
     /// What a host settles before `App.init` instead of leaving it to init.
     pub const MetaskStartListing = union(enum) {
         not_needed,
-        live: struct { body: []const u8, at_ms: i64 },
+        live: struct { body: []const u8, at_ms: i64, complete: bool = true, previous_kept: ?[]const u8 = null },
         kept: []const u8,
         failed: []const u8,
     };
@@ -995,6 +1114,11 @@ pub const App = struct {
         command_name: []const u8 = "",
         command_line_base_url: ?[]const u8 = null,
         handed_key: ?[]const u8 = null,
+        startup_warned_model: ?[]const u8 = null,
+        metask_custom_base_url: bool = false,
+        check_retired_stored_global: bool = false,
+        cli_reasoning_effort_explicit: bool = false,
+        model_named: bool = false,
     };
 
     pub const LocalRoute = presets_mod.LocalRoute;
@@ -1073,8 +1197,11 @@ pub const App = struct {
             .startup_notice = options.startup_notice,
             .startup_alert = options.startup_alert,
             .command_name = options.command_name,
-            .openrouter_background = options.models_cache and std.c.getenv("METACODES_NO_PROBE") == null,
-            .metask_session_list = .{ .background = options.models_cache and std.c.getenv("METACODES_NO_PROBE") == null },
+            .openrouter_background = options.models_cache and !@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE"),
+            .metask_session_list = .{ .background = options.models_cache and !@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE") },
+            .startup_warned_model = options.startup_warned_model,
+            .metask_custom_base_url = options.metask_custom_base_url,
+            .model_named = options.model_named,
             // 本会话身份(路由 + transcript 目录)。`--session <id>` 显式指定(subprocess resume 复用
             // 挂起 session 的目录,task#20);否则 gen 新的。非法/非 24-char id 回退 gen。
             .session_id = if (config.session_id) |s|
@@ -1140,9 +1267,7 @@ pub const App = struct {
         }
         // Bedrock 后端:仅当 provider_kind==.bedrock 才建(Converse + AWS event stream)。
         if (config.provider_kind == .bedrock) {
-            app.bedrock_client = bedrock_mod.BedrockClient.init(allocator, provider_io.io(), api_key, config.model, config.base_url);
-            app.bedrock_client.?.overrides = buildOverridesFromConfig(config);
-            app.bedrock_client.?.reasoning_effort = config.reasoning_effort;
+            app.bedrock_client = initBedrockClient(allocator, provider_io.io(), api_key, config.model, config.base_url, config);
         }
 
         // A Metask login is process-scoped: retain the same Session object
@@ -1322,6 +1447,8 @@ pub const App = struct {
         // fields as unknown rather than inheriting the historical static
         // inventory.
         errdefer app.metask_session_list.deinit(allocator);
+        errdefer if (app.metask_live_gateway) |gw| allocator.free(gw);
+        errdefer if (app.metask_live_previous_kept) |kept_body| allocator.free(kept_body);
         if (config.metask_oauth_selected) if (config.provider_profile) |profile_name| if (std.ascii.eqlIgnoreCase(profile_name, "metask")) metask_catalog: {
             if (app.oauth_session) |*session| if (session.tokens) |tokens| {
                 var gateway_buffer: [1024]u8 = undefined;
@@ -1339,8 +1466,15 @@ pub const App = struct {
                     .kept => |body| body,
                     .not_needed, .failed => null,
                 };
+                const prior_kept_before_fetch = if (options.metask_start_listing == .not_needed) metask_listing_mod.kept(app.allocator, app.stateRoot(), session_route) else null;
+                defer if (prior_kept_before_fetch) |body| app.allocator.free(body);
+                var fetched_complete = false;
                 const fetched: ?[]u8 = if (options.metask_start_listing != .not_needed) null else switch (metask_listing_mod.fetch(app.allocator, provider_io.io(), session_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
-                    .body => |body| body,
+                    .body => |body| blk: {
+                        fetched_complete = true;
+                        break :blk body;
+                    },
+                    .truncated => |body| body,
                     .refused => blk: {
                         @import("metacodes-internal").util.log.warn("catalog", "Metask /v1/models fetch failed: the sign-in was refused", .{});
                         break :blk null;
@@ -1351,24 +1485,62 @@ pub const App = struct {
                     },
                 };
                 defer if (fetched) |body| app.allocator.free(body);
-                const kept_list = if (fetched == null and handed == null and options.metask_start_listing == .not_needed) metask_listing_mod.kept(app.allocator, app.stateRoot(), session_route) else null;
-                defer if (kept_list) |body| app.allocator.free(body);
+                const truncated_live = (fetched != null and !fetched_complete) or
+                    (options.metask_start_listing == .live and !options.metask_start_listing.live.complete);
+                const remembered_fallback = if (truncated_live) metask_listing_mod.rememberedCopy(app.allocator, app.stateRoot(), session_route) else null;
+                defer if (remembered_fallback) |body| app.allocator.free(body);
+                const disk_kept_fallback = if (truncated_live and remembered_fallback == null and prior_kept_before_fetch == null)
+                    metask_listing_mod.kept(app.allocator, app.stateRoot(), session_route)
+                else
+                    null;
+                defer if (disk_kept_fallback) |body| app.allocator.free(body);
+                const kept_list: ?[]const u8 = prior_kept_before_fetch orelse disk_kept_fallback;
                 const now_ms = @import("metacodes-internal").util.time.nowMs();
                 app.metask_session_list.missedAtStart(now_ms);
-                const listing = fetched orelse handed orelse kept_list orelse break :metask_catalog;
+                const fallback_complete: ?[]const u8 = if (truncated_live) (remembered_fallback orelse kept_list) else null;
+                const live_or_kept = fetched orelse handed orelse kept_list orelse break :metask_catalog;
+                const gateway_owned = !options.metask_custom_base_url and
+                    routing_mod.sessionGatewayMatches(session, gateway) and
+                    (if (config.base_url) |base_url| routing_mod.requestGatewayMatches(base_url, gateway) else true);
                 const host = app.providerHost() catch |err| {
                     @import("metacodes-internal").util.log.warn("catalog", "Metask provider host unavailable: {s}", .{@errorName(err)});
                     break :metask_catalog;
                 };
-                if (host.ingestMetask(gateway, listing, .messages_and_chat)) |_| {
-                    if (fetched != null) {
-                        metask_listing_mod.keep(app.allocator, app.stateRoot(), session_route, listing);
+                var active_listing: []const u8 = live_or_kept;
+                if (truncated_live) {
+                    var adopted_fallback = false;
+                    if (fallback_complete) |prev| {
+                        if (host.ingestMetask(gateway, prev, .messages_and_chat)) |_| {
+                            active_listing = prev;
+                            metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, prev);
+                            @import("metacodes-internal").util.log.warn("catalog", "Metask's model list is the one kept from an earlier answer", .{});
+                            adopted_fallback = true;
+                        } else |_| {}
+                    }
+                    if (!adopted_fallback) {
+                        if (host.ingestMetask(gateway, live_or_kept, .messages_and_chat)) |_| {} else |err| {
+                            @import("metacodes-internal").util.log.warn("catalog", "Metask model ingestion failed: {s}", .{@errorName(err)});
+                        }
+                    }
+                } else if (host.ingestMetask(gateway, live_or_kept, .messages_and_chat)) |_| {
+                    if (fetched != null and fetched_complete) {
+                        metask_listing_mod.keep(app.allocator, app.stateRoot(), session_route, live_or_kept);
                         app.metask_session_list.listedAt(now_ms);
-                    } else if (options.metask_start_listing == .live) {
-                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, listing);
+                        if (gateway_owned) {
+                            app.metask_live_listing_complete = true;
+                            app.metask_live_gateway = app.allocator.dupe(u8, gateway) catch null;
+                            app.metask_live_previous_kept = if (prior_kept_before_fetch) |b| app.allocator.dupe(u8, b) catch null else null;
+                        }
+                    } else if (options.metask_start_listing == .live and options.metask_start_listing.live.complete) {
+                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, live_or_kept);
                         app.metask_session_list.listedAt(options.metask_start_listing.live.at_ms);
+                        if (gateway_owned) {
+                            app.metask_live_listing_complete = true;
+                            app.metask_live_gateway = app.allocator.dupe(u8, gateway) catch null;
+                            app.metask_live_previous_kept = if (options.metask_start_listing.live.previous_kept) |b| app.allocator.dupe(u8, b) catch null else null;
+                        }
                     } else {
-                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, listing);
+                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, live_or_kept);
                         @import("metacodes-internal").util.log.warn("catalog", "Metask's model list is the one kept from an earlier answer", .{});
                     }
                 } else |err| {
@@ -1379,7 +1551,7 @@ pub const App = struct {
                 // dynamic profile replacement so picker/turn-boundary
                 // state points at the new offer generation.
                 app.seedStartupSelection(host);
-                app.api_client.catalog.loadFromModelsListJson(listing) catch |err| {
+                app.api_client.catalog.loadFromModelsListJson(active_listing) catch |err| {
                     @import("metacodes-internal").util.log.debug("catalog", "Metask client catalog parse failed: {s}", .{@errorName(err)});
                 };
                 app.syncClientCatalogs();
@@ -1410,7 +1582,7 @@ pub const App = struct {
                 @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped (no model is set up)", .{});
             } else if (namedByStartAlias(app.allocator, config.provider_profile)) {
                 @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped ({s} is an alias that starts on the compiled list)", .{config.provider_profile.?});
-            } else if ((std.c.getenv("METACODES_NO_PROBE") == null or options.metask_start_listing == .kept) and !metask_session_active) {
+            } else if ((!@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE") or options.metask_start_listing == .kept) and !metask_session_active) {
                 // The account's key list waits for the `/models` key menu (ensureApiKeyCatalog).
                 app.api_key_catalog_load = .deferred;
                 app.loadModelCatalog(options.models_cache, options.metask_start_listing);
@@ -1439,7 +1611,7 @@ pub const App = struct {
             app.initBorrowedSessionDir() catch |err| {
                 @import("metacodes-internal").util.log.warn("transcript", "borrowed session dir failed: {s}", .{@errorName(err)});
             };
-        } else if (bound or config.session_id != null) app.initTranscriptWriter() catch |err| {
+        } else if (bound or config.session_id != null) app.initTranscriptWriter(if (config.resume_session != null) .resume_existing else .create_or_open) catch |err| {
             @import("metacodes-internal").util.log.warn("transcript", "init failed: {s} (session will not persist)", .{@errorName(err)});
         };
 
@@ -1529,6 +1701,13 @@ pub const App = struct {
             .out_of_process = config.teammate_out_of_process, // SW6:--teammate-mode process
             .teammate_args = .{ .ctx = app, .appendFn = appendTeammateArgs, .handedKeyFn = handedTeammateKey },
         };
+
+        errdefer if (app.model_switch_owned) |m| allocator.free(m);
+        if (options.check_retired_stored_global and app.metask_live_listing_complete) {
+            if (app.providerHost()) |host| {
+                app.applyRetiredBuiltInGlobalSelection(host, options.cli_reasoning_effort_explicit);
+            } else |_| {}
+        }
 
         // LSP 服务(默认开,`--no-lsp` 关)。**建 Service ≠ 起 language server**:这里只装一个
         // 惰性管理器 + idle reaper 线程;真正 spawn 要等某个文件同时满足"有注册 server + 二进制
@@ -1962,7 +2141,7 @@ pub const App = struct {
     /// a session-scoped choice and the first turn have somewhere to persist.
     fn adoptBoundRoute(app: *App, origin: route_state_mod.CredentialOrigin) void {
         app.route_state = .{ .bound = origin };
-        if (app.transcript_writer == null and app.borrowed_session_dir == null) app.initTranscriptWriter() catch |err| {
+        if (app.transcript_writer == null and app.borrowed_session_dir == null) app.initTranscriptWriter(.create_or_open) catch |err| {
             @import("metacodes-internal").util.log.warn("transcript", "init failed: {s} (session will not persist)", .{@errorName(err)});
         };
     }
@@ -2067,8 +2246,10 @@ pub const App = struct {
             break :blk pfs.exists(path.ptr);
         };
         const host: ?*provider_host_mod.Host = app.providerHost() catch null;
+        var process_env = provider_credential_mod.ProcessEnv.init(app.allocator);
+        defer process_env.deinit();
         const keys: []const []const u8 = if (host) |found|
-            try route_state_mod.environmentKeys(arena, found.registry.profiles.items, provider_credential_mod.EnvLookup.process())
+            try route_state_mod.environmentKeys(arena, found.registry.profiles.items, process_env.lookup())
         else
             &.{};
         const missing: ?route_state_mod.MissingProvider = switch (reason) {
@@ -2139,9 +2320,8 @@ pub const App = struct {
             // where the key came from.
             .env => blk: {
                 const profile = host.registry.findById(binding.provider_id) orelse break :blk .unknown;
-                const env = provider_credential_mod.EnvLookup.process();
                 for (profile.env_aliases) |alias| {
-                    if (env.get(alias.name) != null) break :blk .environment;
+                    if (platform_paths.envIsSet(alias.name)) break :blk .environment;
                 }
                 break :blk .local_config;
             },
@@ -2265,7 +2445,7 @@ pub const App = struct {
             restoreMetaskOffers(host, previous_profile, previous_selection);
         }
 
-        try host.ingestMetask(attempt.route.gateway_origin, document, .messages);
+        try host.ingestMetask(attempt.route.gateway_origin, document, .messages_and_chat);
         const offer = for (host.kernel.catalogSnapshot().items()) |*candidate| {
             if (candidate.provider_id.eqlText("metask") and
                 std.mem.eql(u8, candidate.request_model_id, sign_in.model) and
@@ -2635,7 +2815,7 @@ pub const App = struct {
         }
         return .{
             .session = session,
-            .key_in_shell = provider_credential_mod.EnvLookup.process().get("METASK_API_KEY") != null,
+            .key_in_shell = platform_paths.envIsSet("METASK_API_KEY"),
             .key_in_local_config = app.localConfigHasMetaskKey(),
         };
     }
@@ -2751,9 +2931,8 @@ pub const App = struct {
             };
         }
         const profile = host.registry.findById(provider_id) orelse return result;
-        const env = provider_credential_mod.EnvLookup.process();
         for (profile.env_aliases) |alias| {
-            if (env.get(alias.name) != null) {
+            if (platform_paths.envIsSet(alias.name)) {
                 result.shell_variable = alias.name;
             } else if (app.credentialEnvFallback().get(alias.name) != null) {
                 result.local_variable = alias.name;
@@ -3001,6 +3180,8 @@ pub const App = struct {
         if (app.models_refresh) |refresh| refresh.release();
         if (app.openrouter_refresh) |refresh| refresh.release();
         app.metask_session_list.deinit(app.allocator);
+        if (app.metask_live_gateway) |gw| app.allocator.free(gw);
+        if (app.metask_live_previous_kept) |kept_body| app.allocator.free(kept_body);
         if (app.metask_key_route) |*route| route.deinit(app.allocator);
         for (&app.parked_login_workers) |*slot| if (slot.*) |worker| {
             worker.cancel();
@@ -3267,7 +3448,7 @@ pub const App = struct {
             .live => |live| return app.adoptStartModels(live.body),
             .kept => |body| {
                 app.adoptStartModels(body);
-                if (!use_cache or std.c.getenv("METACODES_NO_PROBE") != null) return;
+                if (!use_cache or @import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE")) return;
                 const auth = app.routeAuthHeader() orelse return;
                 defer app.freeRouteAuthHeader(auth);
                 const header: std.http.Header = .{ .name = auth.name, .value = auth.value };
@@ -3277,7 +3458,8 @@ pub const App = struct {
                 };
                 return;
             },
-            .not_needed, .failed => {},
+            .failed => return,
+            .not_needed => {},
         }
         if (!use_cache) return app.probeModelCatalog();
         const auth = app.routeAuthHeader() orelse return app.probeModelCatalog();
@@ -3342,17 +3524,25 @@ pub const App = struct {
         const handed: ?[]const u8 = switch (start_listing) {
             .live => |live| live.body,
             .kept => |body| body,
-            .not_needed, .failed => null,
+            .failed => return,
+            .not_needed => null,
+        };
+        const handed_complete = switch (start_listing) {
+            .live => |live| live.complete,
+            else => true,
         };
         if (handed) |body| {
             app.adoptStartModels(body);
             if (messages_url) |url| if (api_key.len > 0) {
-                metask_listing_mod.rememberInMemory(app.stateRoot(), .{ .key = .{ .messages_url = url, .api_key = api_key } }, body);
+                const route: metask_listing_mod.Route = .{ .key = .{ .messages_url = url, .api_key = api_key } };
+                if (handed_complete) {
+                    metask_listing_mod.rememberInMemory(app.stateRoot(), route, body);
+                }
             };
             app.syncClientCatalogs();
             return;
         }
-        if (std.c.getenv("METACODES_NO_PROBE") != null or api_key.len == 0) return;
+        if (@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE") or api_key.len == 0) return;
         const resolved_url = messages_url orelse return;
         const key_route: metask_listing_mod.Route = .{ .key = .{ .messages_url = resolved_url, .api_key = api_key } };
         if (use_cache) {
@@ -3368,11 +3558,33 @@ pub const App = struct {
                 }
             }
         }
-        const body = switch (metask_listing_mod.fetch(app.allocator, io, key_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
-            .body => |b| b,
+        const deadline_ms = if (use_cache) metask_listing_mod.LISTING_DEADLINE_MS else client_mod.STARTUP_PROBE_TIMEOUT_MS;
+        const body, const complete = switch (metask_listing_mod.fetch(app.allocator, io, key_route, deadline_ms)) {
+            .body => |b| .{ b, true },
+            .truncated => |b| .{ b, false },
             .refused, .failed => return,
         };
         defer app.allocator.free(body);
+        if (!complete) {
+            if (metask_listing_mod.rememberedCopy(app.allocator, app.stateRoot(), key_route)) |prev| {
+                defer app.allocator.free(prev);
+                if (app.api_client.catalog.loadFromModelsListJson(prev)) |_| {
+                    app.syncClientCatalogs();
+                    return;
+                } else |_| {}
+            }
+            if (metask_listing_mod.kept(app.allocator, app.stateRoot(), key_route)) |prev| {
+                defer app.allocator.free(prev);
+                if (app.api_client.catalog.loadFromModelsListJson(prev)) |_| {
+                    metask_listing_mod.rememberInMemory(app.stateRoot(), key_route, prev);
+                    app.syncClientCatalogs();
+                    return;
+                } else |_| {}
+            }
+            app.api_client.catalog.loadFromModelsListJson(body) catch return;
+            app.syncClientCatalogs();
+            return;
+        }
         app.api_client.catalog.loadFromModelsListJson(body) catch return;
         if (use_cache) {
             metask_listing_mod.keep(app.allocator, app.stateRoot(), key_route, body);
@@ -3599,7 +3811,7 @@ pub const App = struct {
     /// GET the route's `/v1/models` into the client catalog. Failure is silent:
     /// the local tables still answer.
     fn probeModelCatalog(app: *App) void {
-        const body = app.api_client.fetchModelsList() catch |err| {
+        const body = app.api_client.fetchModelsListWithin(client_mod.STARTUP_PROBE_TIMEOUT_MS) catch |err| {
             @import("metacodes-internal").util.log.debug("catalog", "probeModels: {s} (falling back to local table)", .{@errorName(err)});
             return;
         };
@@ -3652,7 +3864,7 @@ pub const App = struct {
     fn applyMetaskKeyCatalog(app: *App, host: *provider_host_mod.Host) void {
         const route = app.metask_key_route orelse return;
         const document = route.models_json orelse return;
-        host.ingestMetask(route.gateway_origin, document, .messages) catch |err| {
+        host.ingestMetask(route.gateway_origin, document, .messages_and_chat) catch |err| {
             @import("metacodes-internal").util.log.warn("catalog", "Metask gateway models not offered ({s}); the picker keeps the previous list", .{@errorName(err)});
         };
     }
@@ -3848,13 +4060,15 @@ pub const App = struct {
         const profile = host.registry.findById(provider_id) orelse return null;
         var stored = app.loadStoredKey(provider_id, .quiet);
         defer stored.deinit();
+        var process_env = provider_credential_mod.ProcessEnv.init(app.allocator);
+        defer process_env.deinit();
         var reference: [provider_ids_mod.MAX_SLUG_LEN]u8 = undefined;
         const resolved = provider_credential_mod.resolve(.{
             .provider_id = profile.id,
             .accepted_kinds = profile.accepted_credential_kinds,
             .env_aliases = profile.env_aliases,
             .stored_api_key = stored.entry(),
-            .env = provider_credential_mod.EnvLookup.process(),
+            .env = process_env.lookup(),
             .env_fallback = app.credentialEnvFallback(),
         }, &reference) catch return null;
         return app.allocator.dupe(u8, resolved.secret) catch null;
@@ -3933,7 +4147,7 @@ pub const App = struct {
         return app.config.credential_env_fallback orelse provider_credential_mod.EnvLookup.empty();
     }
 
-    pub const credentialPoolFrom = selection_credentials.poolFrom;
+    pub const credentialPoolFrom = selection_credentials.poolFromWithEnv;
 
     /// The profile a selection resolves to, if it is still in the catalog.
     fn resolvedProfileFor(
@@ -4094,6 +4308,9 @@ pub const App = struct {
         var routes = try app.liveModelRoutes(selector);
         var best: ?LiveRoutes.Route = null;
         var tied = false;
+        var tied_metask_messages: ?LiveRoutes.Route = null;
+        var tied_metask_same_channel = true;
+        var tied_metask_messages_count: usize = 0;
         var total: usize = 0;
         while (routes.next()) |route| {
             if (total < candidates.len) candidates[total] = route.offer_id.render();
@@ -4101,15 +4318,36 @@ pub const App = struct {
             if (best) |previous| {
                 if (route.affinity == previous.affinity) {
                     tied = true;
+                    const same_metask_channel = std.mem.eql(u8, previous.provider, "metask") and
+                        std.mem.eql(u8, route.provider, "metask") and
+                        std.mem.eql(u8, previous.channel, route.channel);
+                    if (!same_metask_channel) {
+                        tied_metask_same_channel = false;
+                    } else if (std.mem.eql(u8, route.protocol, "anthropic_messages")) {
+                        tied_metask_messages = route;
+                        tied_metask_messages_count += 1;
+                    }
                     continue;
                 }
                 if (previous.affinity == .channel or route.affinity == .other) continue;
             }
             best = route;
             tied = false;
+            tied_metask_same_channel = std.mem.eql(u8, route.provider, "metask");
+            if (tied_metask_same_channel and std.mem.eql(u8, route.protocol, "anthropic_messages")) {
+                tied_metask_messages = route;
+                tied_metask_messages_count = 1;
+            } else {
+                tied_metask_messages = null;
+                tied_metask_messages_count = 0;
+            }
         }
-        const chosen = best orelse return .not_in_catalog;
-        if (tied) return .{ .ambiguous = total };
+        const chosen = if (tied and tied_metask_same_channel and tied_metask_messages_count == 1)
+            tied_metask_messages.?
+        else if (tied)
+            return .{ .ambiguous = total }
+        else
+            best orelse return .not_in_catalog;
         return .{ .result = try app.commitModelSelection(.{
             .offer_id = chosen.offer_id,
             .offer_revision = chosen.offer_revision,
@@ -4143,6 +4381,8 @@ pub const App = struct {
         var pool: CredentialPool = .{};
         app.loadCredentialPool(&pool, null);
         defer pool.deinit();
+        var process_env = provider_credential_mod.ProcessEnv.init(app.allocator);
+        defer process_env.deinit();
         for (offers, 0..) |summary, first| {
             const provider_id = summary.provider_id;
             // Each provider once, from its first offer.
@@ -4158,7 +4398,7 @@ pub const App = struct {
                 (if (app.oauthLoginStored(built)) .{ .kind = oauthKindOf(built), .secret = "stored login" } else null)
             else
                 null;
-            const sources = app.credentialSources(provider_id, &pool, &stored, oauth, now);
+            const sources = app.credentialSources(provider_id, &pool, &stored, oauth, process_env.lookup(), now);
             const key_region = storedKeyRegion(profile, &stored);
             var any_ready = false;
             var origin: model_listing_mod.ProviderNote.Origin = .unknown;
@@ -4251,6 +4491,7 @@ pub const App = struct {
         pool: *const CredentialPool,
         stored: *const StoredKey,
         oauth: ?provider_credential_mod.StoredEntry,
+        process_env: provider_credential_mod.EnvLookup,
         now: i64,
     ) provider_binding_mod.CredentialSources {
         return selection_credentials.sources(pool, stored, oauth, .{
@@ -4263,6 +4504,7 @@ pub const App = struct {
             // `--api-key`, and only for the provider the session started
             // on (`cliApiKey`).
             .cli_api_key = (if (provider_id) |id| app.metaskKeyFor(id) else null) orelse cliApiKey(app.config),
+            .env = process_env,
             .env_fallback = app.credentialEnvFallback(),
             .now_seconds = now,
         });
@@ -4436,9 +4678,117 @@ pub const App = struct {
                 try app.bindOrRevert(host, accepted);
                 return true;
             },
-            // A stored session route that no longer resolves is reported by the
-            // caller, not silently replaced with a different vendor.
-            .rejected, .conflict => return error.SessionSelectionUnavailable,
+            .rejected, .conflict => return app.restoreRetiredSessionSelection(host, selection),
+        }
+    }
+
+    fn selectMetaskPinnedSelection(
+        host: *provider_host_mod.Host,
+        model_id: []const u8,
+        preferred_protocol: []const u8,
+    ) ?provider_selection_mod.RuntimeSelection {
+        const catalog = host.kernel.catalogSnapshot();
+        var fallback: ?provider_selection_mod.RuntimeSelection = null;
+        for (catalog.items()) |*offer| {
+            if (!offer.provider_id.eqlText("metask") or !std.mem.eql(u8, offer.request_model_id, model_id)) continue;
+            const pinned = provider_selection_mod.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .session);
+            if (std.mem.eql(u8, offer.protocol, preferred_protocol)) return pinned;
+            if (fallback == null) fallback = pinned;
+        }
+        return fallback;
+    }
+
+    fn applyRetiredBuiltInGlobalSelection(
+        app: *App,
+        host: *provider_host_mod.Host,
+        cli_reasoning_effort_explicit: bool,
+    ) void {
+        if (!app.config.metask_oauth_selected or !app.metask_live_listing_complete or app.metask_custom_base_url) return;
+        const profile = host.metaskProfile() orelse return;
+        var scratch_state = std.heap.ArenaAllocator.init(app.allocator);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const old_model = app.config.model;
+        switch (routing_mod.evaluateMetaskModelOnProfile(scratch, profile, old_model, app.config.reasoning_effort)) {
+            .listed => {
+                app.retired_built_in_global_checked = true;
+            },
+            .replaced => |rep| {
+                const wanted_protocol = if (app.config.provider_kind == .openai) "openai_chat" else "anthropic_messages";
+                var next = selectMetaskPinnedSelection(host, rep.model, wanted_protocol) orelse return;
+                if (!cli_reasoning_effort_explicit) {
+                    if (rep.effort) |eff| {
+                        if (@import("metacodes-internal").provider.controls.Value.fromText(eff.name())) |val| {
+                            next.controls.set("reasoning_effort", val) catch {};
+                        } else |_| {}
+                    }
+                }
+                switch (host.kernel.selectionCommit(.{}, next, .session)) {
+                    .committed => |accepted| {
+                        app.bindOrRevert(host, accepted) catch return;
+                        app.applyCommittedReasoning(accepted.selection, !cli_reasoning_effort_explicit);
+                        std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model or --provider/--model to choose another.\n", .{ old_model, rep.model });
+                        app.startup_warned_model = old_model;
+                        app.retired_built_in_global_checked = true;
+                        app.retired_built_in_global_switched = true;
+                    },
+                    .rejected, .conflict => {},
+                }
+            },
+            .retired_no_replacement => {
+                std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model or --provider/--model to choose another.\n", .{old_model});
+                app.startup_warned_model = old_model;
+                app.retired_built_in_global_checked = true;
+            },
+        }
+    }
+
+    fn restoreRetiredSessionSelection(
+        app: *App,
+        host: *provider_host_mod.Host,
+        selection: provider_selection_mod.RuntimeSelection,
+    ) !bool {
+        if (app.model_named or !app.config.metask_oauth_selected or !app.metask_live_listing_complete or app.metask_custom_base_url) {
+            return error.SessionSelectionUnavailable;
+        }
+        const gateway = app.metask_live_gateway orelse return error.SessionSelectionUnavailable;
+        if (!routing_mod.sessionGatewayMatches(if (app.oauth_session) |*s| s else null, gateway)) {
+            return error.SessionSelectionUnavailable;
+        }
+        var scratch_state = std.heap.ArenaAllocator.init(app.allocator);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const decoded = routing_mod.decodeStoredMetaskSelection(scratch, gateway, app.metask_live_previous_kept, selection) orelse
+            return error.SessionSelectionUnavailable;
+        const profile = host.metaskProfile() orelse return error.SessionSelectionUnavailable;
+        const already_warned = if (app.startup_warned_model) |w| std.mem.eql(u8, w, decoded.model) else false;
+        switch (routing_mod.evaluateMetaskModelOnProfile(scratch, profile, decoded.model, decoded.effort)) {
+            .replaced => |rep| {
+                var next = selectMetaskPinnedSelection(host, rep.model, decoded.protocol) orelse return error.SessionSelectionUnavailable;
+                if (rep.effort) |eff| {
+                    if (@import("metacodes-internal").provider.controls.Value.fromText(eff.name())) |val| {
+                        next.controls.set("reasoning_effort", val) catch {};
+                    } else |_| {}
+                }
+                switch (host.kernel.selectionCommit(.{}, next, .session)) {
+                    .committed => |accepted| {
+                        try app.bindOrRevert(host, accepted);
+                        app.applyCommittedReasoning(accepted.selection, true);
+                        if (!already_warned) {
+                            std.debug.print("warning: session model {s} is retired; switched to {s} for this resumed session.\n", .{ decoded.model, rep.model });
+                        }
+                        return true;
+                    },
+                    .rejected, .conflict => return error.SessionSelectionUnavailable,
+                }
+            },
+            .retired_no_replacement => {
+                if (!already_warned) {
+                    std.debug.print("warning: session model {s} is retired; keeping the current default model.\n", .{decoded.model});
+                }
+                return error.SessionSelectionUnavailable;
+            },
+            .listed => return error.SessionSelectionUnavailable,
         }
     }
 
@@ -4529,6 +4879,8 @@ pub const App = struct {
         defer pool.deinit();
         var stored_key = app.loadStoredKey(committed_provider, .warn);
         defer stored_key.deinit();
+        var process_env = provider_credential_mod.ProcessEnv.init(app.allocator);
+        defer process_env.deinit();
 
         const binding = try provider_binding_mod.bind(
             &host.registry,
@@ -4537,7 +4889,7 @@ pub const App = struct {
             app.credentialSources(committed_provider, &pool, &stored_key, if (oauth_token) |value| .{
                 .kind = oauth_kind,
                 .secret = value,
-            } else null, now),
+            } else null, process_env.lookup(), now),
             &reference_buffer,
         );
 
@@ -4646,19 +4998,19 @@ pub const App = struct {
                     app.gemini_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.gemini_client.?.overrides = buildOverridesFromConfig(app.config);
                     app.gemini_client.?.max_tokens_override = app.config.max_tokens;
+                    app.gemini_client.?.model_context = &app.model_context;
                     created_client = true;
                 },
                 .bedrock => if (app.bedrock_client == null) {
-                    app.bedrock_client = bedrock_mod.BedrockClient.init(
+                    app.bedrock_client = initBedrockClient(
                         app.allocator,
                         io,
                         secret,
                         binding.request_model_id,
                         endpoint,
+                        app.config,
                     );
                     app.bedrock_client.?.dialect_resolver = app.api_client.dialect_resolver;
-                    app.bedrock_client.?.overrides = buildOverridesFromConfig(app.config);
-                    app.bedrock_client.?.reasoning_effort = app.config.reasoning_effort;
                     app.bedrock_client.?.model_context = &app.model_context;
                     created_client = true;
                 },
@@ -5085,7 +5437,7 @@ pub const App = struct {
         app.transcript_meta_error = null;
         app.publishSessionDir();
         // An unbound session opens its directory when a route binds (#484).
-        if (app.route_state == .bound) app.initTranscriptWriter() catch |err| {
+        if (app.route_state == .bound) app.initTranscriptWriter(.create_or_open) catch |err| {
             @import("metacodes-internal").util.log.warn("transcript", "rotate writer failed: {s}", .{@errorName(err)});
         };
         // R4-3:goal 属于被转走的旧会话——不清则旧 goal 记进新会话目录、用量记错账,
@@ -5220,16 +5572,18 @@ pub const App = struct {
                 if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
                 app.transcript_format_unsupported = SessionFiles.diagnosticAt(dir, app.allocator);
             },
-            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed, error.HandoffInProgress, error.StillMarkedDeleted, error.MigrationLockBusy => app.transcript_meta_error = err,
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed, error.HandoffInProgress, error.StillMarkedDeleted, error.MigrationLockBusy, error.TranscriptNotFound => app.transcript_meta_error = err,
             else => {},
         }
     }
 
-    fn initTranscriptWriter(app: *App) !void {
+    const TranscriptOpenMode = enum { create_or_open, resume_existing };
+
+    fn initTranscriptWriter(app: *App, mode: TranscriptOpenMode) !void {
         app.transcript_not_opened = null;
         var tries: usize = 1;
         while (true) : (tries += 1) {
-            return app.openTranscriptWriter() catch |err| {
+            return app.openTranscriptWriter(mode) catch |err| {
                 if (@as(anyerror, err) == error.MovedMeanwhile) {
                     if (tries < 3) continue;
                     app.transcript_meta_error = error.MigrationLockBusy;
@@ -5245,12 +5599,14 @@ pub const App = struct {
         std.debug.print("Another process is moving saved sessions to the shared sessions directory; waiting for it...\n", .{});
     }
 
-    fn openTranscriptWriter(app: *App) !void {
+    fn openTranscriptWriter(app: *App, mode: TranscriptOpenMode) !void {
         const sessions_dir = app.sessionsRoot();
         const files = try SessionFiles.init(app.allocator, sessions_dir, app.session_id);
         defer files.deinit(app.allocator);
         var fallback_dir: ?[]u8 = null;
         defer if (fallback_dir) |d| app.allocator.free(d);
+        var fallback_cwd: ?[]u8 = null;
+        defer if (fallback_cwd) |c| app.allocator.free(c);
         if (!SessionFiles.hasTranscript(files.dir)) {
             const raw_cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
             defer app.allocator.free(raw_cwd);
@@ -5271,6 +5627,7 @@ pub const App = struct {
                         .shared => {},
                         .stays => |why| {
                             @import("metacodes-internal").util.log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ app.session_id.asSlice(), found.path, @errorName(why) });
+                            fallback_cwd = try app.allocator.dupe(u8, raw_cwd);
                             free_found = false;
                             fallback_dir = found.path;
                         },
@@ -5292,6 +5649,10 @@ pub const App = struct {
                             app.recordTranscriptErrorAt(found.path, err);
                             return err;
                         },
+                        error.SessionDeleted => {
+                            app.recordTranscriptErrorAt(found.path, error.TranscriptNotFound);
+                            return error.TranscriptNotFound;
+                        },
                         error.OutOfMemory => return error.OutOfMemory,
                     }
                 }
@@ -5306,15 +5667,61 @@ pub const App = struct {
             };
             var opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
                 if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
+                if (mode == .resume_existing and err == error.NoParentDir) {
+                    app.recordTranscriptErrorAt(dir_owned, error.TranscriptNotFound);
+                    return error.TranscriptNotFound;
+                }
                 app.recordTranscriptErrorAt(dir_owned, err);
                 return err;
             };
             fallback_dir = null;
-            const left: @import("metacodes-internal").core.session_migrate.LeftInPlace = .{ .sessions_root = sessions_dir, .shared_dir = files.dir };
-            left.confirm() catch {
+            if (mode == .resume_existing and !SessionFiles.hasTranscript(opened.dir)) {
                 opened.deinit();
+                app.recordTranscriptError(files, error.TranscriptNotFound);
+                return error.TranscriptNotFound;
+            }
+            const left: @import("metacodes-internal").core.session_migrate.LeftInPlace = .{
+                .sessions_root = sessions_dir,
+                .shared_dir = files.dir,
+                .current_dir = dir_owned,
+                .raw_cwd = fallback_cwd,
+                .session_id = app.session_id,
+            };
+            left.confirm() catch |err| {
+                opened.deinit();
+                if (err == error.TranscriptNotFound) {
+                    app.recordTranscriptError(files, error.TranscriptNotFound);
+                    return error.TranscriptNotFound;
+                }
                 return error.MovedMeanwhile;
             };
+            break :blk opened;
+        } else if (mode == .resume_existing) blk: {
+            if (!SessionFiles.hasTranscript(files.dir)) {
+                app.recordTranscriptError(files, error.TranscriptNotFound);
+                return error.TranscriptNotFound;
+            }
+            files.checkWritable(app.allocator) catch |err| {
+                app.recordTranscriptError(files, err);
+                return err;
+            };
+            var dir_owned: ?[]u8 = try app.allocator.dupe(u8, files.dir);
+            errdefer if (dir_owned) |d| app.allocator.free(d);
+            var opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned.?, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
+                if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
+                if (err == error.NoParentDir) {
+                    app.recordTranscriptError(files, error.TranscriptNotFound);
+                    return error.TranscriptNotFound;
+                }
+                app.recordTranscriptError(files, err);
+                return err;
+            };
+            dir_owned = null;
+            if (!SessionFiles.hasTranscript(opened.dir)) {
+                opened.deinit();
+                app.recordTranscriptError(files, error.TranscriptNotFound);
+                return error.TranscriptNotFound;
+            }
             break :blk opened;
         } else blk: {
             files.checkWritable(app.allocator) catch |err| {
@@ -5334,6 +5741,7 @@ pub const App = struct {
         app.transcript_format_unsupported = null;
         app.transcript_meta_error = null;
         app.transcript_writer = w;
+        app.transcript_writer.?.setFolderCwd(files.cwd);
         app.publishSessionDir();
     }
 
@@ -5427,6 +5835,10 @@ pub const App = struct {
     pub fn hasPersistedTranscript(app: *App) bool {
         const dir = app.sessionDir() orelse return false;
         return SessionFiles.hasTranscript(dir);
+    }
+
+    pub fn requestOverrides(app: *const App) request_overrides.RequestOverrides {
+        return buildOverridesFromConfig(app.config);
     }
 
     /// Stop the work this session runs beside its driver and wait for each
@@ -5710,7 +6122,7 @@ pub const App = struct {
         var arena = std.heap.ArenaAllocator.init(app.allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, text, .{}) catch return;
+        const root = json_depth.parseFromSliceLeaky(std.json.Value, scratch, text, .{}) catch return;
         if (root != .object) return;
         const section = root.object.get("provider_catalogs") orelse return;
         if (section != .object) return;
@@ -5727,8 +6139,10 @@ pub const App = struct {
             // A built-in provider (OpenRouter) is not a configured catalog's
             // to replace; the host says so once (`Host.shadowedNotice`).
             if (host.isBuiltinId(provider_id)) continue;
+            var process_env = provider_credential_mod.ProcessEnv.init(app.allocator);
+            defer process_env.deinit();
             const bearer = if (stringField(entry.object.get("credential_env"))) |name|
-                provider_credential_mod.EnvLookup.process().get(name) orelse app.credentialEnvFallback().get(name)
+                process_env.lookup().get(name) orelse app.credentialEnvFallback().get(name)
             else
                 null;
 
@@ -6168,14 +6582,39 @@ pub const App = struct {
 
     pub const CompactResult = @import("metacodes-base").app.session_commands.CompactResult;
 
+    fn compactSaveWarning(outcome: transcript.FlushOutcome) ?[]const u8 {
+        return switch (outcome) {
+            .written => null,
+            .meta_failed => |err| switch (err) {
+                .no_space, .io_error => "compaction was not saved to disk yet; the disk may be full",
+                inline else => |reason| "compaction was not saved to disk yet (" ++ @tagName(reason) ++ ")",
+            },
+            .failed => |err| switch (err) {
+                .no_space, .io_error => "compaction was not saved to disk; the disk may be full",
+                inline else => |reason| "compaction was not saved to disk (" ++ @tagName(reason) ++ ")",
+            },
+        };
+    }
+
     /// 压缩上下文窗口(投影语义:原始消息不删,推进 boundary)。返回结构化结果供各 UI 渲染。
     /// U2 S1:抽出原 loop.zig /compact 与 web execCommand /compact 的**逐字重复**逻辑,两源共用。
     pub fn compactWindow(app: *App, threshold: usize) CompactResult {
         const before = app.conversation.activeMessages().len;
         const context_tokens = app.contextTokens();
         const dropped = if (context_tokens > threshold) app.conversation.compact(0) catch 0 else 0;
+        const save_warning = if (dropped > 0) compactSaveWarning(app.saveTranscript()) else null;
+        if (save_warning) |warning| {
+            @import("metacodes-internal").util.log.warn("transcript", "{s}", .{warning});
+        }
         const after = app.conversation.activeMessages().len;
-        return .{ .dropped = dropped, .before = before, .after = after, .context_tokens = context_tokens, .threshold = threshold };
+        return .{
+            .dropped = dropped,
+            .before = before,
+            .after = after,
+            .context_tokens = context_tokens,
+            .threshold = threshold,
+            .save_warning = save_warning,
+        };
     }
 
     /// Ctrl+X Ctrl+K:杀所有 running 后台任务,返回 killed 数。两期共用。
@@ -6436,6 +6875,11 @@ pub const App = struct {
         app.permission_ctx.match_ctx.cwd = app.cwdAbs();
         app.permission_ctx.match_ctx.project_root = app.project_dir orelse app.cwdAbs();
         if (cwd) |owned| {
+            if (app.lsp_service) |svc| {
+                svc.setCwd(owned) catch |err| {
+                    @import("metacodes-internal").util.log.warn("lsp", "root update after entering the teammate worktree failed: {s}", .{@errorName(err)});
+                };
+            }
             if (app.buildSystemPrompt(owned)) |sp| {
                 if (app.system_prompt) |old| app.retireWorkspaceString(old);
                 app.system_prompt = sp;
@@ -6444,6 +6888,12 @@ pub const App = struct {
             }
             if (old_cwd) |old| app.retireWorkspaceString(old);
             app.root_missing_warned = false;
+        }
+        if (cwd != null or project_dir != null) {
+            if (app.buildUserContext()) |rebuilt| {
+                if (app.user_context) |old| app.retireWorkspaceString(old);
+                app.user_context = rebuilt;
+            }
         }
         if (project_dir != null) if (old_project_dir) |old| app.retireWorkspaceString(old);
     }
@@ -6745,7 +7195,7 @@ pub const App = struct {
             try all.appendSlice(app.allocator, buf[0..@intCast(n)]);
         }
 
-        var parsed = try std.json.parseFromSlice(std.json.Value, app.allocator, all.items, .{});
+        var parsed = try json_depth.parseFromSlice(std.json.Value, app.allocator, all.items, .{});
         defer parsed.deinit();
         const root = parsed.value;
         if (root != .object) return;
@@ -7248,6 +7698,11 @@ pub const App = struct {
         var count: usize = 0;
         roots[count] = app.cwdAbs();
         count += 1;
+        const project_dir = app.project_dir_or_empty();
+        if (project_dir.len != 0 and count < roots.len) {
+            roots[count] = project_dir;
+            count += 1;
+        }
         for (app.additionalDirs()) |dir| {
             if (count == roots.len) break;
             roots[count] = dir;
@@ -7864,6 +8319,21 @@ fn buildOverridesFromConfig(config: types.Config) request_overrides.RequestOverr
     };
 }
 
+fn initBedrockClient(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    api_key: []const u8,
+    model: []const u8,
+    base_url: ?[]const u8,
+    config: types.Config,
+) bedrock_mod.BedrockClient {
+    var client = bedrock_mod.BedrockClient.init(allocator, io, api_key, model, base_url);
+    client.overrides = buildOverridesFromConfig(config);
+    client.max_tokens_override = config.max_tokens;
+    client.reasoning_effort = config.reasoning_effort;
+    return client;
+}
+
 /// 中断回调(async-signal-safe:只置原子,不分配/不锁/不 IO)。取代旧 sigintHandler(sig)。
 /// **U9**:置进程级 shutdown flag(daemon 主循环 poll 它优雅关所有 session)+ 戳 g_abort_signal
 /// (唤醒 N=1 宿主的 run,兼容既有行为;daemon 未绑单 session 时此指针为 null,靠 accept EINTR 醒)。
@@ -7975,6 +8445,24 @@ test "App init/deinit" {
     // 注意：init.io 在测试环境下不易构造，这里只校验 init/deinit 签名可用。
     // 真正的初始化测试放在集成测试层。
     _ = App;
+}
+
+test "initBedrockClient wires explicit max_tokens into max_tokens_override" {
+    const a = std.testing.allocator;
+    var io_rt = platform_signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+
+    var with_limit_cfg: types.Config = .{};
+    with_limit_cfg.max_tokens = 2048;
+    var with_limit = initBedrockClient(a, io_rt.io(), "sk-loopback-test-only", "us.anthropic.claude-sonnet-4-6", "http://127.0.0.1:1", with_limit_cfg);
+    defer with_limit.deinit();
+    try std.testing.expectEqual(@as(?u32, 2048), with_limit.max_tokens_override);
+
+    var without_limit_cfg: types.Config = .{};
+    without_limit_cfg.max_tokens = null;
+    var without_limit = initBedrockClient(a, io_rt.io(), "sk-loopback-test-only", "us.anthropic.claude-sonnet-4-6", "http://127.0.0.1:1", without_limit_cfg);
+    defer without_limit.deinit();
+    try std.testing.expectEqual(@as(?u32, null), without_limit.max_tokens_override);
 }
 
 test "nextPermMode: Shift+Tab cycles default, acceptEdits, bypassPermissions" {
@@ -8238,6 +8726,8 @@ test "compactWindow drops the older half only past the threshold it is given" {
     const a = std.testing.allocator;
     var app: App = undefined;
     app.conversation = Conversation.init(a);
+    app.transcript_writer = null;
+    app.transcript_not_opened = null;
     defer app.conversation.deinit();
     for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
     const used = app.contextTokens();
@@ -8250,6 +8740,43 @@ test "compactWindow drops the older half only past the threshold it is given" {
     try std.testing.expectEqual(@as(usize, 6), r.before);
     try std.testing.expectEqual(@as(usize, 3), r.dropped);
     try std.testing.expectEqual(@as(usize, 3), r.after);
+}
+
+test "compactWindow reports save_warning when transcript persistence fails" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+
+    var app: App = undefined;
+    app.conversation = Conversation.init(a);
+    defer app.conversation.deinit();
+    app.transcript_writer = try transcript.Writer.init(a, "/dummy/cwd", .{ .path = root_buf[0..root_len] }, "test-model", transcript.genSessionId());
+    defer if (app.transcript_writer) |*w| w.deinit();
+    app.transcript_not_opened = null;
+
+    for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
+    try std.testing.expectEqual(transcript.FlushOutcome.written, app.saveTranscript());
+
+    const blocker = try std.fmt.allocPrintSentinel(a, "{s}/meta.json.tmp", .{app.transcript_writer.?.dir}, 0);
+    defer a.free(blocker);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.mkdir(blocker.ptr, 0o700));
+    defer _ = pfs.rmdir(blocker.ptr);
+
+    const r = app.compactWindow(0);
+    try std.testing.expectEqual(@as(usize, 3), r.dropped);
+    try std.testing.expect(r.save_warning != null);
+    try std.testing.expect(app.transcript_writer.?.meta_owed);
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(blocker.ptr));
+    app.transcript_writer.?.settleMeta(&app.conversation);
+    try std.testing.expect(!app.transcript_writer.?.meta_owed);
+
+    var reopened = Conversation.init(a);
+    defer reopened.deinit();
+    try transcript.loadTranscript(&reopened, app.transcript_writer.?.dir, a);
+    try std.testing.expectEqual(@as(usize, 3), reopened.compact_boundary);
 }
 
 test "U2 S2: permission_mode 单一源 — permMode 读 ctx,cyclePermMode 只写 ctx,工具 setMode 即时反映" {
@@ -8312,4 +8839,258 @@ fn stringField(value: ?std.json.Value) ?[]const u8 {
         .string => |text| text,
         else => null,
     };
+}
+
+test "refreshConfiguredCatalogs ignores config.json nested 300 levels deep" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const deep = try json_depth.nested(a, "{\"provider_catalogs\":{\"example\":{\"models_url\":\"http://127.0.0.1:1/models\"}},\"x\":", 300, "}");
+    defer a.free(deep);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = deep });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const prev = try platform_paths.envOwnedZ(a, provider_config_store.CONFIG_PATH_ENV);
+    defer {
+        platform_paths.setEnvUtf8(provider_config_store.CONFIG_PATH_ENV, if (prev) |p| @as([]const u8, p) else null) catch {};
+        if (prev) |p| a.free(p);
+    }
+    try platform_paths.setEnvUtf8(provider_config_store.CONFIG_PATH_ENV, null);
+
+    var app: App = undefined;
+    app.allocator = a;
+    app.config = .{ .state_root = root };
+    var result: provider_commands.Refresh = .{};
+    try app.refreshConfiguredCatalogs(&result);
+    try std.testing.expectEqual(@as(usize, 0), result.count);
+    try std.testing.expect(result.last_error == null);
+}
+
+test "loadPermissionRules refuses config.json nested 300 levels deep" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const deep = try json_depth.nested(a, "{\"permission_rules\":[{\"match\":{\"tool\":\"Bash\"},\"decision\":\"deny\"}],\"x\":", 300, "}");
+    defer a.free(deep);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = deep });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    var app: App = undefined;
+    app.allocator = a;
+    app.config = .{ .state_root = root };
+    try std.testing.expectError(error.JsonNestingTooDeep, app.loadPermissionRules());
+}
+
+test "restoreSessionSelection replaces retired Metask session model without altering global config and falls back when no family exists" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "session-dir");
+    const session_dir = try std.fs.path.join(a, &.{ root, "session-dir" });
+    defer a.free(session_dir);
+
+    const gw = "http://127.0.0.1:9";
+    const old_kept = "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1017\"}]}";
+    const live_with_family =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"," ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}," ++
+        "{\"id\":\"glm-5\"}]}";
+    const live_no_reasoning = "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"},{\"id\":\"glm-5\"}]}";
+    const live_without_family = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5.4\"}]}";
+
+    const auth_before = "{\"selected_model\":\"glm-5\",\"reasoning_effort\":\"low\"}\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = auth_before });
+    const config_before = "{\"schema_version\":1}\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = config_before });
+
+    var session = try provider_oauth_mod.Session.initHome(a, root, provider_ids_mod.Slug.lit("metask"));
+    defer session.deinit();
+    try session.importOutcome(.{
+        .access_token = "at-resume-test",
+        .refresh_token = "rt-resume-test",
+        .expires_in_seconds = 3600,
+        .gateway_url = gw,
+    }, @import("metacodes-internal").util.time.nowUnix());
+
+    const seed_host = try provider_host_mod.Host.create(a);
+    defer seed_host.destroy();
+    try seed_host.ingestMetask(gw, old_kept, .messages_and_chat);
+    const old_offer = for (seed_host.kernel.catalogSnapshot().items()) |*offer| {
+        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, "DeepSeek-V4.1-Flash-1017")) break offer;
+    } else return error.TestUnexpectedResult;
+    var pinned = provider_selection_mod.RuntimeSelection.pinned(old_offer.offer_id, old_offer.offer_revision, .session);
+    try pinned.controls.set("reasoning_effort", try @import("metacodes-internal").provider.controls.Value.fromText("xhigh"));
+
+    var sel_store = try provider_config_store.Store.initSessionFile(a, session_dir);
+    defer sel_store.deinit();
+    _ = try provider_config_store.setSessionSelection(&sel_store, pinned, null, null);
+
+    const prev_kg_autostart = try platform_paths.envOwnedZ(a, "METACODES_KG_AUTOSTART");
+    defer {
+        platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", if (prev_kg_autostart) |p| @as([]const u8, p) else null) catch {};
+        if (prev_kg_autostart) |p| a.free(p);
+    }
+    try platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", "0");
+
+    var io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+
+    var config = types.Config{
+        .state_root = root,
+        .sessions_root = root,
+        .provider_profile = "metask",
+        .resolved_provider_id = "metask",
+        .metask_oauth_selected = true,
+        .base_url = gw ++ "/v1/messages",
+        .model = "glm-5",
+        .model_explicit = true,
+        .mcp_connect = .disabled,
+        .lsp_enabled = false,
+    };
+    const app_ok = try App.initWithOptions(a, io_rt.io(), config, "at-resume-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_with_family, .at_ms = 1, .complete = true, .previous_kept = old_kept } },
+    });
+    defer app_ok.deinit();
+    try app_ok.setSessionSelectionDir(session_dir);
+    try std.testing.expect(try app_ok.restoreSessionSelection());
+    try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", app_ok.activeModel());
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), app_ok.config.reasoning_effort);
+
+    const auth_after = try tmp.dir.readFileAlloc(std.testing.io, "auth.json", a, .limited(4096));
+    defer a.free(auth_after);
+    try std.testing.expectEqualStrings(auth_before, auth_after);
+    const config_after = try tmp.dir.readFileAlloc(std.testing.io, "config.json", a, .limited(4096));
+    defer a.free(config_after);
+    try std.testing.expectEqualStrings(config_before, config_after);
+
+    var config_no_reason = config;
+    config_no_reason.reasoning_effort = .high;
+    const app_no_reason = try App.initWithOptions(a, io_rt.io(), config_no_reason, "at-resume-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_no_reasoning, .at_ms = 1, .complete = true, .previous_kept = old_kept } },
+    });
+    defer app_no_reason.deinit();
+    try app_no_reason.setSessionSelectionDir(session_dir);
+    try std.testing.expect(try app_no_reason.restoreSessionSelection());
+    try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", app_no_reason.activeModel());
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), app_no_reason.config.reasoning_effort);
+
+    config.model = "glm-5.4";
+    const app_none = try App.initWithOptions(a, io_rt.io(), config, "at-resume-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_without_family, .at_ms = 1, .complete = true, .previous_kept = old_kept } },
+    });
+    defer app_none.deinit();
+    try app_none.setSessionSelectionDir(session_dir);
+    try std.testing.expectError(error.SessionSelectionUnavailable, app_none.restoreSessionSelection());
+    try std.testing.expectEqualStrings("glm-5.4", app_none.activeModel());
+
+    var config_custom = config;
+    config_custom.model = "glm-5";
+    const app_custom = try App.initWithOptions(a, io_rt.io(), config_custom, "at-resume-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_with_family, .at_ms = 1, .complete = true, .previous_kept = old_kept } },
+        .metask_custom_base_url = true,
+    });
+    defer app_custom.deinit();
+    try app_custom.setSessionSelectionDir(session_dir);
+    try std.testing.expectError(error.SessionSelectionUnavailable, app_custom.restoreSessionSelection());
+    try std.testing.expectEqualStrings("glm-5", app_custom.activeModel());
+
+    const dual_old_kept =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1017\"," ++
+        "\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true},\"chat_completions\":{\"supported\":true}}}}]}";
+    const dual_live =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"DeepSeek-V4.1-Flash-1214\"," ++
+        "\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true},\"chat_completions\":{\"supported\":true}}}},{\"id\":\"glm-5\"}]}";
+    const chat_seed_host = try provider_host_mod.Host.create(a);
+    defer chat_seed_host.destroy();
+    try chat_seed_host.ingestMetask(gw, dual_old_kept, .messages_and_chat);
+    const old_chat_offer = for (chat_seed_host.kernel.catalogSnapshot().items()) |*offer| {
+        if (offer.provider_id.eqlText("metask") and
+            std.mem.eql(u8, offer.request_model_id, "DeepSeek-V4.1-Flash-1017") and
+            std.mem.eql(u8, offer.protocol, "openai_chat")) break offer;
+    } else return error.TestUnexpectedResult;
+    const pinned_chat = provider_selection_mod.RuntimeSelection.pinned(old_chat_offer.offer_id, old_chat_offer.offer_revision, .session);
+    _ = try provider_config_store.setSessionSelection(&sel_store, pinned_chat, null, null);
+    var config_chat = config;
+    config_chat.model = "glm-5";
+    const app_chat = try App.initWithOptions(a, io_rt.io(), config_chat, "at-resume-test", .{
+        .metask_start_listing = .{ .live = .{ .body = dual_live, .at_ms = 1, .complete = true, .previous_kept = dual_old_kept } },
+    });
+    defer app_chat.deinit();
+    try app_chat.setSessionSelectionDir(session_dir);
+    try std.testing.expect(try app_chat.restoreSessionSelection());
+    try std.testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", app_chat.activeModel());
+    try std.testing.expectEqual(types.ProviderKind.openai, app_chat.config.provider_kind);
+}
+
+test "initWithOptions switches retired built-in Metask global_selection after swarm and transcript init" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const gw = "http://127.0.0.1:9";
+    const live_models =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-4-20250929\"," ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}]}";
+
+    var session = try provider_oauth_mod.Session.initHome(a, root, provider_ids_mod.Slug.lit("metask"));
+    defer session.deinit();
+    try session.importOutcome(.{
+        .access_token = "at-builtin-test",
+        .refresh_token = "rt-builtin-test",
+        .expires_in_seconds = 3600,
+        .gateway_url = gw,
+    }, @import("metacodes-internal").util.time.nowUnix());
+
+    const prev_kg_autostart = try platform_paths.envOwnedZ(a, "METACODES_KG_AUTOSTART");
+    defer {
+        platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", if (prev_kg_autostart) |p| @as([]const u8, p) else null) catch {};
+        if (prev_kg_autostart) |p| a.free(p);
+    }
+    try platform_paths.setEnvUtf8("METACODES_KG_AUTOSTART", "0");
+
+    var io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+
+    const base_cfg = types.Config{
+        .state_root = root,
+        .sessions_root = root,
+        .provider_profile = "metask",
+        .resolved_provider_id = "metask",
+        .metask_oauth_selected = true,
+        .base_url = gw ++ "/v1/messages",
+        .model = "claude-sonnet-4-20250514",
+        .model_explicit = true,
+        .reasoning_effort = .xhigh,
+        .mcp_connect = .disabled,
+        .lsp_enabled = false,
+    };
+
+    const app = try App.initWithOptions(a, io_rt.io(), base_cfg, "at-builtin-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_models, .at_ms = 1, .complete = true, .previous_kept = null } },
+        .check_retired_stored_global = true,
+        .cli_reasoning_effort_explicit = false,
+    });
+    defer app.deinit();
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250929", app.activeModel());
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250929", app.swarm.model);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), app.config.reasoning_effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), app.api_client.reasoning_effort);
+    try std.testing.expect(app.transcript_conflict == null);
+
+    const app_cli_effort = try App.initWithOptions(a, io_rt.io(), base_cfg, "at-builtin-test", .{
+        .metask_start_listing = .{ .live = .{ .body = live_models, .at_ms = 1, .complete = true, .previous_kept = null } },
+        .check_retired_stored_global = true,
+        .cli_reasoning_effort_explicit = true,
+    });
+    defer app_cli_effort.deinit();
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250929", app_cli_effort.activeModel());
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250929", app_cli_effort.swarm.model);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .xhigh), app_cli_effort.config.reasoning_effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .xhigh), app_cli_effort.api_client.reasoning_effort);
+    try std.testing.expect(app_cli_effort.transcript_conflict == null);
 }

@@ -47,7 +47,7 @@ fn openApp(entry: Entry, gpa: std.mem.Allocator, io: std.Io, config: Config) !*A
     return switch (entry) {
         .print_mode => App.initWithOptions(gpa, io, config, "test-key", .{}),
         .serve_session => {
-            const factory: app_mod.SessionFactory = .{ .config = config, .api_key = "test-key" };
+            var factory: app_mod.SessionFactory = .{ .config = config, .api_key = "test-key" };
             const id = core.session_id.gen();
             return factory.open(gpa, io, &id, false);
         },

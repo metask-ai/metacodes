@@ -22,6 +22,7 @@ from scripts import apple_terminal_keys as probe
 SCRIPT = Path(probe.__file__).resolve()
 BUILTIN = {"F708": "\x1b[15~", "$F703": "\x1b[1;2C"}
 POSIX = os.name == "posix"
+SLOW_FAKE_OSASCRIPT_S = 3.0
 
 
 def archive(objects: List[Any], fmt: Any) -> bytes:
@@ -352,9 +353,13 @@ class ScriptsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             osascript = fake_osascript(root, "echo ok\n")
-            scripts = probe.Scripts(root / "session", probe.Tools(osascript=osascript), ["agent", "harness"],
-                                    first_timeout=3.0, timeout=3.0, grace=0.1)
-            answer = scripts.ask("inventory", "x\n")
+            with mock.patch.object(probe, "time", Clock()):
+                scripts = probe.Scripts(root / "session", probe.Tools(osascript=osascript), ["agent", "harness"])
+                started = time.monotonic()
+                answer = scripts.ask("inventory", "x\n")
+                elapsed = time.monotonic() - started
+            if elapsed > SLOW_FAKE_OSASCRIPT_S:
+                sys.stderr.write("the harness's fake osascript took %.2f s to exit (over %.0f s)\n" % (elapsed, SLOW_FAKE_OSASCRIPT_S))
             self.assertEqual((answer.ok, answer.origin, scripts.chosen, scripts.origins), (True, "harness", "harness", ["harness"]))
             self.assertEqual([(attempt["origin"], attempt["ok"], attempt["timed_out"]) for attempt in scripts.attempts],
                              [("agent", False, True), ("harness", True, False)])

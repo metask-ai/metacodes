@@ -26,6 +26,7 @@ from scripts.eval.memory_budget_journal import (
     validate_checkpoint_payload,
 )
 from scripts.eval.model import ValidationError, stable_json
+from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer
 from scripts.eval.workbuddy import launch_gate
 from scripts.eval.workbuddy.trace import (
     CURRENT_FORMAL_BATCH_SCHEMA,
@@ -115,7 +116,7 @@ class _Server:
                 self.end_headers()
                 self.wfile.write(b'{"provider_body":"must-not-enter-receipt"}')
 
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = BoundedThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     @property

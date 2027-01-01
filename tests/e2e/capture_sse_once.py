@@ -12,8 +12,17 @@ and 6 on macOS with that answer.
 from __future__ import annotations
 
 import http.server
+import socketserver
 import sys
 from pathlib import Path
+
+
+class _LoopbackHTTPServer(http.server.HTTPServer):
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 SSE = (
@@ -50,7 +59,7 @@ def main() -> int:
         raise SystemExit("usage: capture_sse_once.py <request.json> <url-file>")
     Handler.request_path = Path(sys.argv[1])
     url_file = Path(sys.argv[2])
-    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+    with _LoopbackHTTPServer(("127.0.0.1", 0), Handler) as server:
         url_file.write_text(
             f"http://127.0.0.1:{server.server_port}/v1/messages\n", encoding="utf-8"
         )

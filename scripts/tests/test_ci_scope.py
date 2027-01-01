@@ -77,11 +77,11 @@ RESULT_JOBS = {
     "Gates (Windows)": ["scope", "runner-plan", "windows-gates-watch", "windows-gates"],
 }
 # The leg flags a gate step may be gated on; a step without one runs on every leg.
-LEG_FLAGS = {"units", "integration", "product", "release", "cross", "checks"}
+LEG_FLAGS = {"units", "integration", "product", "release", "cross", "checks", "core"}
 # Each gate job, its runner OS and the flags its steps read there.
-GATE_JOBS = (("gates-linux", "Linux", {"units", "product", "release", "checks"}),
-             ("gates-macos", "macOS", {"units", "product", "release", "checks"}),
-             ("gates-macos-vm", "macOS", {"units", "product", "release", "checks"}),
+GATE_JOBS = (("gates-linux", "Linux", {"units", "product", "release", "checks", "core"}),
+             ("gates-macos", "macOS", {"units", "product", "release", "checks", "core"}),
+             ("gates-macos-vm", "macOS", {"units", "product", "release", "checks", "core"}),
              ("windows-gates", "Windows", {"units", "integration", "product", "release"}),
              ("windows-gates-vm", "Windows", {"units", "integration", "product", "release"}))
 TEST_PARTS = {"test:units", "test:integration", "test:product"}
@@ -322,7 +322,8 @@ class CiChangeTest(unittest.TestCase):
             aliased, edited("unittest scripts.tests.test_a", "unittest scripts.tests.test_b", aliased)))
         kernel = edited("  gates-macos:\n    steps: *gates-steps\n", "  tui-kernel:\n    steps: *gates-steps\n")
         self.assertEqual(ci_scope.workflow_legs(
-            kernel, edited("unittest scripts.tests.test_a", "unittest scripts.tests.test_b", kernel)), {"checks", "tui_kernel"})
+            kernel, edited("unittest scripts.tests.test_a", "unittest scripts.tests.test_b", kernel)),
+            {"checks", "tui_kernel", "tui_macos"})
 
     def requirement(self, changes, before: str = CI_FIXTURE, after: str = CI_FIXTURE):
         texts = {"before": before, "after": after}
@@ -460,7 +461,7 @@ class CiChangeTest(unittest.TestCase):
                 ("Native platform modules", current, current.replace(
                     "--test-runner scripts/recording_test_runner.zig", "--test-runner scripts/recording_test_runner.zig ", 1)),
                 ("Record the executed test IDs", current, current.replace(
-                    "(matrix.units || matrix.product || matrix.checks)", "(matrix.units || matrix.checks)", 1)),
+                    "(matrix.units || matrix.product || matrix.checks || matrix.core)", "(matrix.units || matrix.checks || matrix.core)", 1)),
                 *((f"Python floor on {spelling}", current, current.replace(
                     "      - name: Native platform modules\n",
                     f"      - name: Python floor on {spelling}\n"
@@ -1433,7 +1434,7 @@ class WorkflowTest(unittest.TestCase):
         # macOS and Windows through their result jobs: a pool job or the hosted legs.
         self.assertEqual(set(job["needs"]), {"release-fast-path", "scope", "gates-linux-result", "gates-macos-result",
                                             "gates-windows-result", "cli-pty", "cli-pty-windows", "sdk-bindings",
-                                            "sdk-bindings-macos-result", "tui-rs-linux"})
+                                            "sdk-bindings-linux-result", "sdk-bindings-macos-result", "tui-rs-linux"})
         self.assertIn(f"length == {len(job['needs'])} and", job["steps"][0]["run"])
         self.assertIn("needs.scope.outputs.scope == 'full'", job["if"])
         self.assertIn("needs.release-fast-path.outputs.fast == 'false'", job["if"])
@@ -1599,11 +1600,11 @@ class WorkflowTest(unittest.TestCase):
                     self.assertEqual(uses[0], layout)
                     for i in uses:
                         self.assertRegex(steps[i]["run"], r"[$%]TUI_OPTIONS\b")
-                    source = "Build the Rust terminal interface" if os_name == "Linux" else "Fetch the Rust terminal interface"
+                    source = "Build the Rust terminal interface" if os_name in ("Linux", "macOS") else "Fetch the Rust terminal interface"
                     for i in {labels.index(source), exports[0], layout}:
                         self.assertNotIn("continue-on-error", steps[i])
                         self.assertEqual(steps[i]["if"].removeprefix(f"runner.os == '{os_name}' && "), steps[layout]["if"])
-                    if os_name != "Linux":
+                    if os_name == "Windows":
                         self.assertEqual(steps[labels.index(source)]["env"], {
                             "GH_TOKEN": "${{ github.token }}", "TUI_JOB": f"Release interface ({os_name})",
                             "TUI_ARTIFACT": f"release-tui-{os_name}"})
@@ -1618,13 +1619,14 @@ class WorkflowTest(unittest.TestCase):
         job = self.jobs["release-tui"]
         rows = {row["os"]: row for row in job["strategy"]["matrix"]["include"]}
         built = {(row["rust_target"], row["cli_target"]) for row in rows.values()}
-        linux = next(s["run"] for s in self.jobs["gates-linux"]["steps"] if script in s.get("run", ""))
-        built.add(tuple(linux.split(script)[1].split()[:2]))
+        for step in self.jobs["gates-linux"]["steps"]:
+            if script in step.get("run", ""):
+                built.add(tuple(step["run"].split(script)[1].split()[:2]))
         self.assertEqual(built, {("x86_64-unknown-linux-gnu", "x86_64-linux-gnu.2.31"),
                                  ("aarch64-apple-darwin", "aarch64-macos.13.0"),
                                  ("x86_64-pc-windows-gnu", "x86_64-windows-gnu")})
         self.assertLessEqual(built, shipped)
-        self.assertEqual(set(rows), {"macOS", "Windows"})
+        self.assertEqual(set(rows), {"Windows"})
         self.assertEqual(job["name"], "Release interface (${{ matrix.os }})")
         self.assertEqual(job["needs"], ["release-fast-path", "scope"])
         self.assertEqual(job["if"], "${{ !cancelled() && needs.release-fast-path.outputs.fast != 'true' "
@@ -1633,6 +1635,13 @@ class WorkflowTest(unittest.TestCase):
         upload = job["steps"][-1]["with"]
         self.assertEqual((upload["name"], upload["if-no-files-found"], upload["overwrite"]),
                          ("release-tui-${{ matrix.os }}", "error", True))
+        for mac_job in ("gates-macos", "gates-macos-vm"):
+            names = [s.get("name") for s in self.jobs[mac_job]["steps"]]
+            self.assertNotIn("Fetch the Rust terminal interface", names)
+            self.assertTrue(any(
+                s.get("name") == "Build the Rust terminal interface" and "runner.os == 'macOS'" in s.get("if", "")
+                for s in self.jobs[mac_job]["steps"]
+            ))
 
     @unittest.skipIf(os.name == "nt", "a shell function stands in for gh")
     def test_a_release_leg_fails_when_its_interface_was_not_built_or_fetched(self) -> None:
@@ -1649,7 +1658,7 @@ class WorkflowTest(unittest.TestCase):
                 '  [ -n "$FILES" ]\n'
                 '}\n')
         both = "libmetacodes_tui.a metacodes-tui-NOTICES.md"
-        for job in ("gates-macos", "windows-gates"):
+        for job in ("windows-gates",):
             step = next(s for s in self.jobs[job]["steps"] if s.get("name") == "Fetch the Rust terminal interface")
             for states, files, passes, downloads in (
                     (["success"], both, True, 1),
@@ -1668,7 +1677,128 @@ class WorkflowTest(unittest.TestCase):
                     log = root / "states.downloads"
                     self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0, downloads)
                     exported = (root / "env").read_text(encoding="utf-8") if (root / "env").exists() else ""
-                    self.assertEqual("TUI_OPTIONS=-Dtui-lib=" in exported, passes and job == "gates-macos")
+                    self.assertFalse("TUI_OPTIONS=-Dtui-lib=" in exported)
+
+    @unittest.skipIf(os.name == "nt", "a POSIX shell runs the macOS release interface build")
+    def test_macos_release_interface_step_bootstraps_rustup_only_when_needed(self) -> None:
+        step = next(
+            s for s in self.jobs["gates-macos-vm"]["steps"]
+            if s.get("name") == "Build the Rust terminal interface" and "runner.os == 'macOS'" in s.get("if", "")
+        )
+        scenarios = (
+            ("preinstalled", True, True, True, False),
+            ("rustup_only", True, False, False, False),
+            ("missing_target", True, True, False, False),
+            ("homebrew_keg", True, True, True, True),
+            ("missing_rustup", False, False, False, False),
+        )
+        for label, has_rustup, has_toolchain, has_target, via_brew in scenarios:
+            with self.subTest(scenario=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                fake_bin = root / "bin"
+                fake_home = root / "home"
+                brew_rustup_bin = root / "brew-rustup/bin"
+                toolchain_bin = root / "toolchain/bin"
+                fake_bin.mkdir()
+                fake_home.mkdir()
+                toolchain_bin.mkdir(parents=True)
+                (fake_bin / "cargo").write_text("#!/bin/sh\necho wrong-cargo\n", encoding="utf-8")
+                (fake_bin / "cargo").chmod(0o755)
+                (toolchain_bin / "cargo").write_text("#!/bin/sh\necho pinned-cargo\n", encoding="utf-8")
+                (toolchain_bin / "cargo").chmod(0o755)
+                log = root / "calls.log"
+                repo = root / "repo"
+                script = repo / "apps/cli/tui-rs/scripts/release-build.sh"
+                script.parent.mkdir(parents=True)
+                script.write_text(
+                    "#!/bin/sh\n"
+                    "printf 'release-build %s %s %s %s\\n' \"$1\" \"$2\" \"$3\" \"$4\" >> \"$LOG\"\n"
+                    "printf 'env toolchain=%s work=%s cargo=%s\\n' \"$RUSTUP_TOOLCHAIN\" \"$METACODES_TUI_WORK\" \"$(command -v cargo)\" >> \"$LOG\"\n"
+                    "mkdir -p \"$4\"\n"
+                    "echo lib > \"$4/libmetacodes_tui.a\"\n"
+                    "echo notices > \"$4/metacodes-tui-NOTICES.md\"\n",
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+                rustup_stub = (
+                    "#!/bin/sh\n"
+                    "printf 'rustup %s\\n' \"$*\" >> \"$LOG\"\n"
+                    "if [ \"$1\" = which ]; then\n"
+                    "  [ -f \"$STATE_DIR/toolchain\" ] || exit 1\n"
+                    "  printf '%s/cargo\\n' \"$TOOLCHAIN_BIN\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = target ]; then\n"
+                    "  [ -f \"$STATE_DIR/target\" ] && echo aarch64-apple-darwin\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = toolchain ]; then\n"
+                    "  : > \"$STATE_DIR/toolchain\"\n"
+                    "  : > \"$STATE_DIR/target\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                )
+                state_dir = root / "state"
+                state_dir.mkdir()
+                if has_toolchain:
+                    (state_dir / "toolchain").write_text("", encoding="utf-8")
+                if has_target:
+                    (state_dir / "target").write_text("", encoding="utf-8")
+                if has_rustup:
+                    rustup_dir = brew_rustup_bin if via_brew else fake_home / ".cargo/bin"
+                    rustup_dir.mkdir(parents=True)
+                    rustup_path = rustup_dir / "rustup"
+                    rustup_path.write_text(rustup_stub, encoding="utf-8")
+                    rustup_path.chmod(0o755)
+                curl_path = fake_bin / "curl"
+                curl_path.write_text(
+                    "#!/bin/sh\n"
+                    "printf 'curl\\n' >> \"$LOG\"\n"
+                    "out=''\n"
+                    "while [ \"$#\" -gt 0 ]; do\n"
+                    "  if [ \"$1\" = -o ]; then out=$2; shift 2; else shift; fi\n"
+                    "done\n"
+                    "printf 'curl-out %s\\n' \"$out\" >> \"$LOG\"\n"
+                    "cat > \"$out\" <<'EOF'\n"
+                    "#!/bin/sh\n"
+                    "printf 'rustup-init\\n' >> \"$LOG\"\n"
+                    "mkdir -p \"$HOME/.cargo/bin\"\n"
+                    "cp \"$RUSTUP_STUB\" \"$HOME/.cargo/bin/rustup\"\n"
+                    "chmod +x \"$HOME/.cargo/bin/rustup\"\n"
+                    "EOF\n",
+                    encoding="utf-8",
+                )
+                curl_path.chmod(0o755)
+                stub_copy = root / "rustup_stub.sh"
+                stub_copy.write_text(rustup_stub, encoding="utf-8")
+                stub_copy.chmod(0o755)
+                work_dir = root / "work"
+                work_dir.mkdir()
+                env = {
+                    "PATH": f"{fake_bin}:/usr/bin:/bin",
+                    "HOME": str(fake_home),
+                    "RUSTUP_BREW_BIN": str(brew_rustup_bin),
+                    "TOOLCHAIN_BIN": str(toolchain_bin),
+                    "LOG": str(log),
+                    "STATE_DIR": str(state_dir),
+                    "RUSTUP_STUB": str(stub_copy),
+                    "RELEASE_WORK_DIR": str(work_dir),
+                    "GITHUB_ENV": str(root / "github_env"),
+                    "TUI_RUST_TOOLCHAIN": "1.98.0",
+                }
+                proc = subprocess.run([*BASH, step["run"]], cwd=repo, env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                calls = log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual("curl" in calls, not has_rustup)
+                self.assertEqual("rustup-init" in calls, not has_rustup)
+                if not has_rustup:
+                    self.assertIn(f"curl-out {work_dir / 'rustup-init.sh'}", calls)
+                needs_install = not (has_rustup and has_toolchain and has_target)
+                self.assertEqual(any(c.startswith("rustup toolchain install 1.98.0") for c in calls), needs_install)
+                self.assertIn(f"release-build --staticlib aarch64-apple-darwin aarch64-macos.13.0 {work_dir / 'tui'}", calls)
+                self.assertIn(f"env toolchain=1.98.0 work={work_dir / 'tui-work'} cargo={toolchain_bin / 'cargo'}", calls)
+                exported = (root / "github_env").read_text(encoding="utf-8")
+                self.assertIn(f"TUI_OPTIONS=-Dtui-lib={work_dir / 'tui/libmetacodes_tui.a'} -Dtui-notices={work_dir / 'tui/metacodes-tui-NOTICES.md'}", exported)
 
     def test_document_switches_do_not_enable_product_builds(self) -> None:
         def selected(step, references, release_docs, os_name="Linux", checks=True):
@@ -1886,6 +2016,7 @@ class WorkflowTest(unittest.TestCase):
         spec = self.jobs["sdk-bindings"]
         self.assertEqual(spec["if"], "${{ !cancelled() }}")
         self.assertEqual(spec["env"]["SDK"], "${{ needs.scope.outputs.sdk }}")
+        self.assertEqual({row["os"] for row in spec["strategy"]["matrix"]["include"]}, {"Windows"})
         for step in spec["steps"]:
             label = step_label(step)
             if label in ECHO_STEPS:
@@ -1895,6 +2026,73 @@ class WorkflowTest(unittest.TestCase):
                     self.assertTrue(step.get("if", "").endswith(" && env.SDK != 'false'"))  # CacheTest
                 else:
                     self.assertEqual(step.get("if"), "env.SDK != 'false'")
+
+    def test_linux_sdk_bindings_split_into_three_legs_with_fail_closed_result(self) -> None:
+        legs = self.jobs["sdk-bindings-linux"]
+        self.assertEqual(legs["needs"], "scope")
+        self.assertEqual(legs["if"], "${{ !cancelled() && needs.scope.outputs.sdk != 'false' }}")
+        self.assertEqual(legs["runs-on"], "ubuntu-latest")
+        rows = legs["strategy"]["matrix"]["include"]
+        self.assertEqual([row["leg"] for row in rows], ["abi-unit", "packages", "rehearsal"])
+        self.assertEqual([row["leg"] for row in rows if row["save_cache"]], ["packages"])
+        self.assertEqual([row["leg"] for row in rows if row["need_lean"]], ["rehearsal"])
+        result = self.jobs["sdk-bindings-linux-result"]
+        self.assertEqual(result["name"], "SDK bindings (Linux)")
+        self.assertEqual(result["needs"], ["scope", "sdk-bindings-linux"])
+        self.assertEqual(result["if"], "${{ always() }}")
+        step = result["steps"][0]
+        self.assertEqual(step["env"]["NEEDS"], "${{ toJSON(needs) }}")
+        if os.name == "nt":
+            return
+        verdict = step["env"]["VERDICT"]
+        for scope_res, sdk_out, leg_res, expect_ok in (
+            ("success", "true", "success", True),
+            ("success", "false", "skipped", True),
+            ("success", "false", "success", True),
+            ("success", "true", "failure", False),
+            ("success", "true", "cancelled", False),
+            ("success", "true", "skipped", False),
+            ("success", "false", "failure", False),
+            ("success", "false", "cancelled", False),
+            ("success", "", "success", False),
+            ("failure", "true", "success", False),
+            ("cancelled", "true", "skipped", False),
+        ):
+            payload = json.dumps({
+                "scope": {"result": scope_res, "outputs": {"sdk": sdk_out}},
+                "sdk-bindings-linux": {"result": leg_res},
+            })
+            with self.subTest(scope=scope_res, sdk=sdk_out, legs=leg_res):
+                ran = subprocess.run(
+                    [*BASH, step["run"]],
+                    env=dict(os.environ, NEEDS=payload, VERDICT=verdict),
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(ran.returncode == 0, expect_ok, ran.stdout + ran.stderr)
+
+    def test_macos_sdk_bindings_split_into_two_parallel_legs(self) -> None:
+        legs = self.jobs["sdk-bindings-macos"]
+        self.assertEqual(legs["name"], "SDK bindings (macOS) / ${{ matrix.leg }}")
+        self.assertEqual(legs["timeout-minutes"], 60)
+        rows = legs["strategy"]["matrix"]["include"]
+        self.assertEqual([row["leg"] for row in rows], ["agentcore-test", "packages-rehearsal"])
+        self.assertEqual([row["leg"] for row in rows if row["save_cache"]], ["packages-rehearsal"])
+        self.assertEqual([row["leg"] for row in rows if row["need_lean"]], ["packages-rehearsal"])
+        self.assertTrue(all(row["target"] == "aarch64-macos" for row in rows))
+        lean_restore = next(s for s in legs["steps"] if s.get("name") == "Restore Lean toolchain and build products")
+        lean_install = next(s for s in legs["steps"] if s.get("name") == "Install pinned elan")
+        save = next(s for s in legs["steps"] if s.get("name") == "Save the Zig cache for pull requests")
+        self.assertIn("matrix.need_lean", lean_restore["if"])
+        self.assertIn("matrix.need_lean", lean_install["if"])
+        self.assertIn("matrix.save_cache", save["if"])
+        run_step = next(s for s in legs["steps"] if s.get("name") == "SDK bindings (${{ matrix.leg }})")
+        self.assertEqual(run_step["run"], "scripts/ci_sdk_bindings.sh ${{ matrix.target }} ${{ matrix.leg }}")
+        result = self.jobs["sdk-bindings-macos-result"]
+        self.assertEqual(result["name"], "SDK bindings (macOS)")
+        self.assertEqual(result["needs"], ["scope", "runner-plan", "gates-macos-watch", "sdk-bindings-macos"])
+        self.assertEqual(result["if"], "${{ always() }}")
 
     def test_the_selection_outputs_reach_the_suite_steps(self) -> None:
         for name in ("sdk", "units", "integration", "product", "release",
@@ -2319,6 +2517,38 @@ class CacheTest(unittest.TestCase):
                 self.assertIn("steps.lean.outputs.cache-hit != 'true'", save["if"])
                 self.assertLess(steps.index(restore), steps.index(save))
 
+    def test_warm_run_prunes_superseded_zig_caches_with_isolated_permissions(self) -> None:
+        workflow = self.workflows["ci.yml"]
+        self.assertEqual(workflow["permissions"]["actions"], "read")
+        jobs = workflow["jobs"]
+        prune = jobs["prune-warm-caches"]
+        self.assertEqual(prune["permissions"], {"contents": "read", "actions": "write"})
+        self.assertEqual(prune["runs-on"], "ubuntu-latest")
+        self.assertIs(prune["steps"][0]["with"]["persist-credentials"], False)
+        self.assertEqual(
+            prune["if"],
+            "${{ always() && !cancelled() && github.ref == 'refs/heads/main' && "
+            "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}",
+        )
+        warm_savers = {
+            job_id
+            for job_id, job in jobs.items()
+            if not job_id.endswith("-vm")
+            and any(
+                step["with"]["key"].endswith(RUN_SUFFIX)
+                for step in zig_cache_steps(job.get("steps", []), "actions/cache/save@")
+            )
+        }
+        self.assertEqual(set(prune["needs"]), warm_savers)
+        for result in ("gates-linux-result", "gates-macos-result", "gates-windows-result", "full-pr-evidence"):
+            self.assertNotIn("prune-warm-caches", jobs[result]["needs"])
+        self.assertEqual(ci_scope.JOB_LEGS["prune-warm-caches"], ())
+        self.assertIn(
+            'python3 scripts/ci_cache_prune.py --repository "$GITHUB_REPOSITORY" '
+            '--run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --best-effort',
+            prune["steps"][-1]["run"],
+        )
+
 
 class RustTuiTest(unittest.TestCase):
     """apps/cli/tui-rs/ is not the Zig cli package: no Zig suite of ci.yml
@@ -2401,8 +2631,9 @@ class RustTuiTest(unittest.TestCase):
         tests_only = ci_scope.select(scope, with_tests[:1], self.layout)
         self.assertFalse(tests_only.tui_kernel)
         self.assertFalse(tests_only.tui_rs)
+        self.assertFalse(tests_only.tui_macos)
         self.assertEqual(ci_scope.select(scope, with_tests, self.layout),
-                         dataclasses.replace(tests_only, tui_kernel=True, tui_rs=True))
+                         dataclasses.replace(tests_only, tui_kernel=True, tui_rs=True, tui_macos=True))
 
     def test_a_mixed_change_keeps_its_inline_and_suite_narrowing(self) -> None:
         layout = inline_layout()
@@ -2413,7 +2644,303 @@ class RustTuiTest(unittest.TestCase):
         chosen = ci_scope.select("packages", mixed, layout, graph=inline_graph())
         self.assertEqual(chosen.test_selection, "low=b,root,util.a top=uses_a cli=main")
         self.assertFalse(narrowed.tui_rs)
-        self.assertEqual(chosen, dataclasses.replace(narrowed, tui_rs=True))
+        self.assertFalse(narrowed.tui_macos)
+        self.assertEqual(chosen, dataclasses.replace(narrowed, tui_rs=True, tui_macos=True))
+
+
+ZIG_TUI_SCAN_ROOTS = ("apps/cli/tests", "tests", "packages", "apps/cli/src", "apps/metacodes", "src")
+
+
+def _normalize_zig_path_literal(raw: str) -> str:
+    normalized = raw.replace("\\\\", "/").replace("\\", "/")
+    normalized = re.sub(r"/+", "/", normalized)
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _is_full_tui_rs_path(normalized: str) -> bool:
+    clean = normalized.rstrip("/")
+    return clean == "apps/cli/tui-rs" or clean.startswith("apps/cli/tui-rs/")
+
+
+def _emit_tuple_tui_rs_paths(parts: list[str], found: list[str]) -> None:
+    if len(parts) < 2:
+        return
+    for start in range(len(parts)):
+        segments = []
+        for offset, norm in enumerate(parts[start:]):
+            piece = norm
+            if offset == 0:
+                while piece.startswith("./"):
+                    piece = piece[2:]
+            stripped = piece.strip("/")
+            if stripped:
+                segments.append(stripped)
+        if not segments:
+            continue
+        joined = re.sub(r"/+", "/", "/".join(segments))
+        if _is_full_tui_rs_path(joined):
+            if parts[-1].endswith("/") and not joined.endswith("/"):
+                joined += "/"
+            found.append(joined)
+            return
+
+
+def extract_zig_tui_rs_paths(text: str) -> tuple[str, ...]:
+    if "tui-rs" not in text:
+        return ()
+    tokens = ci_scope.zig_closure.tokenize(text)
+    found: list[str] = []
+    for kind, token in tokens:
+        if kind == "string":
+            norm = _normalize_zig_path_literal(token[1:-1])
+            if _is_full_tui_rs_path(norm):
+                found.append(norm)
+    stack: list[object] = []
+    for index, (kind, token) in enumerate(tokens):
+        if token in ("{", "(", "["):
+            if stack and isinstance(stack[-1], list):
+                _emit_tuple_tui_rs_paths(stack[-1][0], found)
+                stack[-1][0] = []
+                stack[-1][1] = True
+            if token == "{" and index > 0 and tokens[index - 1][1] == ".":
+                stack.append([[], False])
+            else:
+                stack.append(None)
+            continue
+        if token in ("}", ")", "]"):
+            if stack:
+                top = stack.pop()
+                if isinstance(top, list):
+                    _emit_tuple_tui_rs_paths(top[0], found)
+            continue
+        if not stack or not isinstance(stack[-1], list):
+            continue
+        frame = stack[-1]
+        if not frame[1] and kind == "string":
+            norm = _normalize_zig_path_literal(token[1:-1])
+            if _is_full_tui_rs_path(norm):
+                _emit_tuple_tui_rs_paths(frame[0], found)
+                frame[0] = []
+            else:
+                frame[0].append(norm)
+            frame[1] = True
+        elif frame[1] and token == ",":
+            frame[1] = False
+        else:
+            _emit_tuple_tui_rs_paths(frame[0], found)
+            frame[0] = []
+            frame[1] = token != ","
+    return tuple(dict.fromkeys(found))
+
+
+def uncovered_zig_tui_rs_paths(sources: dict[str, str], root: Path = ROOT) -> list[tuple[str, str]]:
+    uncovered: list[tuple[str, str]] = []
+    for rel_path, text in sorted(sources.items()):
+        for ref in extract_zig_tui_rs_paths(text):
+            clean = ref.rstrip("/")
+            if ref.endswith("/") or (root / clean).is_dir():
+                prefix = clean + "/"
+                covered = any(prefix == d or prefix.startswith(d) for d, _ in ci_scope.TUI_CLI_TEST_INPUT_DIRS)
+            else:
+                covered = ci_scope.is_tui_cli_test_input(clean) or clean in ci_scope.TTY_SCREEN_MODEL
+            if not covered:
+                uncovered.append((rel_path, ref))
+    return uncovered
+
+
+class TuiCliTestInputTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
+        files, read = ci_scope.tree_sources(ROOT, None)
+        cls.graph = ci_scope.suite_graph(files, read, cls.layout)
+
+    def decide_and_select(self, changes):
+        scope, reason = ci_scope.decide(
+            "pull_request",
+            "HEAD^1",
+            "HEAD",
+            lambda base, candidate: changes,
+            layout=lambda: self.layout,
+            requirement=lambda found: ci_scope.ci_requirement(found, lambda path: "", lambda path: ""),
+        )
+        chosen = ci_scope.select(scope, changes, self.layout, graph=self.graph)
+        return scope, reason, chosen
+
+    def assert_selects_cli_and_preserves_tui(self, changes) -> None:
+        scope, reason, chosen = self.decide_and_select(changes)
+        self.assertEqual(scope, "packages", reason)
+        self.assertEqual(chosen.packages, ("cli", "launcher"))
+        self.assertEqual(chosen.package_tests, ("test:cli", "test:launcher"))
+        self.assertTrue(chosen.suites and chosen.units and chosen.integration and chosen.product and chosen.release)
+        self.assertFalse(chosen.offline_eval)
+        self.assertFalse(chosen.sdk)
+        self.assertTrue(chosen.tui_kernel and chosen.tui_rs)
+        self.assertEqual(chosen.skip_tests, ())
+        self.assertIn("apps/cli/tests/suite.zig", ci_scope.suites_run(chosen))
+        outputs = ci_scope.scope_outputs(scope, chosen, reason=reason)
+        workflow = load_workflow()
+        env = {key: outputs.get(key.lower(), "") for key in GATE_ENV}
+        env["FAST_PATH"] = "false"
+        for job_name, os_name, step_name in (
+            ("gates-linux", "Linux", "Offline test suite (affected packages and integration)"),
+            ("gates-macos", "macOS", "Offline test suite (affected packages and integration)"),
+            ("gates-macos-vm", "macOS", "Offline test suite (affected packages and integration)"),
+            ("windows-gates", "Windows", "Offline test suite (affected packages)"),
+            ("windows-gates-vm", "Windows", "Offline test suite (affected packages)"),
+        ):
+            job = workflow["jobs"][job_name]
+            step = next(s for s in job["steps"] if step_label(s) == step_name)
+            units_rows = [row for row in job["strategy"]["matrix"]["include"] if row.get("units")]
+            self.assertTrue(units_rows, job_name)
+            for row in units_rows:
+                with self.subTest(job=job_name, leg=row["leg"]):
+                    self.assertTrue(gate_step_selected(step, row, os_name, **env))
+
+    def test_tui_commands_rs_selects_cli_on_all_platforms_and_keeps_tui_jobs(self) -> None:
+        for changes in (
+            [("M", "apps/cli/tui-rs/src/commands/x.rs")],
+            [("A", "apps/cli/tui-rs/src/commands/new_cmd.rs")],
+            [("D", "apps/cli/tui-rs/src/commands/mod.rs")],
+            [("M", "apps/cli/tui-rs/src/commands/x.rs"), ("M", "apps/cli/tui-rs/src/view/mod.rs")],
+        ):
+            with self.subTest(changes=changes):
+                self.assert_selects_cli_and_preserves_tui(changes)
+
+    def test_tui_l10n_en_json_selects_cli_on_all_platforms_and_keeps_tui_jobs(self) -> None:
+        for status in ("A", "M", "D"):
+            with self.subTest(status=status):
+                self.assert_selects_cli_and_preserves_tui([(status, "apps/cli/tui-rs/l10n/en.json")])
+
+    def test_other_tui_rs_files_keep_baseline_selection_without_cli(self) -> None:
+        changes = [("M", "apps/cli/tui-rs/src/view/mod.rs")]
+        scope, reason, chosen = self.decide_and_select(changes)
+        self.assertEqual(scope, "tests", reason)
+        self.assertTrue(chosen.suites and chosen.tui_kernel and chosen.tui_rs)
+        self.assertFalse(chosen.units or chosen.integration or chosen.product or chosen.release
+                         or chosen.offline_eval or chosen.sdk, chosen)
+        self.assertEqual((chosen.packages, chosen.package_tests, chosen.script_tests), ((), (), ()))
+        self.assertEqual(ci_scope.suites_run(chosen), ())
+
+    def test_every_zig_test_tui_rs_path_is_covered_by_ci_scope(self) -> None:
+        sources: dict[str, str] = {}
+        for rel_root in ZIG_TUI_SCAN_ROOTS:
+            base = ROOT / rel_root
+            if not base.exists():
+                continue
+            for path in sorted(base.rglob("*.zig")):
+                rel = path.relative_to(ROOT).as_posix()
+                sources[rel] = path.read_text(encoding="utf-8", errors="replace")
+        parity = "apps/cli/tests/component/session_api_parity_test.zig"
+        parity_paths = extract_zig_tui_rs_paths(sources[parity])
+        self.assertIn("apps/cli/tui-rs/src/commands", parity_paths)
+        self.assertEqual(uncovered_zig_tui_rs_paths({parity: sources[parity]}), [])
+        self.assertEqual(extract_zig_tui_rs_paths(sources["apps/cli/tests/component/vterm.zig"]), ())
+        self.assertEqual(extract_zig_tui_rs_paths(sources["apps/cli/tests/component/vterm_test.zig"]), ())
+        self.assertEqual(uncovered_zig_tui_rs_paths(sources), [])
+
+    def test_guard_rejects_unregistered_zig_tui_rs_paths(self) -> None:
+        fake_literal = {
+            "apps/cli/tests/component/fake_test.zig": 'const p = "apps/cli/tui-rs/src/foo.rs";\n',
+        }
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths(fake_literal),
+            [("apps/cli/tests/component/fake_test.zig", "apps/cli/tui-rs/src/foo.rs")],
+        )
+        fake_join = {
+            "apps/cli/tests/component/fake_join_test.zig": (
+                'const p = try std.fs.path.join(a, &.{ "apps", "cli", "tui-rs", "src", "foo.rs" });\n'
+            ),
+        }
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths(fake_join),
+            [("apps/cli/tests/component/fake_join_test.zig", "apps/cli/tui-rs/src/foo.rs")],
+        )
+        fake_dir = {
+            "apps/cli/tests/component/fake_dir_test.zig": (
+                'const d = try std.fs.path.join(a, &.{ root, "apps", "cli", "tui-rs", "src", "view" });\n'
+            ),
+        }
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths(fake_dir),
+            [("apps/cli/tests/component/fake_dir_test.zig", "apps/cli/tui-rs/src/view")],
+        )
+        registered = {
+            "apps/cli/tests/component/ok_test.zig": (
+                'const a = "apps/cli/tui-rs/l10n/en.json";\n'
+                'const b = &.{ "apps", "cli", "tui-rs", "src", "commands" };\n'
+                '//! apps/cli/tui-rs/src/ignored_comment.rs\n'
+            ),
+        }
+        self.assertEqual(uncovered_zig_tui_rs_paths(registered), [])
+
+    def test_guard_handles_sibling_strings_arrays_non_rs_and_windows_slashes(self) -> None:
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/cmd_json_lit.zig": 'const p = "apps/cli/tui-rs/src/commands/foo.json";\n',
+                "apps/cli/tests/component/cmd_json_join.zig": (
+                    'const p = try std.fs.path.join(a, &.{ "apps", "cli", "tui-rs", "src", "commands", "foo.json" });\n'
+                ),
+            }),
+            [
+                ("apps/cli/tests/component/cmd_json_join.zig", "apps/cli/tui-rs/src/commands/foo.json"),
+                ("apps/cli/tests/component/cmd_json_lit.zig", "apps/cli/tui-rs/src/commands/foo.json"),
+            ],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/zh_lit.zig": 'const p = "apps/cli/tui-rs/l10n/zh-CN.json";\n',
+                "apps/cli/tests/component/zh_join.zig": (
+                    'const p = try std.fs.path.join(a, &.{ "apps", "cli", "tui-rs", "l10n", "zh-CN.json" });\n'
+                ),
+            }),
+            [
+                ("apps/cli/tests/component/zh_join.zig", "apps/cli/tui-rs/l10n/zh-CN.json"),
+                ("apps/cli/tests/component/zh_lit.zig", "apps/cli/tui-rs/l10n/zh-CN.json"),
+            ],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/call_arg.zig": 'try checkLocale("apps/cli/tui-rs/l10n/en.json", "en");\n',
+            }),
+            [],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/arr_two_paths.zig": (
+                    'const xs = [_][]const u8{ "apps/cli/tui-rs/src/commands/mod.rs", "apps/cli/tui-rs/src/foo.rs" };\n'
+                ),
+            }),
+            [("apps/cli/tests/component/arr_two_paths.zig", "apps/cli/tui-rs/src/foo.rs")],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/arr_json_and_rs.zig": (
+                    'const xs = [_][]const u8{ "apps/cli/tui-rs/src/commands/foo.json", "bar.rs" };\n'
+                ),
+            }),
+            [("apps/cli/tests/component/arr_json_and_rs.zig", "apps/cli/tui-rs/src/commands/foo.json")],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/win_slashes.zig": 'const p = "apps\\\\cli\\\\tui-rs\\\\src\\\\foo.rs";\n',
+            }),
+            [("apps/cli/tests/component/win_slashes.zig", "apps/cli/tui-rs/src/foo.rs")],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/nested_tuple.zig": (
+                    'const cfg = .{ .p = try std.fs.path.join(a, &.{ "apps", "cli", "tui-rs", "src", "nested.rs" }) };\n'
+                    'const pair = .{ "apps/cli/tui-rs/src/commands/foo.json", "bar.rs" };\n'
+                ),
+            }),
+            [
+                ("apps/cli/tests/component/nested_tuple.zig", "apps/cli/tui-rs/src/commands/foo.json"),
+                ("apps/cli/tests/component/nested_tuple.zig", "apps/cli/tui-rs/src/nested.rs"),
+            ],
+        )
 
 
 class TuiKernelTest(unittest.TestCase):
@@ -2512,21 +3039,30 @@ class TuiKernelTest(unittest.TestCase):
 
     def test_the_summary_reports_the_decision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            for changes, decision in (([("M", "doc/API.md")], "Skip"), ([("M", "sdk/metask/agentcore.h")], "Run")):
-                destination = Path(tmp) / f"{decision}.md"
+            for changes, kernel_dec, macos_dec in (
+                ([("M", "doc/API.md")], "Skip", "Skip"),
+                ([("M", "sdk/metask/agentcore.h")], "Run", "Skip"),
+                ([("M", "apps/cli/tui-rs/src/main.rs")], "Run", "Run"),
+            ):
+                destination = Path(tmp) / f"{kernel_dec}-{macos_dec}.md"
                 scope, reason, chosen = self.chosen(changes)
                 ci_scope.write_summary(str(destination), "pull_request", "base", "HEAD", scope, reason, changes,
                                        selection=chosen, layout=self.layout)
-                self.assertIn(f"| Rust TUI on this tree's kernel | {decision} |", destination.read_text(encoding="utf-8"))
+                summary = destination.read_text(encoding="utf-8")
+                self.assertIn(f"| Rust TUI on this tree's kernel | {kernel_dec} |", summary)
+                self.assertIn(f"| Rust TUI on macOS | {macos_dec} |", summary)
 
     def test_the_job_reads_the_switch_and_reports_under_its_own_name(self) -> None:
         workflow = load_workflow()
         job = workflow["jobs"][self.JOB]
         self.assertEqual(workflow["jobs"]["scope"]["outputs"]["tui_kernel"], "${{ steps.decide.outputs.tui_kernel }}")
+        self.assertEqual(workflow["jobs"]["scope"]["outputs"]["tui_macos"], "${{ steps.decide.outputs.tui_macos }}")
         self.assertEqual(job["needs"], "scope")
         self.assertEqual(job["if"], "${{ !cancelled() }}")
         self.assertEqual(job["name"], "TUI kernel (${{ matrix.os }})")
         self.assertEqual(job["env"]["TUI_KERNEL"], "${{ needs.scope.outputs.tui_kernel }}")
+        self.assertEqual(job["env"]["TUI_MACOS"], "${{ needs.scope.outputs.tui_macos }}")
+        gated = [step for step in job["steps"] if step_label(step) != "Change scope"]
         self.assertEqual([step_label(step) for step in job["steps"] if self.SWITCH not in step.get("if", "")],
                          ["Change scope"])
         rows = job["strategy"]["matrix"]["include"]
@@ -2534,10 +3070,119 @@ class TuiKernelTest(unittest.TestCase):
                          {("Linux", "ubuntu-latest", "x86_64-linux-gnu"), ("macOS", "macos-latest", "aarch64-macos"),
                           ("Windows", "windows-latest", "x86_64-windows-msvc")})
         for row in rows:
-            for switch, expected in (("false", "ubuntu-latest"), ("true", row["runner"]), ("", row["runner"])):
-                with self.subTest(os=row["os"], switch=switch):
-                    values = {"needs.scope.outputs.tui_kernel": switch, **{f"matrix.{k}": v for k, v in row.items()}}
+            for switch, tui_macos in itertools.product(("false", "true", ""), ("false", "true", "")):
+                skipped = switch == "false" or (row["os"] == "macOS" and tui_macos == "false")
+                expected = "ubuntu-latest" if skipped else row["runner"]
+                with self.subTest(os=row["os"], switch=switch, tui_macos=tui_macos):
+                    values = {
+                        "needs.scope.outputs.tui_kernel": switch,
+                        "needs.scope.outputs.tui_macos": tui_macos,
+                        **{f"matrix.{k}": v for k, v in row.items()},
+                    }
                     self.assertEqual(runner_selected(job["runs-on"], values), expected)
+                    for step in gated:
+                        self.assertEqual(
+                            gate_step_selected(step, row, row["os"], TUI_KERNEL=switch, TUI_MACOS=tui_macos),
+                            not skipped,
+                            step_label(step),
+                        )
+
+    def test_macos_runs_only_for_direct_tui_changes_or_runs_without_diff(self) -> None:
+        self.assertTrue(ci_scope.select("full").tui_macos)
+        self.assertTrue(ci_scope.select("products", layout=self.layout).tui_macos)
+        self.assertTrue(ci_scope.select("ci", [("M", ci_scope.CI_SCOPE_SCRIPT)]).tui_macos)
+        self.assertTrue(ci_scope.select("packages", [("M", "packages/base/src/version.zig")], layout=None).tui_macos)
+        for path in ("apps/cli/tui-rs/src/main.rs", "apps/cli/src/main.zig", "apps/metacodes/main.zig",
+                     "apps/cli/src/tui_handoff.zig", "scripts/ci_tui_kernel.sh", "scripts/ci_tui_rs.sh"):
+            with self.subTest(direct=path):
+                scope, _, chosen = self.chosen([("M", path)])
+                self.assertTrue(chosen.tui_macos)
+                self.assertEqual(ci_scope.scope_outputs(scope, chosen)["tui_macos"], "true")
+        for path in ("packages/agentcore/abi_v1.zig", "packages/base/src/version.zig",
+                     "packages/coding/src/core/agent_loop.zig", "build.zig", ".github/workflows/release.yml",
+                     "build/agentcore.zig", "build/spawn_serial.zig"):
+            with self.subTest(indirect=path):
+                scope, _, chosen = self.chosen([("M", path)])
+                self.assertTrue(chosen.tui_kernel)
+                self.assertFalse(chosen.tui_macos)
+                self.assertEqual(ci_scope.scope_outputs(scope, chosen)["tui_macos"], "false")
+        _, _, mixed_build = self.chosen([("M", "build/agentcore.zig"), ("M", "build.zig")])
+        self.assertFalse(mixed_build.tui_macos)
+        cli_pty_after = {ci_scope.CI_WORKFLOW_PATH: edited("run: scripts/ci_cli_pty.sh",
+                                                           "run: scripts/ci_cli_pty.sh again",
+                                                           self.workflow_text)}
+        _, _, cli_pty_chosen = self.chosen([("M", ci_scope.CI_WORKFLOW_PATH)], cli_pty_after)
+        self.assertTrue(cli_pty_chosen.tui_kernel)
+        self.assertFalse(cli_pty_chosen.tui_macos)
+        tui_kernel_after = {ci_scope.CI_WORKFLOW_PATH: edited("run: scripts/ci_tui_kernel.sh ${{ matrix.target }}",
+                                                              "run: scripts/ci_tui_kernel.sh ${{ matrix.target }} again",
+                                                              self.workflow_text)}
+        _, _, tui_kernel_chosen = self.chosen([("M", ci_scope.CI_WORKFLOW_PATH)], tui_kernel_after)
+        self.assertTrue(tui_kernel_chosen.tui_kernel and tui_kernel_chosen.tui_macos)
+
+    def test_main_outputs_tui_macos_for_events_migration_and_decide_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+
+            def run_git(*argv: str) -> None:
+                subprocess.run(["git", *argv], cwd=str(repo), check=True, capture_output=True)
+
+            run_git("init", "-q")
+            run_git("config", "user.email", "test@example.com")
+            run_git("config", "user.name", "Test")
+            (repo / "build.zig").write_text(FIXTURE_BUILD, encoding="utf-8")
+            (repo / "build.zig.zon").write_text('.{ .version = "1.2.3-dev" }\n', encoding="utf-8")
+            (repo / ci_scope.LAYERS).write_text(FIXTURE_LAYERS, encoding="utf-8")
+            (repo / ci_scope.LAYER_BASELINE).write_text(FIXTURE_BASELINE, encoding="utf-8")
+            (repo / "README.md").write_text("readme\n", encoding="utf-8")
+            (repo / "release").mkdir()
+            (repo / "release/documents.json").write_text(json.dumps({
+                "schema": "metacodes.release-documents/v1",
+                "files": [{"source": "README.md", "destination": "share/doc/README.md"}],
+            }), encoding="utf-8")
+            (repo / ci_scope.PROTOCOL).parent.mkdir(parents=True, exist_ok=True)
+            (repo / ci_scope.PROTOCOL).write_text(
+                json.dumps({"implementation_paths": ["build.zig"], "budget": 0}), encoding="utf-8"
+            )
+            (repo / "src/mid").mkdir(parents=True)
+            (repo / "src/mid/a.zig").write_text("x\n", encoding="utf-8")
+            run_git("add", ".")
+            run_git("commit", "-q", "-m", "base")
+            (repo / "src/mid/a.zig").write_text("pub const a = 1;\n", encoding="utf-8")
+            run_git("add", ".")
+            run_git("commit", "-q", "-m", "indirect")
+
+            def run_main(event: str, base: str, labels: str = "") -> dict:
+                out = Path(tmp) / f"out-{event}-{labels or 'none'}.txt"
+                if out.exists():
+                    out.unlink()
+                with redirect_stdout(io.StringIO()):
+                    rc = ci_scope.main([
+                        "--repo-root", str(repo),
+                        "--event", event,
+                        "--base", base,
+                        "--candidate", "HEAD",
+                        "--labels", labels,
+                        "--github-output", str(out),
+                    ])
+                self.assertEqual(rc, 0)
+                return dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+
+            self.assertEqual(run_main("schedule", "")["tui_macos"], "true")
+            self.assertEqual(run_main("workflow_dispatch", "")["tui_macos"], "true")
+            pr = run_main("pull_request", "HEAD^1")
+            self.assertEqual((pr["scope"], pr["tui_macos"]), ("packages", "false"))
+            mig = run_main("pull_request", "HEAD^1", labels="migration")
+            self.assertEqual((mig["scope"], mig["tui_macos"]), ("full", "false"))
+
+            (repo / ci_scope.LAYERS).write_text("BROKEN ZON\n", encoding="utf-8")
+            run_git("add", ci_scope.LAYERS)
+            run_git("commit", "-q", "-m", "broken")
+            failed = run_main("pull_request", "HEAD^1")
+            self.assertEqual(failed["scope"], "full")
+            self.assertTrue(failed["reason"].startswith(ci_scope.SCOPE_CHECK_FAILED), failed["reason"])
+            self.assertEqual(failed["tui_macos"], "true")
 
     def test_no_other_job_waits_for_it(self) -> None:
         for name, job in load_workflow()["jobs"].items():
@@ -2584,7 +3229,9 @@ class TuiKernelTest(unittest.TestCase):
                                   cwd=temp, capture_output=True, text=True, timeout=60)
 
     def test_the_kernel_tests_get_the_session_peer_built_from_this_tree(self) -> None:
-        self.assertIn('zig build session-peer -Dtarget="$target" -Doptimize=ReleaseSafe', self.session_peer_step())
+        step = self.session_peer_step()
+        self.assertIn('zig build session-peer -Dtarget="$target" --prefix', step)
+        self.assertNotIn("-Doptimize=", step)
         share = (ROOT / "apps/cli/tui-rs/tests/kernel_share.rs").read_text(encoding="utf-8")
         self.assertIn('const PEER_ENV: &str = "METACODES_SESSION_PEER";', share)
         for windows, name in (("0", "session_peer"), ("1", "session_peer.exe")):
@@ -2688,11 +3335,11 @@ class TuiRsTest(unittest.TestCase):
                                                    self.workflow_text)}
         scope, reason, chosen = self.chosen([("M", ci_scope.CI_WORKFLOW_PATH)], after)
         self.assertEqual(scope, "ci", reason)
-        self.assertTrue(chosen.tui_rs)
+        self.assertTrue(chosen.tui_rs and chosen.tui_macos)
         self.assertFalse(chosen.tui_kernel or chosen.units or chosen.product or chosen.release
                          or chosen.sdk, chosen)
-        self.assertEqual(ci_scope.JOB_LEGS[self.REQUIRED], ("tui_rs",))
-        self.assertEqual(ci_scope.JOB_LEGS[self.OTHERS], ("tui_rs",))
+        self.assertEqual(ci_scope.JOB_LEGS[self.REQUIRED], ("tui_rs", "tui_macos"))
+        self.assertEqual(ci_scope.JOB_LEGS[self.OTHERS], ("tui_rs", "tui_macos"))
 
     def test_the_summary_reports_the_decision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2707,6 +3354,7 @@ class TuiRsTest(unittest.TestCase):
     def test_the_jobs_read_the_switch_on_every_platform_and_report_under_their_own_names(self) -> None:
         workflow = load_workflow()
         self.assertEqual(workflow["jobs"]["scope"]["outputs"]["tui_rs"], "${{ steps.decide.outputs.tui_rs }}")
+        self.assertEqual(workflow["jobs"]["scope"]["outputs"]["tui_macos"], "${{ steps.decide.outputs.tui_macos }}")
         platforms = {}
         for job_id in (self.REQUIRED, self.OTHERS):
             job = workflow["jobs"][job_id]
@@ -2715,6 +3363,7 @@ class TuiRsTest(unittest.TestCase):
                 self.assertEqual(job["if"], "${{ !cancelled() }}")
                 self.assertEqual(job["name"], "TUI (Rust, ${{ matrix.os }})")
                 self.assertEqual(job["env"]["TUI_RS"], "${{ needs.scope.outputs.tui_rs }}")
+                self.assertEqual(job["env"]["TUI_MACOS"], "${{ needs.scope.outputs.tui_macos }}")
                 self.assertEqual(job["env"]["FAST_PATH"], "${{ needs.release-fast-path.outputs.fast }}")
                 self.assertEqual(job["steps"], workflow["jobs"][self.REQUIRED]["steps"])
                 gated = [step for step in job["steps"] if step_label(step) != "Change scope"]
@@ -2723,15 +3372,21 @@ class TuiRsTest(unittest.TestCase):
                     self.assertTrue(step["if"].startswith(f"{self.SWITCH} && {self.FAST}"), step_label(step))
             for row in job["strategy"]["matrix"]["include"]:
                 platforms[(row["os"], row["runner"], row["target"])] = job_id
-                for fast, switch in itertools.product(("true", "false", ""), ("true", "false", "")):
-                    skipped = fast == "true" or switch == "false"
+                for fast, switch, tui_macos in itertools.product(("true", "false", ""), ("true", "false", ""),
+                                                                 ("true", "false", "")):
+                    skipped = fast == "true" or switch == "false" or (row["os"] == "macOS" and tui_macos == "false")
                     expected = "ubuntu-latest" if skipped else row["runner"]
-                    with self.subTest(os=row["os"], fast=fast, switch=switch):
-                        values = {"needs.scope.outputs.tui_rs": switch, "needs.release-fast-path.outputs.fast": fast,
-                                  **{f"matrix.{k}": v for k, v in row.items()}}
+                    with self.subTest(os=row["os"], fast=fast, switch=switch, tui_macos=tui_macos):
+                        values = {
+                            "needs.scope.outputs.tui_rs": switch,
+                            "needs.scope.outputs.tui_macos": tui_macos,
+                            "needs.release-fast-path.outputs.fast": fast,
+                            **{f"matrix.{k}": v for k, v in row.items()},
+                        }
                         self.assertEqual(runner_selected(job["runs-on"], values), expected)
                         for step in gated:
-                            runs = gate_step_selected(step, row, row["os"], TUI_RS=switch, FAST_PATH=fast)
+                            runs = gate_step_selected(step, row, row["os"], TUI_RS=switch, TUI_MACOS=tui_macos,
+                                                      FAST_PATH=fast)
                             if step_label(step) in ("Check out the bundle reader and release ledger",
                                                     "Fetch the locked AgentCore bundle"):
                                 expected_run = not skipped and row["os"] != "Windows"

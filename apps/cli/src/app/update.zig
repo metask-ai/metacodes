@@ -23,6 +23,7 @@ const platform = @import("platform");
 const process_scan = platform.process_scan;
 const pprocess = platform.process;
 const install = @import("install.zig");
+const metacode_alias = @import("metacode_alias.zig");
 const release_source = @import("release_source.zig");
 const release_fetch = @import("release_fetch.zig");
 const unit_archive = @import("metacodes-base").util.unit_archive;
@@ -457,6 +458,7 @@ fn runRelease(
     const exe_name = if (is_windows) "metacodes.exe" else "metacodes";
     const unit_exe = try std.fs.path.join(arena, &.{ unit_root, "bin", exe_name });
     const help = try commandHelp(arena, unit_exe, &.{ "install", "--help" });
+    const unit_knows_alias = std.mem.indexOf(u8, help, "--no-alias") != null;
     const drops_sdk = assets.sdk_missing and std.mem.indexOf(u8, help, "--no-sdk") != null;
     if (assets.sdk_missing) log.detail("release {s} carries no AgentCore SDK for {s}; {s}", .{
         plan.tag,
@@ -483,6 +485,22 @@ fn runRelease(
     outcome.running_sessions = running;
 
     try delegate(arena, io, prefix, argv.items, log);
+    if (!unit_knows_alias) {
+        var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+        metacode_alias.cleanupOnDowngrade(arena, io, .{
+            .prefix = prefix,
+            .executable = try std.fs.path.join(arena, &.{ prefix, "bin", exe_name }),
+            .launcher = envValue(options.environ, platform.paths.launcher_env_name),
+            .home = homeValueFor(is_windows, options.environ, &home_buf),
+            .metacode_data_dir = envValue(options.environ, "METACODE_DATA_DIR"),
+            .log_prefix = "update",
+        }, log.w);
+    }
+    if (plan.action == .downgrade or older_than_installed) {
+        if (try install.removePrefixLeanForDowngrade(arena, io, prefix, unit_manifest, log.w)) {
+            log.detail("removed leftover Lean component files from {s} after downgrading to {s}", .{ try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" }), plan.tag });
+        }
+    }
     install.removeLegacyTui(arena, io, prefix, unit_manifest, log.w);
     outcome.sdk = sdk_root != null;
     try repinTinyKg(arena, io, options, measurement.manifest, unit_manifest, log, &outcome);
@@ -657,6 +675,12 @@ fn checkedOnly(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, self_pi
             log.note("the update would be refused until they exit{s}", .{if (is_windows) "" else ", or with --ignore-running"});
     }
     if (outcome.services.len > 0) log.note("a real run stops this install's TinyKG service (pid {any})", .{outcome.services});
+    if ((outcome.action == .downgrade or install.isOlder(outcome.to, outcome.from)) and install.hasPrefixLeanFiles(arena, io, prefix)) {
+        const libexec = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" });
+        const note = try std.fmt.allocPrint(arena, "a real downgrade removes Lean component files in {s} unless {s} pins the same Lean kernel", .{ libexec, outcome.to });
+        try appendNote(arena, &outcome, note);
+        log.note("{s}", .{note});
+    }
     return outcome;
 }
 

@@ -145,6 +145,16 @@ def _json_str(s):
     return json.dumps(s)
 
 
+class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 class SlowModels(http.server.BaseHTTPRequestHandler):
     """`/v1/models` that answers after DELAY_S. With the probe on and no cached
     copy, App.init waits for it: a startup that is visibly slow."""
@@ -156,7 +166,7 @@ class SlowModels(http.server.BaseHTTPRequestHandler):
     def serve(cls, delay_s):
         cls.DELAY_S = delay_s
         cls.answered = []
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), cls)
+        server = _LoopbackHTTPServer(("127.0.0.1", 0), cls)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server, f"http://127.0.0.1:{server.server_port}/v1/messages"
 

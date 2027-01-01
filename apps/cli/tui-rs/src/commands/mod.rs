@@ -8,6 +8,7 @@ mod feedback_cmd;
 mod goal;
 mod help;
 mod hooks;
+mod language;
 mod login;
 pub mod logout;
 pub mod macros;
@@ -99,6 +100,7 @@ pub const REGISTRY: &[Command] = &[
     help::COMMAND,
     hooks::COMMAND,
     macros::INIT,
+    language::COMMAND,
     login::COMMAND,
     logout::COMMAND,
     mcp::COMMAND,
@@ -246,7 +248,7 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
     let command = find(verb)?;
     if !command.takes_args && !args.is_empty() {
         state.echo_user(trimmed);
-        state.push_result(&format!("/{verb} takes no arguments"));
+        state.push_result(&crate::l10n::cmd_no_args(&verb));
         return Some(vec![Effect::Redraw]);
     }
     if reaches_model(verb, args)
@@ -268,10 +270,9 @@ pub fn unregistered_hint(
         return None;
     }
     let head = format!("/{name}");
-    let sent = format!("{head} is not a registered command or skill, so it was sent as a message.");
     Some(match closest_command(&head, preview) {
-        Some(suggestion) => format!("{sent} Did you mean {suggestion}?"),
-        None => sent,
+        Some(suggestion) => crate::l10n::cmd_unregistered_suggest(&head, &suggestion),
+        None => crate::l10n::cmd_unregistered(&head),
     })
 }
 

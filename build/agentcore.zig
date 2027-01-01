@@ -36,6 +36,9 @@ pub const Outputs = struct {
     agentcore_abi_test_mod: *std.Build.Module,
     agentcore_sdk_mod: *std.Build.Module,
     agentcore_package_test_step: *std.Build.Step,
+    agentcore_abi_test: *std.Build.Step.Compile,
+    agentcore_contract_test: *std.Build.Step.Compile,
+    agentcore_lib: *std.Build.Step.Compile,
     agentcore_shared_lib: *std.Build.Step.Compile,
     install_agentcore_sources: *std.Build.Step,
     agentcore_install_root_abs: []const u8,
@@ -238,7 +241,9 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     });
     const agentcore_contract_run = addIsolatedTestRun(b, agentcore_contract_test);
     root.wireTinyKgTestInput(agentcore_contract_run, inputs.tinykg);
-    agentcore_test_step.dependOn(&agentcore_contract_run.step);
+    const agentcore_contract_step = b.step("agentcore:abi-contract", "Run AgentCore binary ABI v1 contract tests");
+    agentcore_contract_step.dependOn(&agentcore_contract_run.step);
+    agentcore_test_step.dependOn(agentcore_contract_step);
 
     const agentcore_lib = b.addLibrary(.{
         .name = "metask_agentcore",
@@ -529,6 +534,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         "scripts/package_agentcore.py",
         "--self-test",
     });
+    root.scrubTestGitEnv(agentcore_archive_test_cmd);
     agentcore_archive_test_cmd.setCwd(b.path("."));
     const agentcore_archive_cmd = b.addSystemCommand(&.{
         agentcore_python,
@@ -687,6 +693,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
             rust_native_cmd.step.dependOn(&manifest_cmd.step);
             agentcore_gate_step.dependOn(&rust_native_cmd.step);
             const rust_test_cmd = b.addSystemCommand(&.{ "cargo", "test", "--locked" });
+            root.scrubTestGitEnv(rust_test_cmd);
             rust_test_cmd.addArgs(&.{
                 "--manifest-path",
                 b.fmt("{s}/bindings/rust/Cargo.toml", .{agentcore_install_root}),
@@ -713,6 +720,9 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .agentcore_abi_test_mod = agentcore_abi_test_mod,
         .agentcore_sdk_mod = agentcore_sdk_mod,
         .agentcore_package_test_step = agentcore_package_test_step,
+        .agentcore_abi_test = agentcore_abi_test,
+        .agentcore_contract_test = agentcore_contract_test,
+        .agentcore_lib = agentcore_lib,
         .agentcore_shared_lib = agentcore_shared_lib,
         .install_agentcore_sources = install_agentcore_sources,
         .agentcore_install_root_abs = agentcore_install_root_abs,
@@ -732,8 +742,14 @@ fn addIsolatedTestRun(b: *std.Build, artifact: *std.Build.Step.Compile) *std.Bui
 const IsolatedHome = struct {
     step: std.Build.Step,
     path: []const u8,
+    abs_path: []const u8,
 
     fn create(b: *std.Build, name: []const u8) *IsolatedHome {
+        return createWithMode(b, name, false);
+    }
+
+    fn createWithMode(b: *std.Build, name: []const u8, relative: bool) *IsolatedHome {
+        const abs_path = b.pathFromRoot(b.pathJoin(&.{ b.cache_root.path orelse ".", "agentcore-home", name }));
         const home = b.allocator.create(IsolatedHome) catch @panic("OOM");
         home.* = .{
             .step = std.Build.Step.init(.{
@@ -742,7 +758,8 @@ const IsolatedHome = struct {
                 .owner = b,
                 .makeFn = make,
             }),
-            .path = b.pathFromRoot(b.pathJoin(&.{ b.cache_root.path orelse ".", "agentcore-home", name })),
+            .path = if (relative) relativeIsolatedHomePath(b, name) else abs_path,
+            .abs_path = abs_path,
         };
         return home;
     }
@@ -752,16 +769,100 @@ const IsolatedHome = struct {
         const home: *IsolatedHome = @fieldParentPtr("step", step);
         const io = step.owner.graph.io;
         const cwd = std.Io.Dir.cwd();
-        cwd.deleteTree(io, home.path) catch |err| return step.fail("cannot clear {s}: {t}", .{ home.path, err });
-        cwd.createDirPath(io, home.path) catch |err| return step.fail("cannot create {s}: {t}", .{ home.path, err });
-        const temporary = step.owner.pathJoin(&.{ home.path, staging_temporary_dir });
+        cwd.deleteTree(io, home.abs_path) catch |err| return step.fail("cannot clear {s}: {t}", .{ home.abs_path, err });
+        cwd.createDirPath(io, home.abs_path) catch |err| return step.fail("cannot create {s}: {t}", .{ home.abs_path, err });
+        const temporary = step.owner.pathJoin(&.{ home.abs_path, staging_temporary_dir });
         cwd.createDirPath(io, temporary) catch |err| return step.fail("cannot create {s}: {t}", .{ temporary, err });
     }
 };
 
+fn isRelativeInside(rel: []const u8) bool {
+    return !std.fs.path.isAbsolute(rel) and
+        !std.mem.eql(u8, rel, "..") and
+        !std.mem.startsWith(u8, rel, "../") and
+        !std.mem.startsWith(u8, rel, "..\\");
+}
+
+fn relativeWithoutEscape(b: *std.Build, base_dir: []const u8, target: []const u8) ?[]const u8 {
+    const rel = std.fs.path.relative(b.allocator, ".", &b.graph.environ_map, base_dir, target) catch @panic("OOM");
+    if (!isRelativeInside(rel)) return null;
+    return if (rel.len == 0) "." else rel;
+}
+
+fn realPathOrParent(b: *std.Build, path: []const u8) ?[]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.realPathFileAlloc(b.graph.io, path, b.allocator)) |real| return real else |_| {}
+    const parent = std.fs.path.dirname(path) orelse return null;
+    const base = std.fs.path.basename(path);
+    const real_parent = cwd.realPathFileAlloc(b.graph.io, parent, b.allocator) catch return null;
+    return b.pathJoin(&.{ real_parent, base });
+}
+
+fn relativeUnderDir(b: *std.Build, base_dir: []const u8, target: []const u8) ?[]const u8 {
+    if (relativeWithoutEscape(b, base_dir, target)) |rel| return rel;
+    const real_base = realPathOrParent(b, base_dir) orelse return null;
+    const real_target = realPathOrParent(b, target) orelse return null;
+    return relativeWithoutEscape(b, real_base, real_target);
+}
+
+fn relativeIsolatedHomePath(b: *std.Build, name: []const u8) []const u8 {
+    const cache_path = b.cache_root.path orelse ".";
+    const cache_rel = if (std.fs.path.isAbsolute(cache_path))
+        relativeUnderDir(b, b.build_root.path orelse ".", cache_path) orelse cache_path
+    else
+        cache_path;
+    return b.pathJoin(&.{ cache_rel, "agentcore-home", name });
+}
+
 const staging_temporary_dir = "tmp";
 const staging_temporary_variables = [_][]const u8{ "TMPDIR", "TEMP", "TMP" };
 const staging_kept_variables = [_][]const u8{ "PATH", "ELAN_HOME", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL", "LC_CTYPE" };
+const portable_staging_kept_variables = [_][]const u8{ "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL", "LC_CTYPE" };
+
+fn portableCommandPath(b: *std.Build, resolved_dir: []const u8, is_windows: bool) []const u8 {
+    if (is_windows) return resolved_dir;
+    var parts: std.ArrayList([]const u8) = .empty;
+    parts.append(b.allocator, resolved_dir) catch @panic("OOM");
+    for ([_][]const u8{ "/usr/bin", "/bin" }) |sys_dir| {
+        if (!std.mem.eql(u8, resolved_dir, sys_dir)) {
+            parts.append(b.allocator, sys_dir) catch @panic("OOM");
+        }
+    }
+    return std.mem.join(b.allocator, ":", parts.items) catch @panic("OOM");
+}
+
+fn narrowCommandPath(b: *std.Build, run: *std.Build.Step.Run) ?[]const u8 {
+    const raw_path = b.graph.environ_map.get("PATH") orelse return null;
+    if (run.argv.items.len == 0) return raw_path;
+    const program = switch (run.argv.items[0]) {
+        .bytes => |bytes| bytes,
+        else => return raw_path,
+    };
+    if (program.len == 0 or std.fs.path.isAbsolute(program) or std.mem.indexOfAny(u8, program, "/\\") != null) return raw_path;
+    const is_windows = b.graph.host.result.os.tag == .windows;
+    const io = b.graph.io;
+    const cwd = std.Io.Dir.cwd();
+    const needs_exe = is_windows and std.fs.path.extension(program).len == 0;
+    var iter = std.mem.splitScalar(u8, raw_path, std.fs.path.delimiter);
+    while (iter.next()) |raw_dir| {
+        const dir = std.mem.trim(u8, raw_dir, "\"");
+        if (dir.len == 0 or !std.fs.path.isAbsolute(dir)) continue;
+        if (needs_exe) {
+            const candidate_exe = b.pathJoin(&.{ dir, b.fmt("{s}.exe", .{program}) });
+            if (cwd.statFile(io, candidate_exe, .{})) |stat| {
+                if (stat.kind == .file) return portableCommandPath(b, dir, is_windows);
+            } else |_| {}
+        }
+        const candidate = b.pathJoin(&.{ dir, program });
+        if (cwd.statFile(io, candidate, .{})) |stat| {
+            if (stat.kind == .file) {
+                if (is_windows) return portableCommandPath(b, dir, is_windows);
+                if (std.Io.Dir.accessAbsolute(io, candidate, .{ .execute = true })) |_| return portableCommandPath(b, dir, is_windows) else |_| {}
+            }
+        } else |_| {}
+    }
+    return raw_path;
+}
 
 pub fn isolateStagingHome(run: *std.Build.Step.Run, name: []const u8) void {
     const b = run.step.owner;
@@ -772,7 +873,17 @@ pub fn isolateStagingHome(run: *std.Build.Step.Run, name: []const u8) void {
     for (staging_temporary_variables) |variable| run.setEnvironmentVariable(variable, b.pathJoin(&.{ home.path, staging_temporary_dir }));
 }
 
-const removed_home_variables = [_][]const u8{ "CODEX_HOME", "METACODES_HOME" };
+pub fn isolatePortableStagingHome(run: *std.Build.Step.Run, name: []const u8) void {
+    const b = run.step.owner;
+    run.clearEnvironment();
+    for (portable_staging_kept_variables) |variable| if (b.graph.environ_map.get(variable)) |value| run.setEnvironmentVariable(variable, value);
+    if (narrowCommandPath(b, run)) |dir| run.setEnvironmentVariable("PATH", dir);
+    isolateHomeWithMode(run, name, true);
+    const home = isolatedHomeOf(run).?;
+    for (staging_temporary_variables) |variable| run.setEnvironmentVariable(variable, b.pathJoin(&.{ home.path, staging_temporary_dir }));
+}
+
+const removed_home_variables = [_][]const u8{ "CODEX_HOME", "METACODES_HOME", "METACODES_SESSIONS_DIR", "METASK_HOME" };
 
 const isolated_xdg_dirs = [_]struct { []const u8, []const u8 }{
     .{ "XDG_CONFIG_HOME", ".config" },
@@ -782,8 +893,12 @@ const isolated_xdg_dirs = [_]struct { []const u8, []const u8 }{
 };
 
 pub fn isolateHome(run: *std.Build.Step.Run, name: []const u8) void {
+    isolateHomeWithMode(run, name, false);
+}
+
+fn isolateHomeWithMode(run: *std.Build.Step.Run, name: []const u8, relative: bool) void {
     const b = run.step.owner;
-    const home = IsolatedHome.create(b, name);
+    const home = IsolatedHome.createWithMode(b, name, relative);
     run.step.dependOn(&home.step);
     run.setEnvironmentVariable("HOME", home.path);
     for (isolated_xdg_dirs) |entry| run.setEnvironmentVariable(entry[0], b.pathJoin(&.{ home.path, entry[1] }));
@@ -828,7 +943,7 @@ fn isolationProblem(b: *std.Build, run: *std.Build.Step.Run, homes: *std.StringH
     if (producesCachedOutput(run)) for (env.keys()) |key| {
         if (!stagingVariable(key)) return b.fmt("its cached output depends on the ambient {s}; isolate it with isolateStagingHome", .{key});
     };
-    if ((homes.getOrPut(b.allocator, home.path) catch @panic("OOM")).found_existing) return b.fmt("another process shares HOME {s}", .{home.path});
+    if ((homes.getOrPut(b.allocator, home.abs_path) catch @panic("OOM")).found_existing) return b.fmt("another process shares HOME {s}", .{home.abs_path});
     return null;
 }
 
@@ -897,6 +1012,77 @@ fn appendGeneratingStep(b: *std.Build, path: std.Build.LazyPath, pending: *std.A
     }
 }
 
+pub fn portableSourcePath(b: *std.Build, sub_path: []const u8) []const u8 {
+    const abs = b.pathFromRoot(sub_path);
+    return relativeUnderDir(b, b.graph.cache.cwd, abs) orelse abs;
+}
+
+pub fn relativizeCCompilePaths(b: *std.Build) void {
+    var seen_steps: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    var seen_modules: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    var pending_steps: std.ArrayList(*std.Build.Step) = .empty;
+
+    pending_steps.append(b.allocator, b.default_step) catch @panic("OOM");
+    for (b.top_level_steps.values()) |top| {
+        pending_steps.append(b.allocator, &top.step) catch @panic("OOM");
+    }
+    for (b.modules.values()) |module| {
+        relativizeModuleCPaths(b, module, &seen_modules, &pending_steps);
+    }
+
+    while (pending_steps.pop()) |step| {
+        if ((seen_steps.getOrPut(b.allocator, step) catch @panic("OOM")).found_existing) continue;
+        pending_steps.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
+        const compile = step.cast(std.Build.Step.Compile) orelse continue;
+        relativizeModuleCPaths(b, compile.root_module, &seen_modules, &pending_steps);
+    }
+}
+
+fn relativizeModuleCPaths(
+    b: *std.Build,
+    module: *std.Build.Module,
+    seen_modules: *std.AutoHashMapUnmanaged(*std.Build.Module, void),
+    pending_steps: *std.ArrayList(*std.Build.Step),
+) void {
+    if ((seen_modules.getOrPut(b.allocator, module) catch @panic("OOM")).found_existing) return;
+    for (module.import_table.values()) |imported| {
+        relativizeModuleCPaths(b, imported, seen_modules, pending_steps);
+    }
+    for (module.include_dirs.items) |*include_dir| switch (include_dir.*) {
+        .path, .path_system, .path_after, .framework_path, .framework_path_system => |*path| relativizeLazyPath(b, path),
+        .other_step => |other| pending_steps.append(b.allocator, &other.step) catch @panic("OOM"),
+        .config_header_step => |other| pending_steps.append(b.allocator, &other.step) catch @panic("OOM"),
+        .embed_path => {},
+    };
+    for (module.link_objects.items) |*link_object| switch (link_object.*) {
+        .assembly_file => |*path| relativizeLazyPath(b, path),
+        .other_step => |other| pending_steps.append(b.allocator, &other.step) catch @panic("OOM"),
+        .c_source_file => |source| relativizeLazyPath(b, &source.file),
+        .c_source_files => |sources| relativizeLazyPath(b, &sources.root),
+        .static_path, .system_lib, .win32_resource_file => {},
+    };
+}
+
+fn relativizeLazyPath(b: *std.Build, path: *std.Build.LazyPath) void {
+    if (relativizedLazyPath(b, path.*)) |rel| path.* = rel;
+}
+
+fn relativizedLazyPath(b: *std.Build, path: std.Build.LazyPath) ?std.Build.LazyPath {
+    const abs = switch (path) {
+        .src_path => |sp| sp.owner.build_root.join(b.allocator, &.{sp.sub_path}) catch @panic("OOM"),
+        .dependency => |dep| dep.dependency.builder.build_root.join(b.allocator, &.{dep.sub_path}) catch @panic("OOM"),
+        .cwd_relative => |p| if (std.fs.path.isAbsolute(p)) p else return null,
+        .generated => return null,
+    };
+    const rel = if (std.fs.path.isAbsolute(abs))
+        relativeUnderDir(b, b.graph.cache.cwd, abs) orelse return null
+    else if (isRelativeInside(abs))
+        (if (abs.len == 0) "." else abs)
+    else
+        return null;
+    return .{ .cwd_relative = rel };
+}
+
 fn isolatedHomeOf(run: *std.Build.Step.Run) ?*IsolatedHome {
     for (run.step.dependencies.items) |dependency| {
         if (dependency.makeFn == &IsolatedHome.make) return @fieldParentPtr("step", dependency);
@@ -958,6 +1144,8 @@ fn addSdkLinkChecks(
             .optimize = optimize,
         }),
     });
-    step.dependOn(&b.addRunArtifact(contract_test).step);
+    const contract_run = b.addRunArtifact(contract_test);
+    root.scrubTestGitEnv(contract_run);
+    step.dependOn(&contract_run.step);
     return step;
 }

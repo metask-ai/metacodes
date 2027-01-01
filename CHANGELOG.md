@@ -10,6 +10,293 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.19.4 — 2026-12-31
+
+### Added
+
+- Add `--timeout <seconds>` (or `--timeout=<seconds>`) for `-p`/`--print` runs to enforce a wall-clock deadline across model calls, retries, tools, and background waits, stopping via the Ctrl+C cancellation path with `timed out after <N> s` on stderr and exit code 1 (#1794).
+
+- `/resume` and `metacodes --resume` list the conversations of every folder, those of the current folder first, and conversations started in MetaWork without a project folder are shown too. Choosing one from another folder asks first, then continues there with the permissions, project rules, `AGENTS.md` and sandbox of that folder. `-p --resume` still looks only in the current folder.
+
+### Changed
+
+- Split hosted `SDK bindings (macOS)` into two parallel legs (`agentcore-test` running `zig build agentcore:test` and `packages-rehearsal` running the bundle, Python/wheel/Node suites, and release rehearsal) with `timeout-minutes: 60`, keeping the self-hosted pool invocation and single macOS `sdk` cache line unchanged (#1594).
+
+- Improved `/model` and Metask sign-in model picker display: keep Metask first with the active provider second while preserving cursor visibility, group Metask models by vendor with newer models first, show explicit scroll and end-of-list counts in English and Chinese with steady picker height, drop scattered fuzzy matches whenever complete multi-word matches exist, and show platform display names on the Metask sign-in model picker while keeping raw model IDs in requests and search.
+
+### Fixed
+
+- Fall back from `f_frsize` to `f_bsize` in `freeDiskBytes` and treat zero block size or zero total blocks/bytes as indeterminate so virtual or network filesystems do not falsely trigger `NoSpace`, while genuinely full disks still return zero available bytes.
+
+- Keep legacy `agentcore/sessions/<id>` tool-result blobs intact when deleting a session retains or leaves another legacy copy, removing them only once no legacy copy remains.
+
+- Metask API-key route now ingests gateway `/v1/models` catalogs on both Messages and Chat Completions (`messages_and_chat`), offering chat-only models on `<gateway>/v1/chat/completions` while preferring `/v1/messages` for models served on both wires (#1560).
+
+- `stall_gate` now keys external MCP tools annotated with `readOnlyHint: true` (and without `destructiveHint: true`) by canonical JSON query input and normalized result, so distinct read-only MCP lookups returning identical status complete without false `stale` stops while repeats, cosmetic JSON churn, and non-read-only MCP tools stay guarded (#1738).
+
+- Send the output token limit that a verified built-in provider profile declares at its official endpoint, on OpenAI Chat, OpenAI Responses, Gemini, and DeepSeek Chat routes, and the limit the service's model list declares on the Messages and Metask chat routes that read it at startup, when no explicit output limit or Host declaration is given, capping both the emitted value and local reservation to `min(limit, window / 2)`. A built-in profile limit is never sent to a third-party gateway or a local model, which keep the request body they had before. Unknown models, unverified profiles, Host declarations, and undeclared or refusing routes stay unsent.
+- Remove the broad `"qwen"` and `"deepseek"` substring entries from the bundled `models.toml`. The 1M windows of Qwen 3.8 Max and Flash and of DeepSeek Flash come from the built-in profiles at their official endpoints; other endpoints keep the 128K window. A new install gets this at once. An upgrade keeps an existing `models.toml` as it is, so its `"deepseek"` and `"qwen"` lines (128000) keep those models at 128K until both lines are deleted from `[models]` and the program is restarted. On the Messages and Bedrock routes, a Qwen or DeepSeek model without its own entry now gets the route default (200000) instead of 128000.
+- Attach `model_context` when `switchRoute` initializes a Gemini client.
+
+- When a model response ends with `refusal`, the triggering user turn (including any tool calls, tool results, and host messages from that turn) is now omitted from subsequent provider requests and token estimates while staying in the local conversation history and transcript. Explicitly retrying that turn with rollback/rewind resends it, and non-refusal abnormal stops keep the prompt in context. (#1746)
+
+- Migrate the remaining 72 production `std.c.getenv` calls across `apps/`, `packages/`, and `example/` to `platform.paths` (`envRaw`, `envIsPresent`, `envIsSet`, `envUtf8`, `envOwnedZ`, `envInterned`), empty `scripts/tests/getenv_baseline.tsv`, and clear the pending UTF-8/indirect allowlists in `scripts/tests/test_windows_path_env_discipline.py` (#1780).
+
+- Allow Read to inspect Jupyter notebooks (`.ipynb`) larger than 256 KiB (up to the 10 MiB streaming threshold) when they contain oversized inline `image/*` base64 outputs, attachments, or `data:image/*;base64,...` URLs by omitting the oversized payloads with a mime type and byte-count placeholder while preserving cell source, metadata, ids, and non-image outputs, respecting `MAX_READ_OUTPUT_BYTES`, and recording full-file `ReadState` so subsequent edits and `NotebookEdit` calls succeed.
+
+- Signing out of Metask unbinds sessions without another configured key while keeping explicit `--api-key`, `METASK_API_KEY`, and non-Metask CLI or environment routes active (#1791).
+
+- Guarded `on_pending_input` in the Rust TUI's `RealKernel` FFI callbacks with `crate::term::catch_quietly` so every Zig-invoked callback suppresses panic-hook terminal restoration while unwinding is caught (#1791).
+- Extended the Unix lone-ESC hold window from 100 ms to 500 ms over SSH sessions (`SSH_CONNECTION`, `SSH_CLIENT`, or `SSH_TTY`) so slow split arrow-key sequences (`ESC` followed by `[D`) join without regressing local lone-`Esc` latency (#1793).
+
+- Prevent a single oversized assistant reply from poisoning later turns with repeated context-blocking errors, add readable path/reason diagnostics for `MkdirFailed` (when `projects` is occupied by a file) and `CheckpointResourceLimit`, fix misleading read-only card load/release-failure texts, remove nonexistent `copy/fork` guidance from busy-session messages, and make `Ctrl+C` in the startup resume picker exit cleanly instead of silently starting a new session (#1792).
+
+- Distinguish sessions deleted in another app from missing/unreadable sessions when opening them, hide nested internal engine error names in `Not released:` and `Could not list saved sessions:` messages (while preserving BiDi/disallowed-character sanitization), omit `Run --resume in a terminal to pick one.` in both `startup.zig` and `entry.rs` when fullscreen is unavailable (piped stdin or `TERM=dumb`), and refresh footer model/route state on resume via `Ask::RouteRefresh` (#1792).
+
+- Fixed Windows drive, UNC, and verbatim-prefix `file://` URI conversion and round-trip decoding in `packages/lsp`, shared by `service.getOrSpawn` (#1793).
+- Updated `user_context` and `lsp_service` workspace root when a process teammate switches into a worktree (#1799).
+- Invalidated `task_verification` runs immediately after mutating slots in a sequential batch, sanitized verification output before appending it to TinyKG closure evidence, synced KG task mirror edits before status transitions, and omitted `verification` from KG error messages while the preview flag is off (#1799).
+- Added RFC 3161 `signtool` timestamp flags (`/tr`, `/td SHA256`) to `scripts/build-lean-kernel.sh`, added an opt-in-enforced Windows PE Authenticode verification check to `scripts/verify_release_bundle.py`, and included candidate session IDs in Python `AgentCoreError` messages for `resolve_session_id` refusals (#1800).
+
+- Retry transient HTTP `408`, `504`, `507`, `520`, `522`, and `524` responses consistently across all five provider protocols and align `defaultClassifyError` and `model_error` classification (`408`/`504`/`524` as `timeout`; `409` stays non-retried on transport and `unknown` in `model_error`, and `501` is non-retryable).
+- Retry mid-stream `overloaded` error frames after `tool_start`/`tool_stop` when no tool has actually executed yet, discarding partial tool calls cleanly before re-issuing the turn.
+- Print a readable failure cause and attempt count on `-p` stderr for `stream_interrupted`, `connection`, and headerless `timeout` failures instead of leaving only a bare `RequestFailed` log line.
+- `metacodes uninstall` on Windows can check a program directory on a volume without a drive letter or on a RAM disk. It still refuses when it cannot tell whether that directory holds shared sessions, and a program directory on a network share uninstalls as before when the sessions are on a local drive.
+
+- Support `HTTP_PROXY`/`http_proxy`, `HTTPS_PROXY`/`https_proxy`, `ALL_PROXY`/`all_proxy`, and `NO_PROXY`/`no_proxy` environment variables on model and catalog requests, retry `/compact` summary requests on disconnects, `429`, and `500`, retry Gemini `MALFORMED_FUNCTION_CALL` once when there is no visible output, and bound non-cached startup `/v1/models` probes to 2 seconds so `-p` does not block for 10 seconds when the endpoint hangs (#1794).
+- Proxy variables fall back to the next usable one when a value is malformed or names an unsupported type (for example `socks5://`); private and loopback addresses and `no_proxy`/`NO_PROXY` entries, including CIDR ranges, connect directly; an unreachable proxy fails the request and names its variable.
+
+- Persist diverged migration state in `.migration-state` with reader helpers so session listings and metadata consumers can surface divergence across restarts and clear it once resolved.
+- Merge refreshed `meta.json` user fields (`custom_title`, `archived`, `auto_title`) by per-field nanosecond update timestamps instead of coarse file mtime, falling back to mtime only when neither copy records a field timestamp.
+- Cache rederived legacy `title_guess` values in a bounded in-process cache keyed by `(dir, stored_title, size, modified_ns, changed_ns)` so repeated session listings avoid rescanning up to 512 KiB of `transcript.jsonl` while leaving `meta.json` untouched on disk, and fail fast with actionable recovery guidance when `transcript.jsonl` exceeds 128 MiB.
+
+- Background plain Bash jobs now stop with a truncation notice once their combined stdout/stderr spool output exceeds 256 MiB, preventing runaway commands from filling the disk. (#1795)
+- `tool-observations.jsonl` now rotates aside to `tool-observations.<run_id>.rotated.jsonl` under normal sessions (`record_abandoned`) when approaching or exceeding the 64 MiB limit instead of poisoning the session permanently, keeping rotated journals covered by session file protection; `loadRunDispatches` now reports `error.ArtifactTooLarge` instead of `error.NotRegularFile` for oversized journals. (#1795)
+- `skillInvocationTitle` now handles Skill invocation JSON regardless of key order while still rejecting duplicate or missing keys. (#1795)
+- `import_session` now falls back to reading the newly imported session directly if merged session listing fails or omits it, avoiding false failures that trigger duplicate imports. (#1795)
+
+- Check target free space before copying sessions during migration, separate tool-result blob copy failures from unmoved-session notices, clean leftover `agentcore/sessions/<id>` blobs on legacy delete, and retry briefly on transient `SessionOpen`/`LockBusy` during concurrent session rename/archive (#1796).
+
+- Earlier delivered images that exceed the active request image budget are now projected out of outbound provider requests only, keeping the originals in conversation history and `transcript.jsonl` without rewriting the transcript while still emitting the cleared-image notification. (#1797)
+- Undelivered new images that exceed the available image budget in a single turn now also degrade to descriptive placeholders with a notification at the default 16 MiB cap (matching smaller Host caps). The existing compile-time check linking `DEFAULT_PROVIDER_REQUEST_CAP_BYTES` and `MAX_IMAGE_RESULT_BYTES_PER_REQUEST` remains enforced. (#1797)
+
+- Skip Windows UNC (`\\server\share\`), verbatim UNC (`\\?\UNC\server\share\`), verbatim/device drive (`\\?\C:\`, `\\.\C:\`), and forward-slash equivalent root prefixes in `ensureDirOrReadOnly` when creating Lean install directories, matching `#1774` (#1798).
+- Update `doc/GETTING_STARTED.md` and `doc/API.md` so they no longer claim upgrades keep the AgentCore SDK under `<prefix>/sdk/agentcore/`, accurately distinguishing published-release `install.sh`, `install.sh --dev`, `install.ps1`, and `metacodes update` (with and without `--no-sdk`) (#1798).
+
+- Project-rules lookup no longer fails closed on an unreadable ancestor directory's `.git` probe when configured state, session, and legacy roots are reachable and contain no active project rules (#1798).
+- Lean kernel downloads now follow same-origin redirects from the primary source while origin, protocol, size, and SHA-256 checks remain enforced (#1798).
+- `metacodes uninstall` now reports that an inside-prefix state root was kept for its project rules instead of claiming it was removed, and `metacodes lean remove` now names `projects/<hash>/project-rules` (#1798).
+
+- `cron` expressions now evaluate in the process's local timezone (falling back to UTC when unavailable), and the `CronCreate` tool and `cron` argument descriptions document this; `serve` includes `"Did you mean /<command>?"` suggestions for typoed slash commands matching the TUI; and `AgentSession` re-emits `request_overrides_unsent` when switching to a different wire protocol that omits the same override fields (such as `response_format` on Anthropic Messages). (#1799)
+
+- Reusing a deleted session ID (such as `-p --session <deleted_id>` or host `new_session_id`) and closing without saving any conversation content no longer clears `.deleted-sessions/<id>`; the deletion marker is removed only when a non-empty conversation is actually persisted and is restored if that write fails. (#1816)
+
+- Emit `tool_result` events as each parallel host tool finishes instead of waiting for the entire execution batch and window to complete (#1845).
+
+- Enable OpenTelemetry OTLP trace export in the interactive TUI when standard `OTEL_*` variables configure a collector, while remaining idle with no connections or exporter threads when unconfigured (#1924).
+
+- Clarify the unavailable language server message to state that language server integration is on by default and only headless `-p` mode accepts `--no-lsp` to disable it (#1925).
+
+- Deleting a session on Windows waits up to one second when a file of it is briefly open elsewhere, instead of reporting that the session was not deleted. A session that is written in that time is kept.
+
+- When the default model stored by a Metask sign-in is no longer offered, MetaCodes switches to the newer batch of the same model and says so in one line. The TUI saves the new default; `-p`, `serve` and `-p --resume` switch for that run only and warn on stderr. A custom gateway address and an incomplete model list change nothing, and it never switches to an older batch. A start that names a model with `--model` or `METACODES_MODEL` never switches: when the stored default is no longer offered, `-p` and `serve` stop before sending anything and say how to continue, for example with `--provider metask --model <id>`.
+
+- Fixed sessions becoming unusable when Grep matched non-UTF-8 text or a tool returned malformed bytes. Inline results replace invalid bytes with U+FFFD before budgeting. Published binary results remain recoverable through `ReadArtifact`.
+
+## 0.19.3 — 2026-12-30
+
+### Added
+
+- Standard installs now also provide the `metacode` command alongside
+  `metacodes` so either name starts MetaCodes. When the legacy MetaCode CLI is
+  present, it stays available as `metacode-legacy` (renamed in place on macOS
+  and Linux; kept untouched on Windows with `<prefix>\bin` moved ahead of it on
+  the user `PATH` and a `metacode-legacy.cmd` wrapper). Users moving from the
+  legacy program must sign in again because the legacy account does not work
+  directly. `metacode uninstall` always refuses (use `metacodes uninstall` to
+  remove MetaCodes), and on Windows scripts and other programs should call
+  `metacodes` directly rather than `metacode.cmd`.
+
+- Localized the `/resume` session picker, `/login`, Metask sign-in, `/logout` reports, and unbound-model guidance for Simplified Chinese while keeping provider names, URLs, commands, and original error reasons verbatim.
+- Refactored `route::short_reason` to compute the summary directly instead of stripping an English prefix.
+
+- Added `/language` to the interactive terminal interface to list and switch between English (`en`) and Simplified Chinese (`zh` / `zh-CN`), persisted under `language` in `config.json` without modifying other settings; serve, web, and daemon report `/language` as unsupported instead of forwarding it as a message or skill.
+- Translated the main screen, slash command menu descriptions (skills keep their original text), `/status`, `/help`, thinking status, and categorized model error headlines (keeping the provider's original error message on its own line) for Simplified Chinese; English output and model requests remain unchanged.
+
+- Localized unsent request override notices (including subagent notices), image-limit omission and request-abort notices, and Lean project-rule activation refusal errors for Simplified Chinese in the TUI while keeping English output, dynamic values, and model-facing placeholders unchanged.
+
+### Changed
+
+- With a Metask API key and no address, requests go to
+  `https://www.metask-ai.com` instead of `https://napi.metask-ai.com`, which is
+  retired. A model picked there with `/model` as the default or in a preset has to
+  be picked again.
+
+- The full-screen interface can take its texts from a table per language. Nothing on screen changes yet.
+
+- The texts of the permission and question windows, tool cards, model picker, copy notices and request-failure advice moved into the interface's text tables, with a Chinese translation. English is unchanged and stays the language shown.
+
+- Suppress the startup `theme is ignored` notice in `metacodes-tui` for `config.json` values other than `mono` and `monochrome`; `mono`/`monochrome` and `permission_mode` notices are unchanged.
+
+### Removed
+
+- The OAuth token that a browser sign-in from before `oauth/metask.json` left in
+  `auth.json` is no longer refreshed: `napi.metask-ai.com` issued it, and
+  `www.metask-ai.com` does not accept it. Run `metacodes login`.
+
+### Fixed
+
+- Resolve absolute paths in `Read`, `Write`, and `Edit` without querying the process working directory when `cwd_abs` is unset and the current working directory has been deleted.
+
+- Preserve CRLF, mixed LF/CRLF, missing trailing newlines, and UTF-8 BOM headers when applying patches with ApplyPatch, match CRLF and BOM-prefixed first lines from plain LF patches, and support creating, updating, and clearing zero-byte files consistently with patch rollback.
+
+- Report accurate causes and actionable next steps for file tool errors across Read, Write, Edit, NotebookEdit, and ApplyPatch (disk full/quota, directories, overlong names/paths before permission checks, unpaired UTF-16 surrogates, Read offset/limit bounds, sandbox errno allowlist, and expectSameFile verification errors).
+
+- Edit Jupyter notebooks by byte-range replacement in NotebookEdit so untouched cells, top-level fields, key order, indentation, line endings, scientific notation, duplicate keys, UTF-8 BOM headers, and trailing newline state stay unchanged, and accept 0-based cell positions when no cell has an id (omitting id on insert for nbformat 4.4 and earlier).
+
+- Restore earlier file changes (including contents, permissions, symlinks, and case-only renames) when a multi-file ApplyPatch write fails, refuse to overwrite files modified externally before rollback, and save original contents to a backup file with its path reported when recovery cannot complete.
+
+- Exiting the interactive terminal after an external `Ctrl+G` editor exits abnormally without restoring terminal state now restores the original startup termios settings and clears legacy mouse mode (`1000`).
+
+- External SIGUSR1 and SIGUSR2 now use the interactive terminal's graceful exit path, restoring terminal settings even during startup and stopping active tools before the process exits with the received signal.
+
+- Pressing `Enter` to send a message while the interactive terminal is waiting for a background job now notifies the kernel via `on_pending_input`, ending the wait immediately and sending the queued message.
+
+- Interactive `!` shell commands now run asynchronously on a worker thread and can be interrupted immediately with `Esc` or `Ctrl+C` (printing `Interrupted`) instead of blocking the terminal until auto-backgrounding.
+
+- Dismissing the startup `--resume` picker with `Esc` now clears the deferred legacy permission-rules warning so a later `/resume` does not repeat it.
+
+- TUI startup now names the settings file or CLI flag, rule list and entry number, rule preview, and limit when a permission rule exceeds 64 KiB, total rules exceed 1024, or total rule bytes exceed 1 MiB.
+
+- Pure-projection `/compact` now persists `compact_boundary` and `compact_summary` through `meta.json` without rewriting `transcript.jsonl`, allowing compaction to save on nearly-full disks, retrying deferred `meta.json` writes once space returns, preserving writer state on failed rewrites, cleaning up repair/backup temporary files on write errors, and surfacing disk-save warnings across CLI and Web UI (#1795).
+
+- Clarify disk-full and missing-session-directory errors across the run journal, AgentCore diagnostics, session rename/archive/export, and headless startup so full-disk failures mention insufficient disk space and a deleted session directory is distinguished from generic `LeaseOpenFailed` errors.
+
+- Startup session migration now tracks fingerprints, signatures, and notice digests per legacy state directory in `.migration-state`, so alternating startups between two legacy directories no longer triggers full rescans or repeats migration notices.
+
+- Editing `/goal` while temporarily downgraded to an older version now refreshes `goal.json` into the shared session copy after upgrading back, without overwriting a newer shared goal or resurrecting a cleared goal.
+
+- **Notice when older images are cleared for the image budget:** Emit a user-visible `notification` event (shown as a warning in the TUI, emitted on `--stream-json`, and printed on plain `-p` stderr) whenever earlier delivered user or tool-result images are removed from conversation history and replaced in place with placeholders to fit the request image budget and the request proceeds, naming the replaced image count, byte total, and image budget. Original images are still removed from the session history when cleared; this change adds the user-visible notice only.
+
+- Summarize obsolete files removed during `install --upgrade` (including `install.sh` upgrades) into a single line in default output instead of printing one line per deleted file; keep per-file listing under `--verbose`.
+
+- Stream Lean component download progress lines to stderr during `metacodes lean install`, including while waiting for initial response bytes on slow or stalled connections, while keeping `install` failure warnings focused on the `error:` line.
+
+- Clean mismatched leftover Lean component files under `<prefix>/libexec/metacodes/` after `metacodes update --allow-downgrade` succeeds (preserving the existing Lean install if downgrade fails and letting cross-version downgrades install the target version's matching Lean kernel), and note the pending cleanup in `metacodes update --check`.
+
+- **Gemini `base_url` `/v1beta` normalization:** Strip trailing slashes and a trailing `/v1beta` segment before appending `/v1beta/models/<model>:streamGenerateContent?alt=sse` in `GeminiClient`, so passing a `/v1beta`-suffixed `base_url` without `--provider` no longer produces `/v1beta/v1beta/models/...`.
+
+- Fixed `PreToolUse` and `PostToolUse` hook stdin serialization so non-JSON, malformed, truncated, or invalid UTF-8 `tool_input` and `tool_response` payloads (such as `Read`, `Grep`, and MCP text results) are safely encoded as valid RFC 8259 JSON strings while valid JSON values remain structured.
+- Fixed `PreCompact` hook stdin serialization to JSON-escape `trigger`.
+- Raised the hook stdout/stderr capture ceiling from 4 KiB to 1 MiB so hooks emitting larger diagnostics, `updatedInput`, or `additionalContext` payloads are no longer terminated at 4 KiB, while keeping runaway output bounded and `PreToolUse` fail-closed with `output_cut_off` (taking precedence over signal-ended classification) if the limit is exceeded.
+- Capped `additionalContext` (both single-hook and accumulated across multiple hooks on the same event) at 16 KiB (16384 UTF-8 bytes) on a valid UTF-8 codepoint boundary, repairing invalid UTF-8 bytes with U+FFFD before applying the 16 KiB UTF-8 byte cap so invalid-byte replacement cannot expand the context past 16 KiB, and appending a truncation trailer naming the omitted and total repaired byte counts; `updatedInput` is not truncated.
+
+- **Stall gate read-only query keying and `--resume-response` stop notice:** Key `stall_gate` observations by `(tool, input, normalized_result)` only for an explicit allowlist of 17 built-in read-only query tools (`Read`, `Glob`, `Grep`, `CodeMap`, `FindSymbol`, `ReadArtifact`, `ListMcpResourcesTool`, `ReadMcpResourceTool`, `CronList`, `WebFetch`, `WebSearch`, `KgRecall`, `KgContext`, `FormalAuditTask`, `TaskGet`, `TaskList`, `ToolSearch`) and Host tools explicitly declared read-only (`category == .read` and `replay == .read_only`), so distinct lookups returning identical answers (such as empty files, empty search matches, or `AVAILABLE`) are no longer misclassified as spinning while repeated identical queries, polling/execute tools, and non-query `.read`-category tools (such as `ExecuteCode`, `Task`, `Agent`, `SendMessage`, and `TaskStop`) still trigger stall detection; also print the stall stop notice on stderr when a `--resume-response` run stops due to stalling.
+
+- **TinyKG auto-start for renamed executables:** Mark the real `metacodes` and `metacodes-runner` entrypoints as TinyKG-service-capable at startup (and forward the running executable path via `METACODES_TUI_CLI` during TUI handoff) so renaming the installed binary no longer prevents TinyKG auto-start while test binaries remain guarded from spawning themselves.
+
+- Redirect stdout and stderr of password-reading `Bash` and `Monitor` commands to the OS null device (`NUL` / `/dev/null`) at process spawn and remove shell-level `hidden_output.wrapCommand` wrapping (`(...) >nul 2>&1` / `& { ... } *> $null`), preventing syntax errors and output escapes on `cmd` and PowerShell.
+
+- `scripts/install.sh --uninstall` now delegates directly to
+  `<prefix>/bin/metacodes uninstall` (preserving its output and exit code)
+  whenever the installed binary is runnable and supports `uninstall`. When the
+  binary is missing, broken, or older, the shell fallback classifies TinyKG by
+  `ppid` parentage (so sessions mentioning `kgd` are never terminated) and
+  refuses to delete prefixes overlapping `~/.metask`/`$METASK_HOME` or
+  containing `project-rules` or session data.
+
+- Fixed two race windows where a session just deleted by another application could reappear or lose its deletion marker: restoring an older checkpoint without a content identity now refuses when the deletion marker is set instead of clearing it and rewriting the session, and `-p --resume` now refuses a missing session without clearing its deletion marker or creating an empty session directory.
+
+- Count nesting levels emitted by custom `jsonStringify` implementations in `json_depth.anyExceeds` so bounded JSON writers reject over-deep custom serializer output before hitting Zig's fixed writer stack limit.
+
+- Opening or restoring a saved session through AgentCore with a symlinked `workspace_root` now preserves the unresolved path for legacy project-directory lookup, so sessions saved under the symlink path are found and migrated consistently with `list_sessions`.
+
+- Pass explicit `--max-tokens` (`config.max_tokens`) to `BedrockClient.max_tokens_override` on startup and on model/provider switches.
+
+- Keep consecutive signed and redacted Bedrock Converse reasoning blocks separate when they share a `contentBlockIndex` without an intervening `contentBlockStop`.
+
+- Headless `-p` and `--resume-response` runs now read `METACODES_COST_BUDGET`, warn on stderr when configured request overrides are not sent by the active provider protocol (without repeating the startup `--response-format` notice), forward agent-definition request overrides in `TaskBatch`, surface unsent subagent request overrides through parent notification events and headless stderr across `Task` and `TaskBatch`, and display `request_overrides_unsent` warnings in the Rust TUI.
+
+- **Image request cap and over-budget fallback:** Separate `agent_loop.Options.provider_request_bytes_cap` (whole-request cap) from `agent_loop.Options.image_request_bytes_cap` (image-bytes-only cap), holding inline images to the lesser of `image_request_bytes_cap` and what `min(provider_request_bytes_cap, 16 MiB)` leaves after subtracting non-image request bytes and 128 KiB of headroom. Only when `provider_request_bytes_cap` is explicitly set below 16 MiB and undelivered new images in a turn still exceed the remaining whole-request budget on a vision-capable model after clearing eligible earlier images, replace the images that do not fit in place with descriptive text placeholders naming the image ordinal, byte size, remaining budget, and request cap while request slack permits (up to 16 omitted images; compact placeholders when tight), refuse the request if cleared stubs still exceed the request cap, and emit a user-visible notification across the TUI, `--stream-json`, and plain `-p` stderr. At the default 16 MiB cap or larger, undelivered new images are left untouched and sent as provided (logging a warning when over cap).
+
+- Fixed AgentCore session import refusal diagnostics for newer transcript format versions so the formatted refusal message stays allocated on the failure allocator and remains valid after the import call returns.
+
+- Isolate invalid entries (including registry and alias collisions) when loading `custom_providers` from `config.json` so valid custom providers still load while skipped entries are recorded and reported by `--check-providers`, `providers list`, and startup warnings; strict validation remains enforced when writing provider definitions.
+- Label unnamed invalid entries in legacy `mcp_servers` arrays as `mcp_servers[<index>]` so they are reported as entry-level problems without blocking in-session MCP hot reload, and include the repository root in CLI MCP working roots so edits to `<project>/.mcp.json` from a subdirectory wait for `/mcp reconnect`.
+
+- Hardened remaining JSON depth checks and bounded writers across MCP, sealed skills, process plugins, config readers, and AgentCore session permissions; mapped over-deep JSON errors in MCP client and MCP configuration edits away from out-of-memory; aligned `session_permission.DEFAULT_MAX_JSON_DEPTH` to `json_depth.max_depth`; kept MCP `Profile.product.limits.max_json_depth` at 256 so valid deep server responses continue to be admitted; counted tagged union wrapping in `json_depth.anyExceeds`; and added 300-level nesting tests for the remaining entry points.
+
+- Record empty files as read in full when read from line 1 (including when an outline request falls back to empty-file output), so subsequent writes succeed while unread or out-of-range reads remain rejected.
+
+- Keep file read tracking accurate across patches: rolling back a failed multi-file patch restores prior read state without marking unread files as read, while a successful patch marks uninspected or outdated edited files as partially read so targeted edits remain allowed without permitting full-file overwrites before reading.
+
+- Read tracking now matches files by filesystem file identity when the exact path string differs, so editing or writing the same file through another case or Unicode normalization form on a case- or normalization-insensitive volume no longer fails with `NotRead` while distinct files remain separate.
+
+- Preserve the original permission error code (`EPERM`) when the sandbox helper refuses to open a file instead of reporting it as `EACCES`.
+
+- External MCP, plugin, and Host/AgentCore tool schemas now recursively synthesize `"items": {}` for every `"type": "array"` (or union type containing `"array"`) subschema that omits `"items"`, both at schema projection/cloning time and during provider wire serialization. Schemas that already declare `"items"` on every array remain byte-for-byte unchanged, avoiding HTTP 400 errors on Gemini and OpenAI/Anthropic-compatible Gemini relays.
+
+- Input history saves now merge new entries from concurrent sessions under a file lock, follow symlinks to their target instead of replacing them, skip only invalid UTF-8 lines on load, keep owner-only permissions on Unix, leave an existing history file untouched when a session exits with no new input (normalizing legacy plain-text entries to JSONL when saving new input), and stop retrying after non-retryable write errors such as a read-only history file.
+
+- In the `/login` and Metask sign-in dialogs, status and error messages wrap onto multiple lines on narrow terminals instead of truncating, and short terminals keep the footer key hints together with the active option, sign-in URL, or device code visible.
+
+- Ship Authenticode-signed Windows x64 copies of ripgrep, BusyBox, TinyKG and TinyKGd so Windows can verify their publisher when MetaCodes launches them.
+
+- Read Windows environment variables through the wide-character `platform.paths` helpers in `agentcore`, `ai`, and user-facing `base` call sites (`METASK_API_KEY`, provider API key aliases, OAuth/API URL overrides, retry/timeout settings, `METACODES_LOG`, and `METACODES_EVAL_METADATA`), eliminating 64 KiB stack buffers in `paths.zig`, checking `SetEnvironmentVariableW` return status, and clearing both the Windows PEB and CRT environment copies on unset.
+
+- Match write targets spelled as Windows verbatim drive paths (`\?\C:\...`) against the working and added directories, so writing inside an added directory no longer asks for permission.
+
+## 0.19.2 — 2026-12-29
+
+### Fixed
+
+- When a default model saved with `/model` is not in the local model list, the terminal interface checks the Metask model list at startup. It uses that default when available; otherwise, it names the model this session uses and explains why. The saved default remains in `config.json` for a later start.
+
+- Windows: when a shell or background command ends with a Windows error status, its `Bash` or `BashOutput` result shows the hexadecimal status code and keeps its output and exit code. Ordinary negative exit codes are handled as exit codes.
+
+- The terminal interface warns when `/compact` cannot save a session, when a turn remains unsaved while exiting with a background job, or when saving is still pending after exit settlement times out.
+
+- When a session saved in an earlier directory is found in several shared-session directories, startup migration checks each copy. It updates a copy if the earlier conversation strictly extends it. Copies with different continuations stay in place and are reported.
+- After upgrading from 0.19.1, startup checks earlier session directories again. The earlier files stay in place.
+
+- If a PreToolUse hook ends because of a signal, its tool call does not run. The result names the hook, as it does for a timed-out hook. On Windows, the same handling applies when a hook ends with a Windows error status; an ordinary nonzero exit status is handled according to its exit decision. Other hook events keep their existing decision handling.
+
+- On macOS and Linux, request cancellation remains available when one I/O runtime closes while another is still active.
+
+- When a signal ends a background job that metacodes did not stop, `BashOutput` and the completion and Monitor notices name the signal, including when output is hidden. When output is hidden, a job stopped by you or the agent is reported as stopped.
+- On Windows, a background job that exits with a negative code is reported as `exited` with that code. Completion and Monitor notices show the Windows error status when a job ends with one, as `BashOutput` does, including when output is hidden.
+
+- A tool call whose JSON arguments nest more than 100 levels deep, including arguments a PreToolUse hook rewrites, does not run. It gets an `ArgumentsTooDeep` tool error and the session goes on. `NotebookEdit` leaves a notebook that deep unchanged and returns an error.
+- Settings files, `config.json` and requests to `serve` or the daemon that nest that deep are handled like malformed JSON. A `POST /message` body that is plain text is still accepted as text.
+- An imported session keeps its records, with any value that deep replaced by an empty object or empty text. A saved session that already holds such a tool call opens and continues unchanged.
+
+- When TinyKG is enabled but its service is slow to start, a later run can connect to it once it is available. Earlier runs are not filled in, and requests already sent to the model do not change.
+
+- Session resume looks in earlier project directories for a session that has not moved to its current directory.
+- `serve` can open a saved session checkpoint from an earlier project or state directory. Creating a new session with the same ID there returns `409 Conflict` and leaves the files in place.
+
+- The terminal interface now places the cursor at the end of the active input in the session list search and rename rows, the skills search bar, ask-dialog free-text and design-note inputs, teamwork task editing, and the bottom reverse-search bar so input method candidate windows appear where you are typing. The session and skills lists also use the same underlined `Search:` bar as the model picker (#1836).
+
+- Remember a model chosen while a session is read-only or still opening (keeping the last choice, showing a notice that it will apply once you continue or open that session, and discarding it if you switch away or start a new session).
+- Queue `/mode <name>` while the engine is busy (for example during `/compact`) instead of showing an error, applying it after the current action finishes.
+- Show a single short notice instead of staying silent when submitting input, pressing `ctrl+x ctrl+k`, or interacting with the agent panel while a session is opening or waiting to be continued, flash the read-only card on plain or `/` keys while a takeover request is pending, and preserve atomic Backspace deletion for restored large-paste placeholders.
+
+- For Write and Edit, the permission box shows the actual file when it differs from the requested path, and says when that file is outside the workspace.
+- `/resume` reports why it cannot list saved sessions, and its picker accepts the mouse wheel.
+- On Windows, escape sequences received as key presses during a paste are filtered from the input draft. An Esc key press that opens a paste still acts as a key press.
+- `/goal run` shows the remaining count only when a continuation starts.
+- A cost budget message includes cached input counts when the session used them.
+- When queued permission answers are enabled, the log identifies requests that write a stored password to a file or export a keychain.
+- The banner and `/status` show `not set — /model chooses one` when no Metask model is selected.
+
+- Questions, options, typed answers and notes wrap to the terminal width. When a dialog is taller than the screen, the selected option and keys remain visible, with a count of options above and below. A question that must be cut ends in an ellipsis.
+- Chinese and Japanese text in lists and dialogs is measured by display columns, so a session title fills its column. Paragraphs without spaces wrap within the available width.
+- `/skills` in line mode and notices about commands held until a reply ends also measure text by display columns.
+
+- In local Windows consoles and terminals that pass `Ctrl+V` through instead of intercepting it, pressing `Ctrl+V` pastes clipboard text once with line breaks preserved, including when mouse input is disabled.
+
+- Windows: when another program is using the uninstall log, cleanup keeps trying for about 10 seconds to write its result. It also logs when it starts, if the log is available, and any unexpected error.
+
 ## 0.19.1 — 2026-12-25
 
 ### Security

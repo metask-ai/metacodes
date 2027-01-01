@@ -3,7 +3,6 @@
 #[path = "common/runnable.rs"]
 mod runnable;
 
-use std::path::Path;
 use std::process::Command;
 
 const THREADS: usize = 4;
@@ -22,7 +21,7 @@ fn a_copied_program_starts_while_other_threads_fork() {
                         format!("echo {round} \"$1\"\n"),
                     )
                     .unwrap();
-                    runnable::copy(Path::new(runnable::SCRIPT), &program);
+                    runnable::copy(runnable::script_path(), &program);
                     let out = Command::new(&program)
                         .arg("ran")
                         .output()

@@ -301,7 +301,7 @@ for a side-by-side install), as the other next-step hints do (#482).
 
 The interactive and headless CLI tell the model the same in the environment
 section of the system prompt: that its command is the one that started it
-(not `metacode`, a different product, nor any other similarly named program),
+(and that other programs with similar names are different products),
 that `<command> mcp add`, `mcp login` and `mcp list` manage MCP servers, and
 that a server added, changed or logged in to during a session is connected
 before the next request, with a system reminder listing its tools, unless it

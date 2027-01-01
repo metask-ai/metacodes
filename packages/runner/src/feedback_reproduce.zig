@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const transcript = @import("metacodes-internal").core.transcript;
 const session_query = @import("metacodes-internal").core.session_query;
 const session_bundle = @import("metacodes-internal").core.session_bundle;
@@ -263,8 +264,8 @@ fn isExistingFile(io: std.Io, path: []const u8) bool {
 }
 
 fn download(arena: std.mem.Allocator, io: std.Io, work: []const u8, id: []const u8) ![]const u8 {
-    const token_raw = std.c.getenv(feedback.token_env) orelse return error.MissingToken;
-    const token = std.mem.trim(u8, std.mem.span(token_raw), " \t\r\n");
+    const token_owned = try @import("metacodes-internal").platform.paths.envUtf8(arena, feedback.token_env);
+    const token = std.mem.trim(u8, token_owned orelse return error.MissingToken, " \t\r\n");
     if (token.len == 0) return error.MissingToken;
     const endpoint = try feedback.Endpoint.fromEnv();
     std.debug.print("Downloading {s} from {s}…\n", .{ id, endpoint.origin });
@@ -342,7 +343,7 @@ fn summary(arena: std.mem.Allocator, report: ?[]const u8, report_id: []const u8)
         try w.writeAll("  (no report.json in the bundle)\n");
         return out.written();
     };
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch {
+    const value = json_depth.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch {
         try w.writeAll("  (report.json is not readable)\n");
         return out.written();
     };
@@ -380,7 +381,7 @@ fn line(arena: std.mem.Allocator, w: *std.Io.Writer, name: []const u8, value: ?s
 fn writeScalar(arena: std.mem.Allocator, w: *std.Io.Writer, value: std.json.Value) !void {
     switch (value) {
         .string => |text| try w.writeAll(try session_query.sanitizeTerminalDisplay(arena, text)),
-        else => try std.json.Stringify.value(value, .{}, w),
+        else => try json_depth.write(value, .{}, w),
     }
 }
 

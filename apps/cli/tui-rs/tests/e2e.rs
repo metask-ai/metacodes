@@ -276,7 +276,7 @@ fn terminal_title_can_be_turned_off() {
     });
     s.send(CTRL_C);
     assert_eq!(s.wait_exit(), 0);
-    let console_title = cfg!(windows).then(|| BIN.to_string());
+    let console_title = cfg!(windows).then(|| bin().to_string());
     let mut titles = window_titles(&s.raw);
     if let Some(at) = console_title.and_then(|console| titles.iter().position(|t| *t == console)) {
         titles.remove(at);

@@ -132,7 +132,7 @@ def busybox(root: Path) -> list:
         key = (artifact["version"], artifact["revision"], artifact["upstream"], artifact["source"])
         grouped.setdefault(key, []).extend(artifact["targets"])
     return [
-        f"| BusyBox {version} ({revision}) | checked-in unmodified upstream binary for {', '.join(sorted(targets))}, "
+        f"| BusyBox {version} ({revision}) | checked-in binary for {', '.join(sorted(targets))}, "
         "shipped as `bin/busybox[.exe]`, the Bash tool's fallback shell | `vendor/busybox/manifest.json` "
         f"({upstream}; corresponding source {source}) | {bundle['license']}; text retained at `vendor/busybox/LICENSE` "
         "and shipped as `share/licenses/busybox-LICENSE` |"

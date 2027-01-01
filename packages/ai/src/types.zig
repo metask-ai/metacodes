@@ -244,6 +244,7 @@ pub const Config = struct {
     /// `--stream-json`:headless 运行期实时 NDJSON 事件流(text/tool/usage/turn),
     /// 每事件一行随发随写——外部看护可 tail 定位/止损,不必等收尾 result 行。
     stream_json: bool = false,
+    timeout_seconds: ?u64 = null,
     /// `--dump-prompt`：构造完 system prompt + 工具 defs 后打印到 stdout 并退出，
     /// 不发网络、不需 API key。用于验证提示词×工具复刻。
     dump_prompt: bool = false,

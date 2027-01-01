@@ -23,18 +23,21 @@ const liveness_reader = @import("api/liveness_reader.zig");
 const sync = @import("platform").sync;
 const rng = @import("platform").rng;
 const name_lookup = @import("platform").name_lookup;
+const platform_paths = @import("platform").paths;
 const connection_gate = @import("api/connection_gate.zig");
 const http_connection = @import("api/http_connection.zig");
+const http_proxy = @import("api/http_proxy.zig");
 const models_pages = @import("api/models_pages.zig");
 const dialect_mod = @import("api/dialect.zig");
 const auth_header_mod = @import("api/auth_header.zig");
 const credential_mod = @import("api/credential_cell.zig");
 const context_pressure = @import("core/context_pressure.zig");
+const metask_profile = @import("provider/profiles/metask.zig");
 
 /// P0:AnthropicProvider 复用中立 Provider 接口(非 generic)。Client.provider() 产出它
 /// (thunk 转调 + StreamResponse.handle() 中立化)。P1 起 agent_loop 等收 Provider 类型。
 pub const AnthropicProvider = provider_mod.Provider;
-pub const ANTHROPIC_API_URL = "https://napi.metask-ai.com/v1/messages";
+pub const ANTHROPIC_API_URL = metask_profile.BASE_URL ++ "/v1/messages";
 
 /// HTTP 请求结果
 const RequestResult = union(enum) {
@@ -56,6 +59,7 @@ const RequestResult = union(enum) {
 pub const StreamResult = struct {
     request: *http.Client.Request,
     manager_client: ?*http.Client = null,
+    proxied_client: ?*http_proxy.ProxiedClient = null,
     response: http.Client.Response,
     transfer_buf: [8192]u8,
     id: log.RequestId,
@@ -246,6 +250,7 @@ pub fn ConnectRetryFor(comptime module: []const u8) type {
             abort: ?*const AbortSignal,
             connect_budget_ms: u64,
         ) Self {
+            clearProxyDiagnosis();
             const explicit_env = hasExplicitMaxRetriesEnv();
             const attempts_before = if (reporter) |rep| rep.attempts_before else 0;
             const physical_attempts_before = if (reporter) |rep| @max(rep.physical_attempts_before, rep.attempts_before) else 0;
@@ -303,6 +308,7 @@ pub fn ConnectRetryFor(comptime module: []const u8) type {
                     const raw_delay = retry_after_ms orelse connectRetryDelayMs(self.connect_not_sent_failed, self.base_ms);
                     const delay = @min(raw_delay, self.connect_budget_ms - elapsed_ms);
                     try backOffBeforeRetry(self.reporter, self.failed, reported_max, delay, self.abort, @errorName(any_err));
+                    clearProxyDiagnosis();
                     model_error.nextSendIs(.transient_retry);
                     return;
                 }
@@ -355,21 +361,28 @@ pub fn ConnectRetryFor(comptime module: []const u8) type {
             else
                 retryDelayMs(category_failed, self.base_ms);
             try backOffBeforeRetry(self.reporter, self.failed, reported_max, delay, self.abort, @errorName(any_err));
+            clearProxyDiagnosis();
             model_error.nextSendIs(.transient_retry);
         }
     };
+}
+
+fn clearProxyDiagnosis() void {
+    if (!last_error.holdsProxyDiagnosis()) return;
+    last_error.clear();
+    model_error.clearFailure();
 }
 
 /// The diagnostics of a request the connect retry gave up on after `attempts`.
 fn noteConnectRetryEnd(err: anyerror, attempts: u32) void {
     switch (err) {
         // HTTP 状态类:失败现场(body)已记,只补尝试次数。
-        error.Unauthorized, error.RateLimited, error.ServerError, error.BadGateway, error.ServiceUnavailable, error.HttpError, error.ContextWindowExceeded => last_error.noteAttempts(attempts),
+        error.Unauthorized, error.RateLimited, error.ServerError, error.BadGateway, error.ServiceUnavailable, error.HttpError, error.ContextWindowExceeded, error.ProxyRejected => last_error.noteAttempts(attempts),
         // 连接类:无 HTTP 响应没走 HTTP 失败报告,现场在这里补记。
         else => {
             // doRequest 已记录具体底层错误（例如 TlsInitializationFailed）；
             // TransientNetwork 与 HeadTimeout 是对 send/receive 错误的分类壳，不能在这里覆盖现场。
-            if (err != error.TransientNetwork and err != error.HeadTimeout) {
+            if (err != error.TransientNetwork and err != error.HeadTimeout and !last_error.holdsProxyDiagnosis()) {
                 last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
                 model_error.noteRequestError(err);
             }
@@ -520,8 +533,11 @@ pub fn retryAfterFromHead(head: http.Client.Response.Head) ?u64 {
 }
 
 fn explicitMaxRetriesFromEnv() ?u32 {
-    const v_c = std.c.getenv("CLAUDE_CODE_MAX_RETRIES") orelse return null;
-    const parsed = std.fmt.parseInt(u32, std.mem.span(v_c), 10) catch return null;
+    var buf: [64]u8 = undefined;
+    const parsed = switch (platform_paths.envRaw("CLAUDE_CODE_MAX_RETRIES", &buf)) {
+        .value => |v| std.fmt.parseInt(u32, v, 10) catch return null,
+        .unset, .empty, .too_long => return null,
+    };
     return @max(parsed, 1);
 }
 
@@ -562,15 +578,21 @@ pub const STREAM_BODY_IDLE_CAP_MS: u64 = 1_800_000;
 
 /// `METACODES_STREAM_IDLE_TIMEOUT_MS` 覆盖收头阶段默认空闲上限(毫秒;0 关闭;非法值用默认)。
 pub fn streamIdleTimeoutMsFromEnv() u64 {
-    const raw = std.c.getenv("METACODES_STREAM_IDLE_TIMEOUT_MS") orelse return DEFAULT_STREAM_IDLE_TIMEOUT_MS;
-    return std.fmt.parseInt(u64, std.mem.span(raw), 10) catch DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+    var buf: [64]u8 = undefined;
+    return switch (platform_paths.envRaw("METACODES_STREAM_IDLE_TIMEOUT_MS", &buf)) {
+        .value => |v| std.fmt.parseInt(u64, v, 10) catch DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+        .unset, .empty, .too_long => DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    };
 }
 
 /// `METACODES_STREAM_BODY_IDLE_TIMEOUT_MS`:正文阶段的**平**上限覆盖(毫秒;0 = 正文阶段不监视)。
 /// 未设/非法 = null = 按 max_tokens 自动(`bodyIdleLimitMs`)。
 pub fn streamBodyIdleTimeoutMsFromEnv() ?u64 {
-    const raw = std.c.getenv("METACODES_STREAM_BODY_IDLE_TIMEOUT_MS") orelse return null;
-    return std.fmt.parseInt(u64, std.mem.span(raw), 10) catch null;
+    var buf: [64]u8 = undefined;
+    return switch (platform_paths.envRaw("METACODES_STREAM_BODY_IDLE_TIMEOUT_MS", &buf)) {
+        .value => |v| std.fmt.parseInt(u64, v, 10) catch null,
+        .unset, .empty, .too_long => null,
+    };
 }
 
 /// 正文阶段空闲上限:显式覆盖 > 收头上限为 0(整体关闭)→ 0 > clamp(max_tokens × 100ms, 10min, 30min)。
@@ -694,6 +716,46 @@ pub fn requestTransportFailure(comptime module: []const u8, rid: log.RequestId, 
 
 /// A connection-level failure before any response head, for the structured
 /// detail. Shared by the three provider clients.
+pub fn requestProxyFailure(comptime module: []const u8, rid: log.RequestId, err: http_proxy.Error, variable: []const u8) anyerror {
+    log.errId(module, rid, "proxy setup failed ({s}): {s}", .{ variable, @errorName(err) });
+    var detail: [96]u8 = undefined;
+    last_error.recordNamed("Proxy setup failed", std.fmt.bufPrint(&detail, "{s}: {s}", .{ variable, @errorName(err) }) catch @errorName(err));
+    var buf: [160]u8 = undefined;
+    const text = if (variable.len == 0)
+        std.fmt.bufPrint(&buf, "Invalid proxy configuration: {s}.", .{@errorName(err)}) catch "Invalid proxy configuration."
+    else
+        std.fmt.bufPrint(&buf, "Invalid proxy configuration in {s}: {s}.", .{ variable, @errorName(err) }) catch "Invalid proxy configuration.";
+    model_error.noteTransportFailure(.connection, .not_retryable, text);
+    return error.RequestFailed;
+}
+
+fn noteProxyUnreachable(variable: []const u8, err: anyerror) void {
+    var detail: [96]u8 = undefined;
+    last_error.recordNamed("Proxy unreachable", std.fmt.bufPrint(&detail, "{s}: {s}", .{ variable, @errorName(err) }) catch variable);
+    var buf: [160]u8 = undefined;
+    model_error.noteTransportFailure(.connection, .retryable, std.fmt.bufPrint(&buf, "Could not reach the proxy set by {s}: {s}.", .{ variable, @errorName(err) }) catch "Could not reach the proxy.");
+}
+
+pub fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, proxied: ?*const http_proxy.ProxiedClient, raw_err: anyerror) anyerror {
+    const p = proxied orelse return requestSetupFailure(module, rid, raw_err);
+    if (raw_err == error.Aborted) return error.Aborted;
+    if (p.tunnel) |*tunnel| if (tunnel.rejected_status) |status| {
+        var buf: [96]u8 = undefined;
+        const kind = "Proxy rejected CONNECT";
+        const detail = std.fmt.bufPrint(&buf, kind ++ ": HTTP {d}, set by {s}", .{ status, p.variable }) catch unreachable;
+        log.errId(module, rid, "{s}", .{detail});
+        last_error.recordNamed(kind, detail[kind.len + 2 ..]);
+        model_error.noteTransportFailure(.connection, .not_retryable, detail);
+        return error.ProxyRejected;
+    };
+    const err = requestSetupError(raw_err, builtin.os.tag);
+    log.errId(module, rid, "proxy request setup failed ({s}): {s}", .{ p.variable, @errorName(err) });
+    if (!isTransientNetworkError(err)) return error.RequestFailed;
+    if (err == error.TlsInitializationFailed) return err;
+    noteProxyUnreachable(p.variable, err);
+    return if (isConnectNotSentError(err)) err else error.TransientNetwork;
+}
+
 pub fn noteConnectFailure(err: anyerror) void {
     var buf: [96]u8 = undefined;
     model_error.noteTransportFailure(.connection, .retryable, std.fmt.bufPrint(&buf, "Could not reach the model endpoint: {s}.", .{@errorName(err)}) catch "Could not reach the model endpoint.");
@@ -1253,6 +1315,10 @@ pub const Client = struct {
     /// GET <base>/v1/models with this client's route and credential: the body,
     /// owned by `client.allocator`.
     pub fn fetchModelsList(client: *Client) ![]u8 {
+        return client.fetchModelsListWithin(MODELS_PAGE_TIMEOUT_MS);
+    }
+
+    pub fn fetchModelsListWithin(client: *Client, page_timeout_ms: u32) ![]u8 {
         var status: u16 = 0;
         defer if (status != 0) {
             client.last_http_status = status;
@@ -1260,7 +1326,7 @@ pub const Client = struct {
         return getModelsList(client.allocator, &client.http_client, client.base_url, .{ .credential = .{
             .credential = client.credential,
             .scheme = client.auth_scheme,
-        } }, &status, MODELS_PAGE_TIMEOUT_MS);
+        } }, &status, page_timeout_ms);
     }
 
     /// 发送非流式消息请求
@@ -1567,7 +1633,12 @@ pub const Client = struct {
         // 发送失败的连接靠 http_connection 丢弃。
         const manager = try http_connection.managerClient(&client.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
-        const transport = manager orelse &client.http_client;
+        var proxy_diag: http_proxy.Diagnostic = .{};
+        const proxied = if (manager == null) http_proxy.openClient(&client.http_client, uri, &proxy_diag) catch |err| {
+            return requestProxyFailure("client", rid, err, proxy_diag.variable);
+        } else null;
+        errdefer http_proxy.releaseClient(proxied);
+        const transport = manager orelse if (proxied) |p| &p.client else &client.http_client;
         req_ptr.* = http_connection.openRequestWithTimeout(transport, .POST, uri, .{
             .keep_alive = false,
             // The key rides in a header; a redirect would carry it to another host.
@@ -1587,14 +1658,7 @@ pub const Client = struct {
                 log.warnId("client", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
                 return error.Aborted;
             }
-            const err = requestSetupError(raw_err, builtin.os.tag);
-            log.errId("client", rid, "request setup failed: {s}", .{@errorName(err)});
-            if (isTransientNetworkError(err)) {
-                last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
-                noteConnectFailure(err);
-                return err;
-            }
-            return error.RequestFailed;
+            return requestSetupFailureVia("client", rid, proxied, raw_err);
         };
         // errdefer 销毁顺序：先 req.deinit()（释放连接/缓冲），再 destroy 槽位。
         errdefer req_ptr.deinit();
@@ -1711,6 +1775,7 @@ pub const Client = struct {
                 .streaming_response = .{
                     .request = req_ptr,
                     .manager_client = manager,
+                    .proxied_client = proxied,
                     .response = http_response,
                     .transfer_buf = undefined,
                     .id = rid,
@@ -1747,6 +1812,7 @@ pub const Client = struct {
         req_ptr.deinit();
         client.allocator.destroy(req_ptr);
         http_connection.releaseManagerClient(manager);
+        http_proxy.releaseClient(proxied);
         log.infoId("client", rid, "response complete bytes={d} total_ms={d}", .{ response_body.len, timestampMs() - t_start });
         out.* = .{ .full_body = .{ .body = response_body, .id = rid, .server_request_id = client.serverRequestId() } };
     }
@@ -1768,6 +1834,7 @@ pub const ModelsAuth = union(enum) {
 };
 
 pub const MODELS_PAGE_TIMEOUT_MS: u32 = 10_000;
+pub const STARTUP_PROBE_TIMEOUT_MS: u32 = 2_000;
 
 pub fn getModelsList(
     allocator: std.mem.Allocator,
@@ -1787,6 +1854,7 @@ pub fn getModelsList(
     // key's models over several, and the first alone drops the rest. A
     // single page comes back byte for byte; a continuation that fails keeps
     // the pages already read.
+    const deadline_ms = time.nowMs() + @as(i64, @intCast(page_timeout_ms));
     const first = try getModelsPageWithin(allocator, http_client, url, auth, status, page_timeout_ms);
     var pages: std.ArrayList([]u8) = .empty;
     defer {
@@ -1798,12 +1866,15 @@ pub fn getModelsList(
         return error.OutOfMemory;
     };
     while (pages.items.len < models_pages.MAX_PAGES) {
+        const remaining = deadline_ms - time.nowMs();
+        if (remaining <= 0) break;
         const cursor = (try models_pages.nextCursor(allocator, pages.items[pages.items.len - 1])) orelse break;
         defer allocator.free(cursor);
         const next_url = try models_pages.continuationUrl(allocator, url, cursor);
         defer allocator.free(next_url);
+        const budget_ms: u32 = @intCast(@min(remaining, @as(i64, page_timeout_ms)));
         var page_status: u16 = 0;
-        const page = getModelsPageWithin(allocator, http_client, next_url, auth, &page_status, page_timeout_ms) catch break;
+        const page = getModelsPageWithin(allocator, http_client, next_url, auth, &page_status, budget_ms) catch break;
         pages.append(allocator, page) catch {
             allocator.free(page);
             return error.OutOfMemory;
@@ -1856,7 +1927,13 @@ fn getModelsPage(
     };
     const manager = try http_connection.managerClient(http_client, uri, header.value);
     defer http_connection.releaseManagerClient(manager);
-    const transport = manager orelse http_client;
+    var proxy_diag: http_proxy.Diagnostic = .{};
+    const proxied = if (manager == null) http_proxy.openClient(http_client, uri, &proxy_diag) catch |err| {
+        log.warn("client", "proxy setup failed ({s}): {s}", .{ proxy_diag.variable, @errorName(err) });
+        return error.RequestFailed;
+    } else null;
+    defer http_proxy.releaseClient(proxied);
+    const transport = manager orelse if (proxied) |p| &p.client else http_client;
     var req = transport.request(.GET, uri, .{
         .keep_alive = false, // 同 POST:不复用陈旧连接
         .redirect_behavior = no_redirects, // 同 POST:key 不随重定向去别的主机
@@ -1864,7 +1941,10 @@ fn getModelsPage(
             .{ .name = "anthropic-version", .value = "2023-06-01" },
             header,
         },
-    }) catch return error.RequestFailed;
+    }) catch |err| {
+        if (proxied) |p| log.warn("client", "proxy request failed ({s}): {s}", .{ p.variable, @errorName(err) });
+        return error.RequestFailed;
+    };
     defer req.deinit();
     // As the stream request (#573): std does not check a `content-length`
     // body for a cut, so a list the proxy cut short read as a complete one.
@@ -1953,8 +2033,8 @@ fn classifyHttpStatus(status_code: u16) HttpDisposition {
         200 => .ok,
         401 => .{ .failure = .unauthorized },
         429 => .{ .failure = .rate_limited },
-        500 => .{ .failure = .server_error },
-        502 => .{ .failure = .bad_gateway },
+        408, 500, 507, 520 => .{ .failure = .server_error },
+        502, 504, 522, 524 => .{ .failure = .bad_gateway },
         503, 529 => .{ .failure = .service_unavailable },
         else => .{ .failure = .generic },
     };
@@ -2058,10 +2138,18 @@ test "HTTP status classification is total and preserves provider semantics" {
 
     const cases = [_]struct { code: u16, failure: HttpFailure }{
         .{ .code = 401, .failure = .unauthorized },
+        .{ .code = 408, .failure = .server_error },
+        .{ .code = 409, .failure = .generic },
         .{ .code = 429, .failure = .rate_limited },
         .{ .code = 500, .failure = .server_error },
+        .{ .code = 501, .failure = .generic },
         .{ .code = 502, .failure = .bad_gateway },
         .{ .code = 503, .failure = .service_unavailable },
+        .{ .code = 504, .failure = .bad_gateway },
+        .{ .code = 507, .failure = .server_error },
+        .{ .code = 520, .failure = .server_error },
+        .{ .code = 522, .failure = .bad_gateway },
+        .{ .code = 524, .failure = .bad_gateway },
         .{ .code = 529, .failure = .service_unavailable },
         .{ .code = 599, .failure = .generic },
     };
@@ -2070,9 +2158,88 @@ test "HTTP status classification is total and preserves provider semantics" {
         try std.testing.expectEqual(case.failure, disposition.failure);
     }
 
+    for ([_]u16{ 408, 429, 500, 502, 503, 504, 507, 520, 522, 524, 529 }) |status| {
+        try std.testing.expect(isRetriableError(httpFailureError(status, .{})));
+    }
+    for ([_]u16{ 400, 404, 409, 501 }) |status| {
+        try std.testing.expect(!isRetriableError(httpFailureError(status, .{})));
+    }
+
     try std.testing.expectEqual(error.Unauthorized, resolveHttpFailure(.unauthorized, .{ .context_window_exceeded = true }));
     try std.testing.expectEqual(error.ContextWindowExceeded, resolveHttpFailure(.generic, .{ .context_window_exceeded = true }));
     try std.testing.expectEqual(error.HttpError, resolveHttpFailure(.generic, .{}));
+}
+
+test "HTTP 409 business_conflict and 501 Not Implemented are not retried over the transport" {
+    const Server = struct {
+        listener: std.Io.net.Server,
+        status_line: []const u8,
+        body: []const u8,
+        requests: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
+            defer threaded.deinit();
+            const io = threaded.io();
+            var rbuf: [4096]u8 = undefined;
+            while (!self.stop.load(.acquire)) {
+                var stream = self.listener.accept(io) catch break;
+                defer stream.close(io);
+                if (self.stop.load(.acquire)) break;
+                var r = stream.reader(io, &rbuf);
+                _ = r.interface.peekByte() catch {};
+                _ = r.interface.discardDelimiterExclusive('\n') catch {};
+                _ = self.requests.fetchAdd(1, .acq_rel);
+                var wbuf: [1024]u8 = undefined;
+                var w = stream.writer(io, &wbuf);
+                w.interface.print(
+                    "{s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
+                    .{ self.status_line, self.body.len, self.body },
+                ) catch {};
+                w.interface.flush() catch {};
+            }
+        }
+    };
+
+    var io_rt = @import("platform").signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+    const cases = [_]struct { status_line: []const u8, body: []const u8 }{
+        .{ .status_line = "HTTP/1.1 409 Conflict", .body = "{\"error\":{\"code\":\"business_conflict\",\"message\":\"nope\"}}" },
+        .{ .status_line = "HTTP/1.1 501 Not Implemented", .body = "{\"error\":{\"message\":\"not implemented\"}}" },
+    };
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+    };
+    for (cases) |case| {
+        const loopback: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        var srv = Server{
+            .listener = try loopback.listen(io_rt.io(), .{}),
+            .status_line = case.status_line,
+            .body = case.body,
+        };
+        const port = srv.listener.socket.address.getPort();
+        srv.thread = try std.Thread.spawn(.{}, Server.run, .{&srv});
+        defer {
+            srv.stop.store(true, .release);
+            if (std.Io.net.IpAddress.connect(&.{ .ip4 = std.Io.net.Ip4Address.loopback(port) }, io_rt.io(), .{ .mode = .stream })) |stream| {
+                var s = stream;
+                s.close(io_rt.io());
+            } else |_| {}
+            srv.thread.join();
+            srv.listener.deinit(io_rt.io());
+        }
+        const base = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/v1/messages", .{port});
+        defer std.testing.allocator.free(base);
+        var client = Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), "sk-test", "claude-sonnet-4-6", base);
+        defer client.deinit();
+        try std.testing.expectError(
+            error.HttpError,
+            client.sendMessageStreamFullRetry(&msgs, null, null, null, null, null, 3, 1, null),
+        );
+        try std.testing.expectEqual(@as(usize, 1), srv.requests.load(.acquire));
+    }
 }
 
 test "a 401 whose code says the credential was revoked or is invalid is CredentialRejected; nothing else is" {
@@ -2162,6 +2329,7 @@ pub const StreamResponse = struct {
         self.stream_result.request.deinit();
         self.allocator.destroy(self.stream_result.request);
         http_connection.releaseManagerClient(self.stream_result.manager_client);
+        http_proxy.releaseClient(self.stream_result.proxied_client);
     }
 
     // ── 中立化:把 *堆分配* 的 StreamResponse 包成 provider 无关的 StreamHandle ──
@@ -2787,7 +2955,7 @@ test "Client: aborting during stalled DNS resolution returns Aborted promptly wi
 
     var io_rt = platform.signal.threadedIo(a, .{});
     defer io_rt.deinit();
-    var client = Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", "http://stalled.invalid/v1/messages");
+    var client = Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", "http://stalled.localhost/v1/messages");
     defer client.deinit();
 
     var err_capture: model_error.Capture = .{};
@@ -2888,4 +3056,135 @@ test "isConnectNotSentError classifies phase-1 DNS and route failures without pu
     try std.testing.expectEqual(@as(u64, 0), effectiveConnectTimeoutMs(0, DEFAULT_CONNECT_TIMEOUT_MS));
     try std.testing.expectEqual(DEFAULT_CONNECT_TIMEOUT_MS, effectiveConnectTimeoutMs(DEFAULT_STREAM_IDLE_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_MS));
     try std.testing.expectEqual(@as(u64, 80), effectiveConnectTimeoutMs(1_000, 80));
+}
+
+test "getModelsList shares one monotonic deadline across continuation pages" {
+    const Server = struct {
+        listener: std.Io.net.Server,
+        requests: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
+            defer threaded.deinit();
+            const io = threaded.io();
+            var rbuf: [4096]u8 = undefined;
+            while (!self.stop.load(.acquire)) {
+                var stream = self.listener.accept(io) catch break;
+                defer stream.close(io);
+                if (self.stop.load(.acquire)) break;
+                var r = stream.reader(io, &rbuf);
+                _ = r.interface.peekByte() catch {};
+                _ = r.interface.discardDelimiterExclusive('\n') catch {};
+                const n = self.requests.fetchAdd(1, .acq_rel) + 1;
+                io.sleep(.fromMilliseconds(300), .awake) catch {};
+                var body_buf: [256]u8 = undefined;
+                const body = std.fmt.bufPrint(
+                    &body_buf,
+                    "{{\"data\":[{{\"id\":\"m-{d}\"}}],\"has_more\":true,\"last_id\":\"m-{d}\"}}",
+                    .{ n, n },
+                ) catch continue;
+                var wbuf: [1024]u8 = undefined;
+                var w = stream.writer(io, &wbuf);
+                w.interface.print(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: keep-alive\r\n\r\n{s}",
+                    .{ body.len, body },
+                ) catch {};
+                w.interface.flush() catch {};
+            }
+        }
+    };
+
+    var io_rt = @import("platform").signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var srv = Server{ .listener = try loopback.listen(io_rt.io(), .{}) };
+    const port = srv.listener.socket.address.getPort();
+    srv.thread = try std.Thread.spawn(.{}, Server.run, .{&srv});
+    defer {
+        srv.stop.store(true, .release);
+        if (std.Io.net.IpAddress.connect(&.{ .ip4 = std.Io.net.Ip4Address.loopback(port) }, io_rt.io(), .{ .mode = .stream })) |stream| {
+            var s = stream;
+            s.close(io_rt.io());
+        } else |_| {}
+        srv.thread.join();
+        srv.listener.deinit(io_rt.io());
+    }
+
+    var url_buf: [128]u8 = undefined;
+    const messages_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/messages", .{port});
+    var http_client = http.Client{ .allocator = std.testing.allocator, .io = io_rt.io() };
+    defer http_client.deinit();
+    var status: u16 = 0;
+    const started_ms = time.nowMs();
+    const body = try getModelsList(
+        std.testing.allocator,
+        &http_client,
+        messages_url,
+        .{ .header = .{ .name = "x-api-key", .value = "test-key" } },
+        &status,
+        550,
+    );
+    defer std.testing.allocator.free(body);
+    const elapsed_ms = time.nowMs() - started_ms;
+    try std.testing.expectEqual(@as(u16, 200), status);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"m-1\"") != null);
+    try std.testing.expect(srv.requests.load(.acquire) <= 2);
+    try std.testing.expect(elapsed_ms < 1_500);
+}
+
+test "a proxy diagnosis from an earlier attempt does not hide the last attempt's failure" {
+    last_error.clear();
+    noteProxyUnreachable("HTTP_PROXY", error.ConnectionRefused);
+    var retry = ConnectRetryFor("client").init(2, 1, null, null);
+    try retry.afterFailure(error.TransientNetwork, null);
+    try std.testing.expectError(error.TlsInitializationFailed, retry.afterFailure(error.TlsInitializationFailed, null));
+    var buf: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
+    const said = last_error.take(&buf) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, said, "TlsInitializationFailed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "Proxy") == null);
+}
+
+test "a request that starts after a proxy failure reports its own failure" {
+    last_error.clear();
+    noteProxyUnreachable("HTTP_PROXY", error.ConnectionRefused);
+    var retry = ConnectRetryFor("client").init(1, 1, null, null);
+    try std.testing.expectError(error.RequestFailed, retry.afterFailure(error.RequestFailed, null));
+    var buf: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
+    const said = last_error.take(&buf) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, said, "RequestFailed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "Proxy") == null);
+}
+
+test "proxy connect timeouts use the pre-send budget and keep only the final diagnosis" {
+    var host = "localhost".*;
+    var proxied = http_proxy.ProxiedClient{
+        .client = .{ .allocator = std.testing.allocator, .io = std.testing.io },
+        .proxy = .{ .protocol = .plain, .host = .{ .bytes = &host }, .authorization = null, .port = 8080, .supports_connect = true },
+        .host_bytes = &host,
+        .authorization = null,
+        .variable = "HTTPS_PROXY",
+    };
+    defer proxied.client.deinit();
+    last_error.clear();
+    defer last_error.clear();
+    var retry = ConnectRetryFor("client").init(1, 1, null, null);
+    retry.connect_budget_enabled = true;
+    const rid = log.genRequestId();
+    const timeout = requestSetupFailureVia("client", rid, &proxied, error.ConnectionTimedOut);
+    try std.testing.expectEqual(error.ConnectionTimedOut, timeout);
+    try retry.afterFailure(timeout, 0);
+    try std.testing.expectEqual(@as(u32, 1), retry.connect_not_sent_failed);
+    try std.testing.expectEqual(@as(u32, 0), retry.sent_transient_failed);
+    try std.testing.expect(!last_error.holdsProxyDiagnosis());
+
+    retry.connect_budget_ms = 0;
+    const refused = requestSetupFailureVia("client", rid, &proxied, error.ConnectionRefused);
+    try std.testing.expectError(error.ConnectionRefused, retry.afterFailure(refused, null));
+    var buf: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
+    const said = last_error.take(&buf) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, said, "HTTPS_PROXY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "ConnectionRefused") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "ConnectionTimedOut") == null);
 }

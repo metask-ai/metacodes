@@ -163,8 +163,11 @@ const Named = struct { name: []const u8, origin: Origin };
 /// environment.
 fn shellOrFlag(flag: ?[]const u8) ?Named {
     if (flag) |name| return .{ .name = name, .origin = .flag };
-    const raw = std.c.getenv(variable) orelse return null;
-    const value = std.mem.span(raw);
+    const value = switch (@import("metacodes-internal").platform.paths.envInterned(variable)) {
+        .value => |v| v,
+        .table_full => |last| last orelse return null,
+        .unset => return null,
+    };
     if (value.len == 0) return null;
     return .{ .name = value, .origin = .shell };
 }

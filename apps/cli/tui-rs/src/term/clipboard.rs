@@ -5,10 +5,16 @@ use std::process::Child;
 use std::process::ChildStdin;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
+
+use crate::l10n;
 
 pub const PBCOPY: &str = "/usr/bin/pbcopy";
 pub const NATIVE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -29,6 +35,12 @@ pub enum CopyNotice {
     TimedOut { chars: NonZeroUsize },
 }
 
+#[derive(Debug)]
+pub enum CopyUpdate {
+    Output(Vec<u8>),
+    Done(Option<CopyNotice>),
+}
+
 impl CopyNotice {
     pub fn text(self) -> String {
         self.forms().swap_remove(0)
@@ -38,29 +50,29 @@ impl CopyNotice {
         match self {
             CopyNotice::SystemClipboard { chars } => {
                 let count = char_count(chars);
-                vec![format!("✓ Copied {count}"), format!("✓ {count}")]
+                vec![l10n::copy_copied(&count), format!("✓ {count}")]
             }
             CopyNotice::TerminalClipboard { chars } => {
                 let count = char_count(chars);
                 vec![
-                    format!("✓ Sent {count} to the terminal's clipboard"),
-                    format!("✓ Sent {count}"),
+                    l10n::copy_sent(&count),
+                    l10n::copy_sent_short(&count),
                     format!("✓ {count}"),
                 ]
             }
-            CopyNotice::TmuxDropped => vec![
-                "! tmux did not pass it on: set-clipboard on".to_string(),
-                "! tmux: set-clipboard on".to_string(),
-                "! set-clipboard on".to_string(),
-            ],
+            CopyNotice::TmuxDropped => [
+                l10n::copy_tmux(),
+                l10n::copy_tmux_short(),
+                l10n::copy_tmux_shortest(),
+            ]
+            .map(str::to_string)
+            .to_vec(),
             CopyNotice::TimedOut { chars } => {
                 let count = char_count(chars);
                 vec![
-                    format!(
-                        "! The system clipboard timed out; sent {count} to the terminal's clipboard"
-                    ),
-                    format!("! Copy timed out; sent {count}"),
-                    "! Copy timed out".to_string(),
+                    l10n::copy_timed_out(&count),
+                    l10n::copy_timed_out_short(&count),
+                    l10n::copy_timed_out_shortest().to_string(),
                 ]
             }
         }
@@ -73,8 +85,7 @@ impl CopyNotice {
 
 pub fn char_count(chars: NonZeroUsize) -> String {
     let n = chars.get();
-    let unit = if n == 1 { "char" } else { "chars" };
-    format!("{} {unit}", thousands(n))
+    l10n::copy_chars(n as u64, &thousands(n))
 }
 
 pub fn thousands(n: usize) -> String {
@@ -97,6 +108,7 @@ pub enum TmuxClipboard {
 }
 
 static TMUX: AtomicU8 = AtomicU8::new(0);
+static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
 
 pub fn tmux_clipboard(set_clipboard: &str) -> TmuxClipboard {
     match set_clipboard.trim_matches([' ', '\t', '\r', '\n']) {
@@ -183,6 +195,16 @@ pub fn pipe_to(program: &Path, text: &str, timeout: Duration) -> Piped {
 }
 
 pub fn pipe_with_args(program: &Path, args: &[&str], text: &str, deadline: Instant) -> Piped {
+    pipe_with_args_until(program, args, text, deadline, &NEVER_CANCEL)
+}
+
+fn pipe_with_args_until(
+    program: &Path,
+    args: &[&str],
+    text: &str,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Piped {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -201,17 +223,21 @@ pub fn pipe_with_args(program: &Path, args: &[&str], text: &str, deadline: Insta
         return Piped::Failed;
     }
     loop {
+        if cancel.load(Ordering::Acquire) {
+            stop(&mut child);
+            break Piped::Failed;
+        }
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Piped::Copied,
-            Ok(Some(_)) => return Piped::Failed,
+            Ok(Some(status)) if status.success() => break Piped::Copied,
+            Ok(Some(_)) => break Piped::Failed,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
                 stop(&mut child);
-                return Piped::TimedOut;
+                break Piped::TimedOut;
             }
             Err(_) => {
                 stop(&mut child);
-                return Piped::Failed;
+                break Piped::Failed;
             }
         }
     }
@@ -260,21 +286,279 @@ pub fn copy_then_programs(
     timeout: Duration,
     out: &mut impl Write,
 ) -> Option<CopyNotice> {
+    copy_then_programs_until(text, programs, tmux, timeout, out, &NEVER_CANCEL)
+}
+
+fn copy_then_programs_until(
+    text: &str,
+    programs: &[&[&str]],
+    tmux: TmuxClipboard,
+    timeout: Duration,
+    out: &mut impl Write,
+    cancel: &AtomicBool,
+) -> Option<CopyNotice> {
     let _ = out.write_all(osc52(text).as_bytes());
     let _ = out.flush();
     let chars = NonZeroUsize::new(text.chars().count())?;
-    let deadline = Instant::now() + timeout;
     let mut copied = Piped::Failed;
     for argv in programs {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
         let Some((program, args)) = argv.split_first() else {
             continue;
         };
-        copied = pipe_with_args(Path::new(program), args, text, deadline);
-        if copied != Piped::Failed {
-            break;
+        match pipe_with_args_until(
+            Path::new(program),
+            args,
+            text,
+            Instant::now() + timeout,
+            cancel,
+        ) {
+            Piped::Copied => {
+                copied = Piped::Copied;
+                break;
+            }
+            Piped::TimedOut => copied = Piped::TimedOut,
+            Piped::Failed => {}
         }
     }
     Some(notice_for(copied, tmux, chars))
+}
+
+struct UpdateWriter<'a, F>(&'a F);
+
+impl<F: Fn(CopyUpdate)> Write for UpdateWriter<'_, F> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        (self.0)(CopyUpdate::Output(buf.to_vec()));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+type CopyTask = Box<dyn FnOnce(&mut dyn Write, &AtomicBool) -> Option<CopyNotice> + Send>;
+
+pub struct CopyWorker {
+    tx: Option<mpsc::Sender<CopyTask>>,
+    cancel: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl CopyWorker {
+    pub fn new(notify: impl Fn(CopyUpdate) + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel::<CopyTask>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let thread = std::thread::spawn(move || {
+            for task in rx {
+                if worker_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let notice = task(&mut UpdateWriter(&notify), &worker_cancel);
+                if !worker_cancel.load(Ordering::Acquire) {
+                    notify(CopyUpdate::Done(notice));
+                }
+            }
+        });
+        Self {
+            tx: Some(tx),
+            cancel,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn copy(&self, text: String, env: super::env::TerminalEnv) {
+        let tmux = known_tmux();
+        self.enqueue(move |mut out, cancel| {
+            if env.copies_natively() {
+                #[cfg(windows)]
+                let native = |text: &str| copy_natively(text, NATIVE_TIMEOUT);
+                #[cfg(not(windows))]
+                let native = |text: &str| {
+                    pipe_with_args_until(
+                        Path::new(PBCOPY),
+                        &[],
+                        text,
+                        Instant::now() + NATIVE_TIMEOUT,
+                        cancel,
+                    )
+                };
+                copy_with(&text, Some(native), tmux, &mut out)
+            } else {
+                copy_then_programs_until(
+                    &text,
+                    &env.clipboard_programs(),
+                    tmux,
+                    NATIVE_TIMEOUT,
+                    &mut out,
+                    cancel,
+                )
+            }
+        });
+    }
+
+    fn enqueue(
+        &self,
+        task: impl FnOnce(&mut dyn Write, &AtomicBool) -> Option<CopyNotice> + Send + 'static,
+    ) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Box::new(task));
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        drop(self.tx.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for CopyWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod background_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+
+    fn fake(path: &Path, script: &str) {
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_hung_helper_does_not_block_the_copy_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let stuck = dir.path().join("stuck-copy");
+        fake(&stuck, "#!/bin/sh\nexec /bin/sleep 3600\n");
+        let (tx, rx) = mpsc::channel();
+        let mut worker = CopyWorker::new(move |update| tx.send(update).unwrap());
+        let started = Instant::now();
+        worker.enqueue(move |mut out, cancel| {
+            copy_then_programs_until(
+                "hi",
+                &[&[stuck.to_str().unwrap()]],
+                TmuxClipboard::Unknown,
+                Duration::from_millis(200),
+                &mut out,
+                cancel,
+            )
+        });
+        assert!(started.elapsed() < Duration::from_millis(100));
+        let CopyUpdate::Output(bytes) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected OSC 52 output before the copy notice");
+        };
+        assert_eq!(bytes, osc52("hi").as_bytes());
+        let CopyUpdate::Done(notice) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected the copy notice");
+        };
+        assert_eq!(
+            notice,
+            Some(CopyNotice::TimedOut {
+                chars: NonZeroUsize::new(2).unwrap()
+            })
+        );
+        worker.shutdown();
+    }
+
+    #[test]
+    fn copy_requests_reach_helpers_and_notices_in_request_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let first = dir.path().join("first-copy");
+        let second = dir.path().join("second-copy");
+        fake(
+            &first,
+            &format!(
+                "#!/bin/sh\nprintf 'first\\n' >> '{}'\n/bin/sleep 0.1\n",
+                log.display()
+            ),
+        );
+        fake(
+            &second,
+            &format!("#!/bin/sh\nprintf 'second\\n' >> '{}'\n", log.display()),
+        );
+        let (tx, rx) = mpsc::channel();
+        let mut worker = CopyWorker::new(move |update| tx.send(update).unwrap());
+        for (program, text) in [(first, "old"), (second, "latest")] {
+            worker.enqueue(move |mut out, cancel| {
+                copy_then_programs_until(
+                    text,
+                    &[&[program.to_str().unwrap()]],
+                    TmuxClipboard::Unknown,
+                    Duration::from_secs(2),
+                    &mut out,
+                    cancel,
+                )
+            });
+        }
+        for text in ["old", "latest"] {
+            let CopyUpdate::Output(bytes) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("expected OSC 52 output before the copy notice");
+            };
+            assert_eq!(bytes, osc52(text).as_bytes());
+            let CopyUpdate::Done(notice) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("expected the copy notice");
+            };
+            assert_eq!(
+                notice,
+                Some(CopyNotice::SystemClipboard {
+                    chars: NonZeroUsize::new(text.chars().count()).unwrap()
+                })
+            );
+        }
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "first\nsecond\n");
+        worker.shutdown();
+    }
+
+    #[test]
+    fn shutdown_stops_and_reaps_a_hanging_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let stuck = dir.path().join("stuck-copy");
+        let pid_path = dir.path().join("pid");
+        fake(
+            &stuck,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec /bin/sleep 3600\n",
+                pid_path.display()
+            ),
+        );
+        let (tx, _rx) = mpsc::channel();
+        let mut worker = CopyWorker::new(move |update| tx.send(update).unwrap());
+        worker.enqueue(move |mut out, cancel| {
+            copy_then_programs_until(
+                "hi",
+                &[&[stuck.to_str().unwrap()]],
+                TmuxClipboard::Unknown,
+                Duration::from_secs(30),
+                &mut out,
+                cancel,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(&pid_path)
+                && let Ok(pid) = pid.parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "helper did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let started = Instant::now();
+        worker.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
 }
 
 pub fn copy_with(

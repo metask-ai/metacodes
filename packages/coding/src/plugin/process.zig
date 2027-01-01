@@ -5,6 +5,7 @@
 //! each direction. Native catalog admission and permission remain upstream.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const child_process = @import("platform").process;
@@ -186,7 +187,7 @@ pub fn stage(
     try verifyEntrypoint(package.entrypoint, package.expected_sha256);
     const body = parseFrame(captured.stdout, MAX_HANDSHAKE_RESPONSE_BYTES) catch
         return error.InvalidFrame;
-    const response = std.json.parseFromSliceLeaky(RawHandshake, allocator, body, .{
+    const response = json_depth.parseFromSliceLeaky(RawHandshake, allocator, body, .{
         .ignore_unknown_fields = false,
         .allocate = .alloc_always,
         .duplicate_field_behavior = .@"error",
@@ -218,12 +219,15 @@ pub fn stage(
             },
             .ctx = @ptrCast(tool_ctx),
             .execute = executeTool,
-            .authority_binding = try deriveAuthorityBinding(
+            .authority_binding = deriveAuthorityBinding(
                 allocator,
                 package,
                 global_name,
                 raw_tool.input_schema,
-            ),
+            ) catch |err| switch (err) {
+                error.JsonNestingTooDeep => return error.InvalidToolDefinition,
+                error.OutOfMemory => return error.OutOfMemory,
+            },
         };
     }
     return .{ .tools = staged_tools };
@@ -234,8 +238,8 @@ fn deriveAuthorityBinding(
     package: *const PackageContext,
     global_name: []const u8,
     input_schema: std.json.Value,
-) std.mem.Allocator.Error![32]u8 {
-    const schema_json = try std.json.Stringify.valueAlloc(allocator, input_schema, .{});
+) (std.mem.Allocator.Error || json_depth.Error)![32]u8 {
+    const schema_json = try json_depth.writeAlloc(allocator, input_schema, .{});
     defer allocator.free(schema_json);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("metacodes-process-tool-authority-v1\x00");
@@ -455,7 +459,7 @@ fn projectInputSchema(allocator: std.mem.Allocator, value: std.json.Value) Error
             if (property.key_ptr.*.len == 0 or property.key_ptr.*.len > 128)
                 return error.InvalidToolDefinition;
         }
-        break :blk raw.object;
+        break :blk try cloneNormalizedSchemaMap(allocator, raw.object, 0);
     } else null;
     var required: ?[]const []const u8 = null;
     if (value.object.get("required")) |raw| {
@@ -487,6 +491,97 @@ fn projectInputSchema(allocator: std.mem.Allocator, value: std.json.Value) Error
         .required = required,
         .additional_properties = additional_properties,
     };
+}
+
+const MAX_SCHEMA_NORMALIZE_DEPTH: u32 = 100;
+
+fn schemaTypeIncludesArray(object: std.json.ObjectMap) bool {
+    const ty = object.get("type") orelse return false;
+    return switch (ty) {
+        .string => |s| std.mem.eql(u8, s, "array"),
+        .array => |type_list| for (type_list.items) |t| {
+            if (t == .string and std.mem.eql(u8, t.string, "array")) break true;
+        } else false,
+        else => false,
+    };
+}
+
+fn isSubschemaMapKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "properties") or
+        std.mem.eql(u8, key, "patternProperties") or
+        std.mem.eql(u8, key, "$defs") or
+        std.mem.eql(u8, key, "definitions") or
+        std.mem.eql(u8, key, "dependentSchemas");
+}
+
+fn isSingleSubschemaKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "additionalProperties") or
+        std.mem.eql(u8, key, "not") or
+        std.mem.eql(u8, key, "if") or
+        std.mem.eql(u8, key, "then") or
+        std.mem.eql(u8, key, "else") or
+        std.mem.eql(u8, key, "contains") or
+        std.mem.eql(u8, key, "propertyNames") or
+        std.mem.eql(u8, key, "unevaluatedItems") or
+        std.mem.eql(u8, key, "unevaluatedProperties");
+}
+
+fn isSubschemaArrayKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "prefixItems") or
+        std.mem.eql(u8, key, "anyOf") or
+        std.mem.eql(u8, key, "oneOf") or
+        std.mem.eql(u8, key, "allOf");
+}
+
+fn cloneNormalizedSchemaMap(allocator: std.mem.Allocator, source: std.json.ObjectMap, depth: u32) std.mem.Allocator.Error!std.json.ObjectMap {
+    var out: std.json.ObjectMap = .empty;
+    var it = source.iterator();
+    while (it.next()) |entry| {
+        const cloned_val = if (depth < MAX_SCHEMA_NORMALIZE_DEPTH and entry.value_ptr.* == .object)
+            std.json.Value{ .object = try cloneNormalizedSchemaObject(allocator, entry.value_ptr.object, depth + 1) }
+        else
+            entry.value_ptr.*;
+        try out.put(allocator, entry.key_ptr.*, cloned_val);
+    }
+    return out;
+}
+
+fn cloneNormalizedSchemaObject(allocator: std.mem.Allocator, source: std.json.ObjectMap, depth: u32) std.mem.Allocator.Error!std.json.ObjectMap {
+    var out: std.json.ObjectMap = .empty;
+    var it = source.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const child = entry.value_ptr.*;
+        const cloned_val: std.json.Value = if (depth >= MAX_SCHEMA_NORMALIZE_DEPTH)
+            child
+        else switch (child) {
+            .object => |obj| if (isSubschemaMapKeyword(key))
+                .{ .object = try cloneNormalizedSchemaMap(allocator, obj, depth + 1) }
+            else if (isSingleSubschemaKeyword(key))
+                .{ .object = try cloneNormalizedSchemaObject(allocator, obj, depth + 1) }
+            else
+                child,
+            .array => |arr| if (isSubschemaArrayKeyword(key)) blk: {
+                var cloned_arr = std.json.Array.init(allocator);
+                for (arr.items) |item| {
+                    if (item == .object) {
+                        try cloned_arr.append(.{ .object = try cloneNormalizedSchemaObject(allocator, item.object, depth + 1) });
+                    } else {
+                        try cloned_arr.append(item);
+                    }
+                }
+                break :blk .{ .array = cloned_arr };
+            } else child,
+            else => child,
+        };
+        try out.put(allocator, key, cloned_val);
+    }
+    if (schemaTypeIncludesArray(source) and out.get("items") == null) {
+        try out.put(allocator, "items", .{ .object = .empty });
+    }
+    return out;
 }
 
 fn validateSchemaValue(value: std.json.Value, depth: u32, nodes: *usize) Error!void {
@@ -736,4 +831,22 @@ test "sha256 parser accepts canonical lower-case only" {
     try std.testing.expect(parseSha256(valid) != null);
     try std.testing.expect(parseSha256("A123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == null);
     try std.testing.expect(parseSha256(valid[0..63]) == null);
+}
+
+test "projectInputSchema synthesizes items for plugin array schemas without mutating input" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const value = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        a,
+        "{\"type\":\"object\",\"properties\":{\"tags\":{\"type\":\"array\"},\"opt\":{\"type\":[\"array\",\"null\"]},\"trap\":{\"type\":\"string\",\"enum\":[\"array\"]}}}",
+        .{},
+    );
+    const projected = try projectInputSchema(a, value);
+    const props = projected.properties.?;
+    try std.testing.expect(props.get("tags").?.object.get("items") != null);
+    try std.testing.expect(props.get("opt").?.object.get("items") != null);
+    try std.testing.expect(props.get("trap").?.object.get("items") == null);
+    try std.testing.expect(value.object.get("properties").?.object.get("tags").?.object.get("items") == null);
 }

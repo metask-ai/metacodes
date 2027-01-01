@@ -218,6 +218,22 @@ fn queued_answers_settle_permission_requests_in_order_and_deny_once_used_up() {
 }
 
 #[test]
+fn queued_answers_to_a_credential_to_file_request_name_the_reason() {
+    let script = "await-input\npermission-credential Bash {\"command\":\"security find-generic-password -s x -w > pw.txt\"}\npermission-credential Bash {\"command\":\"security export -o kc.p12\"}\nassistant after the answers\nend\n";
+    let (out, notes, kernel) = line_mode_answering(script, "go\n", "y\n");
+    assert!(out.contains("after the answers"), "{out}");
+    assert_eq!(
+        permission_choices(&kernel),
+        [PermissionChoice::AllowOnce, PermissionChoice::DenyOnce]
+    );
+    assert_eq!(
+        notes,
+        "[Permission] Bash: queued answer 'y' -> allowed (Writes a stored password to a file or exports a keychain, so it asks in every mode.)\n\
+         [Permission] Bash: answer queue used up -> denied (Writes a stored password to a file or exports a keychain, so it asks in every mode.)\n"
+    );
+}
+
+#[test]
 fn queued_answers_pick_options_by_number_or_take_the_text() {
     let ask = r#"ask [{"question":"Color?","options":[{"label":"Red"},{"label":"Blue"}]},{"question":"Sizes?","multi":true,"options":[{"label":"S"},{"label":"M"},{"label":"L"}]},{"question":"Name?","options":[{"label":"Ann"}]},{"question":"Pets?","multi":true,"options":[{"label":"Cat"},{"label":"Dog"}]},{"question":"Last?","options":[{"label":"First"},{"label":"Second"}]}]"#;
     let script = format!("await-input\n{ask}\nassistant done\nend\n");
@@ -301,7 +317,7 @@ fn help_report_lists_visible_commands_and_skills() {
         .skill_rows
         .push(metacodes_tui::composer::complete::SlashCmd {
             name: "/deploy",
-            desc: "Ship it",
+            desc: metacodes_tui::composer::complete::Desc::Raw("Ship it"),
             hint: "",
             args: metacodes_tui::composer::complete::Args::None,
             hidden: false,
@@ -328,7 +344,7 @@ fn piped(args: &[&str], input: &str, env: &[(&str, &str)]) -> (String, i32) {
 
 fn piped_with_errors(args: &[&str], input: &str, env: &[(&str, &str)]) -> (String, String, i32) {
     let dir = tempfile::tempdir().unwrap();
-    let mut cmd = Command::new(BIN);
+    let mut cmd = Command::new(bin());
     cmd.args(args)
         .env_clear()
         .env("HOME", dir.path())
@@ -340,12 +356,18 @@ fn piped_with_errors(args: &[&str], input: &str, env: &[(&str, &str)]) -> (Strin
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    match stdin.write_all(input.as_bytes()) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(err) => panic!("write: {err}"),
+    }
+    match stdin.flush() {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(err) => panic!("flush: {err}"),
+    }
+    drop(stdin);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -397,7 +419,7 @@ fn term_dumb_gets_the_line_prompt_and_no_terminal_sequences() {
     )
     .unwrap();
     let spec = Spawn {
-        program: BIN,
+        program: bin(),
         args: vec!["--fake-script".into(), path.to_string_lossy().into_owned()],
         cols: 80,
         rows: 24,
@@ -766,7 +788,7 @@ fn escape_sequences_in_a_skill_description_reach_the_help_report_inert() {
         .skill_rows
         .push(metacodes_tui::composer::complete::SlashCmd {
             name: "/evil",
-            desc: INJECTED,
+            desc: metacodes_tui::composer::complete::Desc::Raw(INJECTED),
             hint: "",
             args: metacodes_tui::composer::complete::Args::None,
             hidden: false,

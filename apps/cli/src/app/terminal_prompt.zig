@@ -129,15 +129,18 @@ pub fn pasteRefusalText(why: []const u8) []const u8 {
 
 pub fn loginWaitMs() ?u64 {
     const default_ms = 10 * std.time.ms_per_min;
-    const raw = std.c.getenv("METACODES_LOGIN_CALLBACK_TIMEOUT_MS") orelse return default_ms;
-    const value = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return default_ms;
+    var buf: [64]u8 = undefined;
+    const raw = switch (@import("platform").paths.envRaw("METACODES_LOGIN_CALLBACK_TIMEOUT_MS", &buf)) {
+        .value => |v| v,
+        else => return default_ms,
+    };
+    const value = std.fmt.parseInt(u64, raw, 10) catch return default_ms;
     return if (value == 0) null else value;
 }
 
 pub fn sshSession() bool {
-    for ([_][*:0]const u8{ "SSH_CONNECTION", "SSH_TTY" }) |name| {
-        const value = std.c.getenv(name) orelse continue;
-        if (std.mem.span(value).len > 0) return true;
+    for ([_][]const u8{ "SSH_CONNECTION", "SSH_TTY" }) |name| {
+        if (@import("platform").paths.envIsSet(name)) return true;
     }
     return false;
 }

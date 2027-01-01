@@ -1,6 +1,9 @@
 use crate::composer::complete::Args;
+use crate::composer::complete::Desc;
 use crate::composer::complete::SlashCmd;
 use crate::composer::complete::fold;
+use crate::l10n;
+use crate::l10n::english;
 
 pub struct Mode {
     pub canonical: &'static str,
@@ -13,6 +16,17 @@ impl Mode {
     pub const fn title(&self) -> &'static str {
         self.row.name.split_at(ROW_PREFIX.len()).1
     }
+
+    pub fn shown_title(&self) -> &'static str {
+        match self.canonical {
+            "default" => l10n::mode_default_title(),
+            "acceptEdits" => l10n::mode_accept_edits_title(),
+            "bypassPermissions" => l10n::mode_full_access_title(),
+            "auto" => l10n::mode_auto_title(),
+            "dontAsk" => l10n::mode_allow_rules_only_title(),
+            _ => self.title(),
+        }
+    }
 }
 
 const ROW_PREFIX: &str = "/mode ";
@@ -20,7 +34,7 @@ const ROW_PREFIX: &str = "/mode ";
 const fn row(name: &'static str, desc: &'static str) -> SlashCmd {
     SlashCmd {
         name,
-        desc,
+        desc: Desc::Key(desc),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -32,37 +46,25 @@ const fn row(name: &'static str, desc: &'static str) -> SlashCmd {
 pub const MODES: [Mode; 5] = [
     Mode {
         canonical: "default",
-        row: row(
-            "/mode default",
-            "Ordinary read-only calls run; others normally ask; deny rules refuse",
-        ),
+        row: row("/mode default", english::MODE_DEFAULT_RULES),
         disabled_by: None,
         spellings: &["default", "prompt"],
     },
     Mode {
         canonical: "acceptEdits",
-        row: row(
-            "/mode accept edits",
-            "As default, plus ordinary working-directory edits run without asking",
-        ),
+        row: row("/mode accept edits", english::MODE_ACCEPT_EDITS_RULES),
         disabled_by: None,
         spellings: &["acceptedits"],
     },
     Mode {
         canonical: "bypassPermissions",
-        row: row(
-            "/mode full access",
-            "Runs unless denied; ask rules, protected files and keychain reads ask",
-        ),
+        row: row("/mode full access", english::MODE_FULL_ACCESS_RULES),
         disabled_by: Some("disableBypassPermissionsMode"),
         spellings: &["bypasspermissions", "bypass", "fullaccess"],
     },
     Mode {
         canonical: "auto",
-        row: row(
-            "/mode auto",
-            "As full access, but background sub-agents refuse MCP and host tools",
-        ),
+        row: row("/mode auto", english::MODE_AUTO_RULES),
         disabled_by: Some("disableAutoMode"),
         spellings: &["auto"],
     },
@@ -70,7 +72,7 @@ pub const MODES: [Mode; 5] = [
         canonical: "dontAsk",
         row: row(
             "/mode allow rules only",
-            "Runs only what allow rules permit; refuses the rest, reads included",
+            english::MODE_ALLOW_RULES_ONLY_RULES,
         ),
         disabled_by: None,
         spellings: &["dontask", "allowrulesonly"],
@@ -105,6 +107,13 @@ pub fn find(mode: &str) -> Option<&'static Mode> {
 pub fn title(mode: &str) -> &str {
     match find(mode) {
         Some(found) => found.title(),
+        None => mode,
+    }
+}
+
+pub fn shown_title(mode: &str) -> &str {
+    match find(mode) {
+        Some(found) => found.shown_title(),
         None => mode,
     }
 }

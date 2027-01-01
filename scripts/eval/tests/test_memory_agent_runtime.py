@@ -16,6 +16,8 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer
+
 from scripts.eval.memory_agent_runtime import (
     _agent_batch,
     _atomic_memory_batch,
@@ -5614,8 +5616,7 @@ class SystemOneJudgeProxyTests(unittest.TestCase):
                 self.send_header("content-length", "0")
                 self.end_headers()
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        server.daemon_threads = True
+        server = BoundedThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         address = f"http://127.0.0.1:{server.server_address[1]}"

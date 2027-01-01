@@ -111,7 +111,8 @@ const Case = struct {
 fn expectNamesCommand(prompt: []const u8, comptime command: []const u8) !void {
     errdefer std.debug.print("system prompt:\n{s}\n", .{prompt});
     try testing.expect(std.mem.indexOf(u8, prompt, "Your command is `" ++ command ++ "`: use it for anything about yourself (`" ++ command ++ " --help`).") != null);
-    try testing.expect(std.mem.indexOf(u8, prompt, "`metacode` and other programs with similar names are different products.") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "Other programs with similar names are different products.") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "`metacode` and other") == null);
     try testing.expect(std.mem.indexOf(u8, prompt, "`" ++ command ++ " mcp add <name> <url>`") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "`" ++ command ++ " mcp login <name>`") != null);
     try testing.expect(std.mem.indexOf(u8, prompt, "`/mcp reconnect <name>`") != null);

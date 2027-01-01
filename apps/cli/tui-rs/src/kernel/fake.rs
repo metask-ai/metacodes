@@ -417,13 +417,21 @@ pub struct FakeKernel {
     pub unbound: Option<String>,
     pub rebinds: Vec<(String, Option<String>, Option<String>)>,
     pub route: Option<crate::route::RouteSummary>,
+    pub start_model_source: Option<crate::route::start::StartModelSource>,
     pub refuse_rebind: Option<String>,
     pub refuse_adopt: Option<String>,
     next_input_id: u64,
     adopted: u64,
     pub history: Vec<super::event::SavedMessage>,
     pub calls: Vec<super::Call>,
+    pub cwd_override: Option<String>,
     pub sessions_json: Option<String>,
+    pub all_sessions_json: Option<String>,
+    pub defer_all_sessions: bool,
+    pub pending_all_sessions: Vec<(u64, super::SessionListQuery)>,
+    pub switch_folder_error: Option<String>,
+    pub switched_folders: Vec<(std::path::PathBuf, super::OpenTarget)>,
+    pub renamed_in_folders: Vec<(Option<String>, String, String)>,
     pub saved_sessions: std::collections::HashMap<String, Vec<super::event::SavedMessage>>,
     pub saved_goals: std::collections::HashMap<String, Option<serde_json::Value>>,
     pub saved_messages: Vec<super::event::SavedMessage>,
@@ -442,6 +450,12 @@ pub struct FakeKernel {
     pub compact_aborts: usize,
     pub ignored_aborts: usize,
     pub compact_finishes: usize,
+    pub shell_held: bool,
+    shell_running: bool,
+    shell_outcome: Option<Result<String, String>>,
+    pub shell_aborts: usize,
+    pub shell_finishes: usize,
+    pub pending_input: bool,
     pub goal: Option<serde_json::Value>,
     pub refuse_goal: Option<String>,
     pub state_root: Option<std::path::PathBuf>,
@@ -539,13 +553,21 @@ impl FakeKernel {
             unbound: None,
             rebinds: Vec::new(),
             route: None,
+            start_model_source: None,
             refuse_rebind: None,
             refuse_adopt: None,
             next_input_id: 1,
             adopted: 0,
             history: Vec::new(),
             calls: Vec::new(),
+            cwd_override: None,
             sessions_json,
+            all_sessions_json: None,
+            defer_all_sessions: false,
+            pending_all_sessions: Vec::new(),
+            switch_folder_error: None,
+            switched_folders: Vec::new(),
+            renamed_in_folders: Vec::new(),
             saved_sessions,
             saved_goals: std::collections::HashMap::new(),
             saved_messages: Vec::new(),
@@ -564,6 +586,12 @@ impl FakeKernel {
             compact_aborts: 0,
             ignored_aborts: 0,
             compact_finishes: 0,
+            shell_held: false,
+            shell_running: false,
+            shell_outcome: None,
+            shell_aborts: 0,
+            shell_finishes: 0,
+            pending_input: false,
             goal: None,
             refuse_goal: None,
             state_root: None,
@@ -585,6 +613,19 @@ impl FakeKernel {
         self.pace
     }
 
+    pub fn deliver_all_sessions(&mut self) {
+        let pending = std::mem::take(&mut self.pending_all_sessions);
+        for (seq, query) in pending {
+            if let Some(json) = &self.all_sessions_json {
+                let filtered = filter_fake_sessions(json, &query);
+                self.send(KernelMsg::AllSessionsListed {
+                    seq,
+                    listed: Ok(filtered),
+                });
+            }
+        }
+    }
+
     pub(super) fn send(&self, msg: KernelMsg) {
         (self.sink)(msg);
     }
@@ -602,6 +643,15 @@ impl FakeKernel {
         }
         if let Some(outcome) = self.compact_outcome() {
             self.send(KernelMsg::Compacted(outcome));
+        }
+    }
+
+    pub fn release_shell(&mut self) {
+        if !std::mem::take(&mut self.shell_running) {
+            return;
+        }
+        if let Some(outcome) = self.shell_outcome.take() {
+            self.send(KernelMsg::ShellDone(outcome));
         }
     }
 
@@ -1046,9 +1096,11 @@ impl Kernel for FakeKernel {
             version: env!("METACODES_VERSION").to_string(),
             model: "fake-model".into(),
             model_line: "fake-model · scripted kernel".into(),
-            cwd: std::env::current_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
+            cwd: self.cwd_override.clone().unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            }),
             permission_mode: "default".into(),
             bypass_disabled: false,
             auto_disabled: false,
@@ -1090,6 +1142,19 @@ impl Kernel for FakeKernel {
             })));
             return;
         }
+        if std::mem::take(&mut self.shell_running) {
+            self.shell_aborts += 1;
+            self.shell_outcome = None;
+            let inner = serde_json::json!({"interrupted": true}).to_string();
+            let json = serde_json::json!({
+                "result": inner,
+                "message_position": 1,
+                "interrupted": true
+            })
+            .to_string();
+            self.send(KernelMsg::ShellDone(Ok(json)));
+            return;
+        }
         if self.blocked == Blocked::Stuck {
             self.ignored_aborts += 1;
             return;
@@ -1127,8 +1192,16 @@ impl Kernel for FakeKernel {
         self.compact_finishes += 1;
     }
 
+    fn shell_finished(&mut self) {
+        self.shell_finishes += 1;
+    }
+
+    fn set_pending_input(&mut self, pending: bool) {
+        self.pending_input = pending;
+    }
+
     fn new_session(&mut self) -> Result<(), String> {
-        if self.compacting {
+        if self.compacting || self.shell_running {
             return Err("Busy".to_string());
         }
         if let Some(why) = &self.refuse_new_session {
@@ -1137,6 +1210,7 @@ impl Kernel for FakeKernel {
         self.save_to_disk();
         self.history.clear();
         self.goal = None;
+        self.share.save_unsaved = false;
         if self.share.on {
             self.fake_new_session();
         }
@@ -1162,11 +1236,81 @@ impl Kernel for FakeKernel {
             .unwrap_or_else(|| Err("Unsupported".to_string()))
     }
 
+    fn start_all_sessions_list(&mut self, seq: u64, query: &super::SessionListQuery) {
+        let Some(json) = &self.all_sessions_json else {
+            return;
+        };
+        if self.defer_all_sessions {
+            self.pending_all_sessions.push((seq, query.clone()));
+            return;
+        }
+        let filtered = filter_fake_sessions(json, query);
+        self.send(KernelMsg::AllSessionsListed {
+            seq,
+            listed: Ok(filtered),
+        });
+    }
+
+    fn switch_folder(
+        &mut self,
+        folder: &std::path::Path,
+        target: &super::OpenTarget,
+    ) -> Result<super::SwitchOutcome, String> {
+        if let Some(err) = &self.switch_folder_error {
+            return Err(err.clone());
+        }
+        self.switched_folders
+            .push((folder.to_path_buf(), target.clone()));
+        self.cwd_override = Some(folder.display().to_string());
+        self.resume_id = Some(target.id.clone());
+        let messages = self
+            .saved_sessions
+            .get(&target.id)
+            .cloned()
+            .unwrap_or_default();
+        self.history = messages.clone();
+        Ok(super::SwitchOutcome {
+            messages,
+            deferred_target: None,
+        })
+    }
+
+    fn rename_session_in(
+        &mut self,
+        cwd: Option<&str>,
+        session_id: &str,
+        custom_title: &str,
+    ) -> Result<String, String> {
+        self.renamed_in_folders.push((
+            cwd.map(str::to_string),
+            session_id.to_string(),
+            custom_title.to_string(),
+        ));
+        if cwd.is_none() {
+            return self
+                .call(&super::Call::RenameSession {
+                    session_id: session_id.to_string(),
+                    custom_title: custom_title.to_string(),
+                })
+                .map(|reply| match reply {
+                    super::Reply::Json(json) => json,
+                    _ => String::new(),
+                });
+        }
+        if let Some(err) = &self.rename_error {
+            return Err(err.clone());
+        }
+        let (updated, response) =
+            rename_fake_session(self.all_sessions_json.as_deref(), session_id, custom_title)?;
+        self.all_sessions_json = Some(updated);
+        Ok(response)
+    }
+
     fn call(&mut self, call: &super::Call) -> Result<super::Reply, String> {
         use super::Call;
         use super::Reply;
         self.calls.push(call.clone());
-        if (self.run_active || self.compacting) && !call.overlaps_run() {
+        if (self.run_active || self.compacting || self.shell_running) && !call.overlaps_run() {
             return Err("Busy".into());
         }
         match call {
@@ -1273,6 +1417,7 @@ impl Kernel for FakeKernel {
                 Some(messages) => {
                     self.history = messages.clone();
                     self.resume_id = Some(id.clone());
+                    self.share.save_unsaved = false;
                     if let Some(goal) = self.saved_goals.get(id) {
                         self.goal = goal.clone();
                     }
@@ -1442,6 +1587,10 @@ impl Kernel for FakeKernel {
         self.fake_exit(clock, stop)
     }
 
+    fn save_unsaved(&self) -> bool {
+        self.share.save_unsaved
+    }
+
     fn wind_down(
         &mut self,
         clock: &super::share_steps::ExitClock,
@@ -1573,6 +1722,10 @@ impl Kernel for FakeKernel {
         self.route.clone()
     }
 
+    fn start_model_source(&self) -> Option<crate::route::start::StartModelSource> {
+        self.start_model_source.clone()
+    }
+
     fn select_offer(&mut self, commit: &crate::app::model_picker::Commit) -> Result<(), String> {
         if self.compacting {
             return Err("Busy".to_string());
@@ -1675,7 +1828,7 @@ impl Kernel for FakeKernel {
     }
 
     fn update_permission_rules(&mut self, rules: &super::PermissionRules) -> Result<(), String> {
-        if self.run_active || self.compacting {
+        if self.run_active || self.compacting || self.shell_running {
             return Err("Busy".to_string());
         }
         self.rule_updates.push(rules.clone());
@@ -1704,6 +1857,20 @@ impl Kernel for FakeKernel {
         };
         let inner = serde_json::json!({"stdout": stdout, "stderr": "", "exit_code": 0}).to_string();
         Ok(serde_json::json!({"result": inner, "message_position": 1}).to_string())
+    }
+
+    fn start_shell(&mut self, command: &str) -> Result<(), String> {
+        if self.run_active || self.compacting || self.shell_running {
+            return Err("Busy".to_string());
+        }
+        let outcome = self.run_shell(command);
+        if self.shell_held {
+            self.shell_running = true;
+            self.shell_outcome = Some(outcome);
+        } else {
+            self.send(KernelMsg::ShellDone(outcome));
+        }
+        Ok(())
     }
 
     fn debug_advance(&mut self) -> bool {

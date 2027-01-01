@@ -32,10 +32,7 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
             Some(setting) => {
                 state.transcript.push(
                     CellKind::ResultDanger,
-                    &format!(
-                        "Permission mode not changed: {} is disabled by settings ({setting})",
-                        mode.title()
-                    ),
+                    &crate::l10n::cmd_mode_disabled(&mode.shown_title(), &setting),
                 );
                 vec![Effect::Redraw]
             }

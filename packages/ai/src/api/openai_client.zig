@@ -20,7 +20,7 @@
 //! **诚实登记——以下未做**:
 //!   - **非流式 pSend**:返回 error.NotImplemented → auto-compact summary 在 OpenAI 路径退化成
 //!     纯丢老消息(compact_summary.summarize catch 兜底,不崩)。
-//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明的厂商有文档字段时(`request_overrides.zig`),`--max-tokens` 和 run policy 的 max_tokens override 外发原值并作请求预算;其余路由不接这个覆盖值,否则本地预算与服务端脱节。Host 声明和 4096 默认只进本地预算,从不外发;context window 取 Host 声明,再按 ModelContext 解析,未命中以 128000 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
+//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明的厂商有文档字段时(`request_overrides.zig`),`--max-tokens` 和 run policy 的 max_tokens override 外发原值并作请求预算;未显式指定且无 Host 声明时,catalog 的输出上限,或已核实内置 profile 的输出上限(后者只在请求地址是该厂商的官方端点时)按 `min(limit, window / 2)` 外发并作请求预算。其余路由、非官方端点上的内置型号、未知模型和 Host 声明只进本地预算,从不外发;context window 按 Host 声明 > ModelContext > catalog > 已核实内置 profile > 128000 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
 //!   - **keep_alive=false**(每请求新连接):牺牲连接池(省 TLS 握手)换稳定性;流式池化收益小。
 //!   - thinking/o1-reasoning、prompt cache、completion(非 chat)。
 //!
@@ -43,6 +43,7 @@ const connection_gate = @import("connection_gate.zig");
 const ResponseStatus = @import("http_status.zig").ResponseStatus;
 const http_status = @import("http_status.zig");
 const http_connection = @import("http_connection.zig");
+const http_proxy = @import("http_proxy.zig");
 const no_redirects = http_status.no_redirects;
 const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
@@ -66,6 +67,7 @@ const credential_mod = @import("credential_cell.zig");
 const error_class = @import("error_class.zig");
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const model_context_mod = @import("model_context.zig");
+const model_limits_mod = @import("model_limits.zig");
 const RequestProfile = @import("../provider/request_profile.zig").RequestProfile;
 const chatgpt_claims = @import("../provider/chatgpt_claims.zig");
 const reasoning_capture = api_stream.reasoning_capture;
@@ -266,20 +268,43 @@ pub const OpenAIClient = struct {
     }
     pub fn outputBudgetFor(self: *const OpenAIClient, model: []const u8) request_overrides.OutputBudget {
         const vendor = self.declared_dialect.vendorFor(self.model, model);
-        return .resolve(
-            request_overrides.openaiOutputLimitField(self.protocol, vendor, self.declared_dialect.request_profile),
+        const field = request_overrides.openaiOutputLimitField(self.protocol, vendor, self.declared_dialect.request_profile);
+        const builtin = self.builtinLimitsFor(model, vendor);
+        const window = self.windowForWithBuiltin(model, builtin);
+        return model_limits_mod.resolveOutputBudget(
+            field,
             self.max_tokens_override,
-            self.host_capabilities.maxTokensFor(model),
+            self.host_capabilities,
+            if (self.catalog) |*catalog| catalog else null,
+            builtin,
+            window,
             self.max_tokens,
+            model,
+        );
+    }
+    fn builtinLimitsFor(self: *const OpenAIClient, model: []const u8, vendor: ?dialect_mod.Vendor) model_limits_mod.KnownLimits {
+        const wire: @import("../provider/profile.zig").Protocol.Wire = switch (self.protocol) {
+            .chat_completions => .openai_chat,
+            .responses => .openai_responses,
+        };
+        return model_limits_mod.builtinProfileLimits(vendor, self.declared_dialect.request_profile, wire, model, self.effectiveUrl());
+    }
+    fn windowForWithBuiltin(self: *const OpenAIClient, model: []const u8, builtin: model_limits_mod.KnownLimits) context_pressure.Window {
+        return model_limits_mod.resolveWindow(
+            self.host_capabilities,
+            self.model_context,
+            if (self.catalog) |*catalog| catalog else null,
+            builtin,
+            self.context_window,
+            model,
         );
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         return cast(ctx).windowFor(model).tokens();
     }
     fn windowFor(self: *const OpenAIClient, model: []const u8) context_pressure.Window {
-        if (self.host_capabilities.maxInputTokensFor(model)) |declared| return .{ .host_declared = declared };
-        if (self.model_context) |mc| if (mc.windowFor(model)) |w| return .{ .estimated = w };
-        return .{ .estimated = self.context_window };
+        const vendor = self.declared_dialect.vendorFor(self.model, model);
+        return self.windowForWithBuiltin(model, self.builtinLimitsFor(model, vendor));
     }
     fn pOutputReserveFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
@@ -518,7 +543,12 @@ pub const OpenAIClient = struct {
         const extra_headers = self.requestHeaders(&headers_buffer, auth, account_fba.allocator(), rid);
         const manager = try http_connection.managerClient(&self.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
-        const transport = manager orelse &self.http_client;
+        var proxy_diag: http_proxy.Diagnostic = .{};
+        const proxied = if (manager == null) http_proxy.openClient(&self.http_client, uri, &proxy_diag) catch |err| {
+            return client_mod.requestProxyFailure("openai", rid, err, proxy_diag.variable);
+        } else null;
+        errdefer http_proxy.releaseClient(proxied);
+        const transport = manager orelse if (proxied) |p| &p.client else &self.http_client;
         req_ptr.* = http_connection.openRequestWithTimeout(transport, .POST, uri, .{
             // 保持禁用陈旧池连接；跨 provider 的 process-wide connection_gate 限制并发握手。
             .keep_alive = false,
@@ -536,7 +566,7 @@ pub const OpenAIClient = struct {
                 return error.Aborted;
             }
             // req_ptr.* 未初始化, errdefer destroy 即可
-            return client_mod.requestSetupFailure("openai", rid, raw_err);
+            return client_mod.requestSetupFailureVia("openai", rid, proxied, raw_err);
         };
         // Ask the server to keep the connection open; `keep_alive = false`
         // still closes it once the answer is read (#573).
@@ -620,6 +650,7 @@ pub const OpenAIClient = struct {
             .protocol = self.protocol,
             .request = req_ptr,
             .manager_client = manager,
+            .proxied_client = proxied,
             .response = response,
             .abort = abort,
             .abort_registry = &self.abort_registry,
@@ -680,6 +711,7 @@ const OpenAIStream = struct {
     protocol: types.OpenAIProtocol = .chat_completions,
     request: *http.Client.Request,
     manager_client: ?*http.Client = null,
+    proxied_client: ?*http_proxy.ProxiedClient = null,
     response: http.Client.Response,
     transfer_buf: [8192]u8 = undefined,
     /// 单行 SSE 超出 transfer_buf(8KB)时的溢出累积缓冲(stream.zig 的 takeSseLine 慢路径,
@@ -785,6 +817,7 @@ const OpenAIStream = struct {
         self.request.deinit();
         self.allocator.destroy(self.request);
         http_connection.releaseManagerClient(self.manager_client);
+        http_proxy.releaseClient(self.proxied_client);
     }
 
     /// 释放解析侧状态(累积槽、未 drain 的 flush 事件、去重键、溢出行缓冲),不碰 HTTP
@@ -4014,8 +4047,8 @@ test "OpenAIClient: aborting during stalled DNS resolution returns Aborted promp
     const a = std.testing.allocator;
 
     for ([_]struct { protocol: types.OpenAIProtocol, url: []const u8 }{
-        .{ .protocol = .chat_completions, .url = "http://stalled.invalid/v1/chat/completions" },
-        .{ .protocol = .responses, .url = "http://stalled.invalid/v1/responses" },
+        .{ .protocol = .chat_completions, .url = "http://stalled.localhost/v1/chat/completions" },
+        .{ .protocol = .responses, .url = "http://stalled.localhost/v1/responses" },
     }) |case| {
         var stalled = platform.test_support.StalledNameLookup.install();
         defer stalled.remove();
@@ -4420,4 +4453,43 @@ fn replayInterruptedAnswer(a: std.mem.Allocator) !void {
 
 test "an interrupted chat answer releases everything it queued when an allocation fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, replayInterruptedAnswer, .{});
+}
+
+test "serializeOpenAIRequest synthesizes items for external array schemas and preserves complete schemas" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+    };
+    const missing_props = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        a,
+        "{\"tags\":{\"type\":\"array\"},\"matrix\":{\"type\":\"array\",\"items\":{\"type\":\"array\"}}}",
+        .{},
+    )).object;
+    const tools = [_]json_mod.ToolDefinition{.{
+        .name = "ext_tool",
+        .description = "external",
+        .input_schema = .{ .type = "object", .properties = missing_props },
+    }};
+    const body = try serializeOpenAIRequest(std.testing.allocator, "gemini-2.5-pro", &msgs, null, &tools, null, null);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tags\":{\"type\":\"array\",\"items\":{}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"matrix\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{}}}") != null);
+
+    const complete_props = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        a,
+        "{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}",
+        .{},
+    )).object;
+    const complete_tools = [_]json_mod.ToolDefinition{.{
+        .name = "ext_tool",
+        .description = "external",
+        .input_schema = .{ .type = "object", .properties = complete_props },
+    }};
+    const complete_body = try serializeOpenAIRequest(std.testing.allocator, "gemini-2.5-pro", &msgs, null, &complete_tools, null, null);
+    defer std.testing.allocator.free(complete_body);
+    try std.testing.expect(std.mem.indexOf(u8, complete_body, "\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}") != null);
 }
