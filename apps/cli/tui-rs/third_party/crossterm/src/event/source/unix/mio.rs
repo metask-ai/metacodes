@@ -11,7 +11,7 @@ use signal_hook_mio::v1_0::Signals;
 use crate::event::sys::Waker;
 use crate::event::{
     source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent,
-    KeyCode,
+    KeyCode, KeyEventKind, KeyModifiers,
 };
 use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
 
@@ -28,6 +28,27 @@ const TTY_BUFFER_SIZE: usize = 1_024;
 
 const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
 const PASTE_START: &[u8] = b"\x1B[200~";
+
+fn is_standalone_ctrl_c(chunk: &[u8]) -> bool {
+    if chunk == b"\x03" {
+        return true;
+    }
+    if !(4..=32).contains(&chunk.len()) || !chunk.starts_with(b"\x1B[") {
+        return false;
+    }
+    let body = &chunk[2..chunk.len() - 1];
+    let last = chunk[chunk.len() - 1];
+    if !(64..=126).contains(&last) || body.iter().any(|byte| (64..=126).contains(byte)) {
+        return false;
+    }
+    matches!(
+        parse_event(chunk, false),
+        Ok(Some(InternalEvent::Event(Event::Key(key))))
+            if key.code == KeyCode::Char('c')
+                && key.modifiers == KeyModifiers::CONTROL
+                && key.kind != KeyEventKind::Release
+    )
+}
 
 pub(crate) struct UnixInternalEventSource {
     poll: Poll,
@@ -132,6 +153,7 @@ impl EventSource for UnixInternalEventSource {
             for token in self.events.iter().map(|x| x.token()) {
                 match token {
                     TTY_TOKEN => {
+                        let mut first_read = true;
                         loop {
                             match self.tty_fd.read(&mut self.tty_buffer) {
                                 Ok(0) => {
@@ -142,9 +164,13 @@ impl EventSource for UnixInternalEventSource {
                                     break;
                                 }
                                 Ok(read_count) => {
-                                    self.parser.advance(
+                                    let more = read_count == TTY_BUFFER_SIZE;
+                                    let standalone = first_read && !more && !self.input_waiting();
+                                    first_read = false;
+                                    self.parser.advance_chunk(
                                         &self.tty_buffer[..read_count],
-                                        read_count == TTY_BUFFER_SIZE,
+                                        more,
+                                        standalone,
                                     );
                                 }
                                 Err(e) => {
@@ -259,8 +285,15 @@ impl Default for Parser {
 
 impl Parser {
     fn advance(&mut self, buffer: &[u8], more: bool) {
+        self.advance_chunk(buffer, more, false);
+    }
+
+    fn advance_chunk(&mut self, buffer: &[u8], more: bool, standalone: bool) {
         if self.lone_esc_since.take().is_some() && !matches!(buffer.first(), Some(b'[' | b'O')) {
             self.flush_esc();
+        }
+        if self.in_bracketed_paste() && standalone && is_standalone_ctrl_c(buffer) {
+            self.buffer.clear();
         }
         for (idx, byte) in buffer.iter().enumerate() {
             self.buffer.push(*byte);
@@ -337,9 +370,9 @@ mod tests {
 
     use serial_test::serial;
 
-    use super::{Parser, UnixInternalEventSource, LONE_ESC_WAIT};
+    use super::{Parser, UnixInternalEventSource, LONE_ESC_WAIT, TTY_BUFFER_SIZE};
     use crate::event::{
-        source::EventSource, Event, InternalEvent, KeyCode, KeyEvent, KeyModifiers,
+        source::EventSource, Event, InternalEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     };
     use crate::terminal::sys::file_descriptor::FileDesc;
 
@@ -664,5 +697,161 @@ mod tests {
             assert!(!source.parser.in_bracketed_paste());
             assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
         });
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    #[serial]
+    fn ctrl_c_breaks_out_of_unclosed_bracketed_paste() {
+        let sequences: &[&[u8]] = &[
+            b"\x03",
+            b"\x1B[99;5u",
+            b"\x1B[99;69u",
+            b"\x1B[99;5:1u",
+            b"\x1B[27;5;99~",
+        ];
+        for seq in sequences {
+            let (mut source, mut peer) = source_with_peer();
+            let _watchdog = PeerWatchdog::start(&peer, Duration::from_secs(5));
+            peer.write_all(b"\x1B[200~stuck").unwrap();
+            assert_eq!(
+                source.try_read(Some(Duration::from_millis(20))).unwrap(),
+                None
+            );
+            assert!(source.parser.in_bracketed_paste());
+            peer.write_all(seq).unwrap();
+            let event = next(&mut source);
+            assert!(
+                matches!(
+                    event,
+                    Some(InternalEvent::Event(Event::Key(key)))
+                        if key.code == KeyCode::Char('c')
+                            && key.modifiers == KeyModifiers::CONTROL
+                            && key.kind == KeyEventKind::Press
+                ),
+                "expected Ctrl+C breakout for {seq:?}, got {event:?}"
+            );
+            assert!(!source.parser.in_bracketed_paste());
+            peer.write_all(b"ok").unwrap();
+            assert_eq!(
+                [next(&mut source), next(&mut source)],
+                [
+                    Some(plain(KeyCode::Char('o'))),
+                    Some(plain(KeyCode::Char('k'))),
+                ]
+            );
+            assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
+        }
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    #[serial]
+    fn bracketed_paste_containing_ctrl_c_stays_intact() {
+        let (mut source, mut peer) = source_with_peer();
+        let _watchdog = PeerWatchdog::start(&peer, Duration::from_secs(5));
+        peer.write_all(b"\x1B[200~a\x03b\x1B[201~").unwrap();
+        assert_eq!(
+            next(&mut source),
+            Some(InternalEvent::Event(Event::Paste("a\x03b".to_string())))
+        );
+
+        peer.write_all(b"\x1B[200~a").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        peer.write_all(b"\x03b").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        assert!(source.parser.in_bracketed_paste());
+        peer.write_all(b"\x1B[201~").unwrap();
+        assert_eq!(
+            next(&mut source),
+            Some(InternalEvent::Event(Event::Paste("a\x03b".to_string())))
+        );
+
+        let pad_len = TTY_BUFFER_SIZE - 6;
+        let mut boundary_chunk = Vec::with_capacity(TTY_BUFFER_SIZE + 1);
+        boundary_chunk.extend_from_slice(b"\x1B[200~");
+        boundary_chunk.resize(TTY_BUFFER_SIZE, b'a');
+        boundary_chunk.push(0x03);
+        peer.write_all(&boundary_chunk).unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        assert!(source.parser.in_bracketed_paste());
+        peer.write_all(b"tail\x1B[201~").unwrap();
+        let mut expected = "a".repeat(pad_len);
+        expected.push('\x03');
+        expected.push_str("tail");
+        assert_eq!(
+            next(&mut source),
+            Some(InternalEvent::Event(Event::Paste(expected)))
+        );
+
+        peer.write_all(b"\x1B[200~pre").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        peer.write_all(b"\x1B[99;5ux").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        assert!(source.parser.in_bracketed_paste());
+        peer.write_all(b"\x1B[201~").unwrap();
+        assert_eq!(
+            next(&mut source),
+            Some(InternalEvent::Event(Event::Paste(
+                "pre\x1B[99;5ux".to_string()
+            )))
+        );
+        assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    #[serial]
+    fn standalone_non_ctrl_c_chunks_during_paste_do_not_break_out() {
+        let (mut source, mut peer) = source_with_peer();
+        let _watchdog = PeerWatchdog::start(&peer, Duration::from_secs(5));
+        peer.write_all(b"\x1B[200~head").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        assert!(source.parser.in_bracketed_paste());
+
+        let chunks: &[&[u8]] = &[
+            b"c",
+            b"a",
+            b"\x1B[99;1u",
+            b"\x1B[27;1;99~",
+            b"\x1B[99;6u",
+            b"\x1B[99;5:3u",
+        ];
+        for chunk in chunks {
+            peer.write_all(chunk).unwrap();
+            assert_eq!(
+                source.try_read(Some(Duration::from_millis(20))).unwrap(),
+                None
+            );
+            assert!(source.parser.in_bracketed_paste());
+        }
+
+        peer.write_all(b"\x1B[201~").unwrap();
+        assert_eq!(
+            next(&mut source),
+            Some(InternalEvent::Event(Event::Paste(
+                "headca\x1B[99;1u\x1B[27;1;99~\x1B[99;6u\x1B[99;5:3u".to_string()
+            )))
+        );
+        assert!(!source.parser.in_bracketed_paste());
+        assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
     }
 }

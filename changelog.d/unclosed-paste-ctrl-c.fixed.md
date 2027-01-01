@@ -1,0 +1,1 @@
+- Allow a standalone Ctrl+C keypress (raw `0x03`, Kitty `CSI u`, or xterm `modifyOtherKeys`) on Unix terminals to discard an unclosed bracketed paste and restore input responsiveness without adding an idle timeout or affecting slow pastes and pastes containing `0x03`.
