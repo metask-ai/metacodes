@@ -1,1 +1,0 @@
-- Add `--timeout <seconds>` (or `--timeout=<seconds>`) for `-p`/`--print` runs to enforce a wall-clock deadline across model calls, retries, tools, and background waits, stopping via the Ctrl+C cancellation path with `timed out after <N> s` on stderr and exit code 1 (#1794).

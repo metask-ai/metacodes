@@ -1,3 +1,0 @@
-- Persist diverged migration state in `.migration-state` with reader helpers so session listings and metadata consumers can surface divergence across restarts and clear it once resolved.
-- Merge refreshed `meta.json` user fields (`custom_title`, `archived`, `auto_title`) by per-field nanosecond update timestamps instead of coarse file mtime, falling back to mtime only when neither copy records a field timestamp.
-- Cache rederived legacy `title_guess` values in a bounded in-process cache keyed by `(dir, stored_title, size, modified_ns, changed_ns)` so repeated session listings avoid rescanning up to 512 KiB of `transcript.jsonl` while leaving `meta.json` untouched on disk, and fail fast with actionable recovery guidance when `transcript.jsonl` exceeds 128 MiB.

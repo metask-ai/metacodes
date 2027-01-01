@@ -1,1 +1,0 @@
-- Deleting a session on Windows waits up to one second when a file of it is briefly open elsewhere, instead of reporting that the session was not deleted. A session that is written in that time is kept.

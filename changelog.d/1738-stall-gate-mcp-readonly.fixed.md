@@ -1,1 +1,0 @@
-- `stall_gate` now keys external MCP tools annotated with `readOnlyHint: true` (and without `destructiveHint: true`) by canonical JSON query input and normalized result, so distinct read-only MCP lookups returning identical status complete without false `stale` stops while repeats, cosmetic JSON churn, and non-read-only MCP tools stay guarded (#1738).

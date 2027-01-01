@@ -1,1 +1,0 @@
-- Fall back from `f_frsize` to `f_bsize` in `freeDiskBytes` and treat zero block size or zero total blocks/bytes as indeterminate so virtual or network filesystems do not falsely trigger `NoSpace`, while genuinely full disks still return zero available bytes.

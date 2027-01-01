@@ -1,1 +1,0 @@
-- Split hosted `SDK bindings (macOS)` into two parallel legs (`agentcore-test` running `zig build agentcore:test` and `packages-rehearsal` running the bundle, Python/wheel/Node suites, and release rehearsal) with `timeout-minutes: 60`, keeping the self-hosted pool invocation and single macOS `sdk` cache line unchanged (#1594).

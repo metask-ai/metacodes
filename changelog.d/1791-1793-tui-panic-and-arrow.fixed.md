@@ -1,2 +1,0 @@
-- Guarded `on_pending_input` in the Rust TUI's `RealKernel` FFI callbacks with `crate::term::catch_quietly` so every Zig-invoked callback suppresses panic-hook terminal restoration while unwinding is caught (#1791).
-- Extended the Unix lone-ESC hold window from 100 ms to 500 ms over SSH sessions (`SSH_CONNECTION`, `SSH_CLIENT`, or `SSH_TTY`) so slow split arrow-key sequences (`ESC` followed by `[D`) join without regressing local lone-`Esc` latency (#1793).

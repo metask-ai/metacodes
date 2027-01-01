@@ -1,1 +1,0 @@
-- Emit `tool_result` events as each parallel host tool finishes instead of waiting for the entire execution batch and window to complete (#1845).

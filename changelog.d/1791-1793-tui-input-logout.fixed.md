@@ -1,1 +1,0 @@
-- Signing out of Metask unbinds sessions without another configured key while keeping explicit `--api-key`, `METASK_API_KEY`, and non-Metask CLI or environment routes active (#1791).
