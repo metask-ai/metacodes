@@ -108,11 +108,18 @@ pub fn resolveBinaryWith(
     out_buf: []u8,
 ) BinaryStatus {
     if (binary.len == 0) return .not_found;
+    const path_style: util_path.PathStyle = switch (style) {
+        .posix => .posix,
+        .windows => .windows,
+    };
     var search = exe_lookup.Search.init(style, binary, path_env, pathext_env);
     var cand_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
     var wrapper_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
     var wrapper_len: usize = 0;
     while (search.next(&cand_buf)) |cand| {
+        if (search.cur_dir) |dir| {
+            if (!util_path.isAbsoluteFor(path_style, dir)) continue;
+        }
         if (!probe(probe_ctx, cand)) continue;
         if (style == .posix or isDirectExecutableWindows(cand)) {
             if (cand.len > out_buf.len) return .not_found;
@@ -293,9 +300,11 @@ test "REGRESSION issue #17: 注册表谓词与安装谓词是两回事" {
 const FakeBinFs = struct {
     files: []const []const u8,
     ignore_case: bool = true,
+    probe_calls: usize = 0,
 
     fn probe(ctx: ?*anyopaque, path: []const u8) bool {
-        const self: *const FakeBinFs = @ptrCast(@alignCast(ctx orelse return false));
+        const self: *FakeBinFs = @ptrCast(@alignCast(ctx orelse return false));
+        self.probe_calls += 1;
         for (self.files) |f| {
             const hit = if (self.ignore_case)
                 std.ascii.eqlIgnoreCase(f, path)
@@ -351,4 +360,73 @@ test "resolveBinaryWith: Windows allows exe/com, flags cmd/bat wrapper, prefers 
         .launchable => |p| try testing.expectEqualStrings("/usr/bin/zls", p),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "resolveBinaryWith: skips non-absolute PATH entries before probing on Windows and POSIX" {
+    var out: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+
+    var win_wrapper_fs = FakeBinFs{ .files = &.{
+        "C:\\npm\\typescript-language-server.cmd",
+        ".\\typescript-language-server.exe",
+        ".\\bin\\typescript-language-server.exe",
+        "bin\\typescript-language-server.exe",
+        "C:rel\\typescript-language-server.exe",
+        "C:\\typescript-language-server.exe",
+        "\\rooted\\typescript-language-server.exe",
+    } };
+    const win_wrapper = resolveBinaryWith(
+        .windows,
+        "typescript-language-server",
+        "C:\\npm;.;.\\bin;bin;C:rel;C:;\\rooted",
+        ".COM;.EXE;.BAT;.CMD",
+        FakeBinFs.probe,
+        &win_wrapper_fs,
+        &out,
+    );
+    try testing.expectEqual(@as(std.meta.Tag(BinaryStatus), .unsupported_wrapper), std.meta.activeTag(win_wrapper));
+    switch (win_wrapper) {
+        .unsupported_wrapper => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\typescript-language-server.cmd", p)),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 5), win_wrapper_fs.probe_calls);
+
+    var win_rel_only_fs = FakeBinFs{ .files = &.{
+        ".\\zls.exe",
+        ".\\zls.cmd",
+        ".\\bin\\zls.exe",
+        "bin\\zls.cmd",
+        "C:rel\\zls.exe",
+        "C:\\zls.exe",
+        "\\rooted\\zls.exe",
+    } };
+    const win_rel_only = resolveBinaryWith(
+        .windows,
+        "zls",
+        ".;.\\bin;bin;C:rel;C:;\\rooted",
+        ".COM;.EXE;.BAT;.CMD",
+        FakeBinFs.probe,
+        &win_rel_only_fs,
+        &out,
+    );
+    try testing.expectEqual(@as(std.meta.Tag(BinaryStatus), .not_found), std.meta.activeTag(win_rel_only));
+    try testing.expectEqual(@as(usize, 0), win_rel_only_fs.probe_calls);
+
+    var posix_fs = FakeBinFs{
+        .files = &.{ "./zls", "./bin/zls", "bin/zls", "/usr/local/bin/zls" },
+        .ignore_case = false,
+    };
+    const posix_res = resolveBinaryWith(
+        .posix,
+        "zls",
+        ".:./bin:bin:/usr/local/bin",
+        null,
+        FakeBinFs.probe,
+        &posix_fs,
+        &out,
+    );
+    switch (posix_res) {
+        .launchable => |p| try testing.expectEqualStrings("/usr/local/bin/zls", p),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 1), posix_fs.probe_calls);
 }
