@@ -8534,11 +8534,18 @@ const SavedTranscriptRead = struct {
         const self: *SavedTranscriptRead = @ptrCast(@alignCast(ctx));
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.TranscriptNotFound;
-        if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
-        try core.transcript.checkWritableFormat(self.dir, allocator);
+        if (pfs.presence(file.ptr) == .absent) return error.TranscriptNotFound;
+        core.transcript.checkWritableFormat(self.dir, allocator) catch |err| {
+            if (err == error.OpenFailed and (pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS)))
+                return error.AccessDenied;
+            return err;
+        };
         self.session_lock = try core.session_lock.SessionLock.acquireWith(self.dir, self.lock_options);
         if (self.left_in_place) |left| try left.confirm();
-        self.opened = try core.transcript.openTranscript(conversation, self.dir, allocator, &self.session_lock.?, self.repairs);
+        self.opened = core.transcript.openTranscript(conversation, self.dir, allocator, &self.session_lock.?, self.repairs) catch |err| {
+            if (err == error.NoParentDir and pfs.presence(file.ptr) == .absent) return error.TranscriptNotFound;
+            return err;
+        };
     }
 };
 

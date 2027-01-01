@@ -2145,15 +2145,9 @@ fn cleanStaleStagingDirs(allocator: std.mem.Allocator, target_sessions_root: []c
                 continue;
             }
             if (SessionId.fromSlice(name) == null) continue;
-            const session_dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ proj_dir, name }, 0);
-            defer allocator.free(session_dir_z);
-            if (try isEmptyDirectory(allocator, session_dir_z)) {
-                if (pfs.rmdir(session_dir_z.ptr) == 0) {
-                    cleaned += 1;
-                    continue;
-                }
-            }
-            cleaned += try cleanSessionTempFiles(allocator, session_dir_z);
+            const session_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ proj_dir, name });
+            defer allocator.free(session_dir);
+            cleaned += try cleanSessionTempFiles(allocator, session_dir);
         }
     }
     return cleaned;
@@ -3715,14 +3709,6 @@ fn parseBlobHexName(filename: []const u8) ?[]const u8 {
         if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return null;
     }
     return hex;
-}
-
-fn isEmptyDirectory(allocator: std.mem.Allocator, path_z: [:0]const u8) error{OutOfMemory}!bool {
-    const st = pfs.statNoFollow(path_z.ptr) catch return false;
-    if (st.kind != .directory) return false;
-    const entries = try listEntryNames(allocator, path_z);
-    defer freeStringSlice(allocator, entries);
-    return entries.len == 0;
 }
 
 fn isSafeDirComponent(name: []const u8) bool {

@@ -24333,6 +24333,183 @@ test "L2 transcript: list_sessions, resolve_session_id and read_messages read a 
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.listSessions(), "{\"cwd\":\"relative/dir\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_cwd");
 }
 
+test "L2 transcript: read_messages and export_session report transcript_unreadable with AccessDenied on unreadable file or session dir, and session_not_found when deleted" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+    const transcript = fixture.api.transcript();
+
+    const sid = core.session_id.gen();
+    var conversation = core.conversation.Conversation.init(std.testing.allocator);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "check unreadable permissions");
+    try conversation.appendText(.assistant, "reply");
+    const saved_dir = blk: {
+        var writer = try core.transcript.Writer.init(std.testing.allocator, cwd, .{ .path = fixture.settings.root }, "test-model", sid);
+        defer writer.deinit();
+        writer.flush(&conversation);
+        break :blk try arena.dupe(u8, writer.dir);
+    };
+    const saved_dir_z = try arena.dupeZ(u8, saved_dir);
+    const transcript_file_z = try std.fmt.allocPrintSentinel(arena, "{s}/transcript.jsonl", .{saved_dir}, 0);
+    const outbox = try std.fs.path.join(arena, &.{ fixture.settings.root, "outbox-unreadable" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, outbox);
+
+    const read_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd_json, sid.asSlice() });
+    const export_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"dest_dir\":{s}}}", .{ cwd_json, sid.asSlice(), try quoted(&fixture, outbox) });
+
+    if (@import("builtin").os.tag != .windows and std.c.geteuid() != 0) {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(transcript_file_z.ptr, 0o000));
+        defer _ = pfs.chmod(transcript_file_z.ptr, 0o600);
+        {
+            const read_ans = try runtimeJson(&fixture, transcript.readMessages(), read_req);
+            const read_refusal = try expectProviderRefusal(&fixture, read_ans, wire.STATUS_CORE_ERROR, "transcript_unreadable");
+            try std.testing.expectEqualStrings(sid.asSlice(), read_refusal.get("session_id").?.string);
+            try std.testing.expectEqualStrings("AccessDenied", read_refusal.get("cause").?.string);
+            try std.testing.expect(std.mem.indexOf(u8, read_ans.diagnostic, "permission denied") != null);
+
+            const export_ans = try runtimeJson(&fixture, transcript.exportSession(), export_req);
+            const export_refusal = try expectProviderRefusal(&fixture, export_ans, wire.STATUS_CORE_ERROR, "transcript_unreadable");
+            try std.testing.expectEqualStrings(sid.asSlice(), export_refusal.get("session_id").?.string);
+            try std.testing.expectEqualStrings("AccessDenied", export_refusal.get("cause").?.string);
+            try std.testing.expect(std.mem.indexOf(u8, export_ans.diagnostic, "permission denied") != null);
+        }
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(transcript_file_z.ptr, 0o600));
+
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(saved_dir_z.ptr, 0o000));
+        defer _ = pfs.chmod(saved_dir_z.ptr, 0o700);
+        {
+            const read_ans = try runtimeJson(&fixture, transcript.readMessages(), read_req);
+            const read_refusal = try expectProviderRefusal(&fixture, read_ans, wire.STATUS_CORE_ERROR, "transcript_unreadable");
+            try std.testing.expectEqualStrings(sid.asSlice(), read_refusal.get("session_id").?.string);
+            try std.testing.expectEqualStrings("AccessDenied", read_refusal.get("cause").?.string);
+            try std.testing.expect(std.mem.indexOf(u8, read_ans.diagnostic, "permission denied") != null);
+
+            const export_ans = try runtimeJson(&fixture, transcript.exportSession(), export_req);
+            const export_refusal = try expectProviderRefusal(&fixture, export_ans, wire.STATUS_CORE_ERROR, "transcript_unreadable");
+            try std.testing.expectEqualStrings(sid.asSlice(), export_refusal.get("session_id").?.string);
+            try std.testing.expectEqualStrings("AccessDenied", export_refusal.get("cause").?.string);
+            try std.testing.expect(std.mem.indexOf(u8, export_ans.diagnostic, "permission denied") != null);
+        }
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(saved_dir_z.ptr, 0o700));
+    }
+
+    try pfs.unlinkPath(transcript_file_z.ptr);
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.readMessages(), read_req), wire.STATUS_INVALID_ARGUMENT, "session_not_found");
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.exportSession(), export_req), wire.STATUS_INVALID_ARGUMENT, "session_not_found");
+}
+
+test "L2 transcript: session->create and resolve_session_id report AccessDenied instead of not-found on an unreadable session dir or transcript, and not-found when deleted" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+    const transcript = fixture.api.transcript();
+
+    const sid = core.session_id.gen();
+    var conversation = core.conversation.Conversation.init(std.testing.allocator);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "saved permission check");
+    try conversation.appendText(.assistant, "reply");
+    const saved_dir = blk: {
+        var writer = try core.transcript.Writer.init(std.testing.allocator, cwd, .{ .path = fixture.settings.root }, "test-model", sid);
+        defer writer.deinit();
+        writer.flush(&conversation);
+        break :blk try arena.dupe(u8, writer.dir);
+    };
+    const saved_dir_z = try arena.dupeZ(u8, saved_dir);
+    const transcript_file_z = try std.fmt.allocPrintSentinel(arena, "{s}/transcript.jsonl", .{saved_dir}, 0);
+
+    if (@import("builtin").os.tag != .windows and std.c.geteuid() != 0) {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(transcript_file_z.ptr, 0o000));
+        defer _ = pfs.chmod(transcript_file_z.ptr, 0o600);
+        {
+            var session: ?*wire.SessionHandle = null;
+            defer destroyTranscriptSession(&fixture, &session);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            const code = try openTranscriptSessionTold(&fixture, fixture.runtime, "http://127.0.0.1:9", cwd, 1, sid.asSlice(), "", &.{}, &session, &diagnostic);
+            const diag_text = try fixture.take(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_CORE_ERROR, code);
+            try std.testing.expect(std.mem.indexOf(u8, diag_text, "AccessDenied") != null);
+        }
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(transcript_file_z.ptr, 0o600));
+
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(saved_dir_z.ptr, 0o000));
+        defer _ = pfs.chmod(saved_dir_z.ptr, 0o700);
+        {
+            var session: ?*wire.SessionHandle = null;
+            defer destroyTranscriptSession(&fixture, &session);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            const code = try openTranscriptSessionTold(&fixture, fixture.runtime, "http://127.0.0.1:9", cwd, 1, sid.asSlice(), "", &.{}, &session, &diagnostic);
+            const diag_text = try fixture.take(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_CORE_ERROR, code);
+            try std.testing.expect(std.mem.indexOf(u8, diag_text, "AccessDenied") != null);
+
+            const by_id_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ cwd_json, sid.asSlice() });
+            const by_id_ans = try runtimeJson(&fixture, transcript.resolveSessionId(), by_id_req);
+            const by_id_refusal = try expectProviderRefusal(&fixture, by_id_ans, wire.STATUS_CORE_ERROR, "transcript_unreadable");
+            try std.testing.expectEqualStrings(sid.asSlice(), by_id_refusal.get("session_id").?.string);
+            try std.testing.expectEqualStrings("AccessDenied", by_id_refusal.get("cause").?.string);
+            try std.testing.expect(std.mem.indexOf(u8, by_id_ans.diagnostic, "permission denied") != null);
+
+            const missing_id_when_empty = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ cwd_json, core.session_id.gen().asSlice() });
+            _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), missing_id_when_empty), wire.STATUS_INVALID_ARGUMENT, "no_matching_session");
+
+            const by_title_when_empty = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"saved permission check\"}}", .{cwd_json});
+            _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), by_title_when_empty), wire.STATUS_INVALID_ARGUMENT, "no_matching_session");
+
+            const latest_when_empty = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"latest\":true}}", .{cwd_json});
+            _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), latest_when_empty), wire.STATUS_INVALID_ARGUMENT, "no_sessions");
+
+            const sibling_sid = core.session_id.gen();
+            var sibling_conv = core.conversation.Conversation.init(std.testing.allocator);
+            defer sibling_conv.deinit();
+            try sibling_conv.appendText(.user, "readable sibling");
+            try sibling_conv.appendText(.assistant, "ok");
+            {
+                var sibling_writer = try core.transcript.Writer.init(std.testing.allocator, cwd, .{ .path = fixture.settings.root }, "test-model", sibling_sid);
+                defer sibling_writer.deinit();
+                sibling_writer.flush(&sibling_conv);
+            }
+            const sibling_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"readable sibling\"}}", .{cwd_json});
+            const sibling_resolved = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), sibling_req));
+            try std.testing.expectEqualStrings(sibling_sid.asSlice(), sibling_resolved.get("session_id").?.string);
+
+            const latest_with_sibling = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), latest_when_empty));
+            try std.testing.expectEqualStrings(sibling_sid.asSlice(), latest_with_sibling.get("session_id").?.string);
+
+            const unreadable_title_with_sibling = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), by_title_when_empty), wire.STATUS_INVALID_ARGUMENT, "no_matching_session");
+            try std.testing.expectEqual(@as(i64, 1), unreadable_title_with_sibling.get("total").?.integer);
+
+            const other_title_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"unrelated title\"}}", .{cwd_json});
+            _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), other_title_req), wire.STATUS_INVALID_ARGUMENT, "no_matching_session");
+
+            const missing_id_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ cwd_json, core.session_id.gen().asSlice() });
+            _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), missing_id_req), wire.STATUS_INVALID_ARGUMENT, "no_matching_session");
+
+            const by_id_again = try runtimeJson(&fixture, transcript.resolveSessionId(), by_id_req);
+            const by_id_again_refusal = try expectProviderRefusal(&fixture, by_id_again, wire.STATUS_CORE_ERROR, "transcript_unreadable");
+            try std.testing.expectEqualStrings(sid.asSlice(), by_id_again_refusal.get("session_id").?.string);
+            try std.testing.expectEqualStrings("AccessDenied", by_id_again_refusal.get("cause").?.string);
+        }
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(saved_dir_z.ptr, 0o700));
+    }
+
+    try pfs.unlinkPath(transcript_file_z.ptr);
+    var deleted_session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &deleted_session);
+    var deleted_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    const deleted_code = try openTranscriptSessionTold(&fixture, fixture.runtime, "http://127.0.0.1:9", cwd, 1, sid.asSlice(), "", &.{}, &deleted_session, &deleted_diag);
+    const deleted_diag_text = try fixture.take(&deleted_diag);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, deleted_code);
+    try std.testing.expect(std.mem.indexOf(u8, deleted_diag_text, "TranscriptNotFound") != null);
+}
+
 test "L2 transcript: read_messages marks the context a Run started with, and not the same text typed by the user" {
     var fixture: AuthFixture = undefined;
     try fixture.init();

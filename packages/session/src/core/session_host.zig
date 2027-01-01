@@ -1116,14 +1116,24 @@ const HostRestore = struct {
         const dir = self.resolved_dir;
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.TranscriptNotFound;
-        if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
+        if (pfs.presence(file.ptr) == .absent) return error.TranscriptNotFound;
         if (hosted.host.options.transcripts) {
-            try transcript.checkWritableFormat(dir, hosted.gpa);
+            transcript.checkWritableFormat(dir, hosted.gpa) catch |err| {
+                if (err == error.OpenFailed and (pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS)))
+                    return error.AccessDenied;
+                return err;
+            };
             self.session_lock = try session_lock.SessionLock.acquire(dir);
             if (self.left_in_place) |left| try left.confirm();
-            try transcript.loadTranscriptForResume(conversation, dir, hosted.gpa, &self.session_lock.?);
+            transcript.loadTranscriptForResume(conversation, dir, hosted.gpa, &self.session_lock.?) catch |err| {
+                if (err == error.NoParentDir and pfs.presence(file.ptr) == .absent) return error.TranscriptNotFound;
+                return err;
+            };
         } else {
-            try transcript.loadTranscript(conversation, dir, hosted.gpa);
+            transcript.loadTranscript(conversation, dir, hosted.gpa) catch |err| {
+                if (err == error.NoParentDir and pfs.presence(file.ptr) == .absent) return error.TranscriptNotFound;
+                return err;
+            };
             return;
         }
         self.record = hosted.loadRequestRecord(self.arena, dir);
@@ -3685,4 +3695,62 @@ test "SessionHost #446: an answer reaches only the request it names; a permissio
     const answered = hosted.suspending.?.answer != null;
     hosted.mutex.unlock();
     try std.testing.expect(answered);
+}
+
+test "SessionHost resume reports AccessDenied on an unreadable session dir or transcript and TranscriptNotFound when deleted" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const runtime = try AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+
+    for ([_]bool{ true, false }) |persist_transcripts| {
+        var host = SessionHost.init(a, runtime, .{ .transcripts = persist_transcripts });
+        defer host.deinit();
+
+        const sid = session_id_mod.gen();
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "serve resume permission check");
+        try conv.appendText(.assistant, "reply");
+        const saved_dir = blk: {
+            var writer = try transcript.Writer.init(a, root, .{ .path = root }, "test-model", sid);
+            defer writer.deinit();
+            writer.flush(&conv);
+            break :blk try a.dupe(u8, writer.dir);
+        };
+        defer a.free(saved_dir);
+        const saved_dir_z = try a.dupeZ(u8, saved_dir);
+        defer a.free(saved_dir_z);
+        const transcript_file_z = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{saved_dir}, 0);
+        defer a.free(transcript_file_z);
+
+        const config = SessionConfig{
+            .provider_kind = .anthropic,
+            .api_key = "test-key",
+            .model = "test-model",
+            .base_url = "http://127.0.0.1:9",
+            .workspace = .{ .root = root, .home = root, .state_root = root },
+            .sessions_root = root,
+            .allowed_tools = &.{},
+        };
+
+        if (builtin.os.tag != .windows and std.c.geteuid() != 0) {
+            try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(transcript_file_z.ptr, 0o000));
+            defer _ = pfs.chmod(transcript_file_z.ptr, 0o600);
+            try std.testing.expectError(error.AccessDenied, host.open(.{ .config = config, .id = sid, .mode = .@"resume" }));
+            try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(transcript_file_z.ptr, 0o600));
+
+            try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(saved_dir_z.ptr, 0o000));
+            defer _ = pfs.chmod(saved_dir_z.ptr, 0o700);
+            try std.testing.expectError(error.AccessDenied, host.open(.{ .config = config, .id = sid, .mode = .@"resume" }));
+            try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(saved_dir_z.ptr, 0o700));
+        }
+
+        try pfs.unlinkPath(transcript_file_z.ptr);
+        try std.testing.expectError(error.TranscriptNotFound, host.open(.{ .config = config, .id = sid, .mode = .@"resume" }));
+    }
 }

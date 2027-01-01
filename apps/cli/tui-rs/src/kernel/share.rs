@@ -245,9 +245,13 @@ pub fn refusal_detail(json: &str, detail: String) -> String {
         error: String,
         #[serde(default)]
         path: String,
+        #[serde(default)]
+        cause: String,
     }
     let raw: Raw = serde_json::from_str(json).unwrap_or_default();
-    if raw.error == ACCESS_DENIED {
+    if raw.error == ACCESS_DENIED
+        || (raw.error == "transcript_unreadable" && raw.cause == "AccessDenied")
+    {
         mark_denied(&detail, &raw.path)
     } else {
         detail

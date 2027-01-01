@@ -21,6 +21,7 @@ use metacodes_tui::kernel::fake_share::Bound;
 use metacodes_tui::kernel::fake_share::Disk;
 use metacodes_tui::kernel::share::OpenRefusal;
 use metacodes_tui::kernel::share::mark_denied;
+use metacodes_tui::kernel::share::refusal_detail;
 
 const FIRST: &str = "aaaa00000000000000000001";
 const SECOND: &str = "bbbb00000000000000000002";
@@ -771,4 +772,61 @@ fn a_long_list_keeps_the_failed_session_and_the_reason_on_a_small_screen() {
         "{}",
         rows.join("\n")
     );
+}
+
+#[test]
+fn opening_an_unreadable_session_from_list_or_after_resolving_shows_permission_denied() {
+    let denied_json = serde_json::json!({
+        "error": "transcript_unreadable",
+        "session_id": FIRST,
+        "cause": "AccessDenied",
+    })
+    .to_string();
+    let marked = refusal_detail(
+        &denied_json,
+        "the saved session cannot be read: permission denied".into(),
+    );
+    let share_status = format!("CoreError: {marked}");
+    let expected = "Could not open 'first work': no permission to read its saved files (CoreError: the saved session cannot be read: permission denied).";
+
+    let mut resolved_at_startup = driver(true, ["first work", "second work"]);
+    fails_to_open(&mut resolved_at_startup, &share_status);
+    named_at_startup(&mut resolved_at_startup);
+
+    let mut from_list_shared = started_with_the_list(true);
+    fails_to_open(&mut from_list_shared, &share_status);
+    press(&mut from_list_shared, KeyCode::Enter);
+
+    let mut during_shared = driver(true, ["first work", "second work"]);
+    during_shared.kernel.resume_id = Some(SECOND.into());
+    send(&mut during_shared, "/resume");
+    fails_to_open(&mut during_shared, &share_status);
+    press(&mut during_shared, KeyCode::Enter);
+    shows(&during_shared, "You are still in the session you had open.");
+
+    for d in [&resolved_at_startup, &from_list_shared, &during_shared] {
+        shows(d, expected);
+        hides(d, "session not found");
+        hides(d, "session_access_denied");
+    }
+    only_a_chosen_new_session_takes_messages(&mut resolved_at_startup);
+    only_a_chosen_new_session_takes_messages(&mut from_list_shared);
+
+    let mut from_list_unshared = started_with_the_list(false);
+    from_list_unshared.state.resume_picker = None;
+    from_list_unshared.event(Event::KernelReply {
+        ask: Ask::Resume {
+            id: FIRST.into(),
+            line: "/resume first work".into(),
+            title: Some("first work".into()),
+            untitled: false,
+        },
+        result: Err("CoreError: core error: AccessDenied".into()),
+    });
+    shows(
+        &from_list_unshared,
+        "Could not open 'first work': no permission to read or write its saved files (CoreError: core error: AccessDenied).",
+    );
+    hides(&from_list_unshared, "session not found");
+    hides(&from_list_unshared, "TranscriptNotFound");
 }

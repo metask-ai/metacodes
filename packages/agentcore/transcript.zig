@@ -492,6 +492,15 @@ pub fn resolveSessionId(request_json: []const u8, failure: *Failure) Error![]u8 
             return error.Refused;
         },
         .not_found => |nf| {
+            if (findDeniedSessionForResolve(arena, root, cwd.raw, trimmed_query, request.latest) catch return auth.outOfMemory(failure)) |denied_id| {
+                return provider.reject(
+                    failure,
+                    wire.STATUS_CORE_ERROR,
+                    readFailureMessage(error.AccessDenied),
+                    "transcript_unreadable",
+                    &.{ .{ .key = "session_id", .value = denied_id.asSlice() }, .{ .key = "cause", .value = "AccessDenied" } },
+                );
+            }
             const owned_msg = (session_query.formatResolveError(allocator, trimmed_query, resolved) catch null) orelse null;
             var out = Writer.init();
             defer out.deinit();
@@ -512,6 +521,15 @@ pub fn resolveSessionId(request_json: []const u8, failure: *Failure) Error![]u8 
             return error.Refused;
         },
         .no_sessions => {
+            if (findDeniedSessionForResolve(arena, root, cwd.raw, trimmed_query, request.latest) catch return auth.outOfMemory(failure)) |denied_id| {
+                return provider.reject(
+                    failure,
+                    wire.STATUS_CORE_ERROR,
+                    readFailureMessage(error.AccessDenied),
+                    "transcript_unreadable",
+                    &.{ .{ .key = "session_id", .value = denied_id.asSlice() }, .{ .key = "cause", .value = "AccessDenied" } },
+                );
+            }
             const owned_msg = (session_query.formatResolveError(allocator, trimmed_query, resolved) catch null) orelse null;
             var out = Writer.init();
             defer out.deinit();
@@ -552,6 +570,30 @@ pub fn resolveSessionId(request_json: []const u8, failure: *Failure) Error![]u8 
             return error.Refused;
         },
     }
+}
+
+fn isMetaAccessDenied(arena: std.mem.Allocator, dir: []const u8) error{OutOfMemory}!bool {
+    const meta_path = try std.fmt.allocPrintSentinel(arena, "{s}/meta.json", .{dir}, 0);
+    const fd = pfs.openReadShared(meta_path.ptr);
+    if (fd >= 0) {
+        pfs.close(fd);
+        return false;
+    }
+    return pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM);
+}
+
+fn findDeniedSessionForResolve(
+    arena: std.mem.Allocator,
+    root: transcript.StateRoot,
+    raw_cwd: []const u8,
+    trimmed_query: []const u8,
+    latest: bool,
+) error{OutOfMemory}!?SessionId {
+    if (latest) return null;
+    const id = SessionId.fromSlice(trimmed_query) orelse return null;
+    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return null;
+    const found = (try transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), raw_cwd, id)) orelse return null;
+    return if (try isMetaAccessDenied(arena, found.path)) id else null;
 }
 
 pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, failure: *Failure) Error![]u8 {
@@ -770,14 +812,14 @@ pub fn readMessages(request_json: []const u8, failure: *Failure) Error![]u8 {
     const dir = lookup.found.path;
 
     const file = std.fmt.allocPrintSentinel(arena, "{s}/transcript.jsonl", .{dir}, 0) catch return auth.outOfMemory(failure);
-    if (!pfs.exists(file.ptr)) return sessionNotFound(failure, request.session_id);
+    if (pfs.presence(file.ptr) == .absent) return sessionNotFound(failure, request.session_id);
 
     var conversation = Conversation.init(allocator);
     defer conversation.deinit();
     const content = transcript.viewTranscript(&conversation, dir, allocator) catch |err| return switch (err) {
-        error.OpenFailed => sessionNotFound(failure, request.session_id),
+        error.NoParentDir => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
-        else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the saved session cannot be read", "transcript_unreadable", &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } }),
+        else => provider.reject(failure, wire.STATUS_CORE_ERROR, readFailureMessage(err), "transcript_unreadable", &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } }),
     };
 
     var out = Writer.init();
@@ -868,7 +910,7 @@ pub fn exportSession(request_json: []const u8, failure: *Failure) Error![]u8 {
 
     var bundle = session_bundle.collect(allocator, dir) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
-        else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the saved session cannot be read", "transcript_unreadable", &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } }),
+        else => provider.reject(failure, wire.STATUS_CORE_ERROR, readFailureMessage(err), "transcript_unreadable", &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } }),
     };
     defer bundle.deinit(allocator);
     if (!bundle.has(session_bundle.transcript_name)) return sessionNotFound(failure, request.session_id);
@@ -883,6 +925,10 @@ pub fn exportSession(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer out.deinit();
     writeExported(&out, request, &bundle) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn readFailureMessage(err: anyerror) []const u8 {
+    return if (err == error.AccessDenied) "the saved session cannot be read: permission denied" else "the saved session cannot be read";
 }
 
 fn renameFailureMessage(err: anyerror) []const u8 {

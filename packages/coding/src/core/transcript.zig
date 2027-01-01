@@ -2599,7 +2599,7 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{session_dir});
     const fd = openSessionFile(@ptrCast(path.ptr));
-    if (fd < 0) return error.OpenFailed;
+    if (fd < 0) return errnoOpenError();
     var source_open = true;
     defer {
         if (source_open) _ = pfs.close(fd);
