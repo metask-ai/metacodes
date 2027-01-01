@@ -55,6 +55,8 @@
 //! or the end of a framed body) and closes it.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const sync = @import("platform").sync;
 const version = @import("metacodes-base").version;
 const util_time = @import("metacodes-base").util.time;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
@@ -62,6 +64,433 @@ const http_status = @import("http_status.zig");
 
 const Request = std.http.Client.Request;
 const Response = std.http.Client.Response;
+
+pub const TlsIoOp = enum { none, read, write };
+
+pub const TlsAttemptObs = struct {
+    active: bool = false,
+    saw_reset_or_timeout: ?std.http.Client.RequestError = null,
+    saw_windows_socket_unexpected: bool = false,
+    saw_eof: bool = false,
+    bytes_read: usize = 0,
+    bytes_written: usize = 0,
+    first_byte: ?u8 = null,
+    last_io_op: TlsIoOp = .none,
+};
+
+threadlocal var tls_attempt_obs: TlsAttemptObs = .{};
+var last_tls_attempt_obs_mutex: sync.Mutex = .{};
+var last_tls_attempt_obs: TlsAttemptObs = .{};
+
+fn recordLastTlsAttemptObs(obs: TlsAttemptObs) void {
+    if (!builtin.is_test) return;
+    last_tls_attempt_obs_mutex.lock();
+    defer last_tls_attempt_obs_mutex.unlock();
+    last_tls_attempt_obs = obs;
+}
+
+pub fn lastTlsAttemptObsForTest() TlsAttemptObs {
+    last_tls_attempt_obs_mutex.lock();
+    defer last_tls_attempt_obs_mutex.unlock();
+    return last_tls_attempt_obs;
+}
+
+pub fn clearLastTlsAttemptObsForTest() void {
+    last_tls_attempt_obs_mutex.lock();
+    defer last_tls_attempt_obs_mutex.unlock();
+    last_tls_attempt_obs = .{};
+}
+
+pub fn printTlsObsDiagnostic(expected: anyerror, actual: ?anyerror) void {
+    const obs = lastTlsAttemptObsForTest();
+    const first_byte_val: i32 = if (obs.first_byte) |b| @as(i32, b) else -1;
+    const reset_name: []const u8 = if (obs.saw_reset_or_timeout) |e| @errorName(e) else "none";
+    const eof_name: []const u8 = if (obs.saw_eof) "true" else "false";
+    const win_unexp_name: []const u8 = if (obs.saw_windows_socket_unexpected) "true" else "false";
+    const actual_name: []const u8 = if (actual) |err| @errorName(err) else "ok";
+    std.debug.print(
+        "TLS obs mismatch: expected {s}, found {s} (last_io_op={s}, bytes_written={d}, bytes_read={d}, first_byte={d}, saw_eof={s}, saw_reset_or_timeout={s}, saw_windows_socket_unexpected={s})\n",
+        .{
+            @errorName(expected),
+            actual_name,
+            @tagName(obs.last_io_op),
+            obs.bytes_written,
+            obs.bytes_read,
+            first_byte_val,
+            eof_name,
+            reset_name,
+            win_unexp_name,
+        },
+    );
+}
+
+pub fn drainTlsClientHelloForTest(conn: @import("platform").net.Socket) bool {
+    const net = @import("platform").net;
+    const deadline_ms = util_time.nowMs() + 2_000;
+    var hdr: [5]u8 = undefined;
+    var got_hdr: usize = 0;
+    while (got_hdr < hdr.len) {
+        const now_ms = util_time.nowMs();
+        if (now_ms >= deadline_ms) return false;
+        const wait_ms: u32 = @intCast(@min(deadline_ms - now_ms, @as(i64, 2_000)));
+        if (!net.pollReadable(conn, wait_ms)) return false;
+        const n = net.recv(conn, hdr[got_hdr..]);
+        if (n <= 0) return false;
+        got_hdr += @intCast(n);
+    }
+    if (hdr[0] != 0x16) return false;
+    var remaining: usize = std.mem.readInt(u16, hdr[3..5], .big);
+    var discard: [2048]u8 = undefined;
+    while (remaining > 0) {
+        const now_ms = util_time.nowMs();
+        if (now_ms >= deadline_ms) return false;
+        const wait_ms: u32 = @intCast(@min(deadline_ms - now_ms, @as(i64, 2_000)));
+        if (!net.pollReadable(conn, wait_ms)) return false;
+        const want = @min(remaining, discard.len);
+        const n = net.recv(conn, discard[0..want]);
+        if (n <= 0) return false;
+        remaining -= @intCast(n);
+    }
+    return true;
+}
+
+pub fn setSocketLingerZeroForTest(sock: @import("platform").net.Socket) bool {
+    if (comptime builtin.os.tag == .windows) {
+        const ws2 = std.os.windows.ws2_32;
+        const win_sys = struct {
+            extern "ws2_32" fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: [*]const u8,
+                optlen: i32,
+            ) callconv(.winapi) i32;
+        };
+        const linger: ws2.linger = .{ .onoff = 1, .linger = 0 };
+        return win_sys.setsockopt(
+            sock,
+            ws2.SOL.SOCKET,
+            ws2.SO.LINGER,
+            @ptrCast(&linger),
+            @sizeOf(ws2.linger),
+        ) == 0;
+    } else {
+        const linger: std.c.linger = .{ .onoff = 1, .linger = 0 };
+        return std.c.setsockopt(
+            sock,
+            std.c.SOL.SOCKET,
+            std.c.SO.LINGER,
+            &linger,
+            @sizeOf(std.c.linger),
+        ) == 0;
+    }
+}
+
+pub fn expectTlsEofErrorForTest(expected: anyerror, actual: anyerror) !void {
+    const obs = lastTlsAttemptObsForTest();
+    const obs_ok = obs.saw_eof and obs.saw_reset_or_timeout == null and !obs.saw_windows_socket_unexpected;
+    if (!obs_ok or actual != expected) {
+        printTlsObsDiagnostic(expected, actual);
+        if (!obs_ok) return error.TestUnexpectedResult;
+        return error.TestUnexpectedError;
+    }
+}
+
+pub fn expectTlsRstErrorForTest(expected: anyerror, actual: anyerror) !void {
+    const obs = lastTlsAttemptObsForTest();
+    const obs_ok = !obs.saw_eof and (obs.saw_reset_or_timeout != null or obs.saw_windows_socket_unexpected);
+    if (!obs_ok or actual != expected) {
+        printTlsObsDiagnostic(expected, actual);
+        if (!obs_ok) return error.TestUnexpectedResult;
+        return error.TestUnexpectedError;
+    }
+}
+
+pub const ObservedIo = struct {
+    base: std.Io,
+    bound_self: std.atomic.Value(usize) = .init(0),
+    bind_mutex: sync.Mutex = .{},
+
+    pub fn init(base: std.Io) ObservedIo {
+        return .{ .base = unwrap(base) };
+    }
+
+    pub fn unwrap(io_val: std.Io) std.Io {
+        if (io_val.vtable == &vtable) {
+            return fromUserdata(io_val.userdata).base;
+        }
+        return io_val;
+    }
+
+    pub fn io(self: *ObservedIo) std.Io {
+        return .{ .userdata = @ptrCast(self), .vtable = &vtable };
+    }
+
+    pub fn bind(self: *ObservedIo, http_client: *std.http.Client) void {
+        const self_addr = @intFromPtr(self);
+        if (self.bound_self.load(.acquire) == self_addr) return;
+        self.bind_mutex.lock();
+        defer self.bind_mutex.unlock();
+        const prev = self.bound_self.load(.monotonic);
+        if (prev == self_addr) return;
+        if (prev == 0) {
+            self.base = unwrap(http_client.io);
+        }
+        http_client.io = self.io();
+        self.bound_self.store(self_addr, .release);
+    }
+
+    pub fn unbind(self: *ObservedIo, http_client: *std.http.Client) void {
+        if (http_client.io.vtable == &vtable) {
+            http_client.io = self.base;
+        }
+        self.bound_self.store(0, .release);
+    }
+
+    fn fromUserdata(userdata: ?*anyopaque) *const ObservedIo {
+        return @ptrCast(@alignCast(userdata orelse unreachable));
+    }
+
+    fn paramType(comptime params: []const std.builtin.Type.Fn.Param, comptime idx: usize) type {
+        return params[idx].type orelse @compileError("missing param");
+    }
+
+    fn forward(comptime field_name: []const u8) @FieldType(std.Io.VTable, field_name) {
+        const Ptr = @FieldType(std.Io.VTable, field_name);
+        const Fn = @typeInfo(Ptr).pointer.child;
+        const info = @typeInfo(Fn).@"fn";
+        const Ret = info.return_type orelse @compileError("missing return type");
+        const P = info.params;
+        return switch (P.len) {
+            1 => &struct {
+                fn call(userdata: ?*anyopaque) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata);
+                }
+            }.call,
+            2 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1);
+                }
+            }.call,
+            3 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1), a2: paramType(P, 2)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1, a2);
+                }
+            }.call,
+            4 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1), a2: paramType(P, 2), a3: paramType(P, 3)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1, a2, a3);
+                }
+            }.call,
+            5 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1), a2: paramType(P, 2), a3: paramType(P, 3), a4: paramType(P, 4)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1, a2, a3, a4);
+                }
+            }.call,
+            6 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1), a2: paramType(P, 2), a3: paramType(P, 3), a4: paramType(P, 4), a5: paramType(P, 5)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1, a2, a3, a4, a5);
+                }
+            }.call,
+            7 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1), a2: paramType(P, 2), a3: paramType(P, 3), a4: paramType(P, 4), a5: paramType(P, 5), a6: paramType(P, 6)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1, a2, a3, a4, a5, a6);
+                }
+            }.call,
+            else => @compileError("unsupported Io.VTable arity"),
+        };
+    }
+
+    fn observedNetRead(
+        userdata: ?*anyopaque,
+        src: std.Io.net.Socket.Handle,
+        data: [][]u8,
+    ) std.Io.net.Stream.Reader.Error!usize {
+        const ctx = fromUserdata(userdata);
+        const n = ctx.base.vtable.netRead(ctx.base.userdata, src, data) catch |err| {
+            if (tls_attempt_obs.active) {
+                tls_attempt_obs.last_io_op = .read;
+                if (tls_attempt_obs.saw_reset_or_timeout == null) {
+                    tls_attempt_obs.saw_reset_or_timeout = mapReadError(err);
+                }
+                if (builtin.os.tag == .windows and err == error.Unexpected) {
+                    tls_attempt_obs.saw_windows_socket_unexpected = true;
+                }
+            }
+            return err;
+        };
+        if (tls_attempt_obs.active) {
+            tls_attempt_obs.last_io_op = .read;
+            if (n == 0) {
+                tls_attempt_obs.saw_eof = true;
+            } else {
+                if (tls_attempt_obs.first_byte == null) {
+                    tls_attempt_obs.first_byte = firstNonEmptyByte(data);
+                }
+                tls_attempt_obs.bytes_read +|= n;
+            }
+        }
+        return n;
+    }
+
+    fn observedNetWrite(
+        userdata: ?*anyopaque,
+        dest: std.Io.net.Socket.Handle,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+    ) std.Io.net.Stream.Writer.Error!usize {
+        const ctx = fromUserdata(userdata);
+        const n = ctx.base.vtable.netWrite(ctx.base.userdata, dest, header, data, splat) catch |err| {
+            if (tls_attempt_obs.active) {
+                tls_attempt_obs.last_io_op = .write;
+                if (tls_attempt_obs.saw_reset_or_timeout == null) {
+                    tls_attempt_obs.saw_reset_or_timeout = mapWriteError(err);
+                }
+                if (builtin.os.tag == .windows and err == error.Unexpected) {
+                    tls_attempt_obs.saw_windows_socket_unexpected = true;
+                }
+            }
+            return err;
+        };
+        if (tls_attempt_obs.active) {
+            tls_attempt_obs.last_io_op = .write;
+            tls_attempt_obs.bytes_written +|= n;
+        }
+        return n;
+    }
+
+    const vtable: std.Io.VTable = init_vtable: {
+        var table: std.Io.VTable = undefined;
+        for (@typeInfo(std.Io.VTable).@"struct".fields) |field| {
+            if (std.mem.eql(u8, field.name, "netRead")) {
+                @field(table, field.name) = observedNetRead;
+            } else if (std.mem.eql(u8, field.name, "netWrite")) {
+                @field(table, field.name) = observedNetWrite;
+            } else {
+                @field(table, field.name) = forward(field.name);
+            }
+        }
+        break :init_vtable table;
+    };
+};
+
+fn firstNonEmptyByte(data: []const []u8) ?u8 {
+    for (data) |slice| {
+        if (slice.len > 0) return slice[0];
+    }
+    return null;
+}
+
+fn mapReadError(err: std.Io.net.Stream.Reader.Error) ?std.http.Client.RequestError {
+    return switch (err) {
+        error.ConnectionResetByPeer => error.ConnectionResetByPeer,
+        error.Timeout,
+        error.NetworkDown,
+        error.SocketUnconnected,
+        => error.ConnectionResetByPeer,
+        else => null,
+    };
+}
+
+fn mapWriteError(err: std.Io.net.Stream.Writer.Error) ?std.http.Client.RequestError {
+    return switch (err) {
+        error.ConnectionResetByPeer => error.ConnectionResetByPeer,
+        error.NetworkUnreachable => error.NetworkUnreachable,
+        error.HostUnreachable => error.HostUnreachable,
+        error.NetworkDown,
+        error.SocketUnconnected,
+        error.ConnectionRefused,
+        => error.ConnectionResetByPeer,
+        else => null,
+    };
+}
+
+fn classifyTlsInitFailure(obs: TlsAttemptObs) std.http.Client.RequestError {
+    if (obs.bytes_read > 0 and obs.first_byte != 0x16) {
+        return error.TlsInitializationFailed;
+    }
+    if (obs.saw_reset_or_timeout) |disconnect_err| return disconnect_err;
+    if (obs.saw_windows_socket_unexpected) return error.ConnectionResetByPeer;
+    if (obs.saw_eof and (obs.bytes_read == 0 or obs.first_byte == 0x16)) {
+        return error.ConnectionResetByPeer;
+    }
+    return error.TlsInitializationFailed;
+}
+
+fn classifyTlsTransportError(
+    err: std.http.Client.RequestError,
+    obs: TlsAttemptObs,
+    os_tag: std.Target.Os.Tag,
+) std.http.Client.RequestError {
+    if (err == error.TlsInitializationFailed) {
+        return classifyTlsInitFailure(obs);
+    }
+    if (os_tag == .windows and err == error.Unexpected and obs.saw_windows_socket_unexpected) {
+        return classifyTlsInitFailure(obs);
+    }
+    return err;
+}
+
+var tunnel_io_vtable: std.atomic.Value(?*const std.Io.VTable) = .init(null);
+
+pub fn noteTunnelVtable(vt: *const std.Io.VTable) void {
+    tunnel_io_vtable.store(vt, .release);
+}
+
+fn isRegisteredTunnelIo(io_val: std.Io) bool {
+    const vt = tunnel_io_vtable.load(.acquire) orelse return false;
+    return io_val.vtable == vt;
+}
+
+pub fn shouldObserveTlsMode(transport: *const std.http.Client, uri: std.Uri, is_proxied: bool) bool {
+    return !is_proxied and
+        std.ascii.eqlIgnoreCase(uri.scheme, "https") and
+        transport.http_proxy == null and
+        transport.https_proxy == null and
+        !isRegisteredTunnelIo(transport.io) and
+        !isRegisteredTunnelIo(ObservedIo.unwrap(transport.io));
+}
+
+fn shouldObserveTls(transport: *const std.http.Client, uri: std.Uri) bool {
+    return shouldObserveTlsMode(transport, uri, false);
+}
+
+pub fn callTransportRequest(
+    transport: *std.http.Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+) std.http.Client.RequestError!Request {
+    return callTransportRequestMode(transport, method, uri, options, false);
+}
+
+pub fn callTransportRequestMode(
+    transport: *std.http.Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+    is_proxied: bool,
+) std.http.Client.RequestError!Request {
+    if (!shouldObserveTlsMode(transport, uri, is_proxied)) return transport.request(method, uri, options);
+
+    tls_attempt_obs = .{ .active = true };
+    defer {
+        recordLastTlsAttemptObs(tls_attempt_obs);
+        tls_attempt_obs = .{};
+    }
+
+    return transport.request(method, uri, options) catch |err| {
+        return classifyTlsTransportError(err, tls_attempt_obs, builtin.os.tag);
+    };
+}
 
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
 
@@ -107,17 +536,29 @@ pub fn openRequestWithTimeout(
     abort: ?*const AbortSignal,
     timeout_ms: u64,
 ) OpenRequestTimeoutError!Request {
+    return openTransportRequestWithTimeout(transport, method, uri, options, abort, timeout_ms, false);
+}
+
+pub fn openTransportRequestWithTimeout(
+    transport: *std.http.Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+    abort: ?*const AbortSignal,
+    timeout_ms: u64,
+    is_proxied: bool,
+) OpenRequestTimeoutError!Request {
     if (abort) |signal| try signal.throwIfAborted();
-    if (abort == null and timeout_ms == 0) return transport.request(method, uri, options);
+    if (abort == null and timeout_ms == 0) return callTransportRequestMode(transport, method, uri, options, is_proxied);
 
     var results: [2]OpenRace = undefined;
     var race = std.Io.Select(OpenRace).init(transport.io, &results);
     race.concurrent(.stopped, waitForAbortOrTimeout, .{ transport.io, abort, timeout_ms }) catch {
-        return openRequestDirect(transport, method, uri, options, abort);
+        return openRequestDirect(transport, method, uri, options, abort, is_proxied);
     };
-    race.concurrent(.request, openRequestTask, .{ transport, method, uri, options }) catch {
+    race.concurrent(.request, openRequestTask, .{ transport, method, uri, options, is_proxied }) catch {
         race.cancelDiscard();
-        return openRequestDirect(transport, method, uri, options, abort);
+        return openRequestDirect(transport, method, uri, options, abort, is_proxied);
     };
 
     const first = race.await() catch |err| {
@@ -156,8 +597,9 @@ fn openRequestTask(
     method: std.http.Method,
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
+    is_proxied: bool,
 ) std.http.Client.RequestError!Request {
-    return transport.request(method, uri, options);
+    return callTransportRequestMode(transport, method, uri, options, is_proxied);
 }
 
 fn openRequestDirect(
@@ -166,9 +608,10 @@ fn openRequestDirect(
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
     abort: ?*const AbortSignal,
+    is_proxied: bool,
 ) OpenRequestError!Request {
     if (abort) |signal| try signal.throwIfAborted();
-    const req = transport.request(method, uri, options) catch |err| {
+    const req = callTransportRequestMode(transport, method, uri, options, is_proxied) catch |err| {
         if (abort) |signal| if (signal.isAborted()) return error.Aborted;
         return err;
     };
@@ -534,4 +977,548 @@ test "openRequestWithTimeout: abort interrupts immediately even when connect tim
         if (waited_ms >= 10_000) return error.TestUnexpectedResult;
         try io_rt.io().sleep(.fromMilliseconds(5), .awake);
     }
+}
+
+test "ObservedIo: iovec with empty leading slice records first non-empty byte and classifies EOF and errors" {
+    const FakeReadIo = struct {
+        mode: enum { chunk_0x16_then_eof, chunk_0x15_then_eof, chunk_http_then_eof, read_timeout, write_unreachable },
+        calls: u32 = 0,
+
+        fn netRead(userdata: ?*anyopaque, _: std.Io.net.Socket.Handle, data: [][]u8) std.Io.net.Stream.Reader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(userdata orelse unreachable));
+            self.calls += 1;
+            switch (self.mode) {
+                .read_timeout => return error.Timeout,
+                .chunk_0x16_then_eof, .chunk_0x15_then_eof, .chunk_http_then_eof => {
+                    if (self.calls > 1) return 0;
+                    const byte: u8 = switch (self.mode) {
+                        .chunk_0x16_then_eof => 0x16,
+                        .chunk_0x15_then_eof => 0x15,
+                        .chunk_http_then_eof => 'H',
+                        else => unreachable,
+                    };
+                    for (data) |slice| {
+                        if (slice.len > 0) {
+                            slice[0] = byte;
+                            return 1;
+                        }
+                    }
+                    return 0;
+                },
+                .write_unreachable => return 0,
+            }
+        }
+
+        fn netWrite(_: ?*anyopaque, _: std.Io.net.Socket.Handle, _: []const u8, _: []const []const u8, _: usize) std.Io.net.Stream.Writer.Error!usize {
+            return error.NetworkUnreachable;
+        }
+
+        fn asIo(self: *@This()) std.Io {
+            const S = struct {
+                const table: std.Io.VTable = blk: {
+                    var t = std.Io.Threaded.global_single_threaded.io().vtable.*;
+                    t.netRead = netRead;
+                    t.netWrite = netWrite;
+                    break :blk t;
+                };
+            };
+            return .{ .userdata = @ptrCast(self), .vtable = &S.table };
+        }
+    };
+
+    {
+        var fake = FakeReadIo{ .mode = .chunk_0x16_then_eof };
+        var obs = ObservedIo.init(fake.asIo());
+        const wrapped = obs.io();
+        tls_attempt_obs = .{ .active = true };
+        defer tls_attempt_obs = .{};
+
+        var empty_buf: [0]u8 = .{};
+        var payload_buf: [8]u8 = undefined;
+        var vecs = [_][]u8{ &empty_buf, &payload_buf };
+        const n1 = try wrapped.vtable.netRead(wrapped.userdata, undefined, &vecs);
+        try std.testing.expectEqual(@as(usize, 1), n1);
+        const n2 = try wrapped.vtable.netRead(wrapped.userdata, undefined, &vecs);
+        try std.testing.expectEqual(@as(usize, 0), n2);
+        try std.testing.expectEqual(@as(?u8, 0x16), tls_attempt_obs.first_byte);
+        try std.testing.expect(tls_attempt_obs.saw_eof);
+        try std.testing.expectEqual(error.ConnectionResetByPeer, classifyTlsInitFailure(tls_attempt_obs));
+    }
+
+    {
+        var fake = FakeReadIo{ .mode = .chunk_0x15_then_eof };
+        var obs = ObservedIo.init(fake.asIo());
+        const wrapped = obs.io();
+        tls_attempt_obs = .{ .active = true };
+        defer tls_attempt_obs = .{};
+
+        var empty_buf: [0]u8 = .{};
+        var payload_buf: [8]u8 = undefined;
+        var vecs = [_][]u8{ &empty_buf, &payload_buf };
+        _ = try wrapped.vtable.netRead(wrapped.userdata, undefined, &vecs);
+        _ = try wrapped.vtable.netRead(wrapped.userdata, undefined, &vecs);
+        try std.testing.expectEqual(@as(?u8, 0x15), tls_attempt_obs.first_byte);
+        try std.testing.expectEqual(error.TlsInitializationFailed, classifyTlsInitFailure(tls_attempt_obs));
+    }
+
+    {
+        var fake = FakeReadIo{ .mode = .chunk_http_then_eof };
+        var obs = ObservedIo.init(fake.asIo());
+        const wrapped = obs.io();
+        tls_attempt_obs = .{ .active = true };
+        defer tls_attempt_obs = .{};
+
+        var empty_buf: [0]u8 = .{};
+        var payload_buf: [8]u8 = undefined;
+        var vecs = [_][]u8{ &empty_buf, &payload_buf };
+        _ = try wrapped.vtable.netRead(wrapped.userdata, undefined, &vecs);
+        _ = try wrapped.vtable.netRead(wrapped.userdata, undefined, &vecs);
+        try std.testing.expectEqual(@as(?u8, 'H'), tls_attempt_obs.first_byte);
+        try std.testing.expectEqual(error.TlsInitializationFailed, classifyTlsInitFailure(tls_attempt_obs));
+    }
+
+    {
+        var fake = FakeReadIo{ .mode = .read_timeout };
+        var obs = ObservedIo.init(fake.asIo());
+        const wrapped = obs.io();
+        tls_attempt_obs = .{ .active = true };
+        defer tls_attempt_obs = .{};
+
+        var payload_buf: [8]u8 = undefined;
+        var vecs = [_][]u8{&payload_buf};
+        try std.testing.expectError(error.Timeout, wrapped.vtable.netRead(wrapped.userdata, undefined, &vecs));
+        try std.testing.expectEqual(error.ConnectionResetByPeer, classifyTlsInitFailure(tls_attempt_obs));
+    }
+
+    {
+        var fake = FakeReadIo{ .mode = .write_unreachable };
+        var obs = ObservedIo.init(fake.asIo());
+        const wrapped = obs.io();
+        tls_attempt_obs = .{ .active = true };
+        defer tls_attempt_obs = .{};
+
+        try std.testing.expectError(error.NetworkUnreachable, wrapped.vtable.netWrite(wrapped.userdata, undefined, "hi", &.{}, 0));
+        try std.testing.expectEqual(error.NetworkUnreachable, classifyTlsInitFailure(tls_attempt_obs));
+    }
+
+    {
+        const banner_then_rst: TlsAttemptObs = .{
+            .active = true,
+            .bytes_read = 4,
+            .first_byte = 'E',
+            .saw_reset_or_timeout = error.ConnectionResetByPeer,
+        };
+        try std.testing.expectEqual(error.TlsInitializationFailed, classifyTlsInitFailure(banner_then_rst));
+
+        const handshake_then_rst: TlsAttemptObs = .{
+            .active = true,
+            .bytes_read = 9,
+            .first_byte = 0x16,
+            .saw_reset_or_timeout = error.ConnectionResetByPeer,
+        };
+        try std.testing.expectEqual(error.ConnectionResetByPeer, classifyTlsInitFailure(handshake_then_rst));
+    }
+}
+
+const OpenRequestExpectKind = enum { eof, rst };
+
+fn expectOpenRequestError(expected: anyerror, kind: OpenRequestExpectKind, res: OpenRequestTimeoutError!Request) !void {
+    if (res) |req| {
+        closeDiscardedRequest(req);
+        printTlsObsDiagnostic(expected, null);
+        return error.TestExpectedError;
+    } else |actual| {
+        switch (kind) {
+            .eof => try expectTlsEofErrorForTest(expected, actual),
+            .rst => try expectTlsRstErrorForTest(expected, actual),
+        }
+    }
+}
+
+test "ObservedIo: netRead and netWrite error.Unexpected set saw_windows_socket_unexpected only on Windows" {
+    const FakeUnexpectedIo = struct {
+        read_calls: u32 = 0,
+        write_calls: u32 = 0,
+
+        fn netRead(
+            userdata: ?*anyopaque,
+            _: std.Io.net.Socket.Handle,
+            _: [][]u8,
+        ) std.Io.net.Stream.Reader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(userdata orelse unreachable));
+            self.read_calls += 1;
+            return error.Unexpected;
+        }
+
+        fn netWrite(
+            userdata: ?*anyopaque,
+            _: std.Io.net.Socket.Handle,
+            _: []const u8,
+            _: []const []const u8,
+            _: usize,
+        ) std.Io.net.Stream.Writer.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(userdata orelse unreachable));
+            self.write_calls += 1;
+            return error.Unexpected;
+        }
+
+        fn asIo(self: *@This()) std.Io {
+            const S = struct {
+                const table: std.Io.VTable = blk: {
+                    var t = std.Io.Threaded.global_single_threaded.io().vtable.*;
+                    t.netRead = netRead;
+                    t.netWrite = netWrite;
+                    break :blk t;
+                };
+            };
+            return .{ .userdata = @ptrCast(self), .vtable = &S.table };
+        }
+    };
+
+    {
+        var fake = FakeUnexpectedIo{};
+        var obs = ObservedIo.init(fake.asIo());
+        const wrapped = obs.io();
+        tls_attempt_obs = .{ .active = true };
+        defer tls_attempt_obs = .{};
+
+        var payload_buf: [8]u8 = undefined;
+        var vecs = [_][]u8{&payload_buf};
+        try std.testing.expectError(error.Unexpected, wrapped.vtable.netRead(wrapped.userdata, undefined, &vecs));
+        try std.testing.expectEqual(@as(u32, 1), fake.read_calls);
+        try std.testing.expectEqual(TlsIoOp.read, tls_attempt_obs.last_io_op);
+        try std.testing.expectEqual(@as(?std.http.Client.RequestError, null), tls_attempt_obs.saw_reset_or_timeout);
+        if (builtin.os.tag == .windows) {
+            try std.testing.expect(tls_attempt_obs.saw_windows_socket_unexpected);
+            try std.testing.expectEqual(
+                error.ConnectionResetByPeer,
+                classifyTlsTransportError(error.Unexpected, tls_attempt_obs, builtin.os.tag),
+            );
+        } else {
+            try std.testing.expect(!tls_attempt_obs.saw_windows_socket_unexpected);
+            try std.testing.expectEqual(
+                error.Unexpected,
+                classifyTlsTransportError(error.Unexpected, tls_attempt_obs, builtin.os.tag),
+            );
+        }
+    }
+
+    {
+        var fake = FakeUnexpectedIo{};
+        var obs = ObservedIo.init(fake.asIo());
+        const wrapped = obs.io();
+        tls_attempt_obs = .{ .active = true };
+        defer tls_attempt_obs = .{};
+
+        try std.testing.expectError(error.Unexpected, wrapped.vtable.netWrite(wrapped.userdata, undefined, "hi", &.{}, 0));
+        try std.testing.expectEqual(@as(u32, 1), fake.write_calls);
+        try std.testing.expectEqual(TlsIoOp.write, tls_attempt_obs.last_io_op);
+        try std.testing.expectEqual(@as(?std.http.Client.RequestError, null), tls_attempt_obs.saw_reset_or_timeout);
+        if (builtin.os.tag == .windows) {
+            try std.testing.expect(tls_attempt_obs.saw_windows_socket_unexpected);
+            try std.testing.expectEqual(
+                error.ConnectionResetByPeer,
+                classifyTlsTransportError(error.Unexpected, tls_attempt_obs, builtin.os.tag),
+            );
+        } else {
+            try std.testing.expect(!tls_attempt_obs.saw_windows_socket_unexpected);
+            try std.testing.expectEqual(
+                error.Unexpected,
+                classifyTlsTransportError(error.Unexpected, tls_attempt_obs, builtin.os.tag),
+            );
+        }
+    }
+}
+
+test "classifyTlsTransportError: Windows socket Unexpected maps to ConnectionResetByPeer only for handshake disconnect" {
+    try std.testing.expectEqual(
+        error.Unexpected,
+        classifyTlsTransportError(error.Unexpected, .{
+            .active = true,
+            .saw_windows_socket_unexpected = false,
+        }, .windows),
+    );
+    try std.testing.expectEqual(
+        error.ConnectionResetByPeer,
+        classifyTlsTransportError(error.Unexpected, .{
+            .active = true,
+            .saw_windows_socket_unexpected = true,
+            .bytes_read = 0,
+            .last_io_op = .read,
+        }, .windows),
+    );
+    try std.testing.expectEqual(
+        error.TlsInitializationFailed,
+        classifyTlsTransportError(error.Unexpected, .{
+            .active = true,
+            .saw_windows_socket_unexpected = true,
+            .bytes_read = 4,
+            .first_byte = 'E',
+            .last_io_op = .read,
+        }, .windows),
+    );
+    try std.testing.expectEqual(
+        error.TlsInitializationFailed,
+        classifyTlsTransportError(error.Unexpected, .{
+            .active = true,
+            .saw_windows_socket_unexpected = true,
+            .bytes_read = 2,
+            .first_byte = 0x15,
+            .last_io_op = .read,
+        }, .windows),
+    );
+    try std.testing.expectEqual(
+        error.Unexpected,
+        classifyTlsTransportError(error.Unexpected, .{
+            .active = true,
+            .saw_windows_socket_unexpected = true,
+            .bytes_read = 0,
+            .last_io_op = .read,
+        }, .linux),
+    );
+}
+
+test "ObservedIo: openRequestDirect fallback and fast path classify TLS 0-byte EOF as ConnectionResetByPeer and disable obs on return" {
+    const platform = @import("platform");
+    const pnet = platform.net;
+
+    const EofServer = struct {
+        listener: pnet.Listener,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        drained_ok: std.atomic.Value(u32) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                if (self.stop_flag.load(.acquire)) break;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                if (drainTlsClientHelloForTest(conn)) {
+                    _ = self.drained_ok.fetchAdd(1, .acq_rel);
+                }
+                pnet.shutdownSocket(conn);
+                pnet.closeSocket(conn);
+            }
+        }
+    };
+
+    const listener = try pnet.listenLoopback(0, 8);
+    var srv = EofServer{ .listener = listener };
+    var srv_started = false;
+    defer {
+        if (srv_started) {
+            srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(srv.listener.sock);
+            srv.thread.join();
+        }
+        pnet.closeSocket(srv.listener.sock);
+    }
+    srv.thread = try std.Thread.spawn(.{}, EofServer.run, .{&srv});
+    srv_started = true;
+
+    var io_rt = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/v1/messages", .{srv.listener.port});
+    const uri = try std.Uri.parse(url);
+
+    {
+        const NoConcurrentIo = struct {
+            base: std.Io,
+
+            fn failConcurrent(
+                _: ?*anyopaque,
+                _: usize,
+                _: std.mem.Alignment,
+                _: []const u8,
+                _: std.mem.Alignment,
+                _: *const fn (*const anyopaque, *anyopaque) void,
+            ) std.Io.ConcurrentError!*std.Io.AnyFuture {
+                return error.ConcurrencyUnavailable;
+            }
+
+            fn wrap(base: std.Io) std.Io {
+                const S = struct {
+                    var base_vtable: *const std.Io.VTable = undefined;
+                    var table: std.Io.VTable = undefined;
+                };
+                S.base_vtable = base.vtable;
+                S.table = base.vtable.*;
+                S.table.concurrent = failConcurrent;
+                return .{ .userdata = base.userdata, .vtable = &S.table };
+            }
+        };
+
+        const base = NoConcurrentIo.wrap(platform.name_lookup.cancelable(io_rt.io()));
+        var obs = ObservedIo.init(base);
+        var client: std.http.Client = .{
+            .allocator = std.testing.allocator,
+            .io = obs.io(),
+            .now = std.Io.Clock.real.now(io_rt.io()),
+        };
+        defer client.deinit();
+
+        try expectOpenRequestError(
+            error.ConnectionResetByPeer,
+            .eof,
+            openRequestWithTimeout(&client, .POST, uri, .{ .keep_alive = false }, null, DEFAULT_CONNECT_TIMEOUT_MS),
+        );
+        try std.testing.expect(!tls_attempt_obs.active);
+    }
+
+    {
+        var obs = ObservedIo.init(platform.name_lookup.cancelable(io_rt.io()));
+        var client: std.http.Client = .{
+            .allocator = std.testing.allocator,
+            .io = platform.name_lookup.cancelable(io_rt.io()),
+            .now = std.Io.Clock.real.now(io_rt.io()),
+        };
+        defer client.deinit();
+        obs.bind(&client);
+
+        try expectOpenRequestError(
+            error.ConnectionResetByPeer,
+            .eof,
+            openRequest(&client, .POST, uri, .{ .keep_alive = false }, null),
+        );
+        try std.testing.expect(!tls_attempt_obs.active);
+
+        const unwrapped = ObservedIo.unwrap(client.io);
+        try std.testing.expect(platform.name_lookup.isCancelable(unwrapped));
+        const obs2 = ObservedIo.init(client.io);
+        try std.testing.expectEqual(unwrapped.vtable, obs2.base.vtable);
+        try std.testing.expectEqual(unwrapped.userdata, obs2.base.userdata);
+
+        try std.testing.expect(shouldObserveTls(&client, uri));
+        try std.testing.expect(!shouldObserveTls(&client, try std.Uri.parse("http://127.0.0.1:80/v1/messages")));
+        var dummy_proxy: std.http.Client.Proxy = .{
+            .protocol = .plain,
+            .host = .{ .bytes = "127.0.0.1" },
+            .authorization = null,
+            .port = 8080,
+            .supports_connect = true,
+        };
+        client.https_proxy = &dummy_proxy;
+        try std.testing.expect(!shouldObserveTls(&client, uri));
+        client.https_proxy = null;
+        client.http_proxy = &dummy_proxy;
+        try std.testing.expect(!shouldObserveTls(&client, uri));
+        client.http_proxy = null;
+    }
+
+    {
+        const Holder = struct {
+            http_client: std.http.Client,
+            observe_io: ObservedIo,
+        };
+        const base_io = platform.name_lookup.cancelable(io_rt.io());
+        var old = Holder{
+            .http_client = .{
+                .allocator = std.testing.allocator,
+                .io = base_io,
+                .now = std.Io.Clock.real.now(io_rt.io()),
+            },
+            .observe_io = ObservedIo.init(base_io),
+        };
+        old.observe_io.bind(&old.http_client);
+        try std.testing.expectEqual(@intFromPtr(&old.observe_io), old.observe_io.bound_self.load(.acquire));
+        try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&old.observe_io)), old.http_client.io.userdata);
+
+        var moved = old;
+        @memset(@as([*]volatile u8, @ptrCast(&old))[0..@sizeOf(Holder)], 0xaa);
+        defer {
+            moved.observe_io.unbind(&moved.http_client);
+            moved.http_client.deinit();
+        }
+
+        moved.observe_io.bind(&moved.http_client);
+        try std.testing.expectEqual(@intFromPtr(&moved.observe_io), moved.observe_io.bound_self.load(.acquire));
+        try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&moved.observe_io)), moved.http_client.io.userdata);
+        try expectOpenRequestError(
+            error.ConnectionResetByPeer,
+            .eof,
+            openRequest(&moved.http_client, .POST, uri, .{ .keep_alive = false }, null),
+        );
+        try std.testing.expect(!tls_attempt_obs.active);
+    }
+
+    try std.testing.expectEqual(@as(u32, 3), srv.drained_ok.load(.acquire));
+}
+
+test "ObservedIo: TLS handshake TCP RST classifies as ConnectionResetByPeer across openRequestWithTimeout and openRequest" {
+    const platform = @import("platform");
+    const pnet = platform.net;
+
+    const RstServer = struct {
+        listener: pnet.Listener,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        accepted: std.atomic.Value(u32) = .init(0),
+        rst_applied: std.atomic.Value(u32) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                if (self.stop_flag.load(.acquire)) break;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                _ = self.accepted.fetchAdd(1, .acq_rel);
+                _ = drainTlsClientHelloForTest(conn);
+                if (setSocketLingerZeroForTest(conn)) {
+                    _ = self.rst_applied.fetchAdd(1, .acq_rel);
+                }
+                pnet.closeSocket(conn);
+            }
+        }
+    };
+
+    const listener = try pnet.listenLoopback(0, 8);
+    var srv = RstServer{ .listener = listener };
+    var srv_started = false;
+    defer {
+        if (srv_started) {
+            srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(srv.listener.sock);
+            srv.thread.join();
+        }
+        pnet.closeSocket(srv.listener.sock);
+    }
+    srv.thread = try std.Thread.spawn(.{}, RstServer.run, .{&srv});
+    srv_started = true;
+
+    var io_rt = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/v1/messages", .{srv.listener.port});
+    const uri = try std.Uri.parse(url);
+
+    const base_io = platform.name_lookup.cancelable(io_rt.io());
+    var obs = ObservedIo.init(base_io);
+    var client: std.http.Client = .{
+        .allocator = std.testing.allocator,
+        .io = base_io,
+        .now = std.Io.Clock.real.now(io_rt.io()),
+    };
+    defer {
+        obs.unbind(&client);
+        client.deinit();
+    }
+    obs.bind(&client);
+
+    try expectOpenRequestError(
+        error.ConnectionResetByPeer,
+        .rst,
+        openRequestWithTimeout(&client, .POST, uri, .{ .keep_alive = false }, null, DEFAULT_CONNECT_TIMEOUT_MS),
+    );
+    try std.testing.expect(!tls_attempt_obs.active);
+
+    try expectOpenRequestError(
+        error.ConnectionResetByPeer,
+        .rst,
+        openRequest(&client, .POST, uri, .{ .keep_alive = false }, null),
+    );
+    try std.testing.expect(!tls_attempt_obs.active);
+    try std.testing.expectEqual(@as(u32, 2), srv.accepted.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), srv.rst_applied.load(.acquire));
 }

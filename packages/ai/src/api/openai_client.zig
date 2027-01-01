@@ -95,6 +95,7 @@ pub const OpenAIClient = struct {
     web_search: ?types.WebSearchRoute = null,
     model: []const u8,
     http_client: http.Client,
+    observe_io: http_connection.ObservedIo,
     abort_registry: provider_mod.RequestAbortRegistry = .{},
     /// 收头阶段空闲上限,见 client.zig DEFAULT_STREAM_IDLE_TIMEOUT_MS;init 时从 env 取,测试可直接改字段。
     stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS,
@@ -139,12 +140,14 @@ pub const OpenAIClient = struct {
     last_context_window_numbers: error_class.ContextWindowNumbers = .{},
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, api_key: []const u8, model: []const u8, base_url: ?[]const u8) OpenAIClient {
+        const base_io = name_lookup.cancelable(http_connection.ObservedIo.unwrap(io));
         return .{
             .allocator = allocator,
             .credential = .{ .fixed = api_key },
             .base_url = base_url,
             .model = model,
-            .http_client = http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) },
+            .http_client = http.Client{ .allocator = allocator, .io = base_io },
+            .observe_io = http_connection.ObservedIo.init(base_io),
             .stream_idle_timeout_ms = client_mod.streamIdleTimeoutMsFromEnv(),
             .stream_body_idle_timeout_ms = client_mod.streamBodyIdleTimeoutMsFromEnv(),
         };
@@ -152,6 +155,7 @@ pub const OpenAIClient = struct {
     pub fn deinit(self: *OpenAIClient) void {
         self.token_refresh.deinit(self.allocator);
         self.abort_registry.deinit(self.allocator);
+        self.observe_io.unbind(&self.http_client);
         self.http_client.deinit();
         if (self.catalog) |*catalog| catalog.deinit();
         self.host_capabilities.deinit();
@@ -541,6 +545,7 @@ pub const OpenAIClient = struct {
         var account_scratch: [8 * 1024]u8 = undefined;
         var account_fba = std.heap.FixedBufferAllocator.init(&account_scratch);
         const extra_headers = self.requestHeaders(&headers_buffer, auth, account_fba.allocator(), rid);
+        self.observe_io.bind(&self.http_client);
         const manager = try http_connection.managerClient(&self.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
         var proxy_diag: http_proxy.Diagnostic = .{};
@@ -549,7 +554,7 @@ pub const OpenAIClient = struct {
         } else null;
         errdefer http_proxy.releaseClient(proxied);
         const transport = manager orelse if (proxied) |p| &p.client else &self.http_client;
-        req_ptr.* = http_connection.openRequestWithTimeout(transport, .POST, uri, .{
+        req_ptr.* = http_connection.openTransportRequestWithTimeout(transport, .POST, uri, .{
             // 保持禁用陈旧池连接；跨 provider 的 process-wide connection_gate 限制并发握手。
             .keep_alive = false,
             // The key rides in a header; a 3xx is reported, not followed.
@@ -560,7 +565,7 @@ pub const OpenAIClient = struct {
             // cannot read.
             .headers = .{ .accept_encoding = .omit },
             .extra_headers = extra_headers,
-        }, abort, client_mod.effectiveConnectTimeoutMs(self.stream_idle_timeout_ms, self.connect_timeout_ms)) catch |raw_err| {
+        }, abort, client_mod.effectiveConnectTimeoutMs(self.stream_idle_timeout_ms, self.connect_timeout_ms), proxied != null) catch |raw_err| {
             if (raw_err == error.Aborted or client_mod.cancelled(abort)) {
                 log.warnId("openai", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
                 return error.Aborted;

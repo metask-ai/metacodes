@@ -9055,6 +9055,7 @@ metacodes-core.client.Client.RefreshFn: const = *const fn (ctx: *anyopaque, allo
 metacodes-core.client.Client.AbortableRefreshFn: const = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8, abort: ?*const AbortSignal) anyerror![]u8
 metacodes-core.client.Client.allocator: std.mem.Allocator
 metacodes-core.client.Client.http_client: http.Client
+metacodes-core.client.Client.observe_io: http_connection.ObservedIo
 metacodes-core.client.Client.credential: credential_mod.Credential
 metacodes-core.client.Client.model: []const u8
 metacodes-core.client.Client.model_mutex: sync.Mutex = .{}
@@ -9937,6 +9938,7 @@ metacodes-core.api_openai.OpenAIClient.base_url: ?[]const u8
 metacodes-core.api_openai.OpenAIClient.web_search: ?types.WebSearchRoute = null
 metacodes-core.api_openai.OpenAIClient.model: []const u8
 metacodes-core.api_openai.OpenAIClient.http_client: http.Client
+metacodes-core.api_openai.OpenAIClient.observe_io: http_connection.ObservedIo
 metacodes-core.api_openai.OpenAIClient.abort_registry: provider_mod.RequestAbortRegistry = .{}
 metacodes-core.api_openai.OpenAIClient.stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS
 metacodes-core.api_openai.OpenAIClient.stream_body_idle_timeout_ms: ?u64 = null
@@ -9990,6 +9992,7 @@ metacodes-core.api_gemini.GeminiClient.credential: credential_mod.Credential
 metacodes-core.api_gemini.GeminiClient.base_url: []const u8
 metacodes-core.api_gemini.GeminiClient.model: []const u8
 metacodes-core.api_gemini.GeminiClient.http_client: http.Client
+metacodes-core.api_gemini.GeminiClient.observe_io: http_connection.ObservedIo
 metacodes-core.api_gemini.GeminiClient.abort_registry: provider_mod.RequestAbortRegistry = .{}
 metacodes-core.api_gemini.GeminiClient.stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS
 metacodes-core.api_gemini.GeminiClient.stream_body_idle_timeout_ms: ?u64 = null
@@ -10033,6 +10036,7 @@ metacodes-core.api_bedrock.BedrockClient.credential: credential_mod.Credential
 metacodes-core.api_bedrock.BedrockClient.base_url: []const u8
 metacodes-core.api_bedrock.BedrockClient.model: []const u8
 metacodes-core.api_bedrock.BedrockClient.http_client: http.Client
+metacodes-core.api_bedrock.BedrockClient.observe_io: http_connection.ObservedIo
 metacodes-core.api_bedrock.BedrockClient.abort_registry: provider_mod.RequestAbortRegistry = .{}
 metacodes-core.api_bedrock.BedrockClient.stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS
 metacodes-core.api_bedrock.BedrockClient.stream_body_idle_timeout_ms: ?u64 = null

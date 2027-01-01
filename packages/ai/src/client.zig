@@ -736,6 +736,14 @@ fn noteProxyUnreachable(variable: []const u8, err: anyerror) void {
     model_error.noteTransportFailure(.connection, .retryable, std.fmt.bufPrint(&buf, "Could not reach the proxy set by {s}: {s}.", .{ variable, @errorName(err) }) catch "Could not reach the proxy.");
 }
 
+fn tunnelledSetupError(raw_err: anyerror, os_tag: std.Target.Os.Tag) anyerror {
+    const err = requestSetupError(raw_err, os_tag);
+    return switch (err) {
+        error.ConnectFailed, error.ConnectionResetByPeer => error.TlsInitializationFailed,
+        else => err,
+    };
+}
+
 pub fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, proxied: ?*const http_proxy.ProxiedClient, raw_err: anyerror) anyerror {
     const p = proxied orelse return requestSetupFailure(module, rid, raw_err);
     if (raw_err == error.Aborted) return error.Aborted;
@@ -748,7 +756,8 @@ pub fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, p
         model_error.noteTransportFailure(.connection, .not_retryable, detail);
         return error.ProxyRejected;
     };
-    const err = requestSetupError(raw_err, builtin.os.tag);
+    const tunnelled = if (p.tunnel) |*tunnel| tunnel.established else false;
+    const err = if (tunnelled) tunnelledSetupError(raw_err, builtin.os.tag) else requestSetupError(raw_err, builtin.os.tag);
     log.errId(module, rid, "proxy request setup failed ({s}): {s}", .{ p.variable, @errorName(err) });
     if (!isTransientNetworkError(err)) return error.RequestFailed;
     if (err == error.TlsInitializationFailed) return err;
@@ -997,6 +1006,7 @@ pub const Client = struct {
     pub const AbortableRefreshFn = token_refresh_mod.AbortableRefreshFn;
     allocator: std.mem.Allocator,
     http_client: http.Client,
+    observe_io: http_connection.ObservedIo,
     /// What every request authenticates with, read when its header is built
     /// (each attempt, retries included). A Session's clients share its
     /// replaceable cell (issue #336); the CLI's borrow fixed bytes.
@@ -1068,9 +1078,11 @@ pub const Client = struct {
         model: []const u8,
         base_url_override: ?[]const u8,
     ) Client {
+        const base_io = name_lookup.cancelable(http_connection.ObservedIo.unwrap(io));
         return .{
             .allocator = allocator,
-            .http_client = http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) },
+            .http_client = http.Client{ .allocator = allocator, .io = base_io },
+            .observe_io = http_connection.ObservedIo.init(base_io),
             .credential = .{ .fixed = api_key },
             .model = model,
             .base_url = base_url_override orelse ANTHROPIC_API_URL,
@@ -1083,6 +1095,7 @@ pub const Client = struct {
     pub fn deinit(client: *Client) void {
         client.token_refresh.deinit(client.allocator);
         client.abort_registry.deinit(client.allocator);
+        client.observe_io.unbind(&client.http_client);
         client.http_client.deinit();
         client.catalog.deinit();
         client.host_capabilities.deinit();
@@ -1319,6 +1332,7 @@ pub const Client = struct {
     }
 
     pub fn fetchModelsListWithin(client: *Client, page_timeout_ms: u32) ![]u8 {
+        client.observe_io.bind(&client.http_client);
         var status: u16 = 0;
         defer if (status != 0) {
             client.last_http_status = status;
@@ -1631,6 +1645,7 @@ pub const Client = struct {
         // process-wide connection_gate(MAX_CONNECTING_REQUESTS) 限制，不重新引入陈旧池连接。
         // std 只在收到响应头后才执行 keep_alive=false:receiveHead 失败它自己关连接,
         // 发送失败的连接靠 http_connection 丢弃。
+        client.observe_io.bind(&client.http_client);
         const manager = try http_connection.managerClient(&client.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
         var proxy_diag: http_proxy.Diagnostic = .{};
@@ -1639,7 +1654,7 @@ pub const Client = struct {
         } else null;
         errdefer http_proxy.releaseClient(proxied);
         const transport = manager orelse if (proxied) |p| &p.client else &client.http_client;
-        req_ptr.* = http_connection.openRequestWithTimeout(transport, .POST, uri, .{
+        req_ptr.* = http_connection.openTransportRequestWithTimeout(transport, .POST, uri, .{
             .keep_alive = false,
             // The key rides in a header; a redirect would carry it to another host.
             .redirect_behavior = no_redirects,
@@ -1653,7 +1668,7 @@ pub const Client = struct {
                 .{ .name = "content-type", .value = "application/json" },
                 .{ .name = auth.name, .value = auth.value },
             },
-        }, abort, effectiveConnectTimeoutMs(client.stream_idle_timeout_ms, client.connect_timeout_ms)) catch |raw_err| {
+        }, abort, effectiveConnectTimeoutMs(client.stream_idle_timeout_ms, client.connect_timeout_ms), proxied != null) catch |raw_err| {
             if (raw_err == error.Aborted or cancelled(abort)) {
                 log.warnId("client", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
                 return error.Aborted;
@@ -1934,14 +1949,14 @@ fn getModelsPage(
     } else null;
     defer http_proxy.releaseClient(proxied);
     const transport = manager orelse if (proxied) |p| &p.client else http_client;
-    var req = transport.request(.GET, uri, .{
+    var req = http_connection.callTransportRequestMode(transport, .GET, uri, .{
         .keep_alive = false, // 同 POST:不复用陈旧连接
         .redirect_behavior = no_redirects, // 同 POST:key 不随重定向去别的主机
         .extra_headers = &.{
             .{ .name = "anthropic-version", .value = "2023-06-01" },
             header,
         },
-    }) catch |err| {
+    }, proxied != null) catch |err| {
         if (proxied) |p| log.warn("client", "proxy request failed ({s}): {s}", .{ p.variable, @errorName(err) });
         return error.RequestFailed;
     };
@@ -3157,6 +3172,31 @@ test "a request that starts after a proxy failure reports its own failure" {
     try std.testing.expect(std.mem.indexOf(u8, said, "Proxy") == null);
 }
 
+test "a handshake reset inside an open proxy tunnel is a TLS failure, not an unreachable proxy" {
+    try std.testing.expectEqual(error.TlsInitializationFailed, tunnelledSetupError(error.Unexpected, .windows));
+    try std.testing.expectEqual(error.Unexpected, tunnelledSetupError(error.Unexpected, .macos));
+    try std.testing.expectEqual(error.ConnectionTimedOut, tunnelledSetupError(error.ConnectionTimedOut, .windows));
+    var host = "localhost".*;
+    var proxied = http_proxy.ProxiedClient{
+        .client = .{ .allocator = std.testing.allocator, .io = std.testing.io },
+        .proxy = .{ .protocol = .plain, .host = .{ .bytes = &host }, .authorization = null, .port = 8080, .supports_connect = true },
+        .tunnel = .{ .inner_io = std.testing.io, .proxy_host = .{ .bytes = &host }, .proxy_port = 8080, .target_host = &host, .target_port = 443, .authorization = null },
+        .host_bytes = &host,
+        .authorization = null,
+        .variable = "HTTPS_PROXY",
+    };
+    defer proxied.client.deinit();
+    last_error.clear();
+    defer last_error.clear();
+    const rid = log.genRequestId();
+    proxied.tunnel.?.established = true;
+    try std.testing.expectEqual(error.TlsInitializationFailed, requestSetupFailureVia("client", rid, &proxied, error.ConnectionResetByPeer));
+    try std.testing.expect(!last_error.holdsProxyDiagnosis());
+    proxied.tunnel.?.established = false;
+    try std.testing.expectEqual(error.ConnectionResetByPeer, requestSetupFailureVia("client", rid, &proxied, error.ConnectionResetByPeer));
+    try std.testing.expect(last_error.holdsProxyDiagnosis());
+}
+
 test "proxy connect timeouts use the pre-send budget and keep only the final diagnosis" {
     var host = "localhost".*;
     var proxied = http_proxy.ProxiedClient{
@@ -3187,4 +3227,169 @@ test "proxy connect timeouts use the pre-send budget and keep only the final dia
     try std.testing.expect(std.mem.indexOf(u8, said, "HTTPS_PROXY") != null);
     try std.testing.expect(std.mem.indexOf(u8, said, "ConnectionRefused") != null);
     try std.testing.expect(std.mem.indexOf(u8, said, "ConnectionTimedOut") == null);
+}
+
+test "Client: post-bind value move with poisoned old stack safely rebinds ObservedIo and preserves TLS disconnect observation" {
+    const pnet = @import("platform").net;
+    const EofServer = struct {
+        listener: pnet.Listener,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        accepted: std.atomic.Value(u32) = .init(0),
+        drained_ok: std.atomic.Value(u32) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                if (self.stop_flag.load(.acquire)) break;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                _ = self.accepted.fetchAdd(1, .acq_rel);
+                if (http_connection.drainTlsClientHelloForTest(conn)) {
+                    _ = self.drained_ok.fetchAdd(1, .acq_rel);
+                }
+                pnet.shutdownSocket(conn);
+                pnet.closeSocket(conn);
+            }
+        }
+    };
+    const RstServer = struct {
+        listener: pnet.Listener,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        accepted: std.atomic.Value(u32) = .init(0),
+        rst_applied: std.atomic.Value(u32) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                if (self.stop_flag.load(.acquire)) break;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                _ = self.accepted.fetchAdd(1, .acq_rel);
+                _ = http_connection.drainTlsClientHelloForTest(conn);
+                if (http_connection.setSocketLingerZeroForTest(conn)) {
+                    _ = self.rst_applied.fetchAdd(1, .acq_rel);
+                }
+                pnet.closeSocket(conn);
+            }
+        }
+    };
+    const ExpectKind = enum { eof, rst };
+    const Expect = struct {
+        fn err(client: *Client, expected: anyerror, kind: ExpectKind, res: anyerror!RequestResult) !void {
+            if (res) |val| {
+                switch (val) {
+                    .full_body => |fb| client.allocator.free(fb.body),
+                    .streaming_response => |sr| {
+                        if (sr.abort_registry) |reg| reg.unregister(sr.request);
+                        sr.request.deinit();
+                        client.allocator.destroy(sr.request);
+                        http_connection.releaseManagerClient(sr.manager_client);
+                        http_proxy.releaseClient(sr.proxied_client);
+                    },
+                }
+                http_connection.printTlsObsDiagnostic(expected, null);
+                return error.TestExpectedError;
+            } else |actual| {
+                switch (kind) {
+                    .eof => try http_connection.expectTlsEofErrorForTest(expected, actual),
+                    .rst => try http_connection.expectTlsRstErrorForTest(expected, actual),
+                }
+            }
+        }
+    };
+
+    const listener = try pnet.listenLoopback(0, 8);
+    var srv = EofServer{ .listener = listener };
+    var srv_started = false;
+    defer {
+        if (srv_started) {
+            srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(srv.listener.sock);
+            srv.thread.join();
+        }
+        pnet.closeSocket(srv.listener.sock);
+    }
+    srv.thread = try std.Thread.spawn(.{}, EofServer.run, .{&srv});
+    srv_started = true;
+
+    const rst_listener = try pnet.listenLoopback(0, 8);
+    var rst_srv = RstServer{ .listener = rst_listener };
+    var rst_srv_started = false;
+    defer {
+        if (rst_srv_started) {
+            rst_srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(rst_srv.listener.sock);
+            rst_srv.thread.join();
+        }
+        pnet.closeSocket(rst_srv.listener.sock);
+    }
+    rst_srv.thread = try std.Thread.spawn(.{}, RstServer.run, .{&rst_srv});
+    rst_srv_started = true;
+
+    var io_rt = @import("platform").signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/v1/messages", .{srv.listener.port});
+
+    var old_client = Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+    _ = old_client.provider();
+    try std.testing.expectEqual(@as(usize, 0), old_client.observe_io.bound_self.load(.acquire));
+
+    old_client.observe_io.bind(&old_client.http_client);
+    try std.testing.expectEqual(@intFromPtr(&old_client.observe_io), old_client.observe_io.bound_self.load(.acquire));
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&old_client.observe_io)), old_client.http_client.io.userdata);
+
+    var moved_client = old_client;
+    @memset(@as([*]volatile u8, @ptrCast(&old_client))[0..@sizeOf(Client)], 0xaa);
+    moved_client.http_client.now = std.Io.Clock.real.now(io_rt.io());
+    try Expect.err(
+        &moved_client,
+        error.ConnectionResetByPeer,
+        .eof,
+        moved_client.doRequest("{}", false, null, null, 1024),
+    );
+    try std.testing.expectEqual(@intFromPtr(&moved_client.observe_io), moved_client.observe_io.bound_self.load(.acquire));
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&moved_client.observe_io)), moved_client.http_client.io.userdata);
+
+    var moved_again = moved_client;
+    @memset(@as([*]volatile u8, @ptrCast(&moved_client))[0..@sizeOf(Client)], 0xaa);
+    defer moved_again.deinit();
+
+    _ = moved_again.provider();
+    try std.testing.expectEqual(@intFromPtr(&moved_client.observe_io), moved_again.observe_io.bound_self.load(.acquire));
+    try Expect.err(
+        &moved_again,
+        error.ConnectionResetByPeer,
+        .eof,
+        moved_again.doRequest("{}", false, null, null, 1024),
+    );
+    try std.testing.expectEqual(@intFromPtr(&moved_again.observe_io), moved_again.observe_io.bound_self.load(.acquire));
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&moved_again.observe_io)), moved_again.http_client.io.userdata);
+    try std.testing.expectEqual(@as(u32, 2), srv.accepted.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), srv.drained_ok.load(.acquire));
+
+    {
+        var bound_before_move = Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        bound_before_move.observe_io.bind(&bound_before_move.http_client);
+        var direct_deinit_client = bound_before_move;
+        @memset(@as([*]volatile u8, @ptrCast(&bound_before_move))[0..@sizeOf(Client)], 0xaa);
+        direct_deinit_client.deinit();
+    }
+
+    {
+        var rst_url_buf: [64]u8 = undefined;
+        const rst_url = try std.fmt.bufPrint(&rst_url_buf, "https://127.0.0.1:{d}/v1/messages", .{rst_srv.listener.port});
+        var rst_client = Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), "k", "claude-3-5-haiku-20241022", rst_url);
+        defer rst_client.deinit();
+        rst_client.http_client.now = std.Io.Clock.real.now(io_rt.io());
+        try Expect.err(
+            &rst_client,
+            error.ConnectionResetByPeer,
+            .rst,
+            rst_client.doRequest("{}", false, null, null, 1024),
+        );
+        try std.testing.expectEqual(@as(u32, 1), rst_srv.accepted.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), rst_srv.rst_applied.load(.acquire));
+    }
 }

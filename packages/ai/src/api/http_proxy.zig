@@ -2,6 +2,7 @@ const std = @import("std");
 const platform = @import("platform");
 const platform_paths = platform.paths;
 const log = @import("metacodes-base").util.log;
+const http_connection = @import("http_connection.zig");
 
 pub const Error = error{
     OutOfMemory,
@@ -63,6 +64,7 @@ const TunnelIo = struct {
     target_port: u16,
     authorization: ?[]const u8,
     rejected_status: ?u16 = null,
+    established: bool = false,
 
     fn io(self: *TunnelIo) std.Io {
         return .{
@@ -114,6 +116,7 @@ const TunnelIo = struct {
             if (status >= 400 and status < 500 and status != 408 and status != 429) self.rejected_status = status;
             return error.ConnectionRefused;
         }
+        self.established = true;
         return stream.socket;
     }
 };
@@ -228,6 +231,10 @@ const tunnel_vtable: std.Io.VTable = blk: {
     break :blk table;
 };
 
+pub fn isTunnelIo(io_val: std.Io) bool {
+    return io_val.vtable == &tunnel_vtable;
+}
+
 pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Error!?*ProxiedClient {
     const scheme_protocol = std.http.Client.Protocol.fromUri(uri) orelse return null;
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
@@ -317,6 +324,7 @@ pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Err
                 },
                 .variable = chosen.name,
             };
+            http_connection.noteTunnelVtable(&tunnel_vtable);
             proxied.client.io = proxied.tunnel.?.io();
         },
     }
@@ -1063,4 +1071,277 @@ test "the notice is claimed when the request really connects directly" {
     var diag: Diagnostic = .{};
     try std.testing.expect((try openFor(&client, "http://api.example.test/v1/messages", &diag)) == null);
     try std.testing.expect(!claimUnsupportedNotice());
+}
+
+test "ObservedIo: HTTPS CONNECT tunnel via http_proxy disables direct TLS observation across fast, concurrent, fallback, and GET paths while NO_PROXY bypass keeps it enabled" {
+    const pnet = platform.net;
+
+    const ProxyEnv = struct {
+        saved: [PROXY_ENV_NAMES.len]?[:0]u8 = .{null} ** PROXY_ENV_NAMES.len,
+
+        fn capture() !@This() {
+            var guard: @This() = .{};
+            errdefer guard.restore();
+            for (PROXY_ENV_NAMES, 0..) |name, idx| {
+                guard.saved[idx] = try platform_paths.envUtf8(std.testing.allocator, std.mem.span(name));
+                platform_paths.unsetEnv(name);
+            }
+            return guard;
+        }
+
+        fn restore(self: *@This()) void {
+            for (PROXY_ENV_NAMES, 0..) |name, idx| {
+                if (self.saved[idx]) |val| {
+                    platform_paths.setEnv(name, val.ptr);
+                    std.testing.allocator.free(val);
+                    self.saved[idx] = null;
+                } else {
+                    platform_paths.unsetEnv(name);
+                }
+            }
+        }
+    };
+
+    const ConnectThenEofProxy = struct {
+        listener: pnet.Listener,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        connects: std.atomic.Value(u32) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                if (self.stop_flag.load(.acquire)) break;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                var req_buf: [2048]u8 = undefined;
+                var got: usize = 0;
+                while (got < req_buf.len) {
+                    if (!pnet.pollReadable(conn, 2_000)) break;
+                    const n = pnet.recv(conn, req_buf[got..]);
+                    if (n <= 0) break;
+                    got += @intCast(n);
+                    if (std.mem.indexOf(u8, req_buf[0..got], "\r\n\r\n") != null) break;
+                }
+                if (std.mem.startsWith(u8, req_buf[0..got], "CONNECT api.example.test:")) {
+                    _ = self.connects.fetchAdd(1, .acq_rel);
+                    const ok_head = "HTTP/1.1 200 Connection Established\r\n\r\n";
+                    var sent: usize = 0;
+                    while (sent < ok_head.len) {
+                        const w = pnet.send(conn, ok_head[sent..]);
+                        if (w <= 0) break;
+                        sent += @intCast(w);
+                    }
+                    _ = http_connection.drainTlsClientHelloForTest(conn);
+                }
+                pnet.shutdownSocket(conn);
+                pnet.closeSocket(conn);
+            }
+        }
+    };
+
+    const DirectEofServer = struct {
+        listener: pnet.Listener,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        drained: std.atomic.Value(u32) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                if (self.stop_flag.load(.acquire)) break;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                if (http_connection.drainTlsClientHelloForTest(conn)) {
+                    _ = self.drained.fetchAdd(1, .acq_rel);
+                }
+                pnet.shutdownSocket(conn);
+                pnet.closeSocket(conn);
+            }
+        }
+    };
+
+    var proxy_env = try ProxyEnv.capture();
+    defer proxy_env.restore();
+
+    var connect_srv = ConnectThenEofProxy{ .listener = try pnet.listenLoopback(0, 16) };
+    var connect_started = false;
+    defer {
+        if (connect_started) {
+            connect_srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(connect_srv.listener.sock);
+            connect_srv.thread.join();
+        }
+        pnet.closeSocket(connect_srv.listener.sock);
+    }
+    connect_srv.thread = try std.Thread.spawn(.{}, ConnectThenEofProxy.run, .{&connect_srv});
+    connect_started = true;
+
+    var direct_srv = DirectEofServer{ .listener = try pnet.listenLoopback(0, 8) };
+    var direct_started = false;
+    defer {
+        if (direct_started) {
+            direct_srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(direct_srv.listener.sock);
+            direct_srv.thread.join();
+        }
+        pnet.closeSocket(direct_srv.listener.sock);
+    }
+    direct_srv.thread = try std.Thread.spawn(.{}, DirectEofServer.run, .{&direct_srv});
+    direct_started = true;
+
+    const dead_probe = try pnet.listenLoopback(0, 1);
+    const dead_port = dead_probe.port;
+    pnet.closeSocket(dead_probe.sock);
+
+    var io_rt = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+
+    const base_io = platform.name_lookup.cancelable(io_rt.io());
+    var obs = http_connection.ObservedIo.init(base_io);
+    var client: std.http.Client = .{
+        .allocator = std.testing.allocator,
+        .io = base_io,
+        .now = std.Io.Clock.real.now(io_rt.io()),
+    };
+    defer {
+        obs.unbind(&client);
+        client.deinit();
+    }
+    obs.bind(&client);
+
+    const https_uri = try std.Uri.parse("https://api.example.test/v1/messages");
+    const models_uri = try std.Uri.parse("https://api.example.test/v1/models");
+
+    {
+        var proxy_url_buf: [64:0]u8 = undefined;
+        const proxy_url = try std.fmt.bufPrintZ(&proxy_url_buf, "http://127.0.0.1:{d}", .{connect_srv.listener.port});
+        platform_paths.setEnv("HTTPS_PROXY", proxy_url.ptr);
+
+        var diag: Diagnostic = .{};
+        const proxied = (try openClient(&client, https_uri, &diag)) orelse return error.TestExpectedProxiedClient;
+        defer releaseClient(proxied);
+        proxied.client.now = std.Io.Clock.real.now(io_rt.io());
+
+        try std.testing.expect(isTunnelIo(proxied.client.io));
+        try std.testing.expect(!http_connection.shouldObserveTlsMode(&proxied.client, https_uri, true));
+        try std.testing.expect(!http_connection.shouldObserveTlsMode(&proxied.client, https_uri, false));
+
+        http_connection.clearLastTlsAttemptObsForTest();
+        try std.testing.expectError(
+            error.TlsInitializationFailed,
+            http_connection.openTransportRequestWithTimeout(&proxied.client, .POST, https_uri, .{}, null, 0, true),
+        );
+        try std.testing.expect(!http_connection.lastTlsAttemptObsForTest().active);
+
+        http_connection.clearLastTlsAttemptObsForTest();
+        try std.testing.expectError(
+            error.TlsInitializationFailed,
+            http_connection.openTransportRequestWithTimeout(&proxied.client, .POST, https_uri, .{}, null, http_connection.DEFAULT_CONNECT_TIMEOUT_MS, true),
+        );
+        try std.testing.expect(!http_connection.lastTlsAttemptObsForTest().active);
+
+        http_connection.clearLastTlsAttemptObsForTest();
+        try std.testing.expectError(
+            error.TlsInitializationFailed,
+            http_connection.callTransportRequestMode(&proxied.client, .GET, models_uri, .{}, true),
+        );
+        try std.testing.expect(!http_connection.lastTlsAttemptObsForTest().active);
+
+        const NoConcurrentIo = struct {
+            fn failConcurrent(
+                _: ?*anyopaque,
+                _: usize,
+                _: std.mem.Alignment,
+                _: []const u8,
+                _: std.mem.Alignment,
+                _: *const fn (*const anyopaque, *anyopaque) void,
+            ) std.Io.ConcurrentError!*std.Io.AnyFuture {
+                return error.ConcurrencyUnavailable;
+            }
+
+            fn wrap(inner: std.Io) std.Io {
+                const S = struct {
+                    var table: std.Io.VTable = undefined;
+                };
+                S.table = inner.vtable.*;
+                S.table.concurrent = failConcurrent;
+                return .{ .userdata = inner.userdata, .vtable = &S.table };
+            }
+        };
+
+        var fallback_obs = http_connection.ObservedIo.init(NoConcurrentIo.wrap(base_io));
+        var fallback_client: std.http.Client = .{
+            .allocator = std.testing.allocator,
+            .io = fallback_obs.io(),
+            .now = std.Io.Clock.real.now(io_rt.io()),
+        };
+        defer fallback_client.deinit();
+        var fallback_diag: Diagnostic = .{};
+        const fallback_proxied = (try openClient(&fallback_client, https_uri, &fallback_diag)) orelse return error.TestExpectedProxiedClient;
+        defer releaseClient(fallback_proxied);
+        fallback_proxied.client.now = std.Io.Clock.real.now(io_rt.io());
+
+        http_connection.clearLastTlsAttemptObsForTest();
+        try std.testing.expectError(
+            error.TlsInitializationFailed,
+            http_connection.openTransportRequestWithTimeout(&fallback_proxied.client, .POST, https_uri, .{}, null, http_connection.DEFAULT_CONNECT_TIMEOUT_MS, true),
+        );
+        try std.testing.expect(!http_connection.lastTlsAttemptObsForTest().active);
+        try std.testing.expectEqual(@as(u32, 4), connect_srv.connects.load(.acquire));
+    }
+
+    {
+        var dead_url_buf: [64:0]u8 = undefined;
+        const dead_url = try std.fmt.bufPrintZ(&dead_url_buf, "http://127.0.0.1:{d}", .{dead_port});
+        platform_paths.setEnv("HTTPS_PROXY", dead_url.ptr);
+
+        var diag: Diagnostic = .{};
+        const dead_proxied = (try openClient(&client, https_uri, &diag)) orelse return error.TestExpectedProxiedClient;
+        defer releaseClient(dead_proxied);
+
+        http_connection.clearLastTlsAttemptObsForTest();
+        try std.testing.expectError(
+            error.ConnectionRefused,
+            http_connection.openTransportRequestWithTimeout(&dead_proxied.client, .POST, https_uri, .{}, null, http_connection.DEFAULT_CONNECT_TIMEOUT_MS, true),
+        );
+        try std.testing.expect(!http_connection.lastTlsAttemptObsForTest().active);
+
+        platform_paths.setEnv("NO_PROXY", "api.example.test");
+        var bypass_url_buf: [80]u8 = undefined;
+        const bypass_url = try std.fmt.bufPrint(&bypass_url_buf, "https://api.example.test:{d}/v1/messages", .{direct_srv.listener.port});
+        const bypass_uri = try std.Uri.parse(bypass_url);
+        var bypass_diag: Diagnostic = .{};
+        try std.testing.expect((try openClient(&client, bypass_uri, &bypass_diag)) == null);
+        try std.testing.expect(http_connection.shouldObserveTlsMode(&client, bypass_uri, false));
+
+        const LoopbackLookup = struct {
+            fn resolve(
+                _: std.Io.net.HostName,
+                io: std.Io,
+                answers: *platform.name_lookup.Answers,
+                options: std.Io.net.HostName.LookupOptions,
+            ) std.Io.net.HostName.LookupError!void {
+                defer answers.close(io);
+                answers.putOne(io, .{ .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = options.port } } }) catch return;
+            }
+        };
+        platform.name_lookup.replaceSystemLookupForTest(LoopbackLookup.resolve);
+        defer platform.name_lookup.replaceSystemLookupForTest(null);
+
+        http_connection.clearLastTlsAttemptObsForTest();
+        if (http_connection.openTransportRequestWithTimeout(&client, .POST, bypass_uri, .{}, null, http_connection.DEFAULT_CONNECT_TIMEOUT_MS, false)) |req| {
+            var opened = req;
+            opened.deinit();
+            return error.TestExpectedError;
+        } else |actual| {
+            try http_connection.expectTlsEofErrorForTest(error.ConnectionResetByPeer, actual);
+        }
+        try std.testing.expect(http_connection.lastTlsAttemptObsForTest().active);
+        try std.testing.expectEqual(@as(u32, 1), direct_srv.drained.load(.acquire));
+
+        var waited_ms: u32 = 0;
+        while (platform.name_lookup.inFlight() != 0) : (waited_ms += 5) {
+            if (waited_ms >= 10_000) return error.TestUnexpectedResult;
+            try io_rt.io().sleep(.fromMilliseconds(5), .awake);
+        }
+    }
 }

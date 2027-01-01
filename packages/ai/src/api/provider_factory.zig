@@ -397,6 +397,7 @@ pub fn makeProviderWithOptions(
                 a.destroy(c);
             }
             c.* = client_mod.Client.initWithBaseUrl(a, io_rt.io(), "", model, base_url);
+            c.observe_io.bind(&c.http_client);
             c.credential = credential;
             c.dialect_resolver = dialect_resolver;
             c.declared_dialect = options.dialect;
@@ -416,6 +417,7 @@ pub fn makeProviderWithOptions(
             const c = try a.create(openai_mod.OpenAIClient);
             errdefer a.destroy(c);
             c.* = openai_mod.OpenAIClient.init(a, io_rt.io(), "", model, base_url);
+            c.observe_io.bind(&c.http_client);
             c.credential = credential;
             errdefer c.deinit();
             c.protocol = openai_protocol;
@@ -438,6 +440,7 @@ pub fn makeProviderWithOptions(
             const c = try a.create(gemini_mod.GeminiClient);
             errdefer a.destroy(c);
             c.* = gemini_mod.GeminiClient.init(a, io_rt.io(), "", model, base_url);
+            c.observe_io.bind(&c.http_client);
             c.credential = credential;
             errdefer c.deinit();
             c.dialect_resolver = dialect_resolver;
@@ -457,6 +460,7 @@ pub fn makeProviderWithOptions(
             const c = try a.create(bedrock_mod.BedrockClient);
             errdefer a.destroy(c);
             c.* = bedrock_mod.BedrockClient.init(a, io_rt.io(), "", model, base_url);
+            c.observe_io.bind(&c.http_client);
             c.credential = credential;
             errdefer c.deinit();
             c.dialect_resolver = dialect_resolver;
@@ -591,6 +595,7 @@ fn makeWebSearchClient(
     const c = try a.create(client_mod.Client);
     errdefer a.destroy(c);
     c.* = client_mod.Client.initWithBaseUrl(a, io, "", route.model, route.url);
+    c.observe_io.bind(&c.http_client);
     c.dialect_resolver = dialect_resolver;
     switch (route.source) {
         .same_offer => {

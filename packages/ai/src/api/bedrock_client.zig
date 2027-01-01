@@ -81,6 +81,7 @@ pub const BedrockClient = struct {
     base_url: []const u8,
     model: []const u8,
     http_client: http.Client,
+    observe_io: http_connection.ObservedIo,
     abort_registry: provider_mod.RequestAbortRegistry = .{},
     stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     stream_body_idle_timeout_ms: ?u64 = null,
@@ -106,12 +107,14 @@ pub const BedrockClient = struct {
     last_context_window_numbers: error_class.ContextWindowNumbers = .{},
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, api_key: []const u8, model: []const u8, base_url: ?[]const u8) BedrockClient {
+        const base_io = name_lookup.cancelable(http_connection.ObservedIo.unwrap(io));
         return .{
             .allocator = allocator,
             .credential = .{ .fixed = api_key },
             .base_url = base_url orelse DEFAULT_BEDROCK_BASE,
             .model = model,
-            .http_client = http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) },
+            .http_client = http.Client{ .allocator = allocator, .io = base_io },
+            .observe_io = http_connection.ObservedIo.init(base_io),
             .stream_idle_timeout_ms = client_mod.streamIdleTimeoutMsFromEnv(),
             .stream_body_idle_timeout_ms = client_mod.streamBodyIdleTimeoutMsFromEnv(),
         };
@@ -119,6 +122,7 @@ pub const BedrockClient = struct {
 
     pub fn deinit(self: *BedrockClient) void {
         self.abort_registry.deinit(self.allocator);
+        self.observe_io.unbind(&self.http_client);
         self.http_client.deinit();
         if (self.catalog) |*catalog| catalog.deinit();
         self.host_capabilities.deinit();
@@ -349,13 +353,14 @@ pub const BedrockClient = struct {
             return credential_mod.requestError(err);
         };
         defer secure.free(self.allocator, auth.value);
+        self.observe_io.bind(&self.http_client);
         var proxy_diag: http_proxy.Diagnostic = .{};
         const proxied = http_proxy.openClient(&self.http_client, uri, &proxy_diag) catch |err| {
             return client_mod.requestProxyFailure("bedrock", rid, err, proxy_diag.variable);
         };
         errdefer http_proxy.releaseClient(proxied);
         const transport = if (proxied) |p| &p.client else &self.http_client;
-        req_ptr.* = http_connection.openRequestWithTimeout(transport, .POST, uri, .{
+        req_ptr.* = http_connection.openTransportRequestWithTimeout(transport, .POST, uri, .{
             .keep_alive = false,
             .redirect_behavior = no_redirects,
             // The body is read raw (`response.reader`), so ask for it
@@ -368,7 +373,7 @@ pub const BedrockClient = struct {
                 .{ .name = "accept", .value = "application/vnd.amazon.eventstream" },
                 .{ .name = auth.name, .value = auth.value },
             },
-        }, abort, client_mod.effectiveConnectTimeoutMs(self.stream_idle_timeout_ms, self.connect_timeout_ms)) catch |raw_err| {
+        }, abort, client_mod.effectiveConnectTimeoutMs(self.stream_idle_timeout_ms, self.connect_timeout_ms), proxied != null) catch |raw_err| {
             if (raw_err == error.Aborted or client_mod.cancelled(abort)) {
                 log.warnId("bedrock", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
                 return error.Aborted;
