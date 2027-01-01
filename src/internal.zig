@@ -34,6 +34,7 @@ pub const api = struct {
     pub const gemini_client = @import("metacodes-ai").api.gemini_client;
     pub const gemini_signatures = @import("metacodes-ai").api.gemini_signatures;
     pub const http_connection = @import("metacodes-ai").api.http_connection;
+    pub const http_proxy = @import("metacodes-ai").api.http_proxy;
     pub const http_status = @import("metacodes-ai").api.http_status;
     pub const image_capability = @import("metacodes-ai").api.image_capability;
     pub const last_error = @import("metacodes-ai").api.last_error;

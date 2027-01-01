@@ -377,7 +377,7 @@ fn clearProxyDiagnosis() void {
 fn noteConnectRetryEnd(err: anyerror, attempts: u32) void {
     switch (err) {
         // HTTP 状态类:失败现场(body)已记,只补尝试次数。
-        error.Unauthorized, error.RateLimited, error.ServerError, error.BadGateway, error.ServiceUnavailable, error.HttpError, error.ContextWindowExceeded => last_error.noteAttempts(attempts),
+        error.Unauthorized, error.RateLimited, error.ServerError, error.BadGateway, error.ServiceUnavailable, error.HttpError, error.ContextWindowExceeded, error.ProxyRejected => last_error.noteAttempts(attempts),
         // 连接类:无 HTTP 响应没走 HTTP 失败报告,现场在这里补记。
         else => {
             // doRequest 已记录具体底层错误（例如 TlsInitializationFailed）；
@@ -739,6 +739,15 @@ fn noteProxyUnreachable(variable: []const u8, err: anyerror) void {
 pub fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, proxied: ?*const http_proxy.ProxiedClient, raw_err: anyerror) anyerror {
     const p = proxied orelse return requestSetupFailure(module, rid, raw_err);
     if (raw_err == error.Aborted) return error.Aborted;
+    if (p.tunnel) |*tunnel| if (tunnel.rejected_status) |status| {
+        var buf: [96]u8 = undefined;
+        const kind = "Proxy rejected CONNECT";
+        const detail = std.fmt.bufPrint(&buf, kind ++ ": HTTP {d}, set by {s}", .{ status, p.variable }) catch unreachable;
+        log.errId(module, rid, "{s}", .{detail});
+        last_error.recordNamed(kind, detail[kind.len + 2 ..]);
+        model_error.noteTransportFailure(.connection, .not_retryable, detail);
+        return error.ProxyRejected;
+    };
     const err = requestSetupError(raw_err, builtin.os.tag);
     log.errId(module, rid, "proxy request setup failed ({s}): {s}", .{ p.variable, @errorName(err) });
     if (!isTransientNetworkError(err)) return error.RequestFailed;

@@ -62,6 +62,7 @@ const TunnelIo = struct {
     target_host: []const u8,
     target_port: u16,
     authorization: ?[]const u8,
+    rejected_status: ?u16 = null,
 
     fn io(self: *TunnelIo) std.Io {
         return .{
@@ -108,9 +109,11 @@ const TunnelIo = struct {
         sendConnectRequest(self.inner_io, &stream, self.target_host, self.target_port, self.authorization) catch {
             return error.ConnectionRefused;
         };
-        readConnectResponse(self.inner_io, &stream) catch {
+        const status = readConnectResponse(self.inner_io, &stream) catch return error.ConnectionRefused;
+        if (status != 200) {
+            if (status >= 400 and status < 500 and status != 408 and status != 429) self.rejected_status = status;
             return error.ConnectionRefused;
-        };
+        }
         return stream.socket;
     }
 };
@@ -138,7 +141,7 @@ fn sendConnectRequest(
     try w.interface.flush();
 }
 
-fn readConnectResponse(io: std.Io, stream: *std.Io.net.Stream) !void {
+fn readConnectResponse(io: std.Io, stream: *std.Io.net.Stream) !u16 {
     var rbuf: [1]u8 = undefined;
     var r = stream.reader(io, &rbuf);
     var head: [MAX_CONNECT_RESPONSE_BYTES]u8 = undefined;
@@ -150,19 +153,14 @@ fn readConnectResponse(io: std.Io, stream: *std.Io.net.Stream) !void {
         if (len >= 4 and std.mem.eql(u8, head[len - 4 .. len], "\r\n\r\n")) {
             const line_end = std.mem.indexOf(u8, head[0..len], "\r\n") orelse return error.InvalidResponse;
             const status_line = head[0..line_end];
-            if (!isConnectOkStatus(status_line)) return error.TunnelRejected;
-            return;
+            if (status_line.len < 12 or (status_line.len > 12 and status_line[12] != ' ')) return error.InvalidResponse;
+            if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 ") and !std.mem.startsWith(u8, status_line, "HTTP/1.0 ")) return error.InvalidResponse;
+            const digits = status_line[9..12];
+            for (digits) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidResponse;
+            return std.fmt.parseUnsigned(u16, digits, 10);
         }
     }
     return error.HeadersTooLarge;
-}
-
-fn isConnectOkStatus(status_line: []const u8) bool {
-    const ok_11 = std.mem.startsWith(u8, status_line, "HTTP/1.1 200");
-    const ok_10 = std.mem.startsWith(u8, status_line, "HTTP/1.0 200");
-    if (!ok_11 and !ok_10) return false;
-    if (status_line.len == 12) return true;
-    return status_line[12] == ' ';
 }
 
 fn buildForwardFn(comptime name: []const u8, comptime Fn: type) Fn {
