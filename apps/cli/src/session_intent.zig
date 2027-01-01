@@ -72,6 +72,7 @@ pub const BUILTIN_VERBS = [_]VerbSpec{
     .{ .name = "permissions", .class = .local },
     .{ .name = "memory", .class = .local, .takes_args = true }, // edit 走 $EDITOR(tty),终端宏
     .{ .name = "terminal-setup", .class = .local, .takes_args = true }, // 改的是本机终端的配置,只对终端前端有意义
+    .{ .name = "language", .class = .local, .takes_args = true },
     // 离线渲染测试钩子(终端专属)
     .{ .name = "task-test", .class = .local, .colon_payload = true, .test_only = true, .repl_only = true },
     .{ .name = "task-test-done", .class = .local, .colon_payload = true, .test_only = true, .repl_only = true },
@@ -190,7 +191,53 @@ pub fn unregistered(raw: []const u8) ?Unregistered {
     return .{ .name = name };
 }
 
+pub fn closestCommand(name: []const u8) ?[]const u8 {
+    if (name.len == 0) return null;
+    var best: ?[]const u8 = null;
+    var best_dist: usize = 3;
+    var best_len_diff: usize = 0;
+    for (BUILTIN_VERBS) |spec| {
+        if (spec.repl_only or spec.hidden or spec.test_only) continue;
+        const dist = editDistance(name, spec.name) orelse continue;
+        const len_diff = if (name.len > spec.name.len) name.len - spec.name.len else spec.name.len - name.len;
+        if (dist == 0 or dist >= name.len) continue;
+        if (dist > best_dist or (dist == best_dist and len_diff >= best_len_diff)) continue;
+        best = spec.name;
+        best_dist = dist;
+        best_len_diff = len_diff;
+    }
+    return best;
+}
+
+fn editDistance(a: []const u8, b: []const u8) ?usize {
+    const max_len: usize = 48;
+    if (a.len > max_len or b.len > max_len) return null;
+    var row_prev2: [max_len + 1]usize = undefined;
+    var row_prev: [max_len + 1]usize = undefined;
+    var row_curr: [max_len + 1]usize = undefined;
+    for (0..b.len + 1) |j| row_prev[j] = j;
+    for (1..a.len + 1) |i| {
+        row_curr[0] = i;
+        const ai = std.ascii.toLower(a[i - 1]);
+        for (1..b.len + 1) |j| {
+            const bj = std.ascii.toLower(b[j - 1]);
+            const cost: usize = if (ai == bj) 0 else 1;
+            var v = @min(@min(row_prev[j] + 1, row_curr[j - 1] + 1), row_prev[j - 1] + cost);
+            if (i > 1 and j > 1 and ai == std.ascii.toLower(b[j - 2]) and std.ascii.toLower(a[i - 2]) == bj) {
+                v = @min(v, row_prev2[j - 2] + 1);
+            }
+            row_curr[j] = v;
+        }
+        row_prev2 = row_prev;
+        row_prev = row_curr;
+    }
+    return row_prev[b.len];
+}
+
 pub fn unregisteredNote(buffer: []u8, name: []const u8) []const u8 {
+    if (closestCommand(name)) |suggestion| {
+        return std.fmt.bufPrint(buffer, "/{s} is not a registered command or skill, so it was sent as a message. Did you mean /{s}?", .{ name, suggestion }) catch "";
+    }
     return std.fmt.bufPrint(buffer, "/{s} is not a registered command or skill, so it was sent as a message.", .{name}) catch "";
 }
 
@@ -323,8 +370,14 @@ test "unregistered: a / line whose name is no command name is plain text" {
 }
 
 test "unregisteredNote: the words metacodes-tui shows" {
-    var buffer: [256]u8 = undefined;
+    var buffer: [320]u8 = undefined;
     try testing.expectEqualStrings("/vim is not a registered command or skill, so it was sent as a message.", unregisteredNote(&buffer, "vim"));
+    try testing.expectEqualStrings("/modle is not a registered command or skill, so it was sent as a message. Did you mean /model?", unregisteredNote(&buffer, "modle"));
+    try testing.expectEqualStrings("/clera is not a registered command or skill, so it was sent as a message. Did you mean /clear?", unregisteredNote(&buffer, "clera"));
+    try testing.expectEqualStrings("/MODLE is not a registered command or skill, so it was sent as a message. Did you mean /model?", unregisteredNote(&buffer, "MODLE"));
+    try testing.expectEqualStrings("/nope is not a registered command or skill, so it was sent as a message. Did you mean /mode?", unregisteredNote(&buffer, "nope"));
+    try testing.expect(closestCommand("x") == null);
+    try testing.expect(closestCommand("") == null);
     const longest = "n" ** max_invocation_name;
     try testing.expect(unregisteredNote(&buffer, longest).len > longest.len);
 }

@@ -101,8 +101,8 @@ pub fn kgDiagnosis(allocator: std.mem.Allocator, kg: ?*@import("metacodes-intern
     const env_config_path_owned = try platform_paths.envOwnedZ(allocator, "METACODES_KG_CONFIG");
     defer if (env_config_path_owned) |p| allocator.free(p);
     const env_config_path: ?[]const u8 = env_config_path_owned;
-    const env_triple = std.c.getenv("METACODES_KG_URL") != null or std.c.getenv("METACODES_KG_API_KEY") != null or
-        std.c.getenv("METACODES_KG_EXPECTED_BUILD_ID") != null;
+    const env_triple = platform_paths.envIsPresent("METACODES_KG_URL") or platform_paths.envIsPresent("METACODES_KG_API_KEY") or
+        platform_paths.envIsPresent("METACODES_KG_EXPECTED_BUILD_ID");
     const default_path: ?[]u8 = if (!is_cli and !env_triple and env_config_path == null and state_root.len > 0)
         try std.fmt.allocPrint(allocator, "{s}/kg/daemon.json", .{state_root})
     else
@@ -364,7 +364,14 @@ fn runDoctor(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io:
         doctor.writeJson(&out.writer, &report)
     else if (human)
         doctor.writeHuman(&out.writer, &report, .{
-            .color = std.c.getenv("NO_COLOR") == null and !std.mem.eql(u8, if (std.c.getenv("TERM")) |t| std.mem.span(t) else "", "dumb"),
+            .color = !platform_paths.envIsPresent("NO_COLOR") and !blk: {
+                var term_buf: [64]u8 = undefined;
+                const term = switch (platform_paths.envRaw("TERM", &term_buf)) {
+                    .value => |v| v,
+                    else => "",
+                };
+                break :blk std.mem.eql(u8, term, "dumb");
+            },
             .home = platform_paths.homeDir(),
         })
     else

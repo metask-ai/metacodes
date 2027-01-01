@@ -27,6 +27,7 @@ import io
 import os
 import re
 import shutil
+import socketserver
 import subprocess
 import sys
 import tarfile
@@ -70,7 +71,7 @@ def posix_shells():
 # check) and records the arguments of the install it is asked to do.
 STUB = """#!/bin/sh
 if [ "$1" = install ] && [ "$2" = --help ]; then
-  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}{shared_option}{verbose_option}{sdk_option}" >&2
+  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}{shared_option}{verbose_option}{sdk_option}{alias_option}" >&2
   exit 0
 fi
 printf '%s\\n' "$@" > "$STUB_ARGV"
@@ -87,7 +88,7 @@ class InstallShTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def unit(self, version, guards, sources=False, parent=None, shared_state=False, verbose=False, drops_sdk=False):
+    def unit(self, version, guards, sources=False, parent=None, shared_state=False, verbose=False, drops_sdk=False, no_alias=False):
         """A release unit of `version`; `guards`: its install refuses
         downgrades; `sources`: it can record where it came from."""
         unit = Path(tempfile.mkdtemp(dir=parent or self.tmp, prefix="unit-"))
@@ -103,7 +104,9 @@ class InstallShTest(unittest.TestCase):
                 "{source_options}", " [--release-base <url> | --checkout <dir>]" if sources else ""
             ).replace("{shared_option}", " [--shared-state]" if shared_state else "").replace(
                 "{verbose_option}", " [--verbose]" if verbose else ""
-            ).replace("{sdk_option}", " [--sdk <agentcore-bundle-dir> | --no-sdk]" if drops_sdk else ""),
+            ).replace("{sdk_option}", " [--sdk <agentcore-bundle-dir> | --no-sdk]" if drops_sdk else "").replace(
+                "{alias_option}", " [--no-alias]" if no_alias else ""
+            ),
             encoding="utf-8",
         )
         exe.chmod(0o755)
@@ -313,6 +316,54 @@ class InstallShTest(unittest.TestCase):
         self.assertTrue(self.alive(daemon))
         self.assertTrue(prefix.exists())
 
+    def test_uninstall_refuses_session_whose_arguments_mention_kgd_without_killing_it(self):
+        prefix = self.prefix("0.6.0")
+        host, daemon = self.tinykg_service(prefix)
+        session = self.spawn_detached('exec -a "$1/bin/metacodes -p explain kgd" sleep 300', "session", str(prefix.resolve()))
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertIn(f"pids: {session}", err)
+        self.assertTrue(self.alive(session))
+        self.assertTrue(self.alive(host))
+        self.assertTrue(self.alive(daemon))
+        self.assertTrue(prefix.exists())
+
+    def test_uninstall_refuses_session_under_prefix_path_containing_kgd_without_killing_it(self):
+        prefix = self.tmp / "my kgd dir" / "opt" / "metacodes"
+        record = prefix / "etc" / "metacodes"
+        record.mkdir(parents=True)
+        (record / "install.json").write_text(
+            '{\n  "schema_version": "metacodes-install-v1",\n  "version": "0.6.0",\n  "state_root": "state"\n}\n',
+            encoding="utf-8",
+        )
+        session = self.spawn_detached('exec -a "$1/bin/metacodes" sleep 300', "session", str(prefix.resolve()))
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertIn(f"pids: {session}", err)
+        self.assertTrue(self.alive(session))
+        self.assertTrue(prefix.exists())
+
+    def test_uninstall_stops_single_engine_metacodes_kgd_service(self):
+        prefix = self.prefix("0.19.0")
+        phys = prefix.resolve()
+        script = (
+            'exec -a "$1/bin/metacodes --state-dir $1/state kgd" bash -c '
+            '\'(exec -a "$0/vendor/tinykg/tinykgd --store $0/state/kg/store.kg.v2" sleep 300) & '
+            'child=$!; trap "kill $child; exit 0" TERM; wait\' "$1"'
+        )
+        host = self.spawn_detached(script, "service", str(phys))
+        daemon = self.wait_for_child(host)
+        self.addCleanup(self.kill_quietly, daemon)
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertEqual(code, 0, err)
+        self.assertIn("stopped this install's TinyKG service", err)
+        self.assertFalse(self.alive(host))
+        self.assertFalse(self.alive(daemon))
+        self.assertFalse(prefix.exists())
+
     def test_uninstall_leaves_a_sibling_install_whose_name_extends_this_ones_alone(self):
         prefix = self.prefix("0.6.0")
         sibling = (self.tmp / "opt" / "metacodes-dev").resolve()
@@ -329,6 +380,467 @@ class InstallShTest(unittest.TestCase):
         self.assertTrue(self.alive(daemon))
         self.assertTrue(self.alive(session))
         self.assertTrue(sibling.is_dir())
+
+    def write_install_record(self, prefix, version="0.19.0", state_root="state"):
+        record = prefix / "etc" / "metacodes"
+        record.mkdir(parents=True, exist_ok=True)
+        (record / "install.json").write_text(
+            f'{{\n  "schema_version": "metacodes-install-v1",\n  "version": "{version}",\n  "state_root": "{state_root}"\n}}\n',
+            encoding="utf-8",
+        )
+        return prefix
+
+    def test_uninstall_delegates_to_installed_metacodes_uninstall_and_preserves_output_and_exit_code(self):
+        with self.subTest("delegates stdout, stderr, exit 0, and METACODES_LAUNCHER"):
+            prefix = self.write_install_record(self.tmp / "opt" / "delegate-ok")
+            trace = self.tmp / "delegate-ok.trace"
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = uninstall ] && [ "${2:-}" = --help ]; then\n'
+                '  echo "usage: metacodes uninstall"\n'
+                '  echo "A state root inside the prefix keeps its project-rules folder."\n'
+                "  exit 0\n"
+                "fi\n"
+                'printf \'%s\\n\' "argv:$*" "launcher:${METACODES_LAUNCHER:-}" > "$TRACE_FILE"\n'
+                'echo "uninstall-stdout"\n'
+                'echo "uninstall-stderr" >&2\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            exe.chmod(0o755)
+            link_dir = self.tmp / "links"
+            link_dir.mkdir()
+            launcher = link_dir / "metacodes"
+            launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            completed = subprocess.run(
+                ["/bin/sh", str(INSTALL_SH), "--prefix", str(prefix), "--link", str(link_dir), "--uninstall"],
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "HOME": str(self.tmp / "home"),
+                    "TRACE_FILE": str(trace),
+                    "LC_ALL": "en_US.UTF-8",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(completed.stdout, "uninstall-stdout\n")
+            self.assertEqual(completed.stderr, "uninstall-stderr\n")
+            self.assertEqual(trace.read_text(encoding="utf-8").splitlines(), ["argv:uninstall", f"launcher:{launcher}"])
+            self.assertTrue(prefix.is_dir())
+
+        with self.subTest("preserves non-zero exit code and clears METACODES_LAUNCHER with --no-link"):
+            prefix = self.write_install_record(self.tmp / "opt" / "delegate-fail")
+            trace = self.tmp / "delegate-fail.trace"
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = uninstall ] && [ "${2:-}" = --help ]; then\n'
+                '  echo "usage: metacodes uninstall"\n'
+                '  echo "A state root inside the prefix keeps its project-rules folder."\n'
+                "  exit 0\n"
+                "fi\n"
+                'printf \'%s\\n\' "argv:$*" "launcher:${METACODES_LAUNCHER:-}" > "$TRACE_FILE"\n'
+                'echo "err-out"\n'
+                'echo "err-msg" >&2\n'
+                "exit 2\n",
+                encoding="utf-8",
+            )
+            exe.chmod(0o755)
+
+            completed = subprocess.run(
+                ["/bin/sh", str(INSTALL_SH), "--no-link", "--prefix", str(prefix), "--uninstall"],
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "HOME": str(self.tmp / "home"),
+                    "METACODES_LAUNCHER": "/stale/launcher",
+                    "TRACE_FILE": str(trace),
+                    "LC_ALL": "en_US.UTF-8",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 2, completed.stderr)
+            self.assertEqual(completed.stdout, "err-out\n")
+            self.assertEqual(completed.stderr, "err-msg\n")
+            self.assertEqual(trace.read_text(encoding="utf-8").splitlines(), ["argv:uninstall", "launcher:"])
+            self.assertTrue(prefix.is_dir())
+
+        with self.subTest("does not delegate through a symlinked bin/metacodes"):
+            prefix = self.write_install_record(self.tmp / "opt" / "delegate-symlink")
+            outside = self.tmp / "outside-exe"
+            trace = self.tmp / "delegate-symlink.trace"
+            outside.write_text(
+                "#!/bin/sh\n"
+                'echo called > "$TRACE_FILE"\n'
+                'echo "usage: metacodes uninstall"\n'
+                'echo "A state root inside the prefix keeps its project-rules folder."\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            outside.chmod(0o755)
+            (prefix / "bin").mkdir(parents=True)
+            (prefix / "bin" / "metacodes").symlink_to(outside)
+
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"TRACE_FILE": str(trace)})
+            self.assertEqual(code, 0, err)
+            self.assertFalse(trace.exists())
+            self.assertFalse(prefix.exists())
+
+        with self.subTest("does not delegate to 0.18.x binary lacking project-rules protection"):
+            prefix = self.write_install_record(self.tmp / "opt" / "delegate-legacy-018", version="0.18.2")
+            trace = self.tmp / "delegate-legacy-018.trace"
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = uninstall ] && [ "${2:-}" = --help ]; then\n'
+                '  echo "usage: metacodes uninstall"\n'
+                "  exit 0\n"
+                "fi\n"
+                'echo delegated > "$TRACE_FILE"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            exe.chmod(0o755)
+            rule = prefix / "state" / "custom" / "project-rules" / "rule.md"
+            rule.parent.mkdir(parents=True)
+            rule.write_text("rule", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"TRACE_FILE": str(trace)})
+            self.assertNotEqual(code, 0, err)
+            self.assertFalse(trace.exists())
+            self.assertIn(f"({rule.parent.resolve()})", err)
+            self.assertIn("manually", err)
+            self.assertEqual(rule.read_text(encoding="utf-8"), "rule")
+
+        with self.subTest("does not delegate to 0.18.x binary when METASK_HOME overlaps prefix"):
+            prefix = self.write_install_record(self.tmp / "opt" / "delegate-legacy-metask", version="0.18.2")
+            trace = self.tmp / "delegate-legacy-metask.trace"
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = uninstall ] && [ "${2:-}" = --help ]; then\n'
+                '  echo "usage: metacodes uninstall"\n'
+                "  exit 0\n"
+                "fi\n"
+                'echo delegated > "$TRACE_FILE"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            exe.chmod(0o755)
+            shared = prefix / "state" / ".metask"
+            marker = shared / "marker.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+
+            code, err, _ = self.install(
+                None,
+                prefix,
+                "--uninstall",
+                env={"TRACE_FILE": str(trace), "METASK_HOME": str(shared)},
+            )
+            self.assertNotEqual(code, 0, err)
+            self.assertFalse(trace.exists())
+            self.assertIn("overlaps the shared metask directory", err)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+    def test_uninstall_fallback_refuses_project_rules_and_session_data_and_gives_manual_guidance(self):
+        with self.subTest("old binary without uninstall refuses when project-rules exist"):
+            prefix = self.write_install_record(self.tmp / "opt" / "fallback-rules", version="0.10.0")
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text('#!/bin/sh\necho "usage: metacodes [options]"\nexit 0\n', encoding="utf-8")
+            exe.chmod(0o755)
+            rule = prefix / "state" / "projects" / "0123456789abcdef" / "project-rules" / "rule.md"
+            rule.parent.mkdir(parents=True)
+            rule.write_text("rule", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn(f"({(prefix / 'state' / 'projects').resolve()})", err)
+            self.assertIn("manually", err)
+            self.assertEqual(rule.read_text(encoding="utf-8"), "rule")
+
+        with self.subTest("standalone project-rules without projects or sessions ancestor is matched directly"):
+            prefix = self.write_install_record(self.tmp / "opt" / "fallback-standalone-rules", version="0.10.0")
+            rule = prefix / "state" / "custom" / "project-rules" / "rule.md"
+            rule.parent.mkdir(parents=True)
+            rule.write_text("rule", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn(f"({rule.parent.resolve()})", err)
+            self.assertIn("manually", err)
+            self.assertEqual(rule.read_text(encoding="utf-8"), "rule")
+
+        with self.subTest("broken binary refuses when project session transcripts exist"):
+            prefix = self.write_install_record(self.tmp / "opt" / "fallback-transcript")
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            exe.chmod(0o755)
+            transcript = prefix / "state" / "projects" / "0123456789abcdef" / "sess-1" / "transcript.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("{}\n", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn(f"({(prefix / 'state' / 'projects').resolve()})", err)
+            self.assertIn("manually", err)
+            self.assertEqual(transcript.read_text(encoding="utf-8"), "{}\n")
+
+        for transcript_name in ("transcript.jsonl", "transcript.jsonl.1"):
+            with self.subTest(f"standalone {transcript_name} without projects or sessions ancestor is matched directly"):
+                prefix = self.write_install_record(self.tmp / "opt" / f"fallback-standalone-{transcript_name}")
+                transcript = prefix / "state" / "custom" / transcript_name
+                transcript.parent.mkdir(parents=True)
+                transcript.write_text("{}\n", encoding="utf-8")
+
+                code, err, _ = self.install(None, prefix, "--uninstall")
+                self.assertNotEqual(code, 0, err)
+                self.assertIn(f"({transcript.resolve()})", err)
+                self.assertIn("manually", err)
+                self.assertEqual(transcript.read_text(encoding="utf-8"), "{}\n")
+
+        with self.subTest("missing binary refuses when sessions directory has data"):
+            prefix = self.write_install_record(self.tmp / "opt" / "fallback-sessions")
+            marker = prefix / "state" / "sessions" / "keep.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn(f"({(prefix / 'state' / 'sessions').resolve()})", err)
+            self.assertIn("manually", err)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+        with self.subTest("unreadable directory fails closed"):
+            if os.geteuid() != 0:
+                prefix = self.write_install_record(self.tmp / "opt" / "fallback-unreadable")
+                sealed = prefix / "state" / "projects" / "0123456789abcdef"
+                rule = sealed / "project-rules" / "rule.md"
+                rule.parent.mkdir(parents=True)
+                rule.write_text("rule", encoding="utf-8")
+                sealed.chmod(0o000)
+                self.addCleanup(lambda: sealed.exists() and sealed.chmod(0o755))
+
+                code, err, _ = self.install(None, prefix, "--uninstall")
+                if sealed.exists():
+                    sealed.chmod(0o755)
+                self.assertNotEqual(code, 0, err)
+                self.assertIn(f"cannot inspect {prefix.resolve()} for project rules or session data", err)
+                self.assertTrue((prefix / "etc" / "metacodes" / "install.json").is_file())
+                self.assertEqual(rule.read_text(encoding="utf-8"), "rule")
+
+        with self.subTest("clean old binary install without rules or sessions removes cleanly"):
+            prefix = self.write_install_record(self.tmp / "opt" / "fallback-clean", version="0.10.0")
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text('#!/bin/sh\necho "usage: metacodes [options]"\nexit 0\n', encoding="utf-8")
+            exe.chmod(0o755)
+            (prefix / "state" / "projects").mkdir(parents=True)
+            (prefix / "state" / "config.json").write_text("{}", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertEqual(code, 0, err)
+            self.assertFalse(prefix.exists())
+
+    def test_uninstall_fallback_refuses_prefix_or_state_overlapping_shared_metask(self):
+        with self.subTest("prefix contains METASK_HOME"):
+            prefix = self.write_install_record(self.tmp / "opt" / "contains-metask")
+            shared = prefix / "state" / ".metask"
+            marker = shared / "marker.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": str(shared)})
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("it overlaps the shared metask directory", err)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+        with self.subTest("prefix inside METASK_HOME"):
+            shared = self.tmp / "shared-metask"
+            marker = shared / "marker.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+            prefix = self.write_install_record(shared / "install")
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": str(shared)})
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("it overlaps the shared metask directory", err)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+            self.assertTrue(prefix.is_dir())
+
+        with self.subTest("prefix inside default HOME/.metask"):
+            default_metask = self.tmp / "home" / ".metask"
+            marker = default_metask / "marker.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+            prefix = self.write_install_record(default_metask / "install")
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("it overlaps the shared metask directory", err)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+            self.assertTrue(prefix.is_dir())
+
+        with self.subTest("invalid or dangling METASK_HOME fails closed"):
+            prefix = self.write_install_record(self.tmp / "opt" / "bad-metask")
+            dangling = self.tmp / "dangling-metask"
+            dangling.symlink_to(self.tmp / "never-created")
+            for bad, expected in (
+                ("rel/metask", "METASK_HOME (rel/metask) is not a valid absolute path"),
+                (str(dangling), "could not safely verify overlap with the shared metask directory"),
+            ):
+                code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": bad})
+                self.assertNotEqual(code, 0, err)
+                self.assertIn(expected, err)
+                self.assertTrue((prefix / "etc" / "metacodes" / "install.json").is_file())
+
+        with self.subTest("symlinked state pointing to METASK_HOME is refused"):
+            shared = self.tmp / "external-metask"
+            marker = shared / "marker.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+            prefix = self.write_install_record(self.tmp / "opt" / "linked-state")
+            (prefix / "state").symlink_to(shared, target_is_directory=True)
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": str(shared)})
+            self.assertNotEqual(code, 0, err)
+            self.assertIn(
+                f"{prefix.resolve() / 'state'} overlaps the shared metask directory {shared.resolve()}",
+                err,
+            )
+            self.assertTrue((prefix / "state").is_symlink())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+    def test_uninstall_fallback_refuses_ambiguous_state_root_and_resolves_symlinked_prefixes(self):
+        with self.subTest("empty state_root is refused"):
+            prefix = self.write_install_record(self.tmp / "opt" / "empty-state-root", state_root="")
+            (prefix / "config.json").write_text("{}", encoding="utf-8")
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("empty state_root", err)
+            self.assertEqual((prefix / "config.json").read_text(encoding="utf-8"), "{}")
+
+        for label, bad_state in (
+            ("dot state_root", "."),
+            ("parent state_root", ".."),
+        ):
+            with self.subTest(label):
+                prefix = self.write_install_record(self.tmp / "opt" / f"bad-{label.replace(' ', '-')}", state_root=bad_state)
+                (prefix / "config.json").write_text("{}", encoding="utf-8")
+                code, err, _ = self.install(None, prefix, "--uninstall")
+                self.assertNotEqual(code, 0, err)
+                self.assertIn("equals or contains the install prefix", err)
+                self.assertEqual((prefix / "config.json").read_text(encoding="utf-8"), "{}")
+
+        with self.subTest("absolute state_root equal to prefix through symlinked parent is refused"):
+            real_parent = self.tmp / "real-parent-eq"
+            real_parent.mkdir()
+            link_parent = self.tmp / "link-parent-eq"
+            link_parent.symlink_to(real_parent, target_is_directory=True)
+            prefix = self.write_install_record(real_parent / "mc", state_root=f"{link_parent}/mc//")
+            (prefix / "config.json").write_text("{}", encoding="utf-8")
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("equals or contains the install prefix", err)
+            self.assertEqual((prefix / "config.json").read_text(encoding="utf-8"), "{}")
+
+        with self.subTest("relative --prefix and extra slashes through symlinked parent still enforce shared metask overlap"):
+            real_parent = self.tmp / "real-parent-rel"
+            real_parent.mkdir()
+            link_parent = self.tmp / "link-parent-rel"
+            link_parent.symlink_to(real_parent, target_is_directory=True)
+            shared = self.tmp / "shared-via-symlink"
+            marker = shared / "marker.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+            prefix = self.write_install_record(real_parent / "mc", state_root=f"{link_parent}/mc/state")
+            (prefix / "state").symlink_to(shared, target_is_directory=True)
+
+            rel_run = subprocess.run(
+                ["/bin/sh", str(INSTALL_SH), "--no-link", "--no-sdk", "--prefix", "./mc", "--uninstall"],
+                cwd=str(link_parent),
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "HOME": str(self.tmp / "home"),
+                    "METASK_HOME": str(shared),
+                    "LC_ALL": "en_US.UTF-8",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertNotEqual(rel_run.returncode, 0, rel_run.stderr)
+            self.assertIn("overlaps the shared metask directory", rel_run.stderr)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+            slash_run = subprocess.run(
+                ["/bin/sh", str(INSTALL_SH), "--no-link", "--no-sdk", "--prefix", f"{link_parent}/mc//", "--uninstall"],
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "HOME": str(self.tmp / "home"),
+                    "METASK_HOME": str(shared),
+                    "LC_ALL": "en_US.UTF-8",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertNotEqual(slash_run.returncode, 0, slash_run.stderr)
+            self.assertIn("overlaps the shared metask directory", slash_run.stderr)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+        with self.subTest("relative --prefix with non-physical absolute inside state_root removes clean install"):
+            real_parent = self.tmp / "real-parent-clean"
+            real_parent.mkdir()
+            link_parent = self.tmp / "link-parent-clean"
+            link_parent.symlink_to(real_parent, target_is_directory=True)
+            prefix = self.write_install_record(real_parent / "mc", state_root=f"{link_parent}/mc/state")
+            (prefix / "state").mkdir()
+            (prefix / "state" / "config.json").write_text("{}", encoding="utf-8")
+
+            clean_run = subprocess.run(
+                ["/bin/sh", str(INSTALL_SH), "--no-link", "--no-sdk", "--prefix", "./mc", "--uninstall"],
+                cwd=str(link_parent),
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "HOME": str(self.tmp / "home"),
+                    "LC_ALL": "en_US.UTF-8",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(clean_run.returncode, 0, clean_run.stderr)
+            self.assertFalse(prefix.exists())
+
+        with self.subTest("relative HOME fails closed"):
+            prefix = self.write_install_record(self.tmp / "opt" / "rel-home")
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"HOME": "rel/home"})
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("HOME (rel/home) is not a valid absolute path", err)
+            self.assertTrue((prefix / "etc" / "metacodes" / "install.json").is_file())
 
     def run_without_home(self, home, *options, shell="/bin/sh"):
         argv_file = self.tmp / "argv"
@@ -1226,6 +1738,254 @@ class InstallShTest(unittest.TestCase):
                 self.assertEqual(recorded["release-build"][:3], ["--staticlib", rows[target]["rust_target"], rows[target]["cli_target"]])
                 self.assertNotIn("zig-agentcore:archive", recorded)
 
+    def test_no_link_passes_no_alias_only_when_unit_supports_it(self):
+        new_unit = self.unit("0.19.3", guards=True, sources=True, shared_state=True, drops_sdk=True, no_alias=True)
+        old_unit = self.unit("0.19.2", guards=True, sources=True, shared_state=True, drops_sdk=True, no_alias=False)
+        prefix = self.prefix(None)
+
+        code, err, argv = self.install(new_unit, prefix, "--no-link")
+        self.assertEqual(code, 0, err)
+        self.assertIn("--no-alias", argv)
+
+        code, err, argv = self.install(old_unit, prefix, "--no-link")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("--no-alias", argv)
+
+        link_dir = self.tmp / "home" / ".local" / "bin"
+        link_dir.mkdir(parents=True, exist_ok=True)
+        argv_file = self.tmp / "argv-linked"
+        completed = subprocess.run(
+            ["/bin/sh", str(INSTALL_SH), "--no-sdk", "--prefix", str(prefix), "--link", str(link_dir), str(new_unit)],
+            env={
+                "PATH": os.environ.get("PATH", os.defpath),
+                "HOME": str(self.tmp / "home"),
+                "STUB_ARGV": str(argv_file),
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        linked_argv = argv_file.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("--no-alias", linked_argv)
+
+    def test_existing_launcher_ignores_metacode_alias(self):
+        home = self.tmp / "home"
+        prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+        link_dir = home / ".local" / "bin"
+        link_dir.mkdir(parents=True, exist_ok=True)
+        exe_path = f"{prefix.resolve()}/bin/metacodes"
+        launcher_text = (
+            "#!/bin/sh\n"
+            "# metacodes launcher written by `metacodes install`\n"
+            'export METACODES_LAUNCHER="$0"\n'
+            f"exec '{exe_path}' \"$@\"\n"
+        )
+        (link_dir / "mc-custom").write_text(launcher_text, encoding="utf-8")
+        (link_dir / "metacode").write_text(launcher_text, encoding="utf-8")
+
+        unit = self.unit("0.19.3", guards=True, sources=True, shared_state=True, drops_sdk=True, no_alias=True)
+        argv_file = self.tmp / "argv-existing"
+        completed = subprocess.run(
+            ["/bin/sh", str(INSTALL_SH), "--no-sdk", "--prefix", str(prefix), "--link", str(link_dir), str(unit)],
+            env={
+                "PATH": os.environ.get("PATH", os.defpath),
+                "HOME": str(home),
+                "STUB_ARGV": str(argv_file),
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        argv = argv_file.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--link-name", argv)
+        self.assertEqual(argv[argv.index("--link-name") + 1], "mc-custom")
+
+    def test_uninstall_fallback_cleans_metacode_alias_and_restores_proven_legacy(self):
+        for shell in posix_shells():
+            with self.subTest(shell=shell, case="restore-proven-legacy"):
+                case_dir = Path(tempfile.mkdtemp(dir=self.tmp, prefix="fb-restore-"))
+                home = case_dir / "home"
+                prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+                link_dir = home / ".local" / "bin"
+                link_dir.mkdir(parents=True, exist_ok=True)
+                data_dir = case_dir / "metacode-data"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                exe_path = f"{prefix.resolve()}/bin/metacodes"
+                launcher_text = (
+                    "#!/bin/sh\n"
+                    "# metacodes launcher written by `metacodes install`\n"
+                    f"exec '{exe_path}' \"$@\"\n"
+                )
+                (link_dir / "metacodes").write_text(launcher_text, encoding="utf-8")
+                (link_dir / "metacode").write_text(launcher_text, encoding="utf-8")
+                legacy_bytes = b"\x7fELF\x00\x01binary\"format\":\"metacode-distribution-identity-v1\",\"product_version\":\"0.2.33\"\x00end"
+                (link_dir / "metacode-legacy").write_bytes(legacy_bytes)
+                (data_dir / "install.json").write_text(
+                    f'{{"source":"website-install-script","install_dir":"{link_dir.resolve()}","installed_version":"0.2.33"}}\n',
+                    encoding="utf-8",
+                )
+
+                completed = subprocess.run(
+                    [shell, str(INSTALL_SH), "--uninstall", "--prefix", str(prefix)],
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "HOME": str(home),
+                        "METACODE_DATA_DIR": str(data_dir),
+                    },
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertFalse(prefix.exists())
+                self.assertFalse((link_dir / "metacodes").exists())
+                self.assertFalse((link_dir / "metacode-legacy").exists())
+                self.assertEqual((link_dir / "metacode").read_bytes(), legacy_bytes)
+                self.assertIn("restored", completed.stderr)
+
+            with self.subTest(shell=shell, case="no-record-leaves-legacy"):
+                case_dir = Path(tempfile.mkdtemp(dir=self.tmp, prefix="fb-norec-"))
+                home = case_dir / "home"
+                prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+                link_dir = home / ".local" / "bin"
+                link_dir.mkdir(parents=True, exist_ok=True)
+                data_dir = case_dir / "metacode-data"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                exe_path = f"{prefix.resolve()}/bin/metacodes"
+                launcher_text = (
+                    "#!/bin/sh\n"
+                    "# metacodes launcher written by `metacodes install`\n"
+                    f"exec '{exe_path}' \"$@\"\n"
+                )
+                (link_dir / "metacodes").write_text(launcher_text, encoding="utf-8")
+                (link_dir / "metacode").write_text(launcher_text, encoding="utf-8")
+                (link_dir / "metacode-legacy").write_bytes(b"old-binary")
+
+                completed = subprocess.run(
+                    [shell, str(INSTALL_SH), "--uninstall", "--prefix", str(prefix)],
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "HOME": str(home),
+                        "METACODE_DATA_DIR": str(data_dir),
+                    },
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertFalse((link_dir / "metacode").exists())
+                self.assertEqual((link_dir / "metacode-legacy").read_bytes(), b"old-binary")
+                self.assertIn("metacode-legacy", completed.stderr)
+
+            with self.subTest(shell=shell, case="foreign-and-versioned"):
+                case_dir = Path(tempfile.mkdtemp(dir=self.tmp, prefix="fb-foreign-"))
+                home = case_dir / "home"
+                prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+                link_dir = home / ".local" / "bin"
+                link_dir.mkdir(parents=True, exist_ok=True)
+                (link_dir / "metacode").write_text("#!/bin/sh\necho third-party\n", encoding="utf-8")
+
+                completed = subprocess.run(
+                    [shell, str(INSTALL_SH), "--uninstall", "--prefix", str(prefix)],
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "HOME": str(home),
+                        "METACODE_DATA_DIR": str(case_dir / "empty-data"),
+                    },
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual((link_dir / "metacode").read_text(encoding="utf-8"), "#!/bin/sh\necho third-party\n")
+
+            with self.subTest(shell=shell, case="symlink-and-versioned-backup"):
+                case_dir = Path(tempfile.mkdtemp(dir=self.tmp, prefix="fb-ver-"))
+                home = case_dir / "home"
+                prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+                link_dir = home / ".local" / "bin"
+                link_dir.mkdir(parents=True, exist_ok=True)
+                data_dir = case_dir / "metacode-data"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                exe_path = f"{prefix.resolve()}/bin/metacodes"
+                launcher_text = (
+                    "#!/bin/sh\n"
+                    "# metacodes launcher written by `metacodes install`\n"
+                    f"exec '{exe_path}' \"$@\"\n"
+                )
+                (link_dir / "metacodes").write_text(launcher_text, encoding="utf-8")
+                (link_dir / "metacode").write_text(launcher_text, encoding="utf-8")
+                (link_dir / "metacode-legacy").write_bytes(b"unrelated-legacy")
+                ver_bytes = b"\x7fELF\x00\"format\":\"metacode-distribution-identity-v1\",\"product_version\":\"0.2.33\"\x00"
+                (link_dir / "metacode-legacy-0.2.33").write_bytes(ver_bytes)
+                (data_dir / "install.json").write_text(
+                    f'{{"source":"website-install-script","install_dir":"{link_dir.resolve()}","installed_version":"0.2.33"}}\n',
+                    encoding="utf-8",
+                )
+
+                completed = subprocess.run(
+                    [shell, str(INSTALL_SH), "--uninstall", "--prefix", str(prefix)],
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "HOME": str(home),
+                        "METACODE_DATA_DIR": str(data_dir),
+                    },
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertFalse((link_dir / "metacode-legacy-0.2.33").exists())
+                self.assertEqual((link_dir / "metacode").read_bytes(), ver_bytes)
+
+            with self.subTest(shell=shell, case="symlink-metacode-left-alone"):
+                case_dir = Path(tempfile.mkdtemp(dir=self.tmp, prefix="fb-sym-"))
+                home = case_dir / "home"
+                prefix = self.write_install_record(home / ".local" / "opt" / "metacodes", version="0.19.3")
+                link_dir = home / ".local" / "bin"
+                link_dir.mkdir(parents=True, exist_ok=True)
+                target_file = case_dir / "other-tool"
+                target_file.write_text("#!/bin/sh\necho keep\n", encoding="utf-8")
+                (link_dir / "metacode").symlink_to(target_file)
+
+                completed = subprocess.run(
+                    [shell, str(INSTALL_SH), "--uninstall", "--prefix", str(prefix)],
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "HOME": str(home),
+                        "METACODE_DATA_DIR": str(case_dir / "empty-data"),
+                    },
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertTrue((link_dir / "metacode").is_symlink())
+                self.assertEqual((link_dir / "metacode").resolve(), target_file.resolve())
+
 
 class ReleaseMirror:
     """A loopback copy of the releases page layout: `latest` redirects to
@@ -1284,7 +2044,14 @@ class ReleaseMirror:
                 if not head:
                     self.wfile.write(body)
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = str(host)
+                self.server_port = int(port)
+
+        self.server = _LoopbackHTTPServer(("127.0.0.1", 0), Handler)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}/r"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -1385,6 +2152,132 @@ class InstallPs1Test(unittest.TestCase):
         self.assertIn("exit 0 with no output", lines["empty"])
         self.assertIn("exit code 3", lines["failure"])
         self.assertEqual(lines["older"], "older: ok True")
+
+    @unittest.skipUnless(os.name == "nt", "install.ps1 end-to-end requires Windows")
+    def test_install_ps1_nopath_passes_no_path_only_when_supported_and_leaves_user_path_unchanged(self):
+        import winreg
+
+        shell = shutil.which("powershell")
+        self.assertIsNotNone(shell)
+        environ = {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cs = root / "stub.cs"
+            cs.write_text(
+                "using System;\n"
+                "using System.IO;\n"
+                "class P {\n"
+                "  static int Main(string[] args) {\n"
+                "    if (args.Length >= 2 && args[0] == \"install\" && args[1] == \"--help\") {\n"
+                "      Console.WriteLine(Environment.GetEnvironmentVariable(\"MC_STUB_HELP\") ?? \"\");\n"
+                "      return 0;\n"
+                "    }\n"
+                "    var outPath = Environment.GetEnvironmentVariable(\"MC_STUB_ARGV\");\n"
+                "    File.WriteAllLines(outPath, args);\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            unit = root / "unit"
+            (unit / "bin").mkdir(parents=True)
+            (unit / "manifest.json").write_text(
+                '{"schema_version":2,"vendor":"metask","name":"metacodes-cli","release":{"version":"0.19.3","channel":"pre"}}\n',
+                encoding="utf-8",
+            )
+            exe = unit / "bin" / "metacodes.exe"
+            build = subprocess.run(
+                [
+                    shell,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    f"Add-Type -Path '{cs}' -OutputAssembly '{exe}' -OutputType ConsoleApplication",
+                ],
+                env=environ,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+
+            def read_user_path():
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as key:
+                        return winreg.QueryValueEx(key, "Path")
+                except FileNotFoundError:
+                    return None
+
+            before = read_user_path()
+            argv_new = root / "argv-new.txt"
+            res_new = subprocess.run(
+                [
+                    shell,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(INSTALL_PS1),
+                    "-NoPath",
+                    "-Prefix",
+                    str(root / "prefix"),
+                    str(unit),
+                ],
+                env={
+                    **environ,
+                    "MC_STUB_HELP": "usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade] [--no-path] [--ensure-path]",
+                    "MC_STUB_ARGV": str(argv_new),
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(res_new.returncode, 0, res_new.stderr)
+            args_new = argv_new.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--no-path", args_new)
+            self.assertNotIn("--ensure-path", args_new)
+            self.assertEqual(read_user_path(), before)
+
+            argv_old = root / "argv-old.txt"
+            res_old = subprocess.run(
+                [
+                    shell,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(INSTALL_PS1),
+                    "-NoPath",
+                    "-Prefix",
+                    str(root / "prefix"),
+                    str(unit),
+                ],
+                env={
+                    **environ,
+                    "MC_STUB_HELP": "usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade]",
+                    "MC_STUB_ARGV": str(argv_old),
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(res_old.returncode, 0, res_old.stderr)
+            args_old = argv_old.read_text(encoding="utf-8").splitlines()
+            self.assertNotIn("--no-path", args_old)
+            self.assertNotIn("--ensure-path", args_old)
+            self.assertEqual(read_user_path(), before)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const util_json = @import("util/json.zig");
 const util_time = @import("util/time.zig");
 const pricing = @import("util/pricing.zig");
@@ -112,6 +113,31 @@ pub const EvaluationBudget = struct {
         return self.allowsBound(reserve_tokens, reserve_cost_usd);
     }
 
+    pub fn allowsRequestWithPending(
+        self: *const EvaluationBudget,
+        bound: request_gate.RequestBound,
+        pending: request_gate.UsageCharge,
+    ) bool {
+        const pending_tokens = pending.input_tokens +|
+            pending.output_tokens +|
+            pending.cache_read_input_tokens +|
+            pending.cache_creation_input_tokens;
+        const pending_cost_usd = pricing.computeCost(
+            self.rates,
+            pending.input_tokens,
+            pending.output_tokens,
+            pending.cache_read_input_tokens,
+            pending.cache_creation_input_tokens,
+        );
+        const reserve_tokens = bound.max_input_tokens +| bound.max_output_tokens +| pending_tokens;
+        const reserve_cost_usd = reserveCost(
+            self.rates,
+            bound.max_input_tokens,
+            bound.max_output_tokens,
+        ) + pending_cost_usd;
+        return self.allowsBound(reserve_tokens, reserve_cost_usd);
+    }
+
     fn allowsBound(
         self: *const EvaluationBudget,
         reserve_tokens: u64,
@@ -164,12 +190,24 @@ pub const EvaluationBudget = struct {
         return false;
     }
 
+    fn boundedRequestAllowedWithPending(
+        raw: *anyopaque,
+        bound: request_gate.RequestBound,
+        pending: request_gate.UsageCharge,
+    ) bool {
+        const self: *EvaluationBudget = @ptrCast(@alignCast(raw));
+        if (self.allowsRequestWithPending(bound, pending)) return true;
+        if (self.abort) |signal| signal.abort(.evaluation_budget);
+        return false;
+    }
+
     pub fn gate(self: *EvaluationBudget, abort: *AbortSignal) request_gate.Gate {
         self.abort = abort;
         return .{
             .ctx = @ptrCast(self),
             .allows_fn = requestAllowed,
             .allows_request_fn = boundedRequestAllowed,
+            .allows_request_with_pending_fn = boundedRequestAllowedWithPending,
         };
     }
 };
@@ -314,15 +352,21 @@ pub const RuntimeConfig = struct {
 };
 
 pub fn fromEnvironment(comptime Config: type, allocator: std.mem.Allocator) !?Config {
-    const raw_fd = std.c.getenv("METACODES_EVAL_METADATA_FD") orelse {
-        // A path-based evaluation channel can be replaced by the agent it
-        // is measuring. Refuse the legacy env instead of producing evidence
-        // that looks execution-grounded but is forgeable from a tool call.
-        if (std.c.getenv("METACODES_EVAL_METADATA") != null)
-            return error.InsecureEvaluationMetadataChannel;
-        return null;
+    var raw_fd_buf: [64]u8 = undefined;
+    const raw_fd = switch (platform_paths.envRaw("METACODES_EVAL_METADATA_FD", &raw_fd_buf)) {
+        .value => |v| v,
+        .empty => "",
+        .too_long => return error.InvalidEvaluationArtifactFd,
+        .unset => {
+            // A path-based evaluation channel can be replaced by the agent it
+            // is measuring. Refuse the legacy env instead of producing evidence
+            // that looks execution-grounded but is forgeable from a tool call.
+            if (platform_paths.envIsPresent("METACODES_EVAL_METADATA"))
+                return error.InsecureEvaluationMetadataChannel;
+            return null;
+        },
     };
-    const metadata_fd = try parseInheritedFd(std.mem.span(raw_fd));
+    const metadata_fd = try parseInheritedFd(raw_fd);
     try pfs.makeCloseOnExec(metadata_fd);
     defer pfs.close(metadata_fd);
     const bytes = try readFdAlloc(allocator, metadata_fd, 1024 * 1024);
@@ -330,9 +374,14 @@ pub fn fromEnvironment(comptime Config: type, allocator: std.mem.Allocator) !?Co
     var config = try fromBytes(Config, allocator, bytes);
     errdefer config.deinit();
 
-    const raw_events_fd = std.c.getenv("METACODES_EVAL_FD") orelse
-        return error.MissingEvaluationArtifactFd;
-    const events_fd = try parseInheritedFd(std.mem.span(raw_events_fd));
+    var raw_events_fd_buf: [64]u8 = undefined;
+    const raw_events_fd = switch (platform_paths.envRaw("METACODES_EVAL_FD", &raw_events_fd_buf)) {
+        .value => |v| v,
+        .empty => "",
+        .too_long => return error.InvalidEvaluationArtifactFd,
+        .unset => return error.MissingEvaluationArtifactFd,
+    };
+    const events_fd = try parseInheritedFd(raw_events_fd);
     errdefer pfs.close(events_fd);
     if (events_fd == metadata_fd) return error.InvalidEvaluationArtifactFd;
     try pfs.makeCloseOnExec(events_fd);

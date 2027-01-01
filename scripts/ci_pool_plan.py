@@ -215,7 +215,7 @@ def decide(switch: Optional[Switch], *, fast_path: str, suites: str, warm_cache:
     if fast_path == "true":
         return "hosted", "hosted: release fast path, the gates only check out"
     if suites == "false":
-        return "hosted", "hosted: documentation-only change, the gates only check out"
+        return "hosted", "hosted: no suite to run off Linux, the gates only report"
     if warm_cache == "true":
         return "both", "both: main's warm run fills the pool's and the hosted legs' cache lines"
     if not member_pr:

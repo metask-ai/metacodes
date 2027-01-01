@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socketserver
 import subprocess
 import tempfile
 import threading
@@ -45,6 +46,12 @@ def receipt_text(result):
 
 class Actor(http.server.ThreadingHTTPServer):
     daemon_threads = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
     def __init__(self, plan):
         super().__init__(("127.0.0.1", 0), Handler)

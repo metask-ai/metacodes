@@ -1,7 +1,7 @@
 //! Metask provider profile — the historical default path.
 //!
 //! Preserves today's behaviour exactly: the Anthropic messages wire protocol
-//! against `napi.metask-ai.com`, `METASK_API_KEY` as the environment alias, and
+//! against `www.metask-ai.com`, `METASK_API_KEY` as the environment alias, and
 //! bearer authentication. Output limits reuse `util/model.zig` so the profile
 //! cannot drift from the table the request builder already consults.
 
@@ -14,7 +14,7 @@ const pricing = @import("metacodes-base").util.pricing;
 
 const Slug = ids.Slug;
 
-pub const BASE_URL = "https://napi.metask-ai.com";
+pub const BASE_URL = "https://www.metask-ai.com";
 
 /// Anthropic-family context window when the provider catalog has not answered
 /// yet. Matches the existing `api/catalog.zig` fallback, so the offer view and
@@ -122,7 +122,7 @@ test "metask profile keeps the historical endpoint and environment alias" {
     try profile.validateProfile(PROFILE);
     var buffer: [256]u8 = undefined;
     const url = try CHANNELS[0].endpointFor(PROFILE.endpoint_policy, .anthropic_messages, null, &buffer);
-    try std.testing.expectEqualStrings("https://napi.metask-ai.com/v1/messages", url);
+    try std.testing.expectEqualStrings("https://www.metask-ai.com/v1/messages", url);
     try std.testing.expectEqualStrings("METASK_API_KEY", PROFILE.canonicalEnvAlias(.api_key).?);
 }
 
@@ -130,7 +130,7 @@ test "metask legacy profile keeps the historical messages route" {
     try profile.validateProfile(PROFILE);
     var buffer: [256]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "https://napi.metask-ai.com/v1/messages",
+        "https://www.metask-ai.com/v1/messages",
         try CHANNELS[0].endpointFor(PROFILE.endpoint_policy, .anthropic_messages, null, &buffer),
     );
     try std.testing.expect(CHANNELS[0].route(.openai_chat) == null);

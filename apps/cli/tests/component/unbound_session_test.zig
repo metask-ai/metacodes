@@ -134,7 +134,7 @@ const Case = struct {
             defer sub.close(testing.io);
             var entries = sub.iterate();
             while (try entries.next(testing.io)) |entry| {
-                if (!std.mem.eql(u8, entry.name, "memory")) found += 1;
+                if (!std.mem.eql(u8, entry.name, "memory") and !std.mem.eql(u8, entry.name, "folder.json")) found += 1;
             }
         }
         return found;

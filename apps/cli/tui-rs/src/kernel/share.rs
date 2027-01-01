@@ -288,6 +288,7 @@ pub enum Confirmed {
 pub enum Prepared {
     Ready { wakeups: u32, content_id: ContentId },
     NotReady(Refusal),
+    NotReadyUnsaved(Refusal),
     RetryLater,
     RequestCancelled,
     GoalUnsaved(String),
@@ -747,6 +748,8 @@ pub fn decode_prepared(json: &str) -> Result<Prepared, String> {
         wakeups: u32,
         #[serde(default)]
         content_id: Option<ContentId>,
+        #[serde(default)]
+        turn_unsaved: bool,
     }
     let raw: Raw = serde_json::from_str(json).map_err(|e| e.to_string())?;
     if raw.ready {
@@ -760,7 +763,14 @@ pub fn decode_prepared(json: &str) -> Result<Prepared, String> {
     Ok(match raw.reason.as_str() {
         "retry_later" => Prepared::RetryLater,
         "request_cancelled" => Prepared::RequestCancelled,
-        other => Prepared::NotReady(Refusal::parse(other)),
+        other => {
+            let refusal = Refusal::parse(other);
+            if raw.turn_unsaved && refusal != Refusal::ShareCopyUnsaved {
+                Prepared::NotReadyUnsaved(refusal)
+            } else {
+                Prepared::NotReady(refusal)
+            }
+        }
     })
 }
 
@@ -1127,6 +1137,12 @@ mod tests {
         assert_eq!(
             decode_prepared(r#"{"ready":false,"reason":"background_job"}"#),
             Ok(Prepared::NotReady(Refusal::Busy(BusyReason::BackgroundJob)))
+        );
+        assert_eq!(
+            decode_prepared(r#"{"ready":false,"reason":"background_job","turn_unsaved":true}"#),
+            Ok(Prepared::NotReadyUnsaved(Refusal::Busy(
+                BusyReason::BackgroundJob
+            )))
         );
         assert_eq!(
             decode_prepared(r#"{"ready":false,"reason":"retry_later"}"#),

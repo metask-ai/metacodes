@@ -254,6 +254,20 @@ pub const Catalog = struct {
         return 200_000;
     }
 
+    pub fn declaredMaxTokensFor(self: *const Catalog, model: []const u8) ?u32 {
+        for (self.entries.items) |e| {
+            if (model_name.eqlIgnoreCase(e.model_id, model)) return e.max_tokens;
+        }
+        return null;
+    }
+
+    pub fn declaredMaxInputTokensFor(self: *const Catalog, model: []const u8) ?u32 {
+        for (self.entries.items) |e| {
+            if (model_name.eqlIgnoreCase(e.model_id, model)) return e.max_input_tokens;
+        }
+        return null;
+    }
+
     pub fn thinkingSwitchFor(self: *const Catalog, model: []const u8) model_adapter.ThinkingSwitch {
         for (self.entries.items) |e| {
             if (model_name.eqlIgnoreCase(e.model_id, model)) return e.thinking_switch;

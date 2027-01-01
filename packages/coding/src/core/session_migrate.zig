@@ -8,6 +8,7 @@ const util_time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
 const sync = @import("platform").sync;
 const SessionId = @import("metacodes-kernel").session_id.SessionId;
+const goal_mod = @import("metacodes-guard").core.goal;
 const transcript = @import("transcript.zig");
 const session_lock = @import("session_lock.zig");
 const file_lock = @import("metacodes-base").util.file_lock;
@@ -26,6 +27,7 @@ pub const PROGRESS_LABEL = "Moving saved sessions\u{2026}";
 pub const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 8;
 pub const WINDOWS_RENAME_RETRY_MS: u64 = 25;
 const MAX_WALK_DEPTH: u32 = 16;
+const MAX_STATE_LEGACY_ROOTS: usize = 16;
 const SHA256_HEX_LEN: usize = 64;
 
 var staging_seq: std.atomic.Value(u64) = .init(0);
@@ -213,6 +215,7 @@ const testing_hooks = struct {
     var write_override: ?*const fn (fd: pfs.Fd, bytes: []const u8) CopyError!void = null;
     var rename_override: ?*const fn (staging: [*:0]const u8, dst: [*:0]const u8) pfs.RenameDirError!void = null;
     var sleep_override: ?*const fn (ms: u64) void = null;
+    var available_disk_bytes_override: ?u64 = null;
 };
 
 const ReportBuilder = struct {
@@ -739,7 +742,7 @@ fn runStartupMigrationOnce(
     fingerprint: LegacyFingerprint,
     progress: ?Progress,
 ) error{OutOfMemory}!StartupMigrationOutcome {
-    var state = try readState(allocator, target_sessions_root, .without_signatures);
+    var state = try readStateForLegacy(allocator, target_sessions_root, legacy_state_root, .without_signatures);
     defer state.deinit(allocator);
     const same_legacy = if (state.legacy) |l| std.mem.eql(u8, l, legacy_state_root) else false;
 
@@ -759,40 +762,77 @@ fn runStartupMigrationOnce(
     if (same_legacy) {
         state.deinit(allocator);
         state = .{};
-        state = try readState(allocator, target_sessions_root, .with_signatures);
+        state = try readStateForLegacy(allocator, target_sessions_root, legacy_state_root, .with_signatures);
+        for (state.diverged.items) |prev| {
+            if (state.signatures.fetchRemove(prev.session_id)) |kv| {
+                allocator.free(kv.key);
+            }
+        }
     }
-    var report = try migrate(allocator, legacy_state_root, target_sessions_root, .{
+    var blob_failed_start: usize = 0;
+    var report = try migrateWithBlobSplit(allocator, legacy_state_root, target_sessions_root, .{
         .known_signatures = if (same_legacy) &state.signatures else null,
         .progress = progress,
-    });
+    }, &blob_failed_start);
     errdefer report.deinit(allocator);
 
     if (report.target_unwritable) return fallbackOutcome(allocator, legacy_state_root, target_sessions_root, &report);
     if (report.lock_contended) return .{ .effective_sessions_root = target_sessions_root, .report = report };
 
-    var lines = try buildNoticeLines(allocator, &report, legacy_state_root, target_sessions_root);
+    var lines = try buildNoticeLines(allocator, &report, blob_failed_start, legacy_state_root, target_sessions_root);
     defer lines.deinit(allocator);
     const unmoved_digest = lineDigest(lines.unmoved);
+    const blob_failed_digest = lineDigest(lines.blob_failed);
     const diverged_digest = lineDigest(lines.diverged);
     const show_unmoved = unmoved_digest != 0 and unmoved_digest != state.notified_unmoved;
+    const show_blob_failed = blob_failed_digest != 0;
     const show_diverged = diverged_digest != 0 and diverged_digest != state.notified_diverged;
-    const notice: ?[]u8 = if (show_unmoved and show_diverged)
-        try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ lines.unmoved.?, lines.diverged.? })
-    else if (show_unmoved)
-        try allocator.dupe(u8, lines.unmoved.?)
-    else if (show_diverged)
-        try allocator.dupe(u8, lines.diverged.?)
-    else
-        null;
+    var notice_buf: std.ArrayList(u8) = .empty;
+    errdefer notice_buf.deinit(allocator);
+    if (show_unmoved) try notice_buf.appendSlice(allocator, lines.unmoved.?);
+    if (show_blob_failed) {
+        if (notice_buf.items.len > 0) try notice_buf.append(allocator, '\n');
+        try notice_buf.appendSlice(allocator, lines.blob_failed.?);
+    }
+    if (show_diverged) {
+        if (notice_buf.items.len > 0) try notice_buf.append(allocator, '\n');
+        try notice_buf.appendSlice(allocator, lines.diverged.?);
+    }
+    const notice: ?[]u8 = if (notice_buf.items.len > 0) try notice_buf.toOwnedSlice(allocator) else null;
     errdefer if (notice) |n| allocator.free(n);
 
-    writeState(allocator, target_sessions_root, .{
+    var diverged_to_persist: std.ArrayList(DivergedEntry) = .empty;
+    defer diverged_to_persist.deinit(allocator);
+    try diverged_to_persist.appendSlice(allocator, report.diverged);
+    if (same_legacy and report.skipped_locked.len > 0) {
+        for (state.diverged.items) |prev| {
+            var locked = false;
+            for (report.skipped_locked) |sid| {
+                if (std.mem.eql(u8, sid, prev.session_id)) {
+                    locked = true;
+                    break;
+                }
+            }
+            if (!locked) continue;
+            var present = false;
+            for (diverged_to_persist.items) |cur| {
+                if (std.mem.eql(u8, cur.session_id, prev.session_id)) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) try diverged_to_persist.append(allocator, prev);
+        }
+    }
+
+    updateStateForLegacy(allocator, target_sessions_root, .{
         .legacy = legacy_state_root,
         .fingerprint = if (reportComplete(&report, fingerprint)) fingerprint.value else 0,
         .notified_unmoved = unmoved_digest,
         .notified_diverged = if (diverged_digest != 0) diverged_digest else state.notified_diverged,
         .signatures = report.signatures,
         .failed = report.failed,
+        .diverged = diverged_to_persist.items,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.WriteFailed => log.warn("session_migrate", "cannot record the migration state under the shared sessions directory; the next start scans the legacy sessions again", .{}),
@@ -909,10 +949,12 @@ const MAX_NOTICE_PATHS: usize = 3;
 
 const NoticeLines = struct {
     unmoved: ?[]u8 = null,
+    blob_failed: ?[]u8 = null,
     diverged: ?[]u8 = null,
 
     fn deinit(self: *NoticeLines, allocator: std.mem.Allocator) void {
         if (self.unmoved) |l| allocator.free(l);
+        if (self.blob_failed) |l| allocator.free(l);
         if (self.diverged) |l| allocator.free(l);
         self.* = .{};
     }
@@ -926,29 +968,33 @@ fn lineDigest(line: ?[]const u8) u64 {
 fn buildNoticeLines(
     allocator: std.mem.Allocator,
     report: *const MigrateReport,
+    blob_failed_start: usize,
     legacy_state_root: []const u8,
     target_sessions_root: []const u8,
 ) error{OutOfMemory}!NoticeLines {
+    const split = @min(blob_failed_start, report.failed.len);
     var lines: NoticeLines = .{};
     errdefer lines.deinit(allocator);
-    lines.unmoved = try buildUnmovedLine(allocator, report, legacy_state_root, target_sessions_root);
+    lines.unmoved = try buildUnmovedLine(allocator, report.failed[0..split], report.skipped_anomalous, legacy_state_root, target_sessions_root);
+    lines.blob_failed = try buildBlobFailedLine(allocator, report.failed[split..], legacy_state_root);
     lines.diverged = try buildDivergedLine(allocator, report);
     return lines;
 }
 
 fn buildUnmovedLine(
     allocator: std.mem.Allocator,
-    report: *const MigrateReport,
+    failed: []const FailedEntry,
+    skipped_anomalous: []const AnomalousEntry,
     legacy_state_root: []const u8,
     target_sessions_root: []const u8,
 ) error{OutOfMemory}!?[]u8 {
     var counts = std.enums.EnumArray(NoticeCategory, usize).initFill(0);
     var unmoved: usize = 0;
-    for (report.failed) |f| {
+    for (failed) |f| {
         counts.getPtr(NoticeCategory.of(f.reason)).* += 1;
         unmoved += 1;
     }
-    for (report.skipped_anomalous) |e| {
+    for (skipped_anomalous) |e| {
         counts.getPtr(NoticeCategory.of(e.reason)).* += 1;
         unmoved += 1;
     }
@@ -973,6 +1019,26 @@ fn buildUnmovedLine(
         writePrintable(w, legacy_state_root) catch return error.OutOfMemory;
         w.writeAll("/projects'") catch return error.OutOfMemory;
     }
+    return try out.toOwnedSlice();
+}
+
+fn buildBlobFailedLine(
+    allocator: std.mem.Allocator,
+    blob_failed_entries: []const FailedEntry,
+    legacy_state_root: []const u8,
+) error{OutOfMemory}!?[]u8 {
+    const blob_failed = blob_failed_entries.len;
+    if (blob_failed == 0) return null;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    w.print("note: {d} saved session{s} kept {s} transcript, but tool-result blob copy failed; older blobs stay in '", .{
+        blob_failed,
+        if (blob_failed == 1) "" else "s",
+        if (blob_failed == 1) "its" else "their",
+    }) catch return error.OutOfMemory;
+    writePrintable(w, legacy_state_root) catch return error.OutOfMemory;
+    w.writeAll("/agentcore/sessions'") catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
@@ -1042,12 +1108,18 @@ const MigrationState = struct {
     notified_diverged: u64 = 0,
     signatures: SignatureMap = .empty,
     retries: std.ArrayList(RetryEntry) = .empty,
+    diverged: std.ArrayList(DivergedEntry) = .empty,
 
     fn deinit(self: *MigrationState, allocator: std.mem.Allocator) void {
         if (self.legacy) |l| allocator.free(l);
         self.legacy = null;
         for (self.retries.items) |entry| allocator.free(entry.path);
         self.retries.deinit(allocator);
+        for (self.diverged.items) |entry| {
+            allocator.free(entry.session_id);
+            allocator.free(entry.legacy_path);
+        }
+        self.diverged.deinit(allocator);
         var it = self.signatures.keyIterator();
         while (it.next()) |key| allocator.free(key.*);
         self.signatures.deinit(allocator);
@@ -1066,6 +1138,7 @@ const StateRecord = struct {
     notified_diverged: u64,
     signatures: []const SignatureEntry,
     failed: []const FailedEntry = &.{},
+    diverged: []const DivergedEntry = &.{},
 };
 
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
@@ -1073,6 +1146,15 @@ const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 const StateDetail = enum { without_signatures, with_signatures };
 
 fn readState(allocator: std.mem.Allocator, target_sessions_root: []const u8, detail: StateDetail) error{OutOfMemory}!MigrationState {
+    return readStateForLegacy(allocator, target_sessions_root, null, detail);
+}
+
+fn readStateForLegacy(
+    allocator: std.mem.Allocator,
+    target_sessions_root: []const u8,
+    legacy_filter: ?[]const u8,
+    detail: StateDetail,
+) error{OutOfMemory}!MigrationState {
     const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
     defer allocator.free(path_z);
     const bytes = (try readSmallFile(allocator, path_z, MAX_STATE_BYTES)) orelse return .{};
@@ -1083,11 +1165,31 @@ fn readState(allocator: std.mem.Allocator, target_sessions_root: []const u8, det
     if (!std.mem.eql(u8, schema, STATE_SCHEMA)) return .{};
     var state: MigrationState = .{};
     errdefer state.deinit(allocator);
+    var active_match = false;
+    var seen_any = false;
+    var matched_once = false;
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "legacy=")) {
-            if (state.legacy) |old| allocator.free(old);
-            state.legacy = try allocator.dupe(u8, line["legacy=".len..]);
-        } else if (std.mem.startsWith(u8, line, "fingerprint=")) {
+            const section_legacy = line["legacy=".len..];
+            if (legacy_filter) |want| {
+                if (matched_once) break;
+                if (std.mem.eql(u8, section_legacy, want)) {
+                    active_match = true;
+                    matched_once = true;
+                    state.legacy = try allocator.dupe(u8, section_legacy);
+                } else {
+                    active_match = false;
+                }
+            } else {
+                if (seen_any) break;
+                seen_any = true;
+                active_match = true;
+                state.legacy = try allocator.dupe(u8, section_legacy);
+            }
+            continue;
+        }
+        if (!active_match) continue;
+        if (std.mem.startsWith(u8, line, "fingerprint=")) {
             state.fingerprint = std.fmt.parseInt(u64, line["fingerprint=".len..], 16) catch 0;
         } else if (std.mem.startsWith(u8, line, "notified_unmoved=")) {
             state.notified_unmoved = std.fmt.parseInt(u64, line["notified_unmoved=".len..], 16) catch 0;
@@ -1098,9 +1200,85 @@ fn readState(allocator: std.mem.Allocator, target_sessions_root: []const u8, det
             try parseSignatureLine(allocator, &state.signatures, line["sig=".len..]);
         } else if (std.mem.startsWith(u8, line, "retry=")) {
             try parseRetryLine(allocator, &state.retries, line["retry=".len..]);
+        } else if (std.mem.startsWith(u8, line, "diverged=")) {
+            try parseDivergedLine(allocator, &state.diverged, line["diverged=".len..]);
         }
     }
     return state;
+}
+
+pub fn readDivergedSessions(allocator: std.mem.Allocator, target_sessions_root: []const u8) error{OutOfMemory}![]DivergedEntry {
+    const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
+    defer allocator.free(path_z);
+    const bytes = (try readSmallFile(allocator, path_z, MAX_STATE_BYTES)) orelse return &.{};
+    defer allocator.free(bytes);
+
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const schema = lines.next() orelse return &.{};
+    if (!std.mem.eql(u8, schema, STATE_SCHEMA)) return &.{};
+
+    var out: std.ArrayList(DivergedEntry) = .empty;
+    errdefer {
+        for (out.items) |entry| {
+            allocator.free(entry.session_id);
+            allocator.free(entry.legacy_path);
+        }
+        out.deinit(allocator);
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "diverged=")) continue;
+        const text = line["diverged=".len..];
+        const colon = std.mem.indexOfScalar(u8, text, ':') orelse continue;
+        const sid = text[0..colon];
+        const legacy_path = text[colon + 1 ..];
+        if (SessionId.fromSlice(sid) == null or legacy_path.len == 0 or seen.contains(sid)) continue;
+        const owned_sid = try allocator.dupe(u8, sid);
+        errdefer allocator.free(owned_sid);
+        const owned_path = try allocator.dupe(u8, legacy_path);
+        errdefer allocator.free(owned_path);
+        try out.ensureUnusedCapacity(allocator, 1);
+        try seen.put(allocator, owned_sid, {});
+        out.appendAssumeCapacity(.{ .session_id = owned_sid, .legacy_path = owned_path });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn divergedLegacyPath(allocator: std.mem.Allocator, target_sessions_root: []const u8, session_id: []const u8) error{OutOfMemory}!?[]u8 {
+    if (SessionId.fromSlice(session_id) == null) return null;
+    const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
+    defer allocator.free(path_z);
+    const bytes = (try readSmallFile(allocator, path_z, MAX_STATE_BYTES)) orelse return null;
+    defer allocator.free(bytes);
+
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const schema = lines.next() orelse return null;
+    if (!std.mem.eql(u8, schema, STATE_SCHEMA)) return null;
+
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "diverged=")) continue;
+        const text = line["diverged=".len..];
+        const colon = std.mem.indexOfScalar(u8, text, ':') orelse continue;
+        if (!std.mem.eql(u8, text[0..colon], session_id)) continue;
+        const legacy_path = text[colon + 1 ..];
+        if (legacy_path.len == 0) continue;
+        return try allocator.dupe(u8, legacy_path);
+    }
+    return null;
+}
+
+fn parseDivergedLine(allocator: std.mem.Allocator, list: *std.ArrayList(DivergedEntry), text: []const u8) error{OutOfMemory}!void {
+    const colon = std.mem.indexOfScalar(u8, text, ':') orelse return;
+    const sid = text[0..colon];
+    const path = text[colon + 1 ..];
+    if (SessionId.fromSlice(sid) == null or path.len == 0) return;
+    const owned_sid = try allocator.dupe(u8, sid);
+    errdefer allocator.free(owned_sid);
+    const owned_path = try allocator.dupe(u8, path);
+    errdefer allocator.free(owned_path);
+    try list.append(allocator, .{ .session_id = owned_sid, .legacy_path = owned_path });
 }
 
 fn parseSignatureLine(allocator: std.mem.Allocator, map: *SignatureMap, text: []const u8) error{OutOfMemory}!void {
@@ -1127,6 +1305,34 @@ fn parseRetryLine(allocator: std.mem.Allocator, list: *std.ArrayList(RetryEntry)
 }
 
 fn writeState(allocator: std.mem.Allocator, target_sessions_root: []const u8, record: StateRecord) error{ OutOfMemory, WriteFailed }!void {
+    return writeStateWithPreserve(allocator, target_sessions_root, record, false);
+}
+
+fn updateStateForLegacy(allocator: std.mem.Allocator, target_sessions_root: []const u8, record: StateRecord) error{ OutOfMemory, WriteFailed }!void {
+    return writeStateWithPreserve(allocator, target_sessions_root, record, true);
+}
+
+fn isStateSectionFieldLine(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, "fingerprint=") or
+        std.mem.startsWith(u8, line, "notified_unmoved=") or
+        std.mem.startsWith(u8, line, "notified_diverged=") or
+        std.mem.startsWith(u8, line, "sig=") or
+        std.mem.startsWith(u8, line, "retry=") or
+        std.mem.startsWith(u8, line, "diverged=");
+}
+
+fn writeStateWithPreserve(
+    allocator: std.mem.Allocator,
+    target_sessions_root: []const u8,
+    record: StateRecord,
+    preserve_others: bool,
+) error{ OutOfMemory, WriteFailed }!void {
+    if (std.mem.indexOfScalar(u8, record.legacy, '\n') != null) return error.WriteFailed;
+    const final_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
+    defer allocator.free(final_z);
+    const existing_bytes: ?[]u8 = if (preserve_others) try readSmallFile(allocator, final_z, MAX_STATE_BYTES) else null;
+    defer if (existing_bytes) |b| allocator.free(b);
+
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     out.writer.print(
@@ -1142,9 +1348,48 @@ fn writeState(allocator: std.mem.Allocator, target_sessions_root: []const u8, re
         if (std.mem.indexOfScalar(u8, path, '\n') != null) continue;
         out.writer.print("retry={x:0>16}:{s}\n", .{ retrySignature(path), path }) catch return error.OutOfMemory;
     }
+    for (record.diverged) |entry| {
+        if (SessionId.fromSlice(entry.session_id) == null) continue;
+        if (std.mem.indexOfScalar(u8, entry.legacy_path, '\n') != null) continue;
+        out.writer.print("diverged={s}:{s}\n", .{ entry.session_id, entry.legacy_path }) catch return error.OutOfMemory;
+    }
+    if (existing_bytes) |prior| {
+        var lines = std.mem.splitScalar(u8, prior, '\n');
+        if (lines.next()) |schema| if (std.mem.eql(u8, schema, STATE_SCHEMA)) {
+            var seen: [MAX_STATE_LEGACY_ROOTS][]const u8 = undefined;
+            var seen_count: usize = 1;
+            seen[0] = record.legacy;
+            var copying = false;
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                if (std.mem.startsWith(u8, line, "legacy=")) {
+                    const sec = line["legacy=".len..];
+                    var dup = sec.len == 0 or seen_count >= MAX_STATE_LEGACY_ROOTS;
+                    if (!dup) for (seen[0..seen_count]) |prev| {
+                        if (std.mem.eql(u8, prev, sec)) {
+                            dup = true;
+                            break;
+                        }
+                    };
+                    if (dup or out.written().len + line.len + 1 > MAX_STATE_BYTES) {
+                        copying = false;
+                        continue;
+                    }
+                    seen[seen_count] = sec;
+                    seen_count += 1;
+                    copying = true;
+                    out.writer.print("{s}\n", .{line}) catch return error.OutOfMemory;
+                } else if (copying and isStateSectionFieldLine(line)) {
+                    if (out.written().len + line.len + 1 > MAX_STATE_BYTES) {
+                        copying = false;
+                        continue;
+                    }
+                    out.writer.print("{s}\n", .{line}) catch return error.OutOfMemory;
+                }
+            }
+        };
+    }
     const bytes = out.written();
-    const final_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
-    defer allocator.free(final_z);
     const seq = staging_seq.fetchAdd(1, .monotonic);
     const tmp_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}.{d}-{d}.tmp", .{ target_sessions_root, STATE_FILE_NAME, platform_process.currentPid(), seq }, 0);
     defer allocator.free(tmp_z);
@@ -1188,11 +1433,13 @@ fn readSmallFile(allocator: std.mem.Allocator, path_z: [:0]const u8, max_bytes: 
     return try out.toOwnedSlice(allocator);
 }
 
+const HASH_SEED_V2: u64 = 0x2026_1227_0000_0002;
+
 const LegacyFingerprint = struct { value: u64, unreadable: bool = false };
 
 fn legacyFingerprint(allocator: std.mem.Allocator, legacy_state_root: []const u8) error{OutOfMemory}!LegacyFingerprint {
     var unreadable = false;
-    var hasher = std.hash.Wyhash.init(0);
+    var hasher = std.hash.Wyhash.init(HASH_SEED_V2);
     const projects = try std.fmt.allocPrint(allocator, "{s}/projects", .{legacy_state_root});
     defer allocator.free(projects);
     const cwd_hashes = try listNoting(allocator, projects, &unreadable);
@@ -1240,6 +1487,13 @@ fn fingerprintSessionEntries(allocator: std.mem.Allocator, hasher: *std.hash.Wyh
             continue;
         };
         hashStat(hasher, tr_st);
+        const goal_z = std.fmt.bufPrintZ(&transcript_buf, "{s}/goal.json", .{path_z}) catch continue;
+        if (pfs.statNoFollowByHandle(goal_z.ptr)) |goal_st| {
+            hasher.update("\x00goal\x00");
+            hashStat(hasher, goal_st);
+        } else |err| {
+            if (err != error.NotFound) unreadable.* = true;
+        }
     }
 }
 
@@ -1354,6 +1608,16 @@ pub fn migrate(
     target_sessions_root: []const u8,
     options: MigrateOptions,
 ) error{OutOfMemory}!MigrateReport {
+    return migrateWithBlobSplit(allocator, source_state_dir, target_sessions_root, options, null);
+}
+
+fn migrateWithBlobSplit(
+    allocator: std.mem.Allocator,
+    source_state_dir: []const u8,
+    target_sessions_root: []const u8,
+    options: MigrateOptions,
+    blob_failed_start: ?*usize,
+) error{OutOfMemory}!MigrateReport {
     var builder: ReportBuilder = .{ .allocator = allocator };
     errdefer builder.deinit();
 
@@ -1385,6 +1649,7 @@ pub fn migrate(
     if (!options.legacy_blobs_only) {
         try migrateProjectsDir(allocator, &builder, source_state_dir, target_sessions_root, options);
     }
+    if (blob_failed_start) |slot| slot.* = builder.failed.items.len;
     try migrateLegacyAgentcoreBlobs(allocator, &builder, source_state_dir, target_sessions_root, options);
 
     return builder.finish();
@@ -1520,7 +1785,7 @@ pub fn moveForResume(
     target_cwd_hash: []const u8,
     sid: SessionId,
     wait: ResumeWait,
-) error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, OutOfMemory }!ResumePlace {
+) error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, SessionDeleted, OutOfMemory }!ResumePlace {
     const started = util_time.nowMs();
     var told = false;
     while (true) {
@@ -1539,6 +1804,7 @@ pub fn moveForResume(
                 if (builtin.is_test) if (resume_testing.before_retry) |hook| hook();
             },
             error.TargetUnwritable, error.UnsafeSource, error.ChecksumMismatch, error.CopyFailed, error.RenameFailed => {
+                if (transcript.isSessionDeleted(target_sessions_root, sid.asSlice())) return error.SessionDeleted;
                 const target = try std.fmt.allocPrintSentinel(allocator, "{s}/projects/{s}/{s}", .{ target_sessions_root, target_cwd_hash, sid.asSlice() }, 0);
                 defer allocator.free(target);
                 if (inspectTarget(target) == .payload) return .shared;
@@ -1552,9 +1818,41 @@ pub fn moveForResume(
 pub const LeftInPlace = struct {
     sessions_root: []const u8,
     shared_dir: []const u8,
+    current_dir: ?[]const u8 = null,
+    raw_cwd: ?[]const u8 = null,
+    session_id: ?SessionId = null,
 
-    pub fn confirm(self: LeftInPlace) error{MigrationLockBusy}!void {
+    pub fn confirm(self: LeftInPlace) error{ MigrationLockBusy, TranscriptNotFound }!void {
+        if (self.session_id) |sid| {
+            if (transcript.isSessionDeleted(self.sessions_root, sid.asSlice())) return error.TranscriptNotFound;
+        }
         if (isMoverActive(self.sessions_root) or sessionDirHasPayload(self.shared_dir)) return error.MigrationLockBusy;
+        const cwd = self.raw_cwd orelse return;
+        const sid = self.session_id orelse return;
+        const hashes = transcript.sessionCwdHashes(std.heap.page_allocator, cwd) catch return error.MigrationLockBusy;
+        if (self.hasCandidatePayload(hashes, sid)) return error.MigrationLockBusy;
+    }
+
+    fn hasCandidatePayload(self: LeftInPlace, hashes: transcript.CwdHashes, sid: SessionId) bool {
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.fmt.bufPrint(&dir_buf, "{s}/projects/{s}/{s}", .{ self.sessions_root, hashes.canonical[0..], sid.asSlice() })) |dir| {
+            if (!self.isCurrentDir(dir) and sessionDirHasPayload(dir)) return true;
+        } else |_| {
+            return true;
+        }
+        for (hashes.legacySlice()) |legacy_hash| {
+            if (std.fmt.bufPrint(&dir_buf, "{s}/projects/{s}/{s}", .{ self.sessions_root, legacy_hash[0..], sid.asSlice() })) |dir| {
+                if (!self.isCurrentDir(dir) and sessionDirHasPayload(dir)) return true;
+            } else |_| {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn isCurrentDir(self: LeftInPlace, candidate: []const u8) bool {
+        const current = self.current_dir orelse return false;
+        return std.mem.eql(u8, candidate, current);
     }
 };
 
@@ -1581,6 +1879,20 @@ pub const MutationRoots = struct {
     legacy_root: ?[]const u8 = null,
 };
 
+pub fn renameSessionMigratingForHashes(
+    allocator: std.mem.Allocator,
+    roots: MutationRoots,
+    hashes: transcript.CwdHashes,
+    id: SessionId,
+    custom_title: []const u8,
+    reason_out: ?*?[]const u8,
+) transcript.MetaMutationError!void {
+    try transcript.validateCustomTitle(custom_title);
+    const dir = try sessionDirForMutationForHashes(allocator, roots, hashes, id, reason_out);
+    defer allocator.free(dir);
+    try transcript.renameSessionDir(allocator, dir, custom_title);
+}
+
 pub fn renameSessionMigrating(
     allocator: std.mem.Allocator,
     roots: MutationRoots,
@@ -1589,10 +1901,21 @@ pub fn renameSessionMigrating(
     custom_title: []const u8,
     reason_out: ?*?[]const u8,
 ) transcript.MetaMutationError!void {
-    try transcript.validateCustomTitle(custom_title);
-    const dir = try sessionDirForMutation(allocator, roots, cwd, id, reason_out);
+    const hashes = try transcript.sessionCwdHashes(allocator, cwd);
+    return renameSessionMigratingForHashes(allocator, roots, hashes, id, custom_title, reason_out);
+}
+
+pub fn setArchivedMigratingForHashes(
+    allocator: std.mem.Allocator,
+    roots: MutationRoots,
+    hashes: transcript.CwdHashes,
+    id: SessionId,
+    archived: bool,
+    reason_out: ?*?[]const u8,
+) transcript.MetaMutationError!void {
+    const dir = try sessionDirForMutationForHashes(allocator, roots, hashes, id, reason_out);
     defer allocator.free(dir);
-    try transcript.renameSessionDir(allocator, dir, custom_title);
+    try transcript.setArchivedDir(allocator, dir, archived);
 }
 
 pub fn setArchivedMigrating(
@@ -1603,9 +1926,8 @@ pub fn setArchivedMigrating(
     archived: bool,
     reason_out: ?*?[]const u8,
 ) transcript.MetaMutationError!void {
-    const dir = try sessionDirForMutation(allocator, roots, cwd, id, reason_out);
-    defer allocator.free(dir);
-    try transcript.setArchivedDir(allocator, dir, archived);
+    const hashes = try transcript.sessionCwdHashes(allocator, cwd);
+    return setArchivedMigratingForHashes(allocator, roots, hashes, id, archived, reason_out);
 }
 
 pub fn migrationFailureReason(err: SingleMigrateError) []const u8 {
@@ -1621,24 +1943,24 @@ pub fn migrationFailureReason(err: SingleMigrateError) []const u8 {
     };
 }
 
-fn sessionDirForMutation(
+fn sessionDirForMutationForHashes(
     allocator: std.mem.Allocator,
     roots: MutationRoots,
-    cwd: []const u8,
+    hashes: transcript.CwdHashes,
     id: SessionId,
     reason_out: ?*?[]const u8,
 ) transcript.MetaMutationError![]u8 {
     if (reason_out) |out| out.* = null;
     const sessions_root: transcript.StateRoot = .{ .path = roots.sessions_root };
     const legacy_root: ?transcript.StateRoot = if (roots.legacy_root) |l| .{ .path = l } else null;
-    const found = (try transcript.resolveExistingSessionDirWithLegacyRoot(allocator, sessions_root, legacy_root, cwd, id)) orelse
-        return transcript.sessionDir(allocator, sessions_root, cwd, id);
+    const found = (try transcript.resolveExistingSessionDirForHashes(allocator, sessions_root, legacy_root, hashes, id)) orelse
+        return transcript.sessionDirForHash(allocator, sessions_root, hashes.canonical[0..], id);
     if (!found.is_legacy_root) return found.path;
     defer found.deinit(allocator);
     if (session_handoff.isReservedForOther(found.path, &.{})) return error.HandoffInProgress;
     try transcript.checkWritableFormat(found.path, allocator);
-    const canonical_hash = try transcript.sessionCwdHash(allocator, cwd);
-    _ = migrateSingleSession(allocator, found.path, roots.sessions_root, canonical_hash[0..], id) catch |err| {
+    _ = migrateSingleSession(allocator, found.path, roots.sessions_root, hashes.canonical[0..], id) catch |err| {
+        if (transcript.isSessionDeleted(roots.sessions_root, id.asSlice())) return error.NotFound;
         if (reason_out) |out| out.* = migrationFailureReason(err);
         return switch (err) {
             error.SessionLocked => error.SessionOpen,
@@ -1649,7 +1971,7 @@ fn sessionDirForMutation(
             error.UnsafeSource, error.ChecksumMismatch, error.CopyFailed, error.RenameFailed => error.WriteFailed,
         };
     };
-    return transcript.sessionDirForHash(allocator, sessions_root, canonical_hash[0..], id);
+    return transcript.sessionDirForHash(allocator, sessions_root, hashes.canonical[0..], id);
 }
 
 const TargetState = enum { absent, payload, no_payload, occupied, unreadable };
@@ -1710,7 +2032,8 @@ fn placeErrorReason(err: PlaceError) []const u8 {
         error.MaxDepthExceeded => "max_depth_exceeded",
         error.OpenFailed => "open_failed",
         error.ReadFailed => "read_failed",
-        error.WriteFailed, error.NoSpace => "write_failed",
+        error.WriteFailed => "write_failed",
+        error.NoSpace => "no_space",
         error.SyncFailed => "sync_failed",
         error.StatFailed => "stat_failed",
         error.VerifyFailed => "verify_failed",
@@ -1718,8 +2041,41 @@ fn placeErrorReason(err: PlaceError) []const u8 {
     };
 }
 
+const FREE_SPACE_HEADROOM_BYTES: u64 = 1024 * 1024;
+
+fn measureTreeBytes(allocator: std.mem.Allocator, dir_path: []const u8, depth: u32) error{OutOfMemory}!u64 {
+    if (depth > MAX_WALK_DEPTH) return 0;
+    const entries = try listEntryNames(allocator, dir_path);
+    defer freeStringSlice(allocator, entries);
+    var total: u64 = 0;
+    for (entries) |name| {
+        if (!isSafeDirComponent(name) or isSkippedSessionEntry(depth, name) or isStagingTempName(name)) continue;
+        const child_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir_path, name }, 0);
+        defer allocator.free(child_z);
+        const st = pfs.statNoFollow(child_z.ptr) catch continue;
+        switch (st.kind) {
+            .regular => total +|= st.size,
+            .directory => total +|= try measureTreeBytes(allocator, child_z, depth + 1),
+            else => {},
+        }
+    }
+    return total;
+}
+
+fn checkTargetFreeSpace(allocator: std.mem.Allocator, src_dir: []const u8, dst_project_dir: []const u8) CopyError!void {
+    const dst_project_z = try allocator.dupeZ(u8, dst_project_dir);
+    defer allocator.free(dst_project_z);
+    const available: u64 = if (builtin.is_test and testing_hooks.available_disk_bytes_override != null)
+        testing_hooks.available_disk_bytes_override.?
+    else
+        pfs.freeDiskBytes(dst_project_z.ptr) orelse return;
+    const needed = (try measureTreeBytes(allocator, src_dir, 0)) +| FREE_SPACE_HEADROOM_BYTES;
+    if (available < needed) return error.NoSpace;
+}
+
 fn placeSessionCopy(allocator: std.mem.Allocator, req: PlaceRequest) PlaceError!PlaceOutcome {
     util_fs.mkdirParents(req.dst_project_dir) catch return error.TargetMkdirFailed;
+    try checkTargetFreeSpace(allocator, req.source_session_dir, req.dst_project_dir);
     const staging_z = try makeStagingPathZ(allocator, req.dst_project_dir, req.session_id);
     defer allocator.free(staging_z);
     if (pfs.mkdir(staging_z.ptr, 0o700) != 0) return error.StagingMkdirFailed;
@@ -1939,6 +2295,10 @@ fn migrateProjectsDir(
         }
     }
 
+    if (candidates.items.len == 0) return;
+    var target_index = try buildTargetSessionIndex(allocator, target_sessions_root);
+    defer target_index.deinit(allocator);
+
     var tracker_storage: ProgressTracker = undefined;
     const tracker: ?*ProgressTracker = if (options.progress) |p| blk: {
         tracker_storage = .{ .progress = p, .total = candidates.items.len };
@@ -1946,9 +2306,62 @@ fn migrateProjectsDir(
     } else null;
     if (tracker) |t| t.atSession(0);
     for (candidates.items, 0..) |candidate, index| {
-        try migrateCandidate(allocator, builder, src_projects, target_sessions_root, candidate.cwd_hash, candidate.name, options, tracker);
+        try migrateCandidate(allocator, builder, src_projects, target_sessions_root, candidate.cwd_hash, candidate.name, options, tracker, &target_index);
         if (tracker) |t| t.atSession(index + 1);
     }
+}
+
+const TargetSessionIndex = struct {
+    map: std.StringHashMapUnmanaged(std.ArrayList([]u8)) = .empty,
+
+    fn deinit(self: *TargetSessionIndex, a: std.mem.Allocator) void {
+        var it = self.map.iterator();
+        while (it.next()) |e| {
+            a.free(e.key_ptr.*);
+            for (e.value_ptr.items) |h| a.free(h);
+            e.value_ptr.deinit(a);
+        }
+        self.map.deinit(a);
+    }
+
+    fn record(self: *TargetSessionIndex, a: std.mem.Allocator, sid: []const u8, cwd_hash: []const u8) error{OutOfMemory}!void {
+        const h = try a.dupe(u8, cwd_hash);
+        errdefer a.free(h);
+        const gop = try self.map.getOrPut(a, sid);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = a.dupe(u8, sid) catch |err| {
+                self.map.removeByPtr(gop.key_ptr);
+                return err;
+            };
+            gop.value_ptr.* = .empty;
+        }
+        try gop.value_ptr.append(a, h);
+    }
+};
+
+fn buildTargetSessionIndex(a: std.mem.Allocator, target_root: []const u8) error{OutOfMemory}!TargetSessionIndex {
+    var index: TargetSessionIndex = .{};
+    errdefer index.deinit(a);
+    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var dbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var sbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const root_z = std.fmt.bufPrintZ(&pbuf, "{s}/projects", .{target_root}) catch return index;
+    var proj_iter = pdir.open(root_z.ptr) orelse return index;
+    defer pdir.close(&proj_iter);
+    while (pdir.next(&proj_iter)) |proj| {
+        if (!isSafeDirComponent(proj.name)) continue;
+        const proj_z = std.fmt.bufPrintZ(&dbuf, "{s}/{s}", .{ root_z, proj.name }) catch continue;
+        if ((pfs.statNoFollow(proj_z.ptr) catch continue).kind != .directory) continue;
+        var sess_iter = pdir.open(proj_z.ptr) orelse continue;
+        defer pdir.close(&sess_iter);
+        while (pdir.next(&sess_iter)) |sess| {
+            if (!isMigratableSessionName(sess.name)) continue;
+            const sess_z = std.fmt.bufPrintZ(&sbuf, "{s}/{s}", .{ proj_z, sess.name }) catch continue;
+            if ((pfs.statNoFollow(sess_z.ptr) catch continue).kind != .directory or !sessionDirHasPayload(sess_z)) continue;
+            try index.record(a, sess.name, proj.name);
+        }
+    }
+    return index;
 }
 
 const DeletedWhileMoving = enum { no, withdrawn, left_in_place };
@@ -1973,6 +2386,7 @@ fn migrateCandidate(
     name: []const u8,
     options: MigrateOptions,
     tracker: ?*ProgressTracker,
+    target_index: *TargetSessionIndex,
 ) error{OutOfMemory}!void {
     if (transcript.isSessionDeleted(target_sessions_root, name)) {
         builder.skipped_deleted += 1;
@@ -2011,9 +2425,13 @@ fn migrateCandidate(
     const dst_session_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dst_proj_dir, name }, 0);
     defer allocator.free(dst_session_z);
 
+    if (target_index.map.get(name)) |slot| {
+        return refreshFromLegacy(allocator, builder, target_sessions_root, name, src_session_dir, slot.items, options, tracker);
+    }
+
     const target_state = inspectTarget(dst_session_z);
     switch (target_state) {
-        .payload => return refreshFromLegacy(allocator, builder, name, src_session_dir, dst_session_z, options, tracker),
+        .payload => return refreshFromLegacy(allocator, builder, target_sessions_root, name, src_session_dir, &.{cwd_hash}, options, tracker),
         .occupied => return builder.recordFailed(name, "target_occupied"),
         .unreadable => return builder.recordFailed(name, "target_stat_failed"),
         .absent, .no_payload => {},
@@ -2074,6 +2492,7 @@ fn migrateCandidate(
                 },
                 .left_in_place => return builder.recordFailed(name, "deleted_while_moving"),
             }
+            try target_index.record(allocator, name, cwd_hash);
             try builder.recordMigrated(name, stats);
             if (class == .valid_missing_meta) try builder.recordMissingMeta(name);
         },
@@ -2090,12 +2509,18 @@ fn publishMigrating(held: *const session_lock.SessionLock) void {
         log.warn("session_migrate", "the session lock does not say that the session is being moved: {s}", .{@errorName(err)});
 }
 
+const RefreshResult = struct {
+    kind: enum { skipped, refreshed, diverged, locked, failed, not_comparable },
+    signature: ?TranscriptSignature = null,
+};
+
 fn refreshFromLegacy(
     allocator: std.mem.Allocator,
     builder: *ReportBuilder,
+    target_sessions_root: []const u8,
     name: []const u8,
     src_session_dir: []const u8,
-    dst_session_dir: [:0]const u8,
+    target_hashes: []const []const u8,
     options: MigrateOptions,
     tracker: ?*ProgressTracker,
 ) error{OutOfMemory}!void {
@@ -2111,21 +2536,48 @@ fn refreshFromLegacy(
         }
     };
 
+    var any_refreshed = false;
+    var any_diverged = false;
+    var any_locked = false;
+    var any_failed = false;
+    var all_comparable = true;
+    var final_sig = signature;
+    for (target_hashes) |h| {
+        const dst_z = try std.fmt.allocPrintSentinel(allocator, "{s}/projects/{s}/{s}", .{ target_sessions_root, h, name }, 0);
+        defer allocator.free(dst_z);
+        const res = try refreshOneCopy(allocator, builder, name, src_session_dir, dst_z, tracker);
+        switch (res.kind) {
+            .skipped => {},
+            .refreshed => any_refreshed = true,
+            .diverged => any_diverged = true,
+            .locked => any_locked = true,
+            .failed => any_failed = true,
+            .not_comparable => all_comparable = false,
+        }
+        if (res.signature) |sig| final_sig = sig;
+    }
+    if (any_refreshed) try builder.recordRefreshed(name);
+    if (any_diverged) try builder.recordDiverged(name, src_session_dir);
+    if (any_locked) try builder.recordLocked(name);
+    if (!any_refreshed and !any_diverged and !any_locked and !any_failed) builder.skipped_existing += 1;
+    if (!any_locked and !any_failed and all_comparable) {
+        if (final_sig) |sig| try builder.recordSignature(name, sig);
+    }
+}
+
+fn refreshOneCopy(
+    allocator: std.mem.Allocator,
+    builder: *ReportBuilder,
+    name: []const u8,
+    src_session_dir: []const u8,
+    dst_session_dir: [:0]const u8,
+    tracker: ?*ProgressTracker,
+) error{OutOfMemory}!RefreshResult {
     switch (try compareTranscripts(allocator, src_session_dir, dst_session_dir)) {
-        .not_comparable => {
-            builder.skipped_existing += 1;
-            return;
-        },
-        .identical, .target_extends => {
-            builder.skipped_existing += 1;
-            if (signature) |sig| try builder.recordSignature(name, sig);
-            return;
-        },
-        .diverged => {
-            try builder.recordDiverged(name, src_session_dir);
-            if (signature) |sig| try builder.recordSignature(name, sig);
-            return;
-        },
+        .not_comparable => return .{ .kind = .not_comparable },
+        .target_extends => return .{ .kind = .skipped },
+        .diverged => return .{ .kind = .diverged },
+        .identical => if (!try goalShouldRefresh(allocator, src_session_dir, dst_session_dir, false)) return .{ .kind = .skipped },
         .source_extends => {},
     }
 
@@ -2134,16 +2586,22 @@ fn refreshFromLegacy(
     switch (src_lock) {
         .locked => {
             builder.compare_incomplete = true;
-            return builder.recordLocked(name);
+            return .{ .kind = .locked };
         },
-        .unsafe => return builder.recordFailed(name, "unsafe_source_lock"),
+        .unsafe => {
+            try builder.recordFailed(name, "unsafe_source_lock");
+            return .{ .kind = .failed };
+        },
         .no_lock, .unlocked, .held => {},
     }
     var dst_lock = session_lock.SessionLock.acquire(dst_session_dir) catch |err| {
         builder.compare_incomplete = true;
         return switch (err) {
-            error.SessionAlreadyOpen, error.HandoffInProgress => builder.recordLocked(name),
-            else => builder.recordFailed(name, "target_lock_failed"),
+            error.SessionAlreadyOpen, error.HandoffInProgress => .{ .kind = .locked },
+            else => {
+                try builder.recordFailed(name, "target_lock_failed");
+                return .{ .kind = .failed };
+            },
         };
     };
     defer dst_lock.release();
@@ -2153,39 +2611,51 @@ fn refreshFromLegacy(
     var writer_lock = file_lock.acquire(writer_lock_path, .{}) catch |err| {
         builder.compare_incomplete = true;
         return switch (err) {
-            error.LockBusy => builder.recordLocked(name),
-            else => builder.recordFailed(name, "target_lock_failed"),
+            error.LockBusy => .{ .kind = .locked },
+            else => {
+                try builder.recordFailed(name, "target_lock_failed");
+                return .{ .kind = .failed };
+            },
         };
     };
     defer writer_lock.release();
 
     const locked_signature = try legacyTranscriptSignature(allocator, src_session_dir);
     switch (try compareTranscripts(allocator, src_session_dir, dst_session_dir)) {
-        .source_extends => {},
-        .diverged => {
-            try builder.recordDiverged(name, src_session_dir);
-            if (locked_signature) |sig| try builder.recordSignature(name, sig);
-            return;
+        .source_extends => {
+            var stats: CopyStats = .{ .tracker = tracker };
+            refreshSessionFiles(allocator, src_session_dir, dst_session_dir, &stats) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                builder.compare_incomplete = true;
+                try builder.recordFailed(name, copyErrorReason(err));
+                return .{ .kind = .failed };
+            };
+            return .{ .kind = .refreshed, .signature = locked_signature };
         },
-        .identical, .target_extends => {
-            builder.skipped_existing += 1;
-            if (locked_signature) |sig| try builder.recordSignature(name, sig);
-            return;
+        .identical => {
+            if (!try goalShouldRefresh(allocator, src_session_dir, dst_session_dir, false)) {
+                return .{ .kind = .skipped, .signature = locked_signature };
+            }
+            var stats: CopyStats = .{ .tracker = tracker };
+            if (builtin.is_test) if (testing_hooks.before_target_replace) |hook| hook(dst_session_dir);
+            refreshGoal(allocator, src_session_dir, dst_session_dir, false, &stats) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                builder.compare_incomplete = true;
+                try builder.recordFailed(name, copyErrorReason(err));
+                return .{ .kind = .failed };
+            };
+            fsyncDirectory(allocator, dst_session_dir) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                builder.compare_incomplete = true;
+                try builder.recordFailed(name, copyErrorReason(err));
+                return .{ .kind = .failed };
+            };
+            return .{ .kind = .refreshed, .signature = locked_signature };
         },
-        .not_comparable => {
-            builder.skipped_existing += 1;
-            return;
-        },
+        .diverged => return .{ .kind = .diverged, .signature = locked_signature },
+        .target_extends => return .{ .kind = .skipped, .signature = locked_signature },
+        .not_comparable => return .{ .kind = .not_comparable },
     }
-
-    var stats: CopyStats = .{ .tracker = tracker };
-    refreshSessionFiles(allocator, src_session_dir, dst_session_dir, &stats) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        builder.compare_incomplete = true;
-        return builder.recordFailed(name, copyErrorReason(err));
-    };
-    try builder.recordRefreshed(name);
-    if (locked_signature) |sig| try builder.recordSignature(name, sig);
 }
 
 const SIGNATURE_TAIL_BYTES: u64 = 4096;
@@ -2204,7 +2674,16 @@ fn legacyTranscriptSignature(allocator: std.mem.Allocator, session_dir: []const 
         if (pfs.lseek(fd, @intCast(info.size - tail_len), .set) < 0) return null;
         if (!readExact(fd, buf[0..@intCast(tail_len)])) return null;
     }
-    return .{ .size = info.size, .tail = std.hash.Wyhash.hash(0, buf[0..@intCast(tail_len)]) };
+    var hasher = std.hash.Wyhash.init(HASH_SEED_V2);
+    hasher.update(buf[0..@intCast(tail_len)]);
+    const goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{session_dir}, 0);
+    defer allocator.free(goal_z);
+    if (try readSmallFile(allocator, goal_z, MAX_META_READ_BYTES)) |goal_bytes| {
+        defer allocator.free(goal_bytes);
+        hasher.update("\x00goal\x00");
+        hasher.update(goal_bytes);
+    }
+    return .{ .size = info.size, .tail = hasher.final() };
 }
 
 fn compareTranscripts(allocator: std.mem.Allocator, src_session_dir: []const u8, dst_session_dir: []const u8) error{OutOfMemory}!Relation {
@@ -2288,7 +2767,7 @@ fn refreshSessionFiles(allocator: std.mem.Allocator, src_dir: []const u8, dst_di
 
     for (entries) |name| {
         if (isSkippedSessionEntry(0, name) or std.mem.endsWith(u8, name, ".tmp")) continue;
-        if (std.mem.eql(u8, name, "transcript.jsonl") or std.mem.eql(u8, name, "meta.json")) continue;
+        if (std.mem.eql(u8, name, "transcript.jsonl") or std.mem.eql(u8, name, "meta.json") or std.mem.eql(u8, name, "goal.json")) continue;
         const src_child_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ src_dir, name }, 0);
         defer allocator.free(src_child_z);
         const st = pfs.statNoFollow(src_child_z.ptr) catch return error.StatFailed;
@@ -2307,7 +2786,65 @@ fn refreshSessionFiles(allocator: std.mem.Allocator, src_dir: []const u8, dst_di
     if (builtin.is_test) if (testing_hooks.before_target_replace) |hook| hook(dst_dir);
     try installFileCopy(allocator, src_transcript_z, dst_dir, "transcript.jsonl", .replace, null, stats);
     try refreshMeta(allocator, src_dir, dst_dir, stats);
+    try refreshGoal(allocator, src_dir, dst_dir, true, stats);
     try fsyncDirectory(allocator, dst_dir);
+}
+
+fn goalShouldRefresh(
+    allocator: std.mem.Allocator,
+    src_dir: []const u8,
+    dst_dir: []const u8,
+    allow_install_missing: bool,
+) error{OutOfMemory}!bool {
+    const src_goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{src_dir}, 0);
+    defer allocator.free(src_goal_z);
+    const src_st = pfs.statNoFollow(src_goal_z.ptr) catch return false;
+    if (src_st.kind != .regular) return false;
+    const dst_goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{dst_dir}, 0);
+    defer allocator.free(dst_goal_z);
+    const dst_st = pfs.statNoFollow(dst_goal_z.ptr) catch |err| return err == error.NotFound and allow_install_missing;
+    if (dst_st.kind != .regular) return false;
+    const src_bytes = (try readSmallFile(allocator, src_goal_z, MAX_META_READ_BYTES)) orelse return false;
+    defer allocator.free(src_bytes);
+    const dst_bytes = (try readSmallFile(allocator, dst_goal_z, MAX_META_READ_BYTES)) orelse return false;
+    defer allocator.free(dst_bytes);
+    if (std.mem.eql(u8, src_bytes, dst_bytes)) return false;
+    var src_goal = goal_mod.decode(allocator, src_bytes) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return false;
+    };
+    defer src_goal.deinit(allocator);
+    var dst_goal = goal_mod.decode(allocator, dst_bytes) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return true;
+    };
+    defer dst_goal.deinit(allocator);
+    if (src_goal.updated_at_ms != dst_goal.updated_at_ms) return src_goal.updated_at_ms > dst_goal.updated_at_ms;
+    return if (allow_install_missing) src_st.modified_ns >= dst_st.modified_ns else src_st.modified_ns > dst_st.modified_ns;
+}
+
+fn refreshGoal(
+    allocator: std.mem.Allocator,
+    src_dir: []const u8,
+    dst_dir: []const u8,
+    allow_install_missing: bool,
+    stats: *CopyStats,
+) CopyError!void {
+    const src_goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{src_dir}, 0);
+    defer allocator.free(src_goal_z);
+    const src_st = pfs.statNoFollow(src_goal_z.ptr) catch return;
+    if (src_st.kind != .regular) return;
+    const dst_goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{dst_dir}, 0);
+    defer allocator.free(dst_goal_z);
+    if (!pfs.exists(dst_goal_z.ptr)) {
+        if (allow_install_missing) {
+            try installFileCopy(allocator, src_goal_z, dst_dir, "goal.json", .no_replace, null, stats);
+        }
+        return;
+    }
+    if (try goalShouldRefresh(allocator, src_dir, dst_dir, allow_install_missing)) {
+        try installFileCopy(allocator, src_goal_z, dst_dir, "goal.json", .replace, null, stats);
+    }
 }
 
 fn refreshMeta(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []const u8, stats: *CopyStats) CopyError!void {
@@ -2598,7 +3135,8 @@ fn copyErrorReason(err: CopyError) []const u8 {
         error.MaxDepthExceeded => "max_depth_exceeded",
         error.OpenFailed => "open_failed",
         error.ReadFailed => "read_failed",
-        error.WriteFailed, error.NoSpace => "write_failed",
+        error.WriteFailed => "write_failed",
+        error.NoSpace => "no_space",
         error.SyncFailed => "sync_failed",
         error.StatFailed => "stat_failed",
         error.VerifyFailed => "verify_failed",
@@ -3560,6 +4098,93 @@ test "L2 session_migrate: a session stays in its old directory only while nobody
     try std.testing.expectError(error.MigrationLockBusy, left.confirm());
 }
 
+test "L2 session_migrate: LeftInPlace.confirm checks legacy project directory names under sessions_root and skips current_dir" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const work_dir = try std.fmt.allocPrint(allocator, "{s}/work", .{base});
+    defer allocator.free(work_dir);
+    try util_fs.mkdirParents(work_dir);
+    const raw_cwd = try std.fmt.allocPrint(allocator, "{s}/", .{work_dir});
+    defer allocator.free(raw_cwd);
+    const hashes = try transcript.sessionCwdHashes(allocator, raw_cwd);
+    try std.testing.expect(hashes.legacySlice().len >= 1);
+    const legacy_hash = hashes.legacySlice()[0];
+    const sid = transcript.genSessionId();
+
+    const sessions_root = try std.fmt.allocPrint(allocator, "{s}/shared", .{base});
+    defer allocator.free(sessions_root);
+    const shared_dir = try transcript.sessionDirForHash(allocator, .{ .path = sessions_root }, hashes.canonical[0..], sid);
+    defer allocator.free(shared_dir);
+    const legacy_shared_dir = try transcript.sessionDirForHash(allocator, .{ .path = sessions_root }, legacy_hash[0..], sid);
+    defer allocator.free(legacy_shared_dir);
+    const old_root_dir = try std.fmt.allocPrint(allocator, "{s}/old/projects/{s}/{s}", .{ base, legacy_hash[0..], sid.asSlice() });
+    defer allocator.free(old_root_dir);
+
+    const left_from_old: LeftInPlace = .{
+        .sessions_root = sessions_root,
+        .shared_dir = shared_dir,
+        .current_dir = old_root_dir,
+        .raw_cwd = raw_cwd,
+        .session_id = sid,
+    };
+    try left_from_old.confirm();
+
+    try testWriteFile(allocator, legacy_shared_dir, "meta.json", "{}");
+    try std.testing.expectError(error.MigrationLockBusy, left_from_old.confirm());
+
+    const left_in_legacy_shared: LeftInPlace = .{
+        .sessions_root = sessions_root,
+        .shared_dir = shared_dir,
+        .current_dir = legacy_shared_dir,
+        .raw_cwd = raw_cwd,
+        .session_id = sid,
+    };
+    try left_in_legacy_shared.confirm();
+}
+
+test "L2 session_migrate: moveForResume returns SessionDeleted and LeftInPlace.confirm returns TranscriptNotFound when deletion marker is set" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+    defer allocator.free(old_root);
+    const new_root = try std.fmt.allocPrint(allocator, "{s}/shared", .{base});
+    defer allocator.free(new_root);
+
+    const work_dir = try std.fmt.allocPrint(allocator, "{s}/work", .{base});
+    defer allocator.free(work_dir);
+    try util_fs.mkdirParents(work_dir);
+    const cwd_hash = try transcript.sessionCwdHash(allocator, work_dir);
+    const sid = transcript.genSessionId();
+
+    const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer allocator.free(src_dir);
+    const shared_dir = try transcript.sessionDirForHash(allocator, .{ .path = new_root }, cwd_hash[0..], sid);
+    defer allocator.free(shared_dir);
+    try testWriteFile(allocator, src_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":5,\"message_count\":1,\"title_guess\":\"del\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n");
+
+    const markers_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ new_root, transcript.DELETED_MARKERS_DIR });
+    defer allocator.free(markers_dir);
+    try testWriteFile(allocator, markers_dir, sid.asSlice(), "");
+
+    try std.testing.expectError(error.SessionDeleted, moveForResume(allocator, src_dir, new_root, cwd_hash[0..], sid, .{}));
+
+    const left: LeftInPlace = .{
+        .sessions_root = new_root,
+        .shared_dir = shared_dir,
+        .current_dir = src_dir,
+        .raw_cwd = work_dir,
+        .session_id = sid,
+    };
+    try std.testing.expectError(error.TranscriptNotFound, left.confirm());
+}
+
 test "L2 session_migrate: Windows sharing violation retry via migrate() preserves staging and source on exhaustion and succeeds on bounded retry" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3972,6 +4597,115 @@ test "L2 session_migrate: a moved session keeps its goal and the anchor beside i
     try std.testing.expect(!isSkippedSessionEntry(0, "goal.anchor"));
 }
 
+test "L2 session_migrate: refreshing a legacy-extended session updates goal.json when edited during downgrade" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+    defer allocator.free(old_root);
+    const new_root = try std.fmt.allocPrint(allocator, "{s}/new", .{base});
+    defer allocator.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/goal-downgrade");
+    const sid = transcript.genSessionId();
+    const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer allocator.free(src_dir);
+    const dst_dir = try transcript.sessionDirForHash(allocator, .{ .path = new_root }, cwd_hash[0..], sid);
+    defer allocator.free(dst_dir);
+
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":5,\"message_count\":1,\"title_guess\":\"goal\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr1 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"one\"}]}\n";
+    const tr2 = tr1 ++ "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"two\"}]}\n";
+    const tr3 = tr2 ++ "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"three\"}]}\n";
+    const goal_blue = "{\"id\":\"019a00000000000000000001\",\"objective\":\"ship the blue widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":1000}\n";
+    const goal_red = "{\"id\":\"019a00000000000000000001\",\"objective\":\"ship the red widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":2000}\n";
+    const goal_green = "{\"id\":\"019a00000000000000000001\",\"objective\":\"ship the green widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":3000}\n";
+
+    try testWriteFile(allocator, src_dir, "meta.json", meta);
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr1);
+    try testWriteFile(allocator, src_dir, "goal.json", goal_blue);
+
+    var first = try runStartupMigration(allocator, old_root, new_root);
+    defer first.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), first.report.migrated.len);
+
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr2);
+    try testWriteFile(allocator, src_dir, "goal.json", goal_red);
+
+    var second = try runStartupMigration(allocator, old_root, new_root);
+    defer second.deinit(allocator);
+    try std.testing.expect(!second.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), second.report.refreshed.len);
+    const dst_goal_red = try testReadFile(allocator, dst_dir, "goal.json");
+    defer allocator.free(dst_goal_red);
+    try std.testing.expectEqualStrings(goal_red, dst_goal_red);
+
+    try testWriteFile(allocator, dst_dir, "goal.json", goal_green);
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr3);
+
+    var third = try runStartupMigration(allocator, old_root, new_root);
+    defer third.deinit(allocator);
+    try std.testing.expect(!third.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), third.report.refreshed.len);
+    const dst_goal_kept = try testReadFile(allocator, dst_dir, "goal.json");
+    defer allocator.free(dst_goal_kept);
+    try std.testing.expectEqualStrings(goal_green, dst_goal_kept);
+}
+
+test "L2 session_migrate: editing only goal.json during downgrade refreshes the shared copy without resurrecting a cleared goal" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+    defer allocator.free(old_root);
+    const new_root = try std.fmt.allocPrint(allocator, "{s}/new", .{base});
+    defer allocator.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/goal-only-downgrade");
+    const sid = transcript.genSessionId();
+    const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer allocator.free(src_dir);
+    const dst_dir = try transcript.sessionDirForHash(allocator, .{ .path = new_root }, cwd_hash[0..], sid);
+    defer allocator.free(dst_dir);
+
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":5,\"message_count\":1,\"title_guess\":\"goal\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"one\"}]}\n";
+    const goal_blue = "{\"id\":\"019a00000000000000000002\",\"objective\":\"ship the blue widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":1000}\n";
+    const goal_red = "{\"id\":\"019a00000000000000000002\",\"objective\":\"ship the red widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":2000}\n";
+    const goal_later = "{\"id\":\"019a00000000000000000002\",\"objective\":\"ship the yellow widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":2500}\n";
+
+    try testWriteFile(allocator, src_dir, "meta.json", meta);
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr);
+    try testWriteFile(allocator, src_dir, "goal.json", goal_blue);
+
+    var first = try runStartupMigration(allocator, old_root, new_root);
+    defer first.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), first.report.migrated.len);
+
+    try testWriteFile(allocator, src_dir, "goal.json", goal_red);
+
+    var second = try runStartupMigration(allocator, old_root, new_root);
+    defer second.deinit(allocator);
+    try std.testing.expect(!second.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), second.report.refreshed.len);
+    const dst_goal_red = try testReadFile(allocator, dst_dir, "goal.json");
+    defer allocator.free(dst_goal_red);
+    try std.testing.expectEqualStrings(goal_red, dst_goal_red);
+
+    const dst_goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{dst_dir}, 0);
+    defer allocator.free(dst_goal_z);
+    try pfs.unlinkPath(dst_goal_z.ptr);
+    try testWriteFile(allocator, src_dir, "goal.json", goal_later);
+
+    var third = try runStartupMigration(allocator, old_root, new_root);
+    defer third.deinit(allocator);
+    try std.testing.expect(!pfs.exists(dst_goal_z.ptr));
+}
+
 test "L2 session_migrate: refresh and heal create and hold the target session.lock and the transcript writer lock while they replace target files" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4265,7 +4999,11 @@ const CopyRig = struct {
     fn sessions(self: *CopyRig) !usize {
         const names = try listEntryNames(a, std.fs.path.dirname(self.dir).?);
         defer freeStringSlice(a, names);
-        return names.len;
+        var count: usize = 0;
+        for (names) |name| {
+            if (!std.mem.eql(u8, name, transcript.FOLDER_META_NAME)) count += 1;
+        }
+        return count;
     }
 
     fn fingerprint(self: *CopyRig) !u64 {
@@ -4571,9 +5309,9 @@ const TargetCase = struct {
     const io = std.testing.io;
 
     fn mode(dir: std.Io.Dir, comptime path: []const u8, bits: c_uint) !void {
-        var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-        const len = try dir.realPathFile(io, path, buf[0..std.fs.max_path_bytes]);
-        buf[len] = 0;
+        var buf: [std.fs.max_path_bytes + path.len + 2]u8 = undefined;
+        const len = try dir.realPath(io, buf[0..std.fs.max_path_bytes]);
+        _ = try std.fmt.bufPrintZ(buf[len..], std.fs.path.sep_str ++ path, .{});
         try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(@ptrCast(&buf), bits));
     }
 
@@ -4740,4 +5478,663 @@ test "where nothing can fall back the configured directory is the one in use, an
     const hidden = try std.fmt.allocPrint(std.testing.allocator, "{s}/metask/sessions", .{base});
     defer std.testing.allocator.free(hidden);
     try std.testing.expectEqualStrings("unknown", sessionsInUse(hidden, "/legacy").describe().state);
+}
+
+fn testTreeSnapshot(allocator: std.mem.Allocator, root: []const u8) ![]u8 {
+    var paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (paths.items) |p| allocator.free(p);
+        paths.deinit(allocator);
+    }
+    var opened = try std.Io.Dir.openDirAbsolute(std.testing.io, root, .{ .iterate = true });
+    defer opened.close(std.testing.io);
+    var walker = try opened.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(std.testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        try paths.append(allocator, try allocator.dupe(u8, entry.path));
+    }
+    sortNames(paths.items);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    for (paths.items) |rel| {
+        const bytes = try testReadFile(allocator, root, rel);
+        defer allocator.free(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        try out.writer.print("{s}:{s}\n", .{ rel, hex });
+    }
+    return out.toOwnedSlice();
+}
+
+fn testSeedSession(allocator: std.mem.Allocator, root: []const u8, cwd_hash: []const u8, sid: []const u8, transcript_bytes: []const u8) ![]u8 {
+    const dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/{s}", .{ root, cwd_hash, sid });
+    errdefer allocator.free(dir);
+    try util_fs.mkdirParents(dir);
+    try testWriteFile(allocator, dir, "meta.json", "{\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"t\"}\n");
+    try testWriteFile(allocator, dir, "transcript.jsonl", transcript_bytes);
+    return dir;
+}
+
+fn testLegacy0191Fingerprint(allocator: std.mem.Allocator, legacy_state_root: []const u8) !u64 {
+    var unreadable = false;
+    var hasher = std.hash.Wyhash.init(0);
+    const projects = try std.fmt.allocPrint(allocator, "{s}/projects", .{legacy_state_root});
+    defer allocator.free(projects);
+    const cwd_hashes = try listNoting(allocator, projects, &unreadable);
+    defer freeStringSlice(allocator, cwd_hashes);
+    sortNames(cwd_hashes);
+    for (cwd_hashes) |cwd_hash| {
+        if (!isSafeDirComponent(cwd_hash)) continue;
+        hasher.update(cwd_hash);
+        hasher.update("/");
+        const proj_dir = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ projects, cwd_hash }, 0);
+        defer allocator.free(proj_dir);
+        const is_file = if (pfs.statNoFollow(proj_dir.ptr)) |st| st.kind == .regular else |_| false;
+        if (!is_file) try fingerprintSessionEntries(allocator, &hasher, proj_dir, &unreadable);
+    }
+    hasher.update("\x00agentcore\x00");
+    const agentcore = try std.fmt.allocPrint(allocator, "{s}/agentcore/sessions", .{legacy_state_root});
+    defer allocator.free(agentcore);
+    try fingerprintSessionEntries(allocator, &hasher, agentcore, &unreadable);
+    return hasher.final() | 1;
+}
+
+fn testLegacy0191Signature(allocator: std.mem.Allocator, session_dir: []const u8) !TranscriptSignature {
+    const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/transcript.jsonl", .{session_dir}, 0);
+    defer allocator.free(path_z);
+    const fd = pfs.openReadSharedNoFollow(path_z.ptr);
+    try std.testing.expect(fd >= 0);
+    defer pfs.close(fd);
+    const info = try pfs.fileInfo(fd);
+    const tail_len = @min(info.size, SIGNATURE_TAIL_BYTES);
+    var buf: [SIGNATURE_TAIL_BYTES]u8 = undefined;
+    if (tail_len > 0) {
+        try std.testing.expect(pfs.lseek(fd, @intCast(info.size - tail_len), .set) >= 0);
+        try std.testing.expect(readExact(fd, buf[0..@intCast(tail_len)]));
+    }
+    return .{ .size = info.size, .tail = std.hash.Wyhash.hash(0, buf[0..@intCast(tail_len)]) };
+}
+
+test "concurrent open of canonical and longer legacy copy shares the canonical session lock" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const sessions_root: transcript.StateRoot = .{ .path = base };
+    const cwd = "/work/proj/";
+    const hashes = try transcript.sessionCwdHashes(a, cwd);
+    const legacy_hash = hashes.legacySlice()[0];
+    const sid = SessionId.fromSlice("019a00000000000000000201").?;
+    const line1 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"one\"}]}\n";
+    const line2 = "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"two\"}]}\n";
+
+    const canon_dir = try testSeedSession(a, base, hashes.canonical[0..], sid.asSlice(), line1);
+    defer a.free(canon_dir);
+    const legacy_dir = try testSeedSession(a, base, legacy_hash[0..], sid.asSlice(), line1 ++ line2);
+    defer a.free(legacy_dir);
+
+    const old_path = try transcript.sessionDir(a, sessions_root, cwd, sid);
+    defer a.free(old_path);
+    try std.testing.expectEqualStrings(canon_dir, old_path);
+
+    {
+        var old_lock = try session_lock.SessionLock.acquireWith(old_path, .{ .wait_ms = 0 });
+        defer old_lock.release();
+        const resolved = (try transcript.resolveExistingSessionDirWithLegacyRoot(a, sessions_root, null, cwd, sid)).?;
+        defer a.free(resolved.path);
+        try std.testing.expectEqualStrings(canon_dir, resolved.path);
+        try std.testing.expect(!resolved.is_legacy_hash);
+        try std.testing.expectError(error.SessionAlreadyOpen, session_lock.SessionLock.acquireWith(resolved.path, .{ .wait_ms = 0 }));
+    }
+
+    {
+        const resolved = (try transcript.resolveExistingSessionDirWithLegacyRoot(a, sessions_root, null, cwd, sid)).?;
+        defer a.free(resolved.path);
+        try std.testing.expectEqualStrings(canon_dir, resolved.path);
+        try std.testing.expect(!resolved.is_legacy_hash);
+        var new_lock = try session_lock.SessionLock.acquireWith(resolved.path, .{ .wait_ms = 0 });
+        defer new_lock.release();
+        try std.testing.expectError(error.SessionAlreadyOpen, session_lock.SessionLock.acquireWith(old_path, .{ .wait_ms = 0 }));
+    }
+}
+
+test "single shared copy under canonical hash is refreshed in place without creating a legacy-hash duplicate" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(a, "{s}/old", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new", .{base});
+    defer a.free(new_root);
+
+    const sid = "019a00000000000000000101";
+    const h_old = "1111111111111111";
+    const h_canon = "2222222222222222";
+    const line1 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"one\"}]}\n";
+    const old_plus = line1 ++ "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"two\"}]}\n";
+
+    const old_dir = try testSeedSession(a, old_root, h_old, sid, old_plus);
+    defer a.free(old_dir);
+    const canon_dir = try testSeedSession(a, new_root, h_canon, sid, line1);
+    defer a.free(canon_dir);
+
+    const before = try testTreeSnapshot(a, old_root);
+    defer a.free(before);
+
+    var report = try migrate(a, old_root, new_root, .{});
+    defer report.deinit(a);
+
+    const after = try testTreeSnapshot(a, old_root);
+    defer a.free(after);
+    try std.testing.expectEqualStrings(before, after);
+
+    try std.testing.expectEqual(@as(usize, 0), report.migrated.len);
+    try std.testing.expectEqual(@as(usize, 1), report.refreshed.len);
+    try std.testing.expectEqual(@as(usize, 0), report.diverged.len);
+
+    const refreshed_bytes = try testReadFile(a, canon_dir, "transcript.jsonl");
+    defer a.free(refreshed_bytes);
+    try std.testing.expectEqualStrings(old_plus, refreshed_bytes);
+
+    const dup_z = try std.fmt.allocPrintSentinel(a, "{s}/projects/{s}/{s}", .{ new_root, h_old, sid }, 0);
+    defer a.free(dup_z);
+    try std.testing.expect(!pfs.exists(dup_z.ptr));
+}
+
+test "two shared copies both shorter than legacy are both refreshed in place" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(a, "{s}/old", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new", .{base});
+    defer a.free(new_root);
+
+    const sid = "019a00000000000000000102";
+    const h_old = "aaaaaaaaaaaaaaaa";
+    const h_canon = "bbbbbbbbbbbbbbbb";
+    const h_third = "cccccccccccccccc";
+    const l1 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"1\"}]}\n";
+    const l2 = "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"2\"}]}\n";
+    const l3 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"3\"}]}\n";
+    const l4 = "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"4\"}]}\n";
+    const l5 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"5\"}]}\n";
+    const two = l1 ++ l2;
+    const three = l1 ++ l2 ++ l3;
+    const five = l1 ++ l2 ++ l3 ++ l4 ++ l5;
+
+    const old_dir = try testSeedSession(a, old_root, h_old, sid, five);
+    defer a.free(old_dir);
+    const canon_dir = try testSeedSession(a, new_root, h_canon, sid, two);
+    defer a.free(canon_dir);
+    const legacy_new_dir = try testSeedSession(a, new_root, h_old, sid, three);
+    defer a.free(legacy_new_dir);
+
+    const before = try testTreeSnapshot(a, old_root);
+    defer a.free(before);
+
+    var report = try migrate(a, old_root, new_root, .{});
+    defer report.deinit(a);
+
+    const after = try testTreeSnapshot(a, old_root);
+    defer a.free(after);
+    try std.testing.expectEqualStrings(before, after);
+
+    try std.testing.expectEqual(@as(usize, 0), report.diverged.len);
+    try std.testing.expectEqual(@as(usize, 0), report.migrated.len);
+    try std.testing.expectEqual(@as(usize, 1), report.refreshed.len);
+    try std.testing.expectEqual(@as(usize, 1), report.signatures.len);
+
+    const c_bytes = try testReadFile(a, canon_dir, "transcript.jsonl");
+    defer a.free(c_bytes);
+    try std.testing.expectEqualStrings(five, c_bytes);
+
+    const l_bytes = try testReadFile(a, legacy_new_dir, "transcript.jsonl");
+    defer a.free(l_bytes);
+    try std.testing.expectEqualStrings(five, l_bytes);
+
+    const third_z = try std.fmt.allocPrintSentinel(a, "{s}/projects/{s}/{s}", .{ new_root, h_third, sid }, 0);
+    defer a.free(third_z);
+    try std.testing.expect(!pfs.exists(third_z.ptr));
+}
+
+test "two identical shared copies matching legacy are skipped silently" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(a, "{s}/old", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new", .{base});
+    defer a.free(new_root);
+
+    const sid = "019a00000000000000000105";
+    const h_old = "1212121212121212";
+    const h_canon = "3434343434343434";
+    const line1 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"one\"}]}\n";
+    const line2 = "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"two\"}]}\n";
+    const content = line1 ++ line2;
+
+    const old_dir = try testSeedSession(a, old_root, h_old, sid, content);
+    defer a.free(old_dir);
+    const canon_dir = try testSeedSession(a, new_root, h_canon, sid, content);
+    defer a.free(canon_dir);
+    const legacy_new_dir = try testSeedSession(a, new_root, h_old, sid, content);
+    defer a.free(legacy_new_dir);
+
+    const before_old = try testTreeSnapshot(a, old_root);
+    defer a.free(before_old);
+
+    var report = try migrate(a, old_root, new_root, .{});
+    defer report.deinit(a);
+
+    const after_old = try testTreeSnapshot(a, old_root);
+    defer a.free(after_old);
+    try std.testing.expectEqualStrings(before_old, after_old);
+
+    try std.testing.expectEqual(@as(usize, 0), report.diverged.len);
+    try std.testing.expectEqual(@as(usize, 0), report.migrated.len);
+    try std.testing.expectEqual(@as(usize, 0), report.refreshed.len);
+    try std.testing.expectEqual(@as(usize, 1), report.skipped_existing);
+
+    const c_bytes = try testReadFile(a, canon_dir, "transcript.jsonl");
+    defer a.free(c_bytes);
+    try std.testing.expectEqualStrings(content, c_bytes);
+    const l_bytes = try testReadFile(a, legacy_new_dir, "transcript.jsonl");
+    defer a.free(l_bytes);
+    try std.testing.expectEqualStrings(content, l_bytes);
+}
+
+test "true diverged copy is preserved untouched and reported once" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(a, "{s}/old", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new", .{base});
+    defer a.free(new_root);
+
+    const sid = "019a00000000000000000103";
+    const h_old = "eeeeeeeeeeeeeeee";
+    const h_canon = "ffffffffffffffff";
+    const line1 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"one\"}]}\n";
+    const branch_a = line1 ++ "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"branch-a\"}]}\n";
+    const branch_b = line1 ++ "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"branch-b\"}]}\n";
+    const branch_c = line1 ++ "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"branch-c\"}]}\n";
+
+    const old_dir = try testSeedSession(a, old_root, h_old, sid, branch_a);
+    defer a.free(old_dir);
+    const canon_dir = try testSeedSession(a, new_root, h_canon, sid, branch_b);
+    defer a.free(canon_dir);
+    const legacy_new_dir = try testSeedSession(a, new_root, h_old, sid, branch_c);
+    defer a.free(legacy_new_dir);
+
+    const before = try testTreeSnapshot(a, old_root);
+    defer a.free(before);
+    var report = try migrate(a, old_root, new_root, .{});
+    defer report.deinit(a);
+    const after = try testTreeSnapshot(a, old_root);
+    defer a.free(after);
+    try std.testing.expectEqualStrings(before, after);
+
+    try std.testing.expectEqual(@as(usize, 0), report.refreshed.len);
+    try std.testing.expectEqual(@as(usize, 1), report.diverged.len);
+    const c_bytes = try testReadFile(a, canon_dir, "transcript.jsonl");
+    defer a.free(c_bytes);
+    const l_bytes = try testReadFile(a, legacy_new_dir, "transcript.jsonl");
+    defer a.free(l_bytes);
+    try std.testing.expectEqualStrings(branch_b, c_bytes);
+    try std.testing.expectEqualStrings(branch_c, l_bytes);
+}
+
+test "multi-copy locked copy withholds signature until unlocked retry" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(a, "{s}/old", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new", .{base});
+    defer a.free(new_root);
+
+    const sid = "019a00000000000000000106";
+    const h_old = "1010101010101010";
+    const h_canon = "2020202020202020";
+    const l1 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"1\"}]}\n";
+    const l2 = "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"2\"}]}\n";
+    const l3 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"3\"}]}\n";
+    const short_tr = l1;
+    const full_tr = l1 ++ l2 ++ l3;
+
+    const old_dir = try testSeedSession(a, old_root, h_old, sid, full_tr);
+    defer a.free(old_dir);
+    const canon_dir = try testSeedSession(a, new_root, h_canon, sid, short_tr);
+    defer a.free(canon_dir);
+    const legacy_new_dir = try testSeedSession(a, new_root, h_old, sid, short_tr);
+    defer a.free(legacy_new_dir);
+
+    {
+        var lock = try session_lock.SessionLock.acquireWith(canon_dir, .{ .wait_ms = 0 });
+        defer lock.release();
+        var r1 = try migrate(a, old_root, new_root, .{});
+        defer r1.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r1.skipped_locked.len);
+        try std.testing.expectEqual(@as(usize, 0), r1.signatures.len);
+        try std.testing.expect(r1.compare_incomplete);
+        const l_bytes = try testReadFile(a, legacy_new_dir, "transcript.jsonl");
+        defer a.free(l_bytes);
+        try std.testing.expectEqualStrings(full_tr, l_bytes);
+    }
+
+    var r2 = try migrate(a, old_root, new_root, .{});
+    defer r2.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r2.skipped_locked.len);
+    try std.testing.expectEqual(@as(usize, 1), r2.signatures.len);
+    const c_bytes = try testReadFile(a, canon_dir, "transcript.jsonl");
+    defer a.free(c_bytes);
+    try std.testing.expectEqualStrings(full_tr, c_bytes);
+}
+
+test "upgrade from 0.19.1 state rescans once without legacy changes and skips on second start" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(a, "{s}/old", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new", .{base});
+    defer a.free(new_root);
+
+    const sid = "019a00000000000000000107";
+    const h_old = "4545454545454545";
+    const h_canon = "5656565656565656";
+    const l1 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"1\"}]}\n";
+    const l2 = "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"2\"}]}\n";
+    const l3 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"3\"}]}\n";
+    const l4 = "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"4\"}]}\n";
+    const l5 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"5\"}]}\n";
+    const two = l1 ++ l2;
+    const five = l1 ++ l2 ++ l3 ++ l4 ++ l5;
+
+    const old_dir = try testSeedSession(a, old_root, h_old, sid, five);
+    defer a.free(old_dir);
+    const legacy_new_dir = try testSeedSession(a, new_root, h_old, sid, five);
+    defer a.free(legacy_new_dir);
+    const canon_dir = try testSeedSession(a, new_root, h_canon, sid, two);
+    defer a.free(canon_dir);
+
+    const old_fp = try testLegacy0191Fingerprint(a, old_root);
+    const old_sig = try testLegacy0191Signature(a, old_dir);
+    try writeState(a, new_root, .{
+        .legacy = old_root,
+        .fingerprint = old_fp,
+        .notified_unmoved = 0,
+        .notified_diverged = 0,
+        .signatures = &.{.{ .session_id = sid, .signature = old_sig }},
+    });
+
+    const before_old = try testTreeSnapshot(a, old_root);
+    defer a.free(before_old);
+
+    var first = try runStartupMigration(a, old_root, new_root);
+    defer first.deinit(a);
+    try std.testing.expect(!first.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 0), first.report.diverged.len);
+    try std.testing.expectEqual(@as(usize, 1), first.report.refreshed.len);
+    const c_bytes = try testReadFile(a, canon_dir, "transcript.jsonl");
+    defer a.free(c_bytes);
+    try std.testing.expectEqualStrings(five, c_bytes);
+    const l_bytes = try testReadFile(a, legacy_new_dir, "transcript.jsonl");
+    defer a.free(l_bytes);
+    try std.testing.expectEqualStrings(five, l_bytes);
+
+    var second = try runStartupMigration(a, old_root, new_root);
+    defer second.deinit(a);
+    try std.testing.expect(second.skipped_unchanged);
+
+    const after_old = try testTreeSnapshot(a, old_root);
+    defer a.free(after_old);
+    try std.testing.expectEqualStrings(before_old, after_old);
+
+    var parsed = try readState(a, new_root, .with_signatures);
+    defer parsed.deinit(a);
+    try std.testing.expect(parsed.fingerprint != 0);
+    try std.testing.expect(parsed.fingerprint != old_fp);
+    try std.testing.expect(parsed.signatures.get(sid) != null);
+    try std.testing.expect(parsed.signatures.get(sid).?.tail != old_sig.tail);
+}
+
+test "L2 session_migrate: alternating startups between two legacy directories skip unchanged rescans and do not repeat notices" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy_a = try std.fmt.allocPrint(a, "{s}/legacy-a", .{base});
+    defer a.free(legacy_a);
+    const legacy_b = try std.fmt.allocPrint(a, "{s}/legacy-b", .{base});
+    defer a.free(legacy_b);
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared);
+
+    const h = transcript.hashCwd("/work/alternating");
+    const tr_base = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"base\"}]}\n";
+    const tr_div_a = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"legacy-a\"}]}\n";
+    const tr_div_b = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"legacy-b\"}]}\n";
+    const tr_shared = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"shared\"}]}\n";
+
+    const sid_a_ok = transcript.genSessionId();
+    const sid_a_bad = transcript.genSessionId();
+    const sid_a_div = transcript.genSessionId();
+    const sid_b_ok = transcript.genSessionId();
+    const sid_b_bad = transcript.genSessionId();
+    const sid_b_div = transcript.genSessionId();
+
+    const dir_a_ok = try testSeedSession(a, legacy_a, h[0..], sid_a_ok.asSlice(), tr_base);
+    defer a.free(dir_a_ok);
+    const dir_a_bad = try transcript.sessionDirForHash(a, .{ .path = legacy_a }, h[0..], sid_a_bad);
+    defer a.free(dir_a_bad);
+    try testWriteFile(a, dir_a_bad, "note.txt", "anomalous");
+    const dir_a_div = try testSeedSession(a, legacy_a, h[0..], sid_a_div.asSlice(), tr_div_a);
+    defer a.free(dir_a_div);
+    const dir_a_div_shared = try testSeedSession(a, shared, h[0..], sid_a_div.asSlice(), tr_shared);
+    defer a.free(dir_a_div_shared);
+
+    const dir_b_ok = try testSeedSession(a, legacy_b, h[0..], sid_b_ok.asSlice(), tr_base);
+    defer a.free(dir_b_ok);
+    const dir_b_bad = try transcript.sessionDirForHash(a, .{ .path = legacy_b }, h[0..], sid_b_bad);
+    defer a.free(dir_b_bad);
+    try testWriteFile(a, dir_b_bad, "note.txt", "anomalous");
+    const dir_b_div = try testSeedSession(a, legacy_b, h[0..], sid_b_div.asSlice(), tr_div_b);
+    defer a.free(dir_b_div);
+    const dir_b_div_shared = try testSeedSession(a, shared, h[0..], sid_b_div.asSlice(), tr_shared);
+    defer a.free(dir_b_div_shared);
+
+    var r1 = try runStartupMigration(a, legacy_a, shared);
+    defer r1.deinit(a);
+    try std.testing.expect(!r1.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), r1.report.migrated.len);
+    try std.testing.expect(r1.notice != null);
+
+    var r2 = try runStartupMigration(a, legacy_b, shared);
+    defer r2.deinit(a);
+    try std.testing.expect(!r2.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), r2.report.migrated.len);
+    try std.testing.expect(r2.notice != null);
+
+    var r3 = try runStartupMigration(a, legacy_a, shared);
+    defer r3.deinit(a);
+    try std.testing.expect(r3.skipped_unchanged);
+    try std.testing.expect(r3.notice == null);
+
+    var r4 = try runStartupMigration(a, legacy_b, shared);
+    defer r4.deinit(a);
+    try std.testing.expect(r4.skipped_unchanged);
+    try std.testing.expect(r4.notice == null);
+
+    const sid_a_new = transcript.genSessionId();
+    const dir_a_new = try testSeedSession(a, legacy_a, h[0..], sid_a_new.asSlice(), tr_base);
+    defer a.free(dir_a_new);
+
+    var r5 = try runStartupMigration(a, legacy_a, shared);
+    defer r5.deinit(a);
+    try std.testing.expect(!r5.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), r5.report.migrated.len);
+    try std.testing.expect(r5.notice == null);
+
+    var r6 = try runStartupMigration(a, legacy_b, shared);
+    defer r6.deinit(a);
+    try std.testing.expect(r6.skipped_unchanged);
+    try std.testing.expect(r6.notice == null);
+}
+
+test "free-space check refuses copy before staging when target lacks room (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
+    defer a.free(legacy);
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared);
+    const h = transcript.hashCwd("/work/nospace");
+    const sid = transcript.genSessionId();
+    const src_dir = try testSeedSession(a, legacy, h[0..], sid.asSlice(), "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n");
+    defer a.free(src_dir);
+
+    testing_hooks.available_disk_bytes_override = 1024;
+    defer testing_hooks.available_disk_bytes_override = null;
+
+    var report = try migrate(a, legacy, shared, .{});
+    defer report.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), report.migrated.len);
+    try std.testing.expectEqual(@as(usize, 1), report.failed.len);
+    try std.testing.expectEqualStrings("no_space", report.failed[0].reason);
+
+    const dst_proj = try std.fmt.allocPrint(a, "{s}/projects/{s}", .{ shared, h[0..] });
+    defer a.free(dst_proj);
+    const names = try listEntryNames(a, dst_proj);
+    defer freeStringSlice(a, names);
+    try std.testing.expectEqual(@as(usize, 0), names.len);
+}
+
+test "blob-phase failure is reported separately from unmoved sessions (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
+    defer a.free(legacy);
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared);
+    const h = transcript.hashCwd("/work/blobfail");
+    const sid = transcript.genSessionId();
+
+    const shared_dir = try testSeedSession(a, shared, h[0..], sid.asSlice(), "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"ok\"}]}\n");
+    defer a.free(shared_dir);
+    const bad_blob_dir = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ legacy, sid.asSlice() });
+    defer a.free(bad_blob_dir);
+    try testWriteFile(a, bad_blob_dir, "not-a-sha256.blob", "bad");
+
+    var outcome = try runStartupMigration(a, legacy, shared);
+    defer outcome.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), outcome.report.failed.len);
+    try std.testing.expectEqualStrings("invalid_blob_name", outcome.report.failed[0].reason);
+    try std.testing.expect(outcome.notice != null);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.notice.?, "was not moved") == null);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.notice.?, "were not moved") == null);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.notice.?, "tool-result blob copy failed") != null);
+}
+
+test "two legacy roots sharing one sessions root do not resurrect a deleted session after 30 days" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy_a = try std.fmt.allocPrint(a, "{s}/legacy_a", .{base});
+    defer a.free(legacy_a);
+    const legacy_b = try std.fmt.allocPrint(a, "{s}/legacy_b", .{base});
+    defer a.free(legacy_b);
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared);
+    try util_fs.mkdirParents(legacy_a);
+    try util_fs.mkdirParents(legacy_b);
+    try util_fs.mkdirParents(shared);
+
+    const cwd = base;
+    const h = transcript.hashCwd(cwd);
+    const sid = transcript.genSessionId();
+
+    const legacy_b_dir = try testSeedSession(
+        a,
+        legacy_b,
+        h[0..],
+        sid.asSlice(),
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"deleted-session\"}]}\n",
+    );
+    defer a.free(legacy_b_dir);
+
+    var r_init = try migrate(a, legacy_b, shared, .{});
+    defer r_init.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), r_init.migrated.len);
+
+    var del = try transcript.deleteSessionEverywhere(
+        a,
+        .{ .path = shared },
+        .{ .path = legacy_a },
+        cwd,
+        sid,
+    );
+    defer del.deinit(a);
+    try std.testing.expect(transcript.isSessionDeleted(shared, sid.asSlice()));
+
+    const marker_z = try std.fmt.allocPrintSentinel(
+        a,
+        "{s}/" ++ transcript.DELETED_MARKERS_DIR ++ "/{s}",
+        .{ shared, sid.asSlice() },
+        0,
+    );
+    defer a.free(marker_z);
+    const fd = pfs.open(marker_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    try std.testing.expect(fd >= 0);
+    const old_sec: i64 = @intCast(@divFloor(util_time.nowWallNs(), std.time.ns_per_s) - 31 * 86_400);
+    const times = [2]std.c.timespec{
+        .{ .sec = @intCast(old_sec), .nsec = 0 },
+        .{ .sec = @intCast(old_sec), .nsec = 0 },
+    };
+    const futimens_rc = std.c.futimens(fd, &times);
+    _ = pfs.close(fd);
+    try std.testing.expectEqual(@as(c_int, 0), futimens_rc);
+
+    var r_a = try migrate(a, legacy_a, shared, .{});
+    defer r_a.deinit(a);
+
+    var r_b = try migrate(a, legacy_b, shared, .{});
+    defer r_b.deinit(a);
+
+    const shared_transcript_z = try std.fmt.allocPrintSentinel(
+        a,
+        "{s}/projects/{s}/{s}/transcript.jsonl",
+        .{ shared, h[0..], sid.asSlice() },
+        0,
+    );
+    defer a.free(shared_transcript_z);
+    try std.testing.expect(!pfs.exists(shared_transcript_z.ptr));
+    try std.testing.expect(transcript.isSessionDeleted(shared, sid.asSlice()));
 }

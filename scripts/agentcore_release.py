@@ -37,6 +37,7 @@ import os
 import posixpath
 import re
 import shutil
+import socketserver
 import stat
 import subprocess
 import sys
@@ -659,7 +660,14 @@ def verify_base_consumer(root: Path, archive: Path, work: Path, zig: str = "zig"
         raise CutError(f"zig fetch did not retain root {BASE_ROOT_LICENSE} for {archive.name}")
     shutil.copytree(consumer_source, consumer_dir)
     handler = functools.partial(_QuietArchiveHandler, directory=str(serve_dir))
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+        def server_bind(self) -> None:
+            socketserver.TCPServer.server_bind(self)
+            host, port = self.server_address[:2]
+            self.server_name = str(host)
+            self.server_port = int(port)
+
+    server = _LoopbackHTTPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1627,6 +1635,19 @@ def _seed_rehearsal_changelog(root: Path, needs_migration: bool) -> None:
         common.write(root, f"{contract.SDK_FRAGMENTS_DIR}/rehearsal.migration.md", REHEARSAL_PLACEHOLDER + "\n")
 
 
+def _rehearsal_zig_env(root: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    if env.get("WARM_CACHE") == "true":
+        return env
+    for key in ("ZIG_LOCAL_CACHE_DIR", "ZIG_GLOBAL_CACHE_DIR"):
+        value = env.get(key)
+        if value and not Path(value).is_absolute():
+            env[key] = str((root / value).resolve())
+    if not env.get("ZIG_LOCAL_CACHE_DIR") and (root / ".zig-cache").is_dir():
+        env["ZIG_LOCAL_CACHE_DIR"] = str((root / ".zig-cache").resolve())
+    return env
+
+
 def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: str = "ReleaseSafe") -> str:
     """Prove the formal path on the real build without releasing anything: in a
     scratch worktree, finalize AgentCore as a cut would, commit and tag locally,
@@ -1652,15 +1673,18 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
         common.run(["git", "tag", tag], tree)
         prefix = work / "sdk"
         kernels_prefix = work / "kernels"
+        zig_env = _rehearsal_zig_env(root)
         subprocess.run(
             [zig, "build", "kernels:stage", "-Dlean-kernels=on", f"-Doptimize={optimize}", "--prefix", str(kernels_prefix)],
             cwd=str(tree),
+            env=zig_env,
             check=True,
         )
         pins = kernel_pins.pins(kernels_prefix)
         subprocess.run(
             [zig, "build", "agentcore:archive", "agentcore:runner-archive", f"-Dtarget={target}", f"-Doptimize={optimize}", "--prefix", str(prefix), f"-Dagentcore-archive-dir={dist}", *pins],
             cwd=str(tree),
+            env=zig_env,
             check=True,
         )
         package_languages(prefix, dist, node=True, formal=True, root=tree)

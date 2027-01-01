@@ -1,0 +1,2 @@
+- A proxy that answers a tunnel request with a permanent 4xx status, such as 407, now ends the request after one attempt with a message that names the status and the proxy variable; 408, 429, 5xx and unreachable proxies are still retried.
+- A turn that hits a temporary overload, moves from Messages to Chat Completions and then hits another overload now keeps retrying within the same attempt limit instead of ending as if the user had cancelled it.

@@ -309,8 +309,11 @@ pub fn parseRaw(raw: Raw) SettingsError!?Settings {
 }
 
 fn envGet(name: [:0]const u8) ?[]const u8 {
-    const value = std.c.getenv(name.ptr) orelse return null;
-    return std.mem.span(value);
+    return switch (@import("platform").paths.envInterned(name)) {
+        .value => |value| value,
+        .unset => null,
+        .table_full => |last| last,
+    };
 }
 
 /// Heap-pinned so `advisor.client` stays valid for the runtime's lifetime.

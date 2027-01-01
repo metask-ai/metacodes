@@ -14,7 +14,14 @@ use crate::transcript::Wrap;
 use crate::view::theme;
 
 pub const NOT_SET_LINE: &str = "not set — /login, or configure .env";
-pub const MODEL_UNCHOSEN_LINE: &str = "no model chosen — /model";
+pub const MODEL_UNCHOSEN_LINE: &str = "not set — /model chooses one";
+pub fn shown_not_set_line() -> &'static str {
+    crate::l10n::startup_not_set()
+}
+
+pub fn shown_model_unchosen_line() -> &'static str {
+    crate::l10n::startup_model_unchosen()
+}
 pub const GUIDE_URL: &str = "https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md";
 pub const SUGGESTION_WAIT: Duration = Duration::from_millis(250);
 pub const RECOVERED_ENV: &str = "METACODES_RECOVERED_STATE";
@@ -66,14 +73,11 @@ pub fn ignored_config_notices(state_root: &Path) -> Vec<String> {
             path.display()
         ));
     }
-    if let Some(theme) = keys.get("theme") {
-        let why = match theme.as_str() {
-            Some("mono" | "monochrome") => {
-                "to turn the colors off, start with --no-theme or set NO_COLOR=1"
-            }
-            _ => "the colors follow the terminal background",
-        };
-        notices.push(format!("{}: theme is ignored; {why}", path.display()));
+    if let Some("mono" | "monochrome") = keys.get("theme").and_then(serde_json::Value::as_str) {
+        notices.push(format!(
+            "{}: theme is ignored; to turn the colors off, start with --no-theme or set NO_COLOR=1",
+            path.display()
+        ));
     }
     notices
 }

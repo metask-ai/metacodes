@@ -288,7 +288,7 @@ pub const Options = struct {
     fallback_connect_timeout_s: u32 = default_fallback_connect_timeout_s,
     fallback_max_time_s: u32 = default_fallback_max_time_s,
     abort: ?*const abort_util.AbortSignal = null,
-    progress_ctx: ?*const anyopaque = null,
+    progress_ctx: ?*anyopaque = null,
     progress_cb: ?curl_download.ProgressFn = null,
     progress_interval_ms: u64 = curl_download.default_progress_interval_ms,
     rename_ops: RenameOps = .{},
@@ -439,7 +439,7 @@ pub fn resolveSources(
     var sources: Sources = .{
         .primary_base = default_primary_base,
         .primary_is_loopback = false,
-        .primary_redirect_prefix = null,
+        .primary_redirect_prefix = try originPrefix(arena, default_primary_base),
         .fallback_base = default_fallback_base,
         .fallback_is_loopback = false,
         .fallback_redirect_prefix = default_github_redirect_prefix,
@@ -451,7 +451,7 @@ pub fn resolveSources(
         const loopback = release_source.isLoopbackUrl(duped) catch return error.InvalidUrl;
         sources.primary_base = duped;
         sources.primary_is_loopback = loopback;
-        sources.primary_redirect_prefix = null;
+        sources.primary_redirect_prefix = try originPrefix(arena, duped);
     }
 
     if (raw_fallback) |raw| {
@@ -628,15 +628,50 @@ fn isReadOnlyErrno() bool {
     return pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS);
 }
 
+fn isSep(c: u8, windows: bool) bool {
+    return c == '/' or (windows and c == '\\');
+}
+
+fn skipSeps(dir_path: []const u8, start: usize) usize {
+    var i = start;
+    while (i < dir_path.len and isSep(dir_path[i], true)) : (i += 1) {}
+    return i;
+}
+
+fn pastComponents(dir_path: []const u8, start: usize, count: usize) usize {
+    var remaining = count;
+    var i = start;
+    while (i < dir_path.len) : (i += 1) {
+        if (!isSep(dir_path[i], true)) continue;
+        remaining -= 1;
+        if (remaining == 0) return skipSeps(dir_path, i + 1);
+    }
+    return dir_path.len;
+}
+
+fn dirWalkStart(dir_path: []const u8, windows: bool) usize {
+    if (!windows) return 1;
+    if (dir_path.len >= 2 and isSep(dir_path[0], true) and isSep(dir_path[1], true)) {
+        const device_root = dir_path.len >= 4 and (dir_path[2] == '?' or dir_path[2] == '.') and isSep(dir_path[3], true);
+        if (!device_root) return pastComponents(dir_path, 2, 2);
+        const unc_marker = dir_path.len >= 8 and std.ascii.eqlIgnoreCase(dir_path[4..7], "UNC") and isSep(dir_path[7], true);
+        return if (unc_marker) pastComponents(dir_path, 8, 2) else pastComponents(dir_path, 4, 1);
+    }
+    if (dir_path.len >= 2 and std.ascii.isAlphabetic(dir_path[0]) and dir_path[1] == ':') {
+        if (dir_path.len >= 3 and isSep(dir_path[2], true)) return skipSeps(dir_path, 3);
+        return 2;
+    }
+    return 1;
+}
+
 fn ensureDirOrReadOnly(arena: std.mem.Allocator, dir_path: []const u8, mode: c_uint) error{ ReadOnly, MkdirFailed, OutOfMemory }!void {
     if (dir_path.len == 0) return;
     const full_z = try arena.dupeZ(u8, dir_path);
     if (pfs.exists(full_z.ptr)) return;
     var buf = try arena.dupeZ(u8, dir_path);
-    var i: usize = 1;
-    if (is_windows and dir_path.len >= 2 and dir_path[1] == ':') i = 3;
+    var i: usize = dirWalkStart(dir_path, is_windows);
     while (i < dir_path.len) : (i += 1) {
-        if (dir_path[i] != '/' and !(is_windows and dir_path[i] == '\\')) continue;
+        if (!isSep(dir_path[i], is_windows)) continue;
         buf[i] = 0;
         if (pfs.mkdir(buf.ptr, mode) != 0 and !pfs.lastErrnoIs(.EXIST)) {
             return if (isReadOnlyErrno()) error.ReadOnly else error.MkdirFailed;
@@ -2401,7 +2436,7 @@ test "resolveSources validates both primary and fallback bases with checkBase" {
     try testing.expectEqualStrings(default_primary_base, defaults.primary_base);
     try testing.expectEqualStrings(default_fallback_base, defaults.fallback_base);
     try testing.expectEqualStrings(default_github_redirect_prefix, defaults.fallback_redirect_prefix.?);
-    try testing.expect(defaults.primary_redirect_prefix == null);
+    try testing.expectEqualStrings("https://downloads.metask-ai.com/", defaults.primary_redirect_prefix.?);
 
     try testing.expectError(error.InsecureUrl, resolveSources(arena, "http://example.com/lean", null, false));
     try testing.expectError(error.InsecureUrl, resolveSources(arena, null, "http://example.com/fb", false));
@@ -2413,13 +2448,13 @@ test "resolveSources validates both primary and fallback bases with checkBase" {
     const custom_https = try resolveSources(arena, "https://mirror.example/lean/", "https://fb.example/releases/", false);
     try testing.expectEqualStrings("https://mirror.example/lean", custom_https.primary_base);
     try testing.expectEqualStrings("https://fb.example/releases", custom_https.fallback_base);
-    try testing.expect(custom_https.primary_redirect_prefix == null);
+    try testing.expectEqualStrings("https://mirror.example/", custom_https.primary_redirect_prefix.?);
     try testing.expect(custom_https.fallback_redirect_prefix == null);
 
     const loopback = try resolveSources(arena, "http://127.0.0.1:9001/", "http://127.0.0.1:9001/fb/", false);
     try testing.expect(loopback.primary_is_loopback);
     try testing.expect(loopback.fallback_is_loopback);
-    try testing.expect(loopback.primary_redirect_prefix == null);
+    try testing.expectEqualStrings("http://127.0.0.1:9001/", loopback.primary_redirect_prefix.?);
     try testing.expectEqualStrings("http://127.0.0.1:9001/", loopback.fallback_redirect_prefix.?);
 }
 
@@ -2745,6 +2780,69 @@ test "ensureInstalled switches from failing primary to fallback and enforces red
         .use_env_overrides = false,
         .inject_fallback_path = false,
     }));
+}
+
+test "ensureInstalled follows a same-origin redirect on primary and rejects a cross-origin primary redirect" {
+    try requireCurl();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bundle = try buildTestBundle(arena, "0.19.0", "fake-lean-primary-redir-v1", true, null);
+    var srv: FakeServer = .{ .listener = undefined };
+    try srv.start();
+    defer srv.deinit();
+
+    const redir_target = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/asset/ok", .{srv.listener.port});
+    const routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .redirect, .location = redir_target },
+        .{ .prefix = "/asset/ok", .mode = .serve_bytes, .bytes = bundle.archive_bytes },
+    };
+    srv.routes = &routes;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const primary = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.listener.port});
+    const fallback = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/fb", .{srv.listener.port});
+
+    var out = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer out.deinit(testing.allocator);
+    try testing.expect(!out.used_fallback_source);
+    try testing.expectEqual(@as(u8, 2), out.hops);
+    try testing.expectEqual(@as(u32, 1), srv.primary_requests.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), srv.fallback_requests.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), srv.asset_requests.load(.monotonic));
+
+    const bad_routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .redirect, .location = "https://other.example/evil.tar.gz" },
+        .{ .prefix = "/fb/0.19.0/", .mode = .serve_bytes, .bytes = bundle.archive_bytes },
+    };
+    srv.routes = &bad_routes;
+    const prefix2 = try std.fs.path.join(arena, &.{ root, "prefix2" });
+    var fb_out = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = prefix2,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer fb_out.deinit(testing.allocator);
+    try testing.expect(fb_out.used_fallback_source);
+    try testing.expectEqual(@as(u32, 1), srv.fallback_requests.load(.monotonic));
 }
 
 test "ensureInstalled enforces total timeout and AbortSignal cancellation" {
@@ -4052,4 +4150,58 @@ test "a damaged Lean kernel in the prefix does not hide a valid kernel in the st
     try testing.expectEqualStrings(placed.path, repaired.path);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, damaged, .{}));
     try testing.expectEqual(requests, srv.requests.load(.monotonic));
+}
+
+fn expectWalkSequence(dir_path: []const u8, windows: bool, expected: []const []const u8) !void {
+    var got: std.ArrayList([]const u8) = .empty;
+    defer got.deinit(testing.allocator);
+    var i = dirWalkStart(dir_path, windows);
+    while (i < dir_path.len) : (i += 1) {
+        if (isSep(dir_path[i], windows)) try got.append(testing.allocator, dir_path[0..i]);
+    }
+    try got.append(testing.allocator, dir_path);
+    try testing.expectEqual(expected.len, got.items.len);
+    for (expected, got.items) |want, have| try testing.expectEqualStrings(want, have);
+}
+
+test "ensureDirOrReadOnly skips Windows UNC, verbatim UNC, verbatim drive, and regular drive prefixes" {
+    try expectWalkSequence("\\\\srv\\share", true, &.{"\\\\srv\\share"});
+    try expectWalkSequence("\\\\srv\\share\\", true, &.{"\\\\srv\\share\\"});
+    try expectWalkSequence("\\\\srv\\share\\a\\b", true, &.{ "\\\\srv\\share\\a", "\\\\srv\\share\\a\\b" });
+    try expectWalkSequence("\\\\srv\\share\\\\a\\b", true, &.{ "\\\\srv\\share\\\\a", "\\\\srv\\share\\\\a\\b" });
+    try expectWalkSequence("//srv/share/a/b", true, &.{ "//srv/share/a", "//srv/share/a/b" });
+    try expectWalkSequence("\\\\srv/share\\a/b", true, &.{ "\\\\srv/share\\a", "\\\\srv/share\\a/b" });
+    try expectWalkSequence("\\\\?\\UNC\\srv\\share", true, &.{"\\\\?\\UNC\\srv\\share"});
+    try expectWalkSequence("\\\\?\\UNC\\srv\\share\\", true, &.{"\\\\?\\UNC\\srv\\share\\"});
+    try expectWalkSequence("\\\\?\\UNC\\srv\\share\\a\\b", true, &.{ "\\\\?\\UNC\\srv\\share\\a", "\\\\?\\UNC\\srv\\share\\a\\b" });
+    try expectWalkSequence("\\\\?\\unc\\srv\\share\\a\\b", true, &.{ "\\\\?\\unc\\srv\\share\\a", "\\\\?\\unc\\srv\\share\\a\\b" });
+    try expectWalkSequence("//?/UNC/srv/share/a/b", true, &.{ "//?/UNC/srv/share/a", "//?/UNC/srv/share/a/b" });
+    try expectWalkSequence("\\\\?\\C:\\", true, &.{"\\\\?\\C:\\"});
+    try expectWalkSequence("\\\\?\\C:\\a\\b", true, &.{ "\\\\?\\C:\\a", "\\\\?\\C:\\a\\b" });
+    try expectWalkSequence("//?/C:/a/b", true, &.{ "//?/C:/a", "//?/C:/a/b" });
+    try expectWalkSequence("\\\\.\\C:\\a\\b", true, &.{ "\\\\.\\C:\\a", "\\\\.\\C:\\a\\b" });
+    try expectWalkSequence("C:", true, &.{"C:"});
+    try expectWalkSequence("C:\\", true, &.{"C:\\"});
+    try expectWalkSequence("C:\\a\\b", true, &.{ "C:\\a", "C:\\a\\b" });
+    try expectWalkSequence("C:\\\\a\\b", true, &.{ "C:\\\\a", "C:\\\\a\\b" });
+    try expectWalkSequence("C:/a/b", true, &.{ "C:/a", "C:/a/b" });
+    try expectWalkSequence("C:foo\\bar", true, &.{ "C:foo", "C:foo\\bar" });
+    try expectWalkSequence("\\\\srv", true, &.{"\\\\srv"});
+    try expectWalkSequence("\\\\srv\\", true, &.{"\\\\srv\\"});
+    try expectWalkSequence("/a/b", false, &.{ "/a", "/a/b" });
+    try expectWalkSequence("//srv/share/a", false, &.{ "/", "//srv", "//srv/share", "//srv/share/a" });
+    try expectWalkSequence("\\\\srv\\share\\a", false, &.{"\\\\srv\\share\\a"});
+    try expectWalkSequence("C:\\a/b", false, &.{ "C:\\a", "C:\\a/b" });
+    try expectWalkSequence("/", false, &.{"/"});
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const nested = try std.fs.path.join(arena, &.{ root, "a", "b", "c" });
+    try ensureDirOrReadOnly(arena, nested, 0o755);
+    try std.Io.Dir.cwd().access(testing.io, nested, .{});
 }

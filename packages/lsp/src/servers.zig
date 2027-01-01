@@ -4,8 +4,11 @@
 //! v1 覆盖:zig(zls)/python(pyright)/typescript+tsx+js+jsx(typescript-language-server)/
 //! go(gopls)/rust(rust-analyzer)/c+cpp(clangd)。加语言只在 SERVERS 表加一行。
 const std = @import("std");
+const builtin = @import("builtin");
 const workspace = @import("workspace.zig");
 const exe_lookup = @import("platform").exe_lookup;
+const paths = @import("platform").paths;
+const util_path = @import("metacodes-base").util.path;
 
 pub const ServerDef = struct {
     server_id: []const u8,
@@ -85,6 +88,68 @@ pub fn findServerForFile(path: []const u8) ?*const ServerDef {
 /// 这类**无后缀**名永远命不中 `zls.exe` —— 结果是 `Service.getOrSpawn` 起不了任何 server、
 /// `binaryAvailable` 对每种语言都报"未安装"。回归防线见 `platform/exe_lookup.zig` 的
 /// "REGRESSION: Windows PATH 按 ':' 切会碎成 …"。
+pub const BinaryStatus = union(enum) {
+    launchable: []const u8,
+    unsupported_wrapper: []const u8,
+    not_found,
+};
+
+fn isDirectExecutableWindows(path: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(path, ".exe") or std.ascii.endsWithIgnoreCase(path, ".com");
+}
+
+pub fn resolveBinaryWith(
+    style: exe_lookup.Style,
+    binary: []const u8,
+    path_env: []const u8,
+    pathext_env: ?[]const u8,
+    probe: exe_lookup.Probe,
+    probe_ctx: ?*anyopaque,
+    out_buf: []u8,
+) BinaryStatus {
+    if (binary.len == 0) return .not_found;
+    const path_style: util_path.PathStyle = switch (style) {
+        .posix => .posix,
+        .windows => .windows,
+    };
+    var search = exe_lookup.Search.init(style, binary, path_env, pathext_env);
+    var cand_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+    var wrapper_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+    var wrapper_len: usize = 0;
+    while (search.next(&cand_buf)) |cand| {
+        if (search.cur_dir) |dir| {
+            if (!util_path.isAbsoluteFor(path_style, dir)) continue;
+        }
+        if (!probe(probe_ctx, cand)) continue;
+        if (style == .posix or isDirectExecutableWindows(cand)) {
+            if (cand.len > out_buf.len) return .not_found;
+            @memcpy(out_buf[0..cand.len], cand);
+            return .{ .launchable = out_buf[0..cand.len] };
+        }
+        if (wrapper_len == 0 and cand.len <= wrapper_buf.len) {
+            @memcpy(wrapper_buf[0..cand.len], cand);
+            wrapper_len = cand.len;
+        }
+    }
+    if (wrapper_len > 0 and wrapper_len <= out_buf.len) {
+        @memcpy(out_buf[0..wrapper_len], wrapper_buf[0..wrapper_len]);
+        return .{ .unsupported_wrapper = out_buf[0..wrapper_len] };
+    }
+    return .not_found;
+}
+
+pub fn resolveBinary(binary: []const u8, out_buf: []u8) BinaryStatus {
+    const path_env = paths.envOwned(std.heap.page_allocator, "PATH") catch null;
+    defer if (path_env) |p| std.heap.page_allocator.free(p);
+    const pathext_env = if (builtin.os.tag == .windows) (paths.envOwned(std.heap.page_allocator, "PATHEXT") catch null) else null;
+    defer if (pathext_env) |p| std.heap.page_allocator.free(p);
+    return resolveBinaryWith(exe_lookup.host_style, binary, path_env orelse "", pathext_env, exe_lookup.realProbe, null, out_buf);
+}
+
+pub fn binaryStatus(def: *const ServerDef, out_buf: []u8) BinaryStatus {
+    return resolveBinary(def.binary, out_buf);
+}
+
 pub fn which(binary: []const u8, out_buf: []u8) ?[]const u8 {
     return exe_lookup.lookup(binary, out_buf);
 }
@@ -106,15 +171,12 @@ pub fn which(binary: []const u8, out_buf: []u8) ?[]const u8 {
 /// `symbol_provider.CapabilityCache`——生命周期只有那一次扫描。
 pub fn binaryAvailable(def: *const ServerDef) bool {
     var buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
-    return which(def.binary, &buf) != null;
+    return binaryStatus(def, &buf) == .launchable;
 }
 
-/// 解析某文件的 server root(nearestRoot with markers/excludes,ceiling=git workspace root)。
-/// 返回 root(写进 out_buf)或 null(无 marker / exclude 命中 → 该 server 不启动)。
 pub fn resolveServerRoot(def: *const ServerDef, file_path: []const u8, git_root: ?[]const u8, out_buf: []u8) ?[]const u8 {
-    const start = std.fs.path.dirname(file_path) orelse file_path;
+    const start = util_path.dirnameFor(util_path.host_style, file_path) orelse file_path;
     return workspace.nearestRoot(start, def.root_markers, def.root_excludes, git_root, out_buf) orelse
-        // 无 marker:退回 git_root(hermes _root_or_workspace 行为)。
         (if (git_root) |g| blk: {
             if (g.len <= out_buf.len) {
                 @memcpy(out_buf[0..g.len], g);
@@ -233,4 +295,138 @@ test "REGRESSION issue #17: 注册表谓词与安装谓词是两回事" {
     try testing.expect(def.extensions.len > 0);
     // 安装侧:不可用 —— 两者不得互相冒充。
     try testing.expect(!binaryAvailable(&def));
+}
+
+const FakeBinFs = struct {
+    files: []const []const u8,
+    ignore_case: bool = true,
+    probe_calls: usize = 0,
+
+    fn probe(ctx: ?*anyopaque, path: []const u8) bool {
+        const self: *FakeBinFs = @ptrCast(@alignCast(ctx orelse return false));
+        self.probe_calls += 1;
+        for (self.files) |f| {
+            const hit = if (self.ignore_case)
+                std.ascii.eqlIgnoreCase(f, path)
+            else
+                std.mem.eql(u8, f, path);
+            if (hit) return true;
+        }
+        return false;
+    }
+};
+
+test "resolveBinaryWith: Windows allows exe/com, flags cmd/bat wrapper, prefers later exe" {
+    var out: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+
+    var exe_fs = FakeBinFs{ .files = &.{"C:\\Tools\\zls.exe"} };
+    switch (resolveBinaryWith(.windows, "zls", "C:\\Tools", ".COM;.EXE;.BAT;.CMD", FakeBinFs.probe, &exe_fs, &out)) {
+        .launchable => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\Tools\\zls.exe", p)),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var com_fs = FakeBinFs{ .files = &.{"C:\\Tools\\zls.com"} };
+    switch (resolveBinaryWith(.windows, "zls", "C:\\Tools", ".COM;.EXE;.BAT;.CMD", FakeBinFs.probe, &com_fs, &out)) {
+        .launchable => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\Tools\\zls.com", p)),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var cmd_fs = FakeBinFs{ .files = &.{ "C:\\npm\\typescript-language-server", "C:\\npm\\typescript-language-server.cmd" } };
+    switch (resolveBinaryWith(.windows, "typescript-language-server", "C:\\npm", ".COM;.EXE;.BAT;.CMD", FakeBinFs.probe, &cmd_fs, &out)) {
+        .unsupported_wrapper => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\typescript-language-server.cmd", p)),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var bat_fs = FakeBinFs{ .files = &.{"C:\\npm\\pyright-langserver.bat"} };
+    switch (resolveBinaryWith(.windows, "pyright-langserver", "C:\\npm", ".COM;.EXE;.BAT;.CMD", FakeBinFs.probe, &bat_fs, &out)) {
+        .unsupported_wrapper => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\pyright-langserver.bat", p)),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var mixed_fs = FakeBinFs{ .files = &.{ "C:\\npm\\pyright-langserver.cmd", "C:\\py\\pyright-langserver.exe" } };
+    switch (resolveBinaryWith(.windows, "pyright-langserver", "C:\\npm;C:\\py", ".COM;.EXE;.BAT;.CMD", FakeBinFs.probe, &mixed_fs, &out)) {
+        .launchable => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\py\\pyright-langserver.exe", p)),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var missing_fs = FakeBinFs{ .files = &.{} };
+    switch (resolveBinaryWith(.windows, "zls", "C:\\Tools", ".COM;.EXE;.BAT;.CMD", FakeBinFs.probe, &missing_fs, &out)) {
+        .not_found => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    var posix_fs = FakeBinFs{ .files = &.{"/usr/bin/zls"}, .ignore_case = false };
+    switch (resolveBinaryWith(.posix, "zls", "/usr/bin", null, FakeBinFs.probe, &posix_fs, &out)) {
+        .launchable => |p| try testing.expectEqualStrings("/usr/bin/zls", p),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolveBinaryWith: skips non-absolute PATH entries before probing on Windows and POSIX" {
+    var out: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+
+    var win_wrapper_fs = FakeBinFs{ .files = &.{
+        "C:\\npm\\typescript-language-server.cmd",
+        ".\\typescript-language-server.exe",
+        ".\\bin\\typescript-language-server.exe",
+        "bin\\typescript-language-server.exe",
+        "C:rel\\typescript-language-server.exe",
+        "C:\\typescript-language-server.exe",
+        "\\rooted\\typescript-language-server.exe",
+    } };
+    const win_wrapper = resolveBinaryWith(
+        .windows,
+        "typescript-language-server",
+        "C:\\npm;.;.\\bin;bin;C:rel;C:;\\rooted",
+        ".COM;.EXE;.BAT;.CMD",
+        FakeBinFs.probe,
+        &win_wrapper_fs,
+        &out,
+    );
+    try testing.expectEqual(@as(std.meta.Tag(BinaryStatus), .unsupported_wrapper), std.meta.activeTag(win_wrapper));
+    switch (win_wrapper) {
+        .unsupported_wrapper => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\typescript-language-server.cmd", p)),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 5), win_wrapper_fs.probe_calls);
+
+    var win_rel_only_fs = FakeBinFs{ .files = &.{
+        ".\\zls.exe",
+        ".\\zls.cmd",
+        ".\\bin\\zls.exe",
+        "bin\\zls.cmd",
+        "C:rel\\zls.exe",
+        "C:\\zls.exe",
+        "\\rooted\\zls.exe",
+    } };
+    const win_rel_only = resolveBinaryWith(
+        .windows,
+        "zls",
+        ".;.\\bin;bin;C:rel;C:;\\rooted",
+        ".COM;.EXE;.BAT;.CMD",
+        FakeBinFs.probe,
+        &win_rel_only_fs,
+        &out,
+    );
+    try testing.expectEqual(@as(std.meta.Tag(BinaryStatus), .not_found), std.meta.activeTag(win_rel_only));
+    try testing.expectEqual(@as(usize, 0), win_rel_only_fs.probe_calls);
+
+    var posix_fs = FakeBinFs{
+        .files = &.{ "./zls", "./bin/zls", "bin/zls", "/usr/local/bin/zls" },
+        .ignore_case = false,
+    };
+    const posix_res = resolveBinaryWith(
+        .posix,
+        "zls",
+        ".:./bin:bin:/usr/local/bin",
+        null,
+        FakeBinFs.probe,
+        &posix_fs,
+        &out,
+    );
+    switch (posix_res) {
+        .launchable => |p| try testing.expectEqualStrings("/usr/local/bin/zls", p),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 1), posix_fs.probe_calls);
 }

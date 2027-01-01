@@ -187,7 +187,7 @@ fn buildPreparedItems(
 
     var groups = std.StringHashMap(std.ArrayList(usize)).init(arena);
     for (items.items, 0..) |item, i| {
-        const key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ item.source, item.norm_title });
+        const key = try std.fmt.allocPrint(arena, "{s}\x00{s}\x00{s}", .{ item.entry.folder_hash, item.source, item.norm_title });
         const gop = try groups.getOrPut(key);
         if (!gop.found_existing) {
             gop.value_ptr.* = .empty;
@@ -738,6 +738,7 @@ pub const ListOptions = struct {
     source: []const u8 = "all",
     sort: SortOrder = .updated_desc,
     include_archived: bool = false,
+    only_archived: bool = false,
     time_context: ?TimeContext = null,
 };
 
@@ -795,13 +796,14 @@ pub fn list(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const prepared = try buildPreparedItems(arena, entries, options.include_archived, options.time_context);
+    const prepared = try buildPreparedItems(arena, entries, options.include_archived or options.only_archived, options.time_context);
     const trimmed_query = std.mem.trim(u8, options.query, " \t\r\n");
     const q_norm = if (trimmed_query.len > 0) try normalizeText(arena, trimmed_query) else "";
     const filter_source = options.source.len > 0 and !std.mem.eql(u8, options.source, "all");
 
     var bucketed = std.ArrayList(BucketedItem).empty;
     for (prepared) |item| {
+        if (options.only_archived and !item.entry.archived) continue;
         if (filter_source and !std.mem.eql(u8, item.source, options.source)) continue;
         const bucket = classifyQueryBucket(item, trimmed_query, q_norm, options.match_mode) orelse continue;
         try bucketed.append(arena, .{ .bucket = bucket, .item = item });

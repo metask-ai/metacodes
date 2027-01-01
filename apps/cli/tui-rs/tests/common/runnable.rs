@@ -3,7 +3,16 @@
 use std::path::Path;
 
 #[cfg(unix)]
-pub const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/script.sh");
+pub fn script_path() -> &'static Path {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static SCRIPT: OnceLock<PathBuf> = OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+        PathBuf::from(dir).join("tests/common/script.sh")
+    })
+}
 
 #[cfg(unix)]
 pub fn script(path: &Path, body: &str) {
@@ -11,7 +20,7 @@ pub fn script(path: &Path, body: &str) {
     text.push(".body");
     std::fs::write(&text, body).expect("script body");
     if std::fs::symlink_metadata(path).is_err() {
-        std::os::unix::fs::symlink(SCRIPT, path).expect("script link");
+        std::os::unix::fs::symlink(script_path(), path).expect("script link");
     }
 }
 

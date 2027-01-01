@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 fn release_profile() -> BTreeMap<String, String> {
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
     let manifest =
-        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-            .expect("read Cargo.toml");
+        std::fs::read_to_string(PathBuf::from(dir).join("Cargo.toml")).expect("read Cargo.toml");
     let mut in_release = false;
     let mut seen = false;
     let mut keys = BTreeMap::new();

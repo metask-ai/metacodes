@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -133,7 +134,9 @@ pub fn parse_offers(json: &str) -> Vec<Offer> {
                 revision: o.get("offer_revision").and_then(Value::as_u64).unwrap_or(0),
                 provider,
                 channel: text(o, "channel").unwrap_or_default(),
-                display_name: text(o, "display_name").unwrap_or_else(|| model.clone()),
+                display_name: text(o, "display_name")
+                    .and_then(|s| sanitize_display_name(&s))
+                    .unwrap_or_else(|| model.clone()),
                 canonical: text(o, "canonical_model"),
                 model,
                 protocol: text(o, "protocol").unwrap_or_default(),
@@ -167,9 +170,9 @@ pub enum Scope {
 impl Scope {
     pub fn label(self) -> &'static str {
         match self {
-            Scope::Session => "this session",
-            Scope::Global => "from now on",
-            Scope::Once => "this turn",
+            Scope::Session => crate::l10n::picker_this_session(),
+            Scope::Global => crate::l10n::picker_from_now_on(),
+            Scope::Once => crate::l10n::picker_this_turn(),
         }
     }
 
@@ -295,9 +298,22 @@ enum Listing {
     Unfolded,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Match {
-    Whole,
+    Scattered,
+    WholeCompact,
+    WholeLiteral,
+}
+
+impl Match {
+    fn is_complete(self) -> bool {
+        matches!(self, Match::WholeLiteral | Match::WholeCompact)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchGroup {
+    Complete,
     Scattered,
 }
 
@@ -341,6 +357,7 @@ pub const LONG_LIST: usize = 40;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Picker {
     pub offers: Vec<Offer>,
+    search_index: Vec<OfferSearch>,
     pub status: Status,
     pub current: Option<String>,
     pub filter: String,
@@ -403,6 +420,7 @@ impl Picker {
                         .map(|o| o.offer_id.clone());
                 }
                 self.offers = list;
+                self.search_index = self.offers.iter().map(OfferSearch::of).collect();
                 if let Some(effort) = self.initial_current_effort.take()
                     && let Some(index) = self.current_index()
                 {
@@ -469,9 +487,7 @@ impl Picker {
             }
             crate::kernel::ReadinessCheck::Failed(reason) => {
                 self.ready = None;
-                Err(format!(
-                    "could not tell which providers have a key: {reason}"
-                ))
+                Err(crate::l10n::picker_keys_unknown(&reason))
             }
         }
     }
@@ -521,166 +537,205 @@ impl Picker {
     }
 
     fn list(&self, listing: Listing) -> Vec<Row> {
-        let mut out = Vec::new();
-        let providers = self.providers();
-        if listing != Listing::Shown || self.filter.is_empty() {
-            for first in providers {
-                let start = out.len();
-                let provider = &self.offers[first].provider;
-                let heading = usize::from(!provider.is_empty());
-                if heading > 0 {
-                    out.push(Row::Heading { offer: first });
-                }
-                self.model_rows(&mut out, provider, None, listing);
-                if out.len() == start + heading {
-                    out.truncate(start);
-                }
-            }
-            return out;
-        }
-        for best in [Match::Whole, Match::Scattered] {
-            for &first in &providers {
-                let provider = &self.offers[first].provider;
-                if self.provider_match(provider) != Some(best) {
-                    continue;
-                }
-                let start = out.len();
-                let heading = usize::from(!provider.is_empty());
-                if heading > 0 {
-                    out.push(Row::Heading { offer: first });
-                }
-                self.model_rows(&mut out, provider, Some(Match::Whole), listing);
-                self.model_rows(&mut out, provider, Some(Match::Scattered), listing);
-                if out.len() == start + heading {
-                    out.truncate(start);
-                }
-            }
-        }
-        out
-    }
+        let query_terms = if listing == Listing::Shown {
+            compile_query(&self.filter)
+        } else {
+            Vec::new()
+        };
+        let filtering = !query_terms.is_empty();
+        let has_index = self.search_index.len() == self.offers.len();
+        let expanded = if listing == Listing::Shown {
+            self.expanded.as_ref()
+        } else {
+            None
+        };
 
-    fn providers(&self) -> Vec<usize> {
-        let mut out: Vec<usize> = Vec::new();
-        for (index, offer) in self.offers.iter().enumerate() {
-            if !out
-                .iter()
-                .any(|&f| self.offers[f].provider == offer.provider)
-            {
-                out.push(index);
-            }
-        }
-        if let Some(current) = self.current_index() {
-            let provider = &self.offers[current].provider;
-            if let Some(pos) = out
-                .iter()
-                .position(|&f| &self.offers[f].provider == provider)
-            {
-                out[..=pos].rotate_right(1);
-            }
-        }
-        out
-    }
+        let mut provider_buckets: Vec<ProviderBucket<'_>> = Vec::new();
+        let mut provider_index: HashMap<&str, usize> = HashMap::new();
+        let mut metask_pos: Option<usize> = None;
+        let mut active_provider_pos: Option<usize> = None;
+        let mut any_complete = false;
+        let mut expanded_routes: Vec<usize> = Vec::new();
 
-    fn model_rows(
-        &self,
-        out: &mut Vec<Row>,
-        provider: &str,
-        tier: Option<Match>,
-        listing: Listing,
-    ) {
-        let start = out.len();
         for (index, offer) in self.offers.iter().enumerate() {
-            if offer.provider != provider
-                || (listing == Listing::Shown && !self.matches_offer(offer))
-            {
-                continue;
-            }
-            let key = offer.key();
-            if let Some(wanted) = tier
-                && self.model_match(provider, key) != wanted
-            {
-                continue;
-            }
+            let p_idx = match provider_index.get(offer.provider.as_str()).copied() {
+                Some(idx) => idx,
+                None => {
+                    let idx = provider_buckets.len();
+                    if metask_pos.is_none()
+                        && offer
+                            .provider
+                            .eq_ignore_ascii_case(crate::route::start::METASK)
+                    {
+                        metask_pos = Some(idx);
+                    }
+                    provider_index.insert(offer.provider.as_str(), idx);
+                    provider_buckets.push(ProviderBucket {
+                        provider: offer.provider.as_str(),
+                        first_offer: index,
+                        models: Vec::new(),
+                        model_index: HashMap::new(),
+                    });
+                    idx
+                }
+            };
+
             let current = self.is_current(offer);
-            if let Some(at) = find_model(&self.offers, &out[start..], key) {
-                if let Row::Model {
-                    offer: rep,
-                    count,
-                    current: cur,
-                } = &mut out[start + at]
-                {
-                    *count += 1;
-                    if current && !*cur {
-                        *rep = index;
-                    }
-                    *cur = *cur || current;
-                }
-                continue;
+            if current && active_provider_pos.is_none() {
+                active_provider_pos = Some(p_idx);
             }
-            out.push(Row::Model {
-                offer: index,
-                count: 1,
-                current,
-            });
-        }
-        if tier.is_none() && (listing != Listing::Shown || self.filter.is_empty()) {
-            self.fold_long_list(out, start, listing);
-        }
-        if listing != Listing::Shown {
-            return;
-        }
-        let Some((exp_provider, exp_key)) = &self.expanded else {
-            return;
-        };
-        if exp_provider != provider {
-            return;
-        }
-        let Some(at) = find_model(&self.offers, &out[start..], exp_key) else {
-            return;
-        };
-        let Row::Model {
-            offer: preferred,
-            count,
-            ..
-        } = out[start + at]
-        else {
-            return;
-        };
-        if count < 2 {
-            return;
-        }
-        let mut routes: Vec<usize> = Vec::new();
-        for (index, o) in self.offers.iter().enumerate() {
-            if o.provider != provider || o.key() != exp_key.as_str() {
-                continue;
-            }
-            match routes
-                .iter()
-                .position(|&r| self.offers[r].region == o.region)
+
+            if let Some((exp_provider, exp_key)) = expanded
+                && offer.provider.as_str() == exp_provider.as_str()
+                && offer.key() == exp_key.as_str()
             {
-                Some(site) => {
-                    if self.is_current(o) {
-                        routes[site] = index;
+                match expanded_routes
+                    .iter()
+                    .position(|&r| self.offers[r].region == offer.region)
+                {
+                    Some(site) => {
+                        if current {
+                            expanded_routes[site] = index;
+                        }
                     }
+                    None => expanded_routes.push(index),
                 }
-                None => routes.push(index),
+            }
+
+            let offer_match = if filtering {
+                let matched = if has_index {
+                    classify_offer(offer, &self.search_index[index], &query_terms)
+                } else {
+                    let fallback = OfferSearch::of(offer);
+                    classify_offer(offer, &fallback, &query_terms)
+                };
+                let Some(m) = matched else {
+                    continue;
+                };
+                if m.is_complete() {
+                    any_complete = true;
+                }
+                Some(m)
+            } else {
+                None
+            };
+
+            let bucket = &mut provider_buckets[p_idx];
+            let key = offer.key();
+            if let Some(&m_idx) = bucket.model_index.get(key) {
+                let entry = &mut bucket.models[m_idx];
+                entry.count += 1;
+                if current && !entry.current {
+                    entry.offer = index;
+                }
+                entry.current = entry.current || current;
+                if offer_match > entry.best_match {
+                    entry.best_match = offer_match;
+                }
+            } else {
+                let m_idx = bucket.models.len();
+                bucket.model_index.insert(key, m_idx);
+                bucket.models.push(ModelGroup {
+                    offer: index,
+                    count: 1,
+                    current,
+                    best_match: offer_match,
+                });
             }
         }
-        if routes.len() < 2 {
-            return;
+
+        let mut provider_order: Vec<usize> = (0..provider_buckets.len()).collect();
+        let active_start = if let Some(pos) = metask_pos {
+            provider_order[..=pos].rotate_right(1);
+            1
+        } else {
+            0
+        };
+        if let Some(active_p_idx) = active_provider_pos
+            && let Some(rel) = provider_order[active_start..]
+                .iter()
+                .position(|&p| p == active_p_idx)
+        {
+            let pos = active_start + rel;
+            provider_order[active_start..=pos].rotate_right(1);
         }
-        let total = routes.len();
-        for (n, index) in routes.into_iter().enumerate() {
-            out.insert(
-                start + at + 1 + n,
-                Row::Route {
-                    offer: index,
-                    current: self.is_current(&self.offers[index]),
-                    preferred: index == preferred,
-                    last: n + 1 == total,
-                },
-            );
+
+        let wanted = filtering.then_some(if any_complete {
+            MatchGroup::Complete
+        } else {
+            MatchGroup::Scattered
+        });
+
+        let mut out = Vec::new();
+        for p_idx in provider_order {
+            let bucket = &mut provider_buckets[p_idx];
+            if let Some(tier) = wanted {
+                bucket
+                    .models
+                    .retain(|entry| match (tier, entry.best_match) {
+                        (MatchGroup::Complete, Some(m)) => m.is_complete(),
+                        (MatchGroup::Scattered, Some(Match::Scattered)) => true,
+                        _ => false,
+                    });
+            }
+            if bucket.models.is_empty() {
+                continue;
+            }
+            if bucket
+                .provider
+                .eq_ignore_ascii_case(crate::route::start::METASK)
+            {
+                sort_metask_by_vendor(&mut bucket.models, |entry| {
+                    self.offers[entry.offer].model.clone()
+                });
+            }
+            if wanted == Some(MatchGroup::Complete) {
+                bucket.models.sort_by_key(|entry| {
+                    usize::from(entry.best_match != Some(Match::WholeLiteral))
+                });
+            }
+            if !bucket.provider.is_empty() {
+                out.push(Row::Heading {
+                    offer: bucket.first_offer,
+                });
+            }
+            let start = out.len();
+            for entry in &bucket.models {
+                out.push(Row::Model {
+                    offer: entry.offer,
+                    count: entry.count,
+                    current: entry.current,
+                });
+            }
+            if !filtering {
+                self.fold_long_list(&mut out, start, listing);
+            }
+            if let Some((exp_provider, exp_key)) = expanded
+                && bucket.provider == exp_provider.as_str()
+                && expanded_routes.len() >= 2
+                && let Some(at) = find_model(&self.offers, &out[start..], exp_key.as_str())
+                && let Row::Model {
+                    offer: preferred,
+                    count,
+                    ..
+                } = out[start + at]
+                && count >= 2
+            {
+                let total = expanded_routes.len();
+                for (n, &index) in expanded_routes.iter().enumerate() {
+                    out.insert(
+                        start + at + 1 + n,
+                        Row::Route {
+                            offer: index,
+                            current: self.is_current(&self.offers[index]),
+                            preferred: index == preferred,
+                            last: n + 1 == total,
+                        },
+                    );
+                }
+            }
         }
+        out
     }
 
     fn fold_long_list(&self, out: &mut Vec<Row>, start: usize, listing: Listing) {
@@ -740,45 +795,6 @@ impl Picker {
             previous = Some(vendor);
             out.push(row);
         }
-    }
-
-    fn model_match(&self, provider: &str, key: &str) -> Match {
-        let needle = &self.filter;
-        for offer in &self.offers {
-            if offer.provider != provider || offer.key() != key {
-                continue;
-            }
-            if holds(&offer.display_name, needle)
-                || holds(key, needle)
-                || holds(&offer.model, needle)
-                || holds(&offer.provider, needle)
-            {
-                return Match::Whole;
-            }
-        }
-        Match::Scattered
-    }
-
-    fn provider_match(&self, provider: &str) -> Option<Match> {
-        let mut best = None;
-        for offer in &self.offers {
-            if offer.provider != provider || !self.matches_offer(offer) {
-                continue;
-            }
-            if self.model_match(provider, offer.key()) == Match::Whole {
-                return Some(Match::Whole);
-            }
-            best = Some(Match::Scattered);
-        }
-        best
-    }
-
-    fn matches_offer(&self, offer: &Offer) -> bool {
-        let needle = &self.filter;
-        matches(needle, &offer.display_name)
-            || matches(needle, offer.key())
-            || matches(needle, &offer.model)
-            || matches(needle, &offer.provider)
     }
 
     fn current_index(&self) -> Option<usize> {
@@ -916,7 +932,7 @@ impl Picker {
             return None;
         }
         let shown = control_value_label(spec, wanted);
-        Some(format!("{shown} not on this route"))
+        Some(crate::l10n::picker_not_on_route(&shown))
     }
 
     pub fn match_count(&self) -> usize {
@@ -941,15 +957,32 @@ impl Picker {
     }
 
     pub fn on_key(&mut self, key: Key) -> Outcome {
-        let visible = self.rows();
         match key {
             Key::Cancel => Outcome::Closed,
-            Key::Up => self.step(&visible, false),
-            Key::Down => self.step(&visible, true),
-            Key::PageUp => self.page(&visible, false),
-            Key::PageDown => self.page(&visible, true),
-            Key::Home => self.jump(&visible, false),
-            Key::End => self.jump(&visible, true),
+            Key::Up => {
+                let visible = self.rows();
+                self.step(&visible, false)
+            }
+            Key::Down => {
+                let visible = self.rows();
+                self.step(&visible, true)
+            }
+            Key::PageUp => {
+                let visible = self.rows();
+                self.page(&visible, false)
+            }
+            Key::PageDown => {
+                let visible = self.rows();
+                self.page(&visible, true)
+            }
+            Key::Home => {
+                let visible = self.rows();
+                self.jump(&visible, false)
+            }
+            Key::End => {
+                let visible = self.rows();
+                self.jump(&visible, true)
+            }
             Key::Left => self.adjust(false),
             Key::Right => self.adjust(true),
             Key::CycleScope => {
@@ -985,7 +1018,10 @@ impl Picker {
                 self.focus_first();
                 Outcome::Redraw
             }
-            Key::Enter => self.advance(&visible),
+            Key::Enter => {
+                let visible = self.rows();
+                self.advance(&visible)
+            }
         }
     }
 
@@ -1381,23 +1417,17 @@ pub fn level_description(spec: &Control, slot: &ControlSlot) -> Option<&'static 
         return None;
     }
     match slot.value.as_deref() {
-        None => Some("Use the model's default reasoning depth"),
-        Some(v) if v.eq_ignore_ascii_case("none") => {
-            Some("No reasoning; fastest replies, lowest cost")
-        }
+        None => Some(crate::l10n::picker_level_default()),
+        Some(v) if v.eq_ignore_ascii_case("none") => Some(crate::l10n::picker_level_none()),
         Some(v) if v.eq_ignore_ascii_case("medium") && is_thinking_switch(spec) => {
-            Some("Enable thinking before answering")
+            Some(crate::l10n::picker_level_on())
         }
-        Some(v) if v.eq_ignore_ascii_case("minimal") => {
-            Some("Briefest thinking pass for simple tasks")
-        }
-        Some(v) if v.eq_ignore_ascii_case("low") => Some("Light reasoning for everyday questions"),
-        Some(v) if v.eq_ignore_ascii_case("medium") => Some("Balanced reasoning speed and depth"),
-        Some(v) if v.eq_ignore_ascii_case("high") => Some("Deep reasoning for multi-step problems"),
-        Some(v) if v.eq_ignore_ascii_case("xhigh") => Some("Extended reasoning for hard problems"),
-        Some(v) if v.eq_ignore_ascii_case("max") => {
-            Some("Maximum reasoning depth; slowest, highest cost")
-        }
+        Some(v) if v.eq_ignore_ascii_case("minimal") => Some(crate::l10n::picker_level_minimal()),
+        Some(v) if v.eq_ignore_ascii_case("low") => Some(crate::l10n::picker_level_low()),
+        Some(v) if v.eq_ignore_ascii_case("medium") => Some(crate::l10n::picker_level_medium()),
+        Some(v) if v.eq_ignore_ascii_case("high") => Some(crate::l10n::picker_level_high()),
+        Some(v) if v.eq_ignore_ascii_case("xhigh") => Some(crate::l10n::picker_level_xhigh()),
+        Some(v) if v.eq_ignore_ascii_case("max") => Some(crate::l10n::picker_level_max()),
         Some(_) => None,
     }
 }
@@ -1582,12 +1612,539 @@ pub fn control_from_gateway_reasoning(reasoning: &Value) -> Option<Control> {
     }
 }
 
-fn holds(haystack: &str, needle: &str) -> bool {
-    haystack.to_lowercase().contains(&needle.to_lowercase())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetaskVendor {
+    Anthropic,
+    OpenAi,
+    Google,
+    DeepSeek,
+    Zhipu,
+    Tencent,
+    Moonshot,
+    Alibaba,
+    Xiaomi,
+    MiniMax,
+    ByteDance,
+    Xai,
+    Meta,
+    Mistral,
+    StepFun,
 }
 
-pub fn matches(needle: &str, haystack: &str) -> bool {
-    let needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+fn has_prefix_boundary(text: &str, prefix: &str) -> bool {
+    let Some(rest) = text.strip_prefix(prefix) else {
+        return false;
+    };
+    match rest.as_bytes().first() {
+        None => true,
+        Some(&b) => matches!(b, b'-' | b'_' | b'.' | b' ' | b'/') || b.is_ascii_digit(),
+    }
+}
+
+fn has_strict_prefix_boundary(text: &str, prefix: &str) -> bool {
+    let Some(rest) = text.strip_prefix(prefix) else {
+        return false;
+    };
+    match rest.as_bytes().first() {
+        None => true,
+        Some(&b) => matches!(b, b'-' | b'_' | b'.' | b' ' | b'/'),
+    }
+}
+
+fn has_hy_prefix(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("hy") else {
+        return false;
+    };
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
+fn has_digit_after(text: &str, prefix: &str) -> bool {
+    text.strip_prefix(prefix)
+        .and_then(|rest| rest.as_bytes().first())
+        .is_some_and(u8::is_ascii_digit)
+}
+
+fn has_dash_or_digit_after(text: &str, prefix: &str) -> bool {
+    text.strip_prefix(prefix)
+        .and_then(|rest| rest.as_bytes().first())
+        .is_some_and(|b| *b == b'-' || b.is_ascii_digit())
+}
+
+fn metask_vendor(model_id: &str) -> Option<MetaskVendor> {
+    let trimmed = model_id.trim();
+    let bare = trimmed.strip_prefix('~').unwrap_or(trimmed);
+    let slug = bare.rsplit_once('/').map_or(bare, |(_, s)| s);
+    let lower = slug.to_ascii_lowercase();
+    if has_prefix_boundary(&lower, "claude") {
+        Some(MetaskVendor::Anthropic)
+    } else if has_prefix_boundary(&lower, "gpt")
+        || has_prefix_boundary(&lower, "chatgpt")
+        || has_strict_prefix_boundary(&lower, "o1")
+        || has_strict_prefix_boundary(&lower, "o3")
+        || has_strict_prefix_boundary(&lower, "o4")
+    {
+        Some(MetaskVendor::OpenAi)
+    } else if has_prefix_boundary(&lower, "gemini") || has_prefix_boundary(&lower, "gemma") {
+        Some(MetaskVendor::Google)
+    } else if has_prefix_boundary(&lower, "deepseek") {
+        Some(MetaskVendor::DeepSeek)
+    } else if has_prefix_boundary(&lower, "glm")
+        || has_prefix_boundary(&lower, "chatglm")
+        || has_prefix_boundary(&lower, "codegeex")
+    {
+        Some(MetaskVendor::Zhipu)
+    } else if has_prefix_boundary(&lower, "hunyuan") || has_hy_prefix(&lower) {
+        Some(MetaskVendor::Tencent)
+    } else if has_prefix_boundary(&lower, "kimi") || has_prefix_boundary(&lower, "moonshot") {
+        Some(MetaskVendor::Moonshot)
+    } else if has_prefix_boundary(&lower, "qwen")
+        || has_prefix_boundary(&lower, "qwq")
+        || has_prefix_boundary(&lower, "qvq")
+    {
+        Some(MetaskVendor::Alibaba)
+    } else if has_prefix_boundary(&lower, "mimo") {
+        Some(MetaskVendor::Xiaomi)
+    } else if has_prefix_boundary(&lower, "minimax") || has_digit_after(&lower, "abab") {
+        Some(MetaskVendor::MiniMax)
+    } else if has_prefix_boundary(&lower, "doubao") {
+        Some(MetaskVendor::ByteDance)
+    } else if has_prefix_boundary(&lower, "grok") {
+        Some(MetaskVendor::Xai)
+    } else if has_prefix_boundary(&lower, "llama") {
+        Some(MetaskVendor::Meta)
+    } else if has_prefix_boundary(&lower, "mistral")
+        || has_prefix_boundary(&lower, "mixtral")
+        || has_prefix_boundary(&lower, "codestral")
+        || has_prefix_boundary(&lower, "devstral")
+        || has_prefix_boundary(&lower, "ministral")
+        || has_prefix_boundary(&lower, "pixtral")
+        || has_prefix_boundary(&lower, "magistral")
+    {
+        Some(MetaskVendor::Mistral)
+    } else if has_dash_or_digit_after(&lower, "step") {
+        Some(MetaskVendor::StepFun)
+    } else {
+        None
+    }
+}
+
+fn parse_small_uint(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: u32 = text.parse().ok()?;
+    (value < 100).then_some(value)
+}
+
+fn token_version(token: &str) -> Option<((u32, u32, u32), bool)> {
+    let digit_pos = token.bytes().position(|b| b.is_ascii_digit())?;
+    if !token[..digit_pos].bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let tail = &token[digit_pos..];
+    let bytes = tail.as_bytes();
+    let mut end = 0usize;
+    let mut dot_count = 0usize;
+    while end < bytes.len() {
+        if bytes[end].is_ascii_digit() {
+            end += 1;
+        } else if bytes[end] == b'.'
+            && end > 0
+            && end + 1 < bytes.len()
+            && bytes[end + 1].is_ascii_digit()
+            && dot_count < 2
+        {
+            dot_count += 1;
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let numeric = &tail[..end];
+    let suffix = &tail[end..];
+    if matches!(suffix, "b" | "k" | "m" | "t") {
+        return None;
+    }
+    if !suffix.is_empty() && !suffix.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut parts = numeric.split('.');
+    let major = parse_small_uint(parts.next()?)?;
+    let minor = match parts.next() {
+        Some(p) => parse_small_uint(p)?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(p) => parse_small_uint(p)?,
+        None => 0,
+    };
+    let can_take_next = dot_count == 0 && suffix.is_empty();
+    Some(((major, minor, patch), can_take_next))
+}
+
+pub(crate) fn sanitize_display_name(raw: &str) -> Option<String> {
+    let clean = crate::term::title::sanitize(raw);
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn parse_ascii_digits(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn parse_full_date_token(token: &str) -> Option<u32> {
+    if !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match token.len() {
+        8 => {
+            let year: u32 = token[..4].parse().ok()?;
+            let month: u32 = token[4..6].parse().ok()?;
+            let day: u32 = token[6..8].parse().ok()?;
+            ((2000..=2099).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day))
+                .then_some(year * 10_000 + month * 100 + day)
+        }
+        6 => {
+            let yy: u32 = token[..2].parse().ok()?;
+            let month: u32 = token[2..4].parse().ok()?;
+            let day: u32 = token[4..6].parse().ok()?;
+            ((20..=99).contains(&yy) && (1..=12).contains(&month) && (1..=31).contains(&day))
+                .then_some((2000 + yy) * 10_000 + month * 100 + day)
+        }
+        _ => None,
+    }
+}
+
+fn extract_date_stamp(tokens: &[&str], start: usize) -> Option<u32> {
+    for i in start..tokens.len() {
+        if let Some(full) = parse_full_date_token(tokens[i]) {
+            return Some(full);
+        }
+        if tokens[i].len() == 4
+            && let Some(year) = parse_ascii_digits(tokens[i])
+            && (2000..=2099).contains(&year)
+            && let (Some(m_tok), Some(d_tok)) = (tokens.get(i + 1), tokens.get(i + 2))
+            && m_tok.len() == 2
+            && d_tok.len() == 2
+            && let (Some(month), Some(day)) = (parse_ascii_digits(m_tok), parse_ascii_digits(d_tok))
+            && (1..=12).contains(&month)
+            && (1..=31).contains(&day)
+        {
+            return Some(year * 10_000 + month * 100 + day);
+        }
+    }
+    None
+}
+
+fn metask_recency(model_id: &str) -> (bool, Option<(u32, u32, u32)>, Option<u32>) {
+    let trimmed = model_id.trim();
+    let bare = trimmed.strip_prefix('~').unwrap_or(trimmed);
+    let slug = bare.rsplit_once('/').map_or(bare, |(_, s)| s);
+    let lower = slug.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(['-', '_', ' ', ':'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    let is_latest = tokens.contains(&"latest");
+    let mut version = None;
+    let mut version_end = 0usize;
+    for (i, token) in tokens.iter().enumerate() {
+        let Some(((major, mut minor, mut patch), can_take_next)) = token_version(token) else {
+            continue;
+        };
+        let mut consumed_end = i + 1;
+        if can_take_next
+            && let Some(next_minor) = tokens.get(i + 1).and_then(|t| parse_small_uint(t))
+        {
+            minor = next_minor;
+            consumed_end = i + 2;
+            if let Some(next_patch) = tokens.get(i + 2).and_then(|t| parse_small_uint(t)) {
+                patch = next_patch;
+                consumed_end = i + 3;
+            }
+        }
+        version = Some((major, minor, patch));
+        version_end = consumed_end;
+        break;
+    }
+    let date = extract_date_stamp(&tokens, version_end);
+    (is_latest, version, date)
+}
+
+#[derive(Clone, Copy)]
+struct MetaskSortKey {
+    unknown: usize,
+    group: usize,
+    is_latest: bool,
+    version: Option<(u32, u32, u32)>,
+    date: Option<u32>,
+    index: usize,
+}
+
+pub(crate) fn sort_metask_by_vendor<T>(items: &mut [T], model_id: impl Fn(&T) -> String) {
+    if items.len() <= 1 {
+        return;
+    }
+    let mut vendor_order: Vec<MetaskVendor> = Vec::new();
+    let mut keys: Vec<MetaskSortKey> = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let id = model_id(item);
+        match metask_vendor(&id) {
+            Some(vendor) => {
+                let group = match vendor_order.iter().position(|&v| v == vendor) {
+                    Some(pos) => pos,
+                    None => {
+                        vendor_order.push(vendor);
+                        vendor_order.len() - 1
+                    }
+                };
+                let (is_latest, version, date) = metask_recency(&id);
+                keys.push(MetaskSortKey {
+                    unknown: 0,
+                    group,
+                    is_latest,
+                    version,
+                    date,
+                    index,
+                });
+            }
+            None => {
+                keys.push(MetaskSortKey {
+                    unknown: 1,
+                    group: 0,
+                    is_latest: false,
+                    version: None,
+                    date: None,
+                    index,
+                });
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ka = keys[a];
+        let kb = keys[b];
+        ka.unknown
+            .cmp(&kb.unknown)
+            .then_with(|| ka.group.cmp(&kb.group))
+            .then_with(|| kb.is_latest.cmp(&ka.is_latest))
+            .then_with(|| kb.version.cmp(&ka.version))
+            .then_with(|| ka.index.cmp(&kb.index))
+    });
+    let mut bucket_start = 0;
+    while bucket_start < order.len() {
+        let first = keys[order[bucket_start]];
+        if first.unknown != 0 {
+            break;
+        }
+        let mut bucket_end = bucket_start + 1;
+        while bucket_end < order.len() {
+            let next = keys[order[bucket_end]];
+            if next.unknown != 0
+                || next.group != first.group
+                || next.is_latest != first.is_latest
+                || next.version != first.version
+            {
+                break;
+            }
+            bucket_end += 1;
+        }
+        let bucket = &mut order[bucket_start..bucket_end];
+        if bucket.len() >= 2 && bucket.iter().all(|&idx| keys[idx].date.is_some()) {
+            bucket.sort_by(|&a, &b| {
+                keys[b]
+                    .date
+                    .cmp(&keys[a].date)
+                    .then_with(|| keys[a].index.cmp(&keys[b].index))
+            });
+        }
+        bucket_start = bucket_end;
+    }
+    let mut done = vec![false; items.len()];
+    for start in 0..items.len() {
+        if done[start] {
+            continue;
+        }
+        let mut cur = start;
+        while !done[cur] {
+            done[cur] = true;
+            let next = order[cur];
+            if !done[next] {
+                items.swap(cur, next);
+                cur = next;
+            }
+        }
+    }
+}
+
+struct ModelGroup {
+    offer: usize,
+    count: usize,
+    current: bool,
+    best_match: Option<Match>,
+}
+
+struct ProviderBucket<'a> {
+    provider: &'a str,
+    first_offer: usize,
+    models: Vec<ModelGroup>,
+    model_index: HashMap<&'a str, usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FieldSearch {
+    lower: String,
+    compact_keep_dots: String,
+    compact_no_dots: String,
+}
+
+impl FieldSearch {
+    fn of(text: &str) -> Self {
+        Self {
+            lower: text.to_lowercase(),
+            compact_keep_dots: compact_with_boundaries(text, false),
+            compact_no_dots: compact_with_boundaries(text, true),
+        }
+    }
+
+    fn matches_literal(&self, term: &QueryTerm) -> bool {
+        self.lower.contains(&term.raw_lower)
+    }
+
+    fn matches_compact(&self, term: &QueryTerm) -> bool {
+        let Some(needle) = term.compact.as_deref() else {
+            return false;
+        };
+        let haystack = if term.strip_dots {
+            &self.compact_no_dots
+        } else {
+            &self.compact_keep_dots
+        };
+        haystack.contains(needle)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OfferSearch {
+    display_name: FieldSearch,
+    canonical: Option<FieldSearch>,
+    model: FieldSearch,
+    provider: FieldSearch,
+}
+
+impl OfferSearch {
+    fn of(offer: &Offer) -> Self {
+        Self {
+            display_name: FieldSearch::of(&offer.display_name),
+            canonical: offer.canonical.as_deref().map(FieldSearch::of),
+            model: FieldSearch::of(&offer.model),
+            provider: FieldSearch::of(&offer.provider),
+        }
+    }
+
+    fn any_literal(&self, term: &QueryTerm) -> bool {
+        self.display_name.matches_literal(term)
+            || self
+                .canonical
+                .as_ref()
+                .is_some_and(|c| c.matches_literal(term))
+            || self.model.matches_literal(term)
+            || self.provider.matches_literal(term)
+    }
+
+    fn any_compact_only(&self, term: &QueryTerm) -> bool {
+        self.display_name.matches_compact(term)
+            || self
+                .canonical
+                .as_ref()
+                .is_some_and(|c| c.matches_compact(term))
+            || self.model.matches_compact(term)
+            || self.provider.matches_compact(term)
+    }
+}
+
+struct QueryTerm {
+    raw_lower: String,
+    strip_dots: bool,
+    compact: Option<String>,
+    scattered: Vec<char>,
+}
+
+fn compile_query(filter: &str) -> Vec<QueryTerm> {
+    filter
+        .split_whitespace()
+        .map(|raw| {
+            let strip_dots = !raw.contains('.');
+            let compact_raw = compact_with_boundaries(raw, strip_dots);
+            let compact = compact_raw
+                .chars()
+                .any(|c| c != '\0')
+                .then_some(compact_raw);
+            QueryTerm {
+                raw_lower: raw.to_lowercase(),
+                strip_dots,
+                compact,
+                scattered: raw.chars().flat_map(char::to_lowercase).collect(),
+            }
+        })
+        .collect()
+}
+
+fn compact_with_boundaries(text: &str, strip_dots: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '/' || c == ':' {
+            out.push('\0');
+        } else if c == '-' || c == '_' || c.is_whitespace() || (strip_dots && c == '.') {
+            continue;
+        } else {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+fn classify_offer(offer: &Offer, search: &OfferSearch, terms: &[QueryTerm]) -> Option<Match> {
+    let mut all_literal = true;
+    let mut all_compact = true;
+    for term in terms {
+        if search.any_literal(term) {
+            continue;
+        }
+        all_literal = false;
+        if !search.any_compact_only(term) {
+            all_compact = false;
+            break;
+        }
+    }
+    if all_literal {
+        return Some(Match::WholeLiteral);
+    }
+    if all_compact {
+        return Some(Match::WholeCompact);
+    }
+    if terms.iter().all(|term| offer_term_scattered(offer, term)) {
+        return Some(Match::Scattered);
+    }
+    None
+}
+
+fn offer_term_scattered(offer: &Offer, term: &QueryTerm) -> bool {
+    matches_scattered_chars(&term.scattered, &offer.display_name)
+        || offer
+            .canonical
+            .as_deref()
+            .is_some_and(|c| matches_scattered_chars(&term.scattered, c))
+        || matches_scattered_chars(&term.scattered, &offer.model)
+        || matches_scattered_chars(&term.scattered, &offer.provider)
+}
+
+fn matches_scattered_chars(needle: &[char], haystack: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -1601,4 +2158,9 @@ pub fn matches(needle: &str, haystack: &str) -> bool {
         }
     }
     at == needle.len()
+}
+
+pub fn matches(needle: &str, haystack: &str) -> bool {
+    let needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    matches_scattered_chars(&needle, haystack)
 }

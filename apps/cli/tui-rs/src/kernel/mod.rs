@@ -133,8 +133,13 @@ pub enum KernelMsg {
     Script(ScriptAction),
     TeamworkInterviewed(Result<String, String>),
     Compacted(Result<CompactReport, String>),
+    ShellDone(Result<String, String>),
     OffersRefreshed {
         ask: OffersAsk,
+        listed: Result<String, String>,
+    },
+    AllSessionsListed {
+        seq: u64,
         listed: Result<String, String>,
     },
     OpenRouterListed(Result<usize, crate::route::openrouter_listing::Failure>),
@@ -383,6 +388,12 @@ pub struct OpenTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchOutcome {
+    pub messages: Vec<event::SavedMessage>,
+    pub deferred_target: Option<OpenTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     Done,
     Json(String),
@@ -534,6 +545,9 @@ pub trait Kernel {
     fn run_shell(&mut self, _command: &str) -> Result<String, String> {
         Err("Unsupported".to_string())
     }
+    fn start_shell(&mut self, _command: &str) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
     fn agent_output(&mut self, _id: &str) -> Result<String, String> {
         Err("Unsupported".to_string())
     }
@@ -567,6 +581,8 @@ pub trait Kernel {
     }
     fn interview_finished(&mut self) {}
     fn compact_finished(&mut self) {}
+    fn shell_finished(&mut self) {}
+    fn set_pending_input(&mut self, _pending: bool) {}
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
         None
     }
@@ -594,6 +610,12 @@ pub trait Kernel {
     fn route_summary(&self) -> Option<crate::route::RouteSummary> {
         None
     }
+    fn start_model_source(&self) -> Option<crate::route::start::StartModelSource> {
+        None
+    }
+    fn has_endpoint_override(&self) -> bool {
+        false
+    }
     fn rebind(
         &mut self,
         _provider: &str,
@@ -610,6 +632,30 @@ pub trait Kernel {
     }
     fn call(&mut self, _call: &Call) -> Result<Reply, String> {
         Err("Unsupported".to_string())
+    }
+    fn start_all_sessions_list(&mut self, _seq: u64, _query: &SessionListQuery) {}
+    fn switch_folder(
+        &mut self,
+        _folder: &std::path::Path,
+        _target: &OpenTarget,
+    ) -> Result<SwitchOutcome, String> {
+        Err("Unsupported".to_string())
+    }
+    fn rename_session_in(
+        &mut self,
+        cwd: Option<&str>,
+        session_id: &str,
+        custom_title: &str,
+    ) -> Result<String, String> {
+        let _ = cwd;
+        self.call(&Call::RenameSession {
+            session_id: session_id.to_string(),
+            custom_title: custom_title.to_string(),
+        })
+        .map(|reply| match reply {
+            Reply::Json(json) => json,
+            _ => String::new(),
+        })
     }
     fn sharing(&self) -> bool {
         false
@@ -668,6 +714,9 @@ pub trait Kernel {
         _stop: &mut dyn FnMut(std::time::Duration) -> bool,
     ) -> share::Exit {
         share::Exit::Unfinished
+    }
+    fn save_unsaved(&self) -> bool {
+        false
     }
     fn wind_down(
         &mut self,

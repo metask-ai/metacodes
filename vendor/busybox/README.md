@@ -28,13 +28,13 @@ Alpine's `busybox-static` was considered and rejected: it is built without
 `FEATURE_SH_STANDALONE`, so its `sh` finds no applet unless a link for it is on
 `PATH`.
 
-## Binary sources (unmodified upstream artifacts)
+## Binary sources
 
 | bin/ file | Package | Package SHA-256 | Binary SHA-256 |
 |---|---|---|---|
 | `busybox-linux-x86_64` | Debian 13 (trixie) `busybox-static_1.37.0-6+b9_amd64.deb`, `usr/bin/busybox` | `598a3fd92bdafc34cd81196b2952ad36e910e47a4ecf162f8ce5e8e262598e53` | `7ae95c260622412ceba6eb9f45d68f616cdc091a1d71d6c0a08b5875bb2c31dd` |
 | `busybox-linux-aarch64` | Debian 13 (trixie) `busybox-static_1.37.0-6+b9_arm64.deb`, `usr/bin/busybox` | `c833be48abfa16bc19c4966ec93e289ff1ce5d2f1476cad3a57bd105378cd15c` | `7d93682be37cf6ed46699f6fff546b80bf133cf8ec342c2d04bc23387f78bc34` |
-| `busybox-windows-x86_64.exe` | busybox-w32 `busybox-w64u-FRP-6354-g5f09fb446.exe` (64-bit, Unicode) | same file | `36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9` |
+| `busybox-windows-x86_64.exe` | busybox-w32 `busybox-w64u-FRP-6354-g5f09fb446.exe` (64-bit, Unicode) | `36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9` | `24888139b2d1dc755d4dab3ad40beacebdc94c5097d1965e8c6aeb0b3a428832` |
 
 Verification performed when the binaries were added:
 
@@ -43,10 +43,10 @@ Verification performed when the binaries were added:
   match `InRelease`, and both `.deb` files match `Packages`.
 - busybox-w32: `SHA256SUM` and the binary's own `.sig` verified with Ron
   Yorston's key `B43E244B92A81389CAAAA171690E10A0513DA84B`
-  (github.com/rmyorston.gpg); the binary matches `SHA256SUM`.
+  (github.com/rmyorston.gpg). The upstream EXE matches `SHA256SUM`. The
+  checked-in copy also carries our [Authenticode signature](../windows-signing.md).
 
-Windows on ARM uses the x86_64 executable through the system's x64 emulation,
-as with the vendored ripgrep.
+Windows on ARM uses this same x86_64 executable through x64 emulation.
 
 ## Corresponding source
 
@@ -66,7 +66,8 @@ as with the vendored ripgrep.
 ## Update procedure
 
 Download the new package and its signed index, verify the signature chain as
-above, extract the binary unmodified into `bin/` (`busybox-<os>-<arch>[.exe]`;
+above, then sign the Windows EXE and retain the upstream digest in
+`package_sha256`. Put the binary in `bin/` (`busybox-<os>-<arch>[.exe]`;
 the name must start with `busybox` so the multi-call binary runs as BusyBox),
 update `manifest.json` and this table, check that the build still prefers
 applets, then run `python3 scripts/verify_busybox_binary.py`.

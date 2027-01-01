@@ -487,12 +487,23 @@ fn refuses_resume(detail: &str) -> bool {
     detail.starts_with("error: --resume:") || detail.starts_with("error: cannot resume session ")
 }
 
+const PICK_IN_A_TERMINAL: &str = " Run --resume in a terminal to pick one.";
+
 pub fn start_refusal(detail: &str) -> (String, i32) {
     if refuses_resume(detail) {
         (format!("{detail}\n"), EXIT_FAILURE)
     } else {
         (format!("error: {detail}\n"), EXIT_USAGE)
     }
+}
+
+pub fn start_refusal_for(detail: &str, can_fullscreen: bool) -> (String, i32) {
+    let detail = if !can_fullscreen && refuses_resume(detail) {
+        detail.strip_suffix(PICK_IN_A_TERMINAL).unwrap_or(detail)
+    } else {
+        detail
+    };
+    start_refusal(detail)
 }
 
 #[cfg(not(feature = "kernel"))]
@@ -567,6 +578,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
         .iter()
         .map(|d| crate::commands::add_dir::resolve(&workspace.display().to_string(), d))
         .collect();
+    let launch_flags = args.flags.clone();
     let input = StartInput {
         state_root: state_dir.clone(),
         cwd: workspace.clone(),
@@ -575,6 +587,12 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
         now: crate::route::start::now_seconds(),
     };
     let mut config = RealConfig::startup(state_dir.clone(), workspace, input);
+    config.launch = crate::kernel::real::LaunchBlueprint {
+        cli_permission_mode: args.permission_mode.clone(),
+        cli_permissions: args.permissions.clone(),
+        cli_flags: launch_flags,
+        cli_add_dirs: add_dirs.clone(),
+    };
     config.switches.host_command = Some(crate::kernel::real::invoked_command(
         handoff.invoked_command.map(OsString::from),
         std::env::args_os().next().as_deref(),
@@ -617,7 +635,14 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     config.stall_gate = args.stall_gate;
     config.additional_dirs = add_dirs.clone();
     config.request_overrides = args.request;
-    config.permission_rules = places.load();
+    config.permission_rules = match places.load_checked() {
+        Ok(rules) => rules,
+        Err(why) => {
+            let (line, code) = start_refusal(&why);
+            write_stderr(&line);
+            return code;
+        }
+    };
     config.model_prices = crate::app::pricing::load_configured(&config.state_dir);
     config.preview = crate::app::preview::resolve(args.preview, Some(&config.state_dir));
     let preview_bits = config.preview;
@@ -665,7 +690,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     match result {
         Ok(()) => EXIT_OK,
         Err(err) if refused.get() || refuses_resume(&err.to_string()) => {
-            let (line, code) = start_refusal(&err.to_string());
+            let (line, code) = start_refusal_for(&err.to_string(), interactive_tty);
             write_stderr(&line);
             code
         }

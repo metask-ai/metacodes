@@ -1,6 +1,7 @@
 import http.server
 import json
 import os
+import socketserver
 import stat
 import threading
 import time
@@ -38,7 +39,14 @@ class _Case:
 
     def __enter__(self):
         self.home = case_tmpdir("cc-cli-keylogin-")
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeyCheck)
+        class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = str(host)
+                self.server_port = int(port)
+
+        self.server = _LoopbackHTTPServer(("127.0.0.1", 0), _KeyCheck)
         self.server.seen = []
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.opened = os.path.join(self.home, "opened.txt")

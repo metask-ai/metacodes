@@ -117,6 +117,8 @@ jobs:
       sdk: ${{ steps.decide.outputs.sdk }}
       tui_kernel: ${{ steps.decide.outputs.tui_kernel }}
       tui_rs: ${{ steps.decide.outputs.tui_rs }}
+      tui_macos: ${{ steps.decide.outputs.tui_macos }}
+      platform_gates: ${{ steps.decide.outputs.platform_gates }}
       reason: ${{ steps.decide.outputs.reason }}
       doc_references: ${{ steps.decide.outputs.doc_references }}
       release_docs: ${{ steps.decide.outputs.release_docs }}
@@ -199,7 +201,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
-          SUITES: ${{ needs.scope.outputs.suites }}
+          SUITES: ${{ needs.scope.outputs.platform_gates }}
           # Only organization members' pull requests use a self-hosted runner.
           AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -214,10 +216,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macOS
-            runner: macos-latest
-            rust_target: aarch64-apple-darwin
-            cli_target: aarch64-macos.13.0
           - os: Windows
             runner: ubuntu-latest
             rust_target: x86_64-pc-windows-gnu
@@ -226,12 +224,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: matrix.os == 'Windows'
         with:
           version: 0.16.0
           use-cache: false
       - name: Restore the Zig cache main saved
-        if: matrix.os == 'Windows'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
@@ -263,7 +259,7 @@ jobs:
   # command has a step here, and that `zig build test` runs as its three parts
   # (`test:units`, `test:integration`, `test:product`), so the two cannot
   # drift apart silently. Each step names the legs it belongs to through the
-  # matrix flags `units`, `product`, `release` and `checks`; a step
+  # matrix flags `units`, `product`, `release`, `checks` and `core`; a step
   # without one is environment setup and runs on every leg. Linux has a runner
   # per flag. Hosted macOS has three, since an organization runs at most
   # five macOS jobs at once; the pool runs them as one (`gates-macos-vm`).
@@ -284,6 +280,8 @@ jobs:
             release: true
           - leg: checks
             checks: true
+          - leg: core
+            core: true
     runs-on: ubuntu-latest
     needs: [release-fast-path, scope]
     # A failed decision leaves FAST_PATH and SUITES empty: run in full rather
@@ -291,10 +289,11 @@ jobs:
     if: ${{ !cancelled() }}
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
-      # 'false' only for a documentation-only change: the steps that also run
-      # then are the checkout, the version state gate and the documentation
-      # and gate-manifest checks (scripts/tests/test_ci_scope.py pins the list).
-      SUITES: ${{ needs.scope.outputs.suites }}
+      # 'false' on a leg none of whose suites is selected, and on every leg for
+      # a documentation-only change: the steps that also run then are the
+      # `checks` leg's checkout, version state gate and documentation and
+      # gate-manifest checks (scripts/tests/test_ci_scope.py pins the list).
+      SUITES: ${{ needs.scope.outputs.suites != 'false' && !!(matrix.checks || (matrix.units && needs.scope.outputs.units != 'false') || (matrix.core && needs.scope.outputs.units != 'false' && needs.scope.outputs.package_tests == '') || (matrix.product && needs.scope.outputs.product != 'false') || (matrix.release && needs.scope.outputs.release != 'false')) }}
       DOC_REFERENCES: ${{ needs.scope.outputs.doc_references }}
       RELEASE_DOCS: ${{ needs.scope.outputs.release_docs }}
       # The suites a tests or packages scope selects (scripts/ci_scope.py):
@@ -328,6 +327,7 @@ jobs:
           REASON: ${{ needs.scope.outputs.reason }}
         run: echo "$REASON"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: (matrix.checks && env.PLATFORM_GATES != 'false') || (env.FAST_PATH != 'true' && env.SUITES != 'false')
         with:
           fetch-depth: 0
           clean: ${{ env.POOL_JOB != 'true' }}
@@ -349,7 +349,10 @@ jobs:
           for cache in .zig-cache control-plane/lean/.lake; do
             if [ -L "$cache" ]; then rm "$cache"; fi
           done
-          if [ "$WARM_CACHE" = "true" ]; then rm -rf .zig-cache; fi
+          if [ "$WARM_CACHE" = "true" ] && [ -d .zig-cache ]; then
+            chmod -R u+rwX .zig-cache || true
+            rm -rf .zig-cache
+          fi
           git clean -ffdx -e /.zig-cache -e /control-plane/lean/.lake
           test -z "$(git status --porcelain --untracked-files=normal)"
       # setup-zig points ZIG_GLOBAL_CACHE_DIR and ZIG_LOCAL_CACHE_DIR at
@@ -380,7 +383,7 @@ jobs:
       # fail-fast: inside a suite step a failed guard is reported only when
       # the whole leg has finished. So every leg runs them first (#587).
       - name: Source-level guards
-        if: (matrix.units || matrix.product || matrix.release || matrix.checks) && env.FAST_PATH != 'true' && env.SUITES != 'false'
+        if: (matrix.units || matrix.product || matrix.release || matrix.checks || matrix.core) && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: zig build gate:static
       # Lean toolchain and build products. Key: the pinned toolchain plus every
       # Lean source, so a source change rebuilds from the previous products
@@ -481,12 +484,12 @@ jobs:
       # "externally managed"; the runner is ephemeral so there is nothing to
       # protect.
       - name: Install Python development dependencies
-        if: env.FAST_PATH != 'true'
+        if: (matrix.checks || env.SUITES != 'false') && env.FAST_PATH != 'true'
         run: python3 -m pip install --break-system-packages -r requirements-dev.txt
       # Only a run of every suite records them: a narrowed run's IDs would
       # read as tests that disappeared (scripts/test_ids.py).
       - name: Record the executed test IDs
-        if: runner.os == 'Linux' && (matrix.units || matrix.product || matrix.checks) && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.COMPLETE != 'false'
+        if: runner.os == 'Linux' && (matrix.units || matrix.product || matrix.checks || matrix.core) && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.COMPLETE != 'false'
         run: mkdir -p "$RUNNER_TEMP/test-ids" && echo "METACODES_TEST_IDS_DIR=$RUNNER_TEMP/test-ids" >> "$GITHUB_ENV"
       # A version without -dev is legal only on its tagged commit, the release
       # PR, or main's run of the release merge commit; in the latter two the
@@ -504,7 +507,7 @@ jobs:
       # sees the bare version and is refused, exactly as it would be on main
       # (doc/CI_DESIGN.md §3; it relies on the queue's ALLGREEN setting).
       - name: Version state gate and release rehearsal
-        if: matrix.checks || (matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false')
+        if: (matrix.checks && env.PLATFORM_GATES != 'false') || (matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false')
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -576,7 +579,7 @@ jobs:
       # the spawn tests are kept out of the build runner (process.zig's
       # `procSpawnTestsEnabled`).
       - name: Native platform modules
-        if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
+        if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS == ''
         shell: bash
         env:
           METACODES_PROC_TEST: "1"
@@ -667,7 +670,7 @@ jobs:
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL == 'false'
         run: zig build test:product-runtime -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       - name: ReleaseSafe core gate
-        if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
+        if: matrix.core && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS == ''
         run: zig build test:lib -Doptimize=ReleaseSafe
       - name: Contract snapshots
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false'
@@ -767,34 +770,30 @@ jobs:
           tui="$RELEASE_WORK_DIR/tui"
           METACODES_TUI_WORK="$RELEASE_WORK_DIR/tui-work" apps/cli/tui-rs/scripts/release-build.sh --staticlib x86_64-unknown-linux-gnu x86_64-linux-gnu.2.31 "$tui"
           echo "TUI_OPTIONS=-Dtui-lib=$tui/libmetacodes_tui.a -Dtui-notices=$tui/metacodes-tui-NOTICES.md" >> "$GITHUB_ENV"
-      - name: Fetch the Rust terminal interface
+      - name: Build the Rust terminal interface
         if: runner.os == 'macOS' && matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
-        timeout-minutes: 30
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TUI_JOB: Release interface (macOS)
-          TUI_ARTIFACT: release-tui-macOS
         run: |
           set -euo pipefail
-          while :; do
-            state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == env.TUI_JOB) | .conclusion // .status') || state=unreadable
-            echo "$TUI_JOB: ${state:-not started}"
-            case "$state" in
-              success) break ;;
-              "" | unreadable | queued | in_progress | waiting | pending | requested) sleep 15 ;;
-              *) echo "::error::$TUI_JOB ended with $state; the release layout needs its interface"; exit 1 ;;
-            esac
+          cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          for dir in "${RUSTUP_BREW_BIN:-/opt/homebrew/opt/rustup/bin}" "$cargo_bin"; do
+            if [ -d "$dir" ]; then PATH="$dir:$PATH"; fi
           done
+          export PATH
+          if ! command -v rustup >/dev/null 2>&1; then
+            rustup_init="$RELEASE_WORK_DIR/rustup-init.sh"
+            curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --retry-connrefused -fsSL https://sh.rustup.rs -o "$rustup_init"
+            sh "$rustup_init" -y --profile minimal --default-toolchain none --no-modify-path
+            PATH="$cargo_bin:$PATH"
+          fi
+          if ! rustup which --toolchain "$TUI_RUST_TOOLCHAIN" cargo >/dev/null 2>&1 || ! rustup target list --toolchain "$TUI_RUST_TOOLCHAIN" --installed | grep -qx aarch64-apple-darwin; then
+            rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
+          fi
+          toolchain_bin=$(dirname "$(rustup which --toolchain "$TUI_RUST_TOOLCHAIN" cargo)")
+          export PATH="$toolchain_bin:$PATH"
+          export RUSTUP_TOOLCHAIN="$TUI_RUST_TOOLCHAIN"
           tui="$RELEASE_WORK_DIR/tui"
-          for delay in 10 30 ""; do
-            rm -rf "$tui"
-            if gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "$TUI_ARTIFACT" -D "$tui"; then break; fi
-            if [ -z "$delay" ]; then echo "::error::could not download $TUI_ARTIFACT"; exit 1; fi
-            sleep "$delay"
-          done
-          test -s "$tui/libmetacodes_tui.a"
-          test -s "$tui/metacodes-tui-NOTICES.md"
+          METACODES_TUI_WORK="$RELEASE_WORK_DIR/tui-work" apps/cli/tui-rs/scripts/release-build.sh --staticlib aarch64-apple-darwin aarch64-macos.13.0 "$tui"
           echo "TUI_OPTIONS=-Dtui-lib=$tui/libmetacodes_tui.a -Dtui-notices=$tui/metacodes-tui-NOTICES.md" >> "$GITHUB_ENV"
       - name: Release layout prefix
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
@@ -1008,12 +1007,12 @@ jobs:
         run: python3 -m unittest scripts.tests.test_agentcore_release -v
       - name: Runner plan and VM pool unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
-        run: python3 -m unittest scripts.tests.test_ci_pool_plan scripts.tests.test_vm_pool -v
+        run: python3 -m unittest scripts.tests.test_ci_pool_plan scripts.tests.test_vm_pool scripts.tests.test_git_bash_anchor scripts.tests.test_ci_cache_prune -v
       - name: Diff whitespace check
         if: matrix.checks && env.FAST_PATH != 'true'
         run: git diff --check
       - name: Upload the executed test IDs
-        if: runner.os == 'Linux' && (matrix.units || matrix.product || matrix.checks) && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.COMPLETE != 'false'
+        if: runner.os == 'Linux' && (matrix.units || matrix.product || matrix.checks || matrix.core) && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.COMPLETE != 'false'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-ids-raw-${{ matrix.leg }}
@@ -1047,11 +1046,11 @@ jobs:
   # its name. They run unless the plan sent the gates to the pool and a VM
   # took them: at once on `hosted` or an empty plan, beside the pool job on
   # `both`, and on `self-hosted` only when the watch fell back (§6). The
-  # Windows legs (`windows-gates`) do the same. A leg whose steps would only
-  # check out (the release fast path, or a documentation-only
-  # change) reports from Linux instead of waiting
-  # for a macOS runner; `units-checks` always runs the version state gate and
-  # stays on macOS.
+  # Windows legs (`windows-gates`) do the same. A leg none of whose steps
+  # would run (no suite of its own selected, or the release fast path) reports
+  # from Linux instead of waiting for a macOS runner; `units-checks` does so
+  # only when `platform_gates` is false, since the fast path runs its version
+  # state gate.
   gates-macos:
     name: Gates (macOS) / ${{ matrix.leg }}
     timeout-minutes: 45
@@ -1062,16 +1061,20 @@ jobs:
           - leg: units-checks
             units: true
             checks: true
+            core: true
           - leg: product
             product: true
           - leg: release
             release: true
-    runs-on: ${{ !matrix.checks && (needs.release-fast-path.outputs.fast == 'true' || needs.scope.outputs.suites == 'false') && 'ubuntu-latest' || 'macos-latest' }}
+    runs-on: ${{ (needs.scope.outputs.platform_gates == 'false' || !matrix.checks && (needs.release-fast-path.outputs.fast == 'true' || matrix.product && needs.scope.outputs.product == 'false' || matrix.release && needs.scope.outputs.release == 'false')) && 'ubuntu-latest' || 'macos-latest' }}
     needs: [release-fast-path, scope, runner-plan, gates-macos-watch]
     if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' || needs.gates-macos-watch.outputs.fallback == 'true') }}
     env:
-      FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
-      SUITES: ${{ needs.scope.outputs.suites }}
+      # Also 'true' when Linux settles everything the change can affect: no
+      # step runs and the legs only report.
+      FAST_PATH: ${{ needs.release-fast-path.outputs.fast == 'true' || needs.scope.outputs.platform_gates == 'false' }}
+      PLATFORM_GATES: ${{ needs.scope.outputs.platform_gates }}
+      SUITES: ${{ needs.scope.outputs.suites != 'false' && needs.scope.outputs.platform_gates != 'false' && !!(matrix.checks || (matrix.units && needs.scope.outputs.units != 'false') || (matrix.product && needs.scope.outputs.product != 'false') || (matrix.release && needs.scope.outputs.release != 'false')) }}
       DOC_REFERENCES: ${{ needs.scope.outputs.doc_references }}
       RELEASE_DOCS: ${{ needs.scope.outputs.release_docs }}
       UNITS: ${{ needs.scope.outputs.units }}
@@ -1109,13 +1112,15 @@ jobs:
           - leg: all
             units: true
             checks: true
+            core: true
             product: true
             release: true
     runs-on: ${{ needs.runner-plan.outputs.macos_label }}
     env:
       POOL_JOB: "true"
       RELEASE_FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
-      SUITES: ${{ needs.scope.outputs.suites }}
+      PLATFORM_GATES: ${{ needs.scope.outputs.platform_gates }}
+      SUITES: ${{ needs.scope.outputs.suites != 'false' && needs.scope.outputs.platform_gates != 'false' && !!(matrix.checks || (matrix.units && needs.scope.outputs.units != 'false') || (matrix.product && needs.scope.outputs.product != 'false') || (matrix.release && needs.scope.outputs.release != 'false')) }}
       DOC_REFERENCES: ${{ needs.scope.outputs.doc_references }}
       RELEASE_DOCS: ${{ needs.scope.outputs.release_docs }}
       UNITS: ${{ needs.scope.outputs.units }}
@@ -1145,7 +1150,7 @@ jobs:
     name: macOS pool watch
     needs: [runner-plan]
     if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode == 'self-hosted' || needs.runner-plan.outputs.macos_mode == 'both') }}
-    timeout-minutes: 200
+    timeout-minutes: 300
     runs-on: ubuntu-latest
     outputs:
       fallback: ${{ steps.watch.outputs.fallback }}
@@ -1184,16 +1189,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: Linux
-            runner: ubuntu-latest
-            target: x86_64-linux-gnu
           - os: Windows
             runner: windows-latest
             target: x86_64-windows-msvc
     runs-on: ${{ needs.scope.outputs.sdk == 'false' && 'ubuntu-latest' || matrix.runner }}
     env:
       SDK: ${{ needs.scope.outputs.sdk }}
-    steps: &sdk-steps
+    steps:
       - name: Change scope
         env:
           REASON: ${{ needs.scope.outputs.reason }}
@@ -1238,11 +1240,97 @@ jobs:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-${{ github.run_id }}-${{ github.run_attempt }}
 
+  sdk-bindings-linux:
+    name: SDK bindings (Linux) / ${{ matrix.leg }}
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.sdk != 'false' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: abi-unit
+            save_cache: false
+            need_lean: false
+          - leg: packages
+            save_cache: true
+            need_lean: false
+          - leg: rehearsal
+            save_cache: false
+            need_lean: true
+    runs-on: ubuntu-latest
+    env:
+      SDK: ${{ needs.scope.outputs.sdk }}
+    steps:
+      - name: Change scope
+        env:
+          REASON: ${{ needs.scope.outputs.reason }}
+        run: echo "$REASON"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.SDK != 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: env.SDK != 'false'
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Restore the Zig cache main saved
+        if: env.WARM_CACHE != 'true' && env.SDK != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+      - name: Restore Lean toolchain and build products
+        if: env.WARM_CACHE != 'true' && matrix.need_lean && env.SDK != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            control-plane/lean/.lake
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('control-plane/lean/lean-toolchain', 'control-plane/lean/lakefile.toml', 'control-plane/lean/lake-manifest.json', 'control-plane/lean/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install pinned elan
+        if: matrix.need_lean && env.SDK != 'false'
+        shell: bash
+        run: bash scripts/ci/install-elan.sh
+      - name: SDK bindings (${{ matrix.leg }})
+        if: env.SDK != 'false'
+        shell: bash
+        run: scripts/ci_sdk_bindings.sh x86_64-linux-gnu ${{ matrix.leg }}
+      - name: Save the Zig cache for pull requests
+        if: env.WARM_CACHE == 'true' && matrix.save_cache && env.SDK != 'false'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-${{ github.run_id }}-${{ github.run_attempt }}
+
+  sdk-bindings-linux-result:
+    name: SDK bindings (Linux)
+    needs: [scope, sdk-bindings-linux]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every Linux SDK leg passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          VERDICT: |
+            .scope.outputs as $s |
+            .scope.result == "success" and
+            ($s.sdk == "true" or $s.sdk == "false") and
+            (if $s.sdk == "false" then
+              .["sdk-bindings-linux"].result == "skipped" or .["sdk-bindings-linux"].result == "success"
+            else
+              .["sdk-bindings-linux"].result == "success"
+            end)
+        run: jq -e "$VERDICT" <<< "$NEEDS"
+
   sdk-bindings-macos:
-    name: SDK bindings (macOS) / hosted
+    name: SDK bindings (macOS) / ${{ matrix.leg }}
     needs: [scope, runner-plan, gates-macos-watch]
     if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' || needs.gates-macos-watch.outputs.fallback == 'true') }}
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -1250,10 +1338,61 @@ jobs:
           - os: macOS
             runner: macos-latest
             target: aarch64-macos
+            leg: agentcore-test
+            save_cache: false
+            need_lean: false
+          - os: macOS
+            runner: macos-latest
+            target: aarch64-macos
+            leg: packages-rehearsal
+            save_cache: true
+            need_lean: true
     runs-on: ${{ needs.scope.outputs.sdk == 'false' && 'ubuntu-latest' || matrix.runner }}
     env:
       SDK: ${{ needs.scope.outputs.sdk }}
-    steps: *sdk-steps
+    steps:
+      - name: Change scope
+        env:
+          REASON: ${{ needs.scope.outputs.reason }}
+        run: echo "$REASON"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.SDK != 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: env.SDK != 'false'
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Restore the Zig cache main saved
+        if: env.WARM_CACHE != 'true' && env.SDK != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+      - name: Restore Lean toolchain and build products
+        if: env.WARM_CACHE != 'true' && matrix.need_lean && env.SDK != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            control-plane/lean/.lake
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('control-plane/lean/lean-toolchain', 'control-plane/lean/lakefile.toml', 'control-plane/lean/lake-manifest.json', 'control-plane/lean/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install pinned elan
+        if: matrix.need_lean && env.SDK != 'false'
+        shell: bash
+        run: bash scripts/ci/install-elan.sh
+      - name: SDK bindings (${{ matrix.leg }})
+        if: env.SDK != 'false'
+        shell: bash
+        run: scripts/ci_sdk_bindings.sh ${{ matrix.target }} ${{ matrix.leg }}
+      - name: Save the Zig cache for pull requests
+        if: env.WARM_CACHE == 'true' && matrix.save_cache && env.SDK != 'false'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-${{ github.run_id }}-${{ github.run_attempt }}
 
   sdk-bindings-macos-result:
     name: SDK bindings (macOS)
@@ -1287,9 +1426,10 @@ jobs:
           - os: Windows
             runner: windows-latest
             target: x86_64-windows-msvc
-    runs-on: ${{ needs.scope.outputs.tui_kernel == 'false' && 'ubuntu-latest' || matrix.runner }}
+    runs-on: ${{ (needs.scope.outputs.tui_kernel == 'false' || (matrix.os == 'macOS' && needs.scope.outputs.tui_macos == 'false')) && 'ubuntu-latest' || matrix.runner }}
     env:
       TUI_KERNEL: ${{ needs.scope.outputs.tui_kernel }}
+      TUI_MACOS: ${{ needs.scope.outputs.tui_macos }}
       RUST_TOOLCHAIN: 1.98.0
       CARGO_TERM_COLOR: never
     steps:
@@ -1298,28 +1438,28 @@ jobs:
           REASON: ${{ needs.scope.outputs.reason }}
         run: echo "$REASON"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: env.TUI_KERNEL != 'false'
+        if: env.TUI_KERNEL != 'false' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: env.TUI_KERNEL != 'false'
+        if: env.TUI_KERNEL != 'false' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         with:
           version: 0.16.0
           use-cache: false
       - name: Restore the Zig cache main saved
-        if: env.TUI_KERNEL != 'false'
+        if: env.TUI_KERNEL != 'false' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
           restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
       - name: Rust toolchain
-        if: env.TUI_KERNEL != 'false'
+        if: env.TUI_KERNEL != 'false' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         shell: bash
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - name: Rust TUI on this tree's kernel
-        if: env.TUI_KERNEL != 'false'
+        if: env.TUI_KERNEL != 'false' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         shell: bash
         run: scripts/ci_tui_kernel.sh ${{ matrix.target }}
 
@@ -1341,6 +1481,7 @@ jobs:
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       TUI_RS: ${{ needs.scope.outputs.tui_rs }}
+      TUI_MACOS: ${{ needs.scope.outputs.tui_macos }}
       RUST_TOOLCHAIN: 1.98.0
       CARGO_TERM_COLOR: never
     steps: &tui-rs-steps
@@ -1349,9 +1490,9 @@ jobs:
           REASON: ${{ needs.scope.outputs.reason }}
         run: echo "$REASON"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
       - name: Check out the bundle reader and release ledger
-        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && matrix.os != 'Windows'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false') && matrix.os != 'Windows'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: 16ad0fbbc191b906e238b2e043e628ab26a7caf5
@@ -1362,13 +1503,13 @@ jobs:
             /scripts/
             /sdk/agentcore-releases.json
       - name: Rust toolchain
-        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
       - name: Fetch the locked AgentCore bundle
-        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && matrix.os != 'Windows'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false') && matrix.os != 'Windows'
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
@@ -1376,7 +1517,7 @@ jobs:
           bundle=$(python3 .bundle-tools/scripts/agentcore_release.py fetch-bundle --lock "apps/cli/tui-rs/agentcore-lock/$TARGET.json" --out "$RUNNER_TEMP/sdk")
           echo "METASK_AGENTCORE_BUNDLE_DIR=$bundle" >> "$GITHUB_ENV"
       - name: Rust TUI on its released kernel
-        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true'
+        if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && (matrix.os != 'macOS' || env.TUI_MACOS != 'false')
         run: scripts/ci_tui_rs.sh ${{ matrix.target }}
 
   tui-rs:
@@ -1394,13 +1535,14 @@ jobs:
           - os: Windows
             runner: windows-latest
             target: x86_64-windows-msvc
-    runs-on: ${{ (needs.release-fast-path.outputs.fast == 'true' || needs.scope.outputs.tui_rs == 'false') && 'ubuntu-latest' || matrix.runner }}
+    runs-on: ${{ (needs.release-fast-path.outputs.fast == 'true' || needs.scope.outputs.tui_rs == 'false' || (matrix.os == 'macOS' && needs.scope.outputs.tui_macos == 'false')) && 'ubuntu-latest' || matrix.runner }}
     defaults:
       run:
         shell: bash
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       TUI_RS: ${{ needs.scope.outputs.tui_rs }}
+      TUI_MACOS: ${{ needs.scope.outputs.tui_macos }}
       RUST_TOOLCHAIN: 1.98.0
       CARGO_TERM_COLOR: never
     steps: *tui-rs-steps
@@ -1539,10 +1681,10 @@ jobs:
     if: ${{ !cancelled() && (needs.runner-plan.outputs.windows_mode != 'self-hosted' || needs.windows-gates-watch.outputs.fallback == 'true') }}
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
-      # 'false' only for a documentation-only change; the version state gate
-      # and the documentation checks of `gates-linux` cover it, so nothing runs
+      # 'false' on a leg none of whose suites is selected, and on every leg when
+      # Linux settles the change (documentation, the Rust TUI): nothing runs
       # here.
-      SUITES: ${{ needs.scope.outputs.suites }}
+      SUITES: ${{ needs.scope.outputs.suites != 'false' && needs.scope.outputs.platform_gates != 'false' && !!((matrix.units && needs.scope.outputs.units != 'false') || (matrix.integration && needs.scope.outputs.units != 'false' && needs.scope.outputs.integration != 'false') || (matrix.product && (needs.scope.outputs.product != 'false' || (needs.scope.outputs.units != 'false' && needs.scope.outputs.package_tests == ''))) || (matrix.release && needs.scope.outputs.release != 'false')) }}
       UNITS: ${{ needs.scope.outputs.units }}
       INTEGRATION: ${{ needs.scope.outputs.integration }}
       PRODUCT: ${{ needs.scope.outputs.product }}
@@ -1620,7 +1762,7 @@ jobs:
       # the product leg here, the shortest suite leg on Windows, where this
       # step takes about two minutes.
       - name: Native platform modules
-        if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
+        if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS == ''
         shell: cmd
         env:
           METACODES_PROC_TEST: "1"
@@ -1832,11 +1974,14 @@ jobs:
       # as the AgentCore gate. --summary all: see `gates-linux`.
       - name: Offline test suite (units)
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS == ''
-        shell: cmd
+        shell: pwsh
         id: windows_units
         env:
           METACODES_TEST_RUNNER_TRACE: ${{ runner.temp }}\test-runner-trace
-        run: zig build test:units -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+        run: |-
+          ./scripts/ci/with-git-bash-anchor.ps1 -TestCommand @'
+          zig build test:units -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+          '@
       - name: Test runner events
         if: failure() && matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && steps.windows_units.outcome == 'failure'
         shell: pwsh
@@ -1850,12 +1995,18 @@ jobs:
           } else { Write-Output "No test runner events recorded" }
       - name: Offline test suite (affected packages)
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS != ''
-        shell: cmd
-        run: zig build %PACKAGE_TESTS% -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+        shell: pwsh
+        run: |-
+          ./scripts/ci/with-git-bash-anchor.ps1 -TestCommand @'
+          zig build %PACKAGE_TESTS% -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+          '@
       - name: Offline test suite (integration)
         if: matrix.integration && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.INTEGRATION != 'false'
-        shell: cmd
-        run: zig build test:integration -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+        shell: pwsh
+        run: |-
+          ./scripts/ci/with-git-bash-anchor.ps1 -TestCommand @'
+          zig build test:integration -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+          '@
       - name: Offline test suite (product)
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL != 'false'
         shell: cmd
@@ -1918,7 +2069,7 @@ jobs:
     env:
       POOL_JOB: "true"
       RELEASE_FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
-      SUITES: ${{ needs.scope.outputs.suites }}
+      SUITES: ${{ needs.scope.outputs.suites != 'false' && needs.scope.outputs.platform_gates != 'false' && !!((matrix.units && needs.scope.outputs.units != 'false') || (matrix.integration && needs.scope.outputs.units != 'false' && needs.scope.outputs.integration != 'false') || (matrix.product && (needs.scope.outputs.product != 'false' || (needs.scope.outputs.units != 'false' && needs.scope.outputs.package_tests == ''))) || (matrix.release && needs.scope.outputs.release != 'false')) }}
       UNITS: ${{ needs.scope.outputs.units }}
       INTEGRATION: ${{ needs.scope.outputs.integration }}
       PRODUCT: ${{ needs.scope.outputs.product }}
@@ -2048,7 +2199,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        leg: [units, product, checks]
+        leg: [units, product, checks, core]
     env:
       BASE_SHA: ${{ needs.migration-baseline.outputs.base }}
       BASE_TREE: ${{ needs.migration-baseline.outputs.tree }}
@@ -2148,7 +2299,7 @@ jobs:
     name: Full PR evidence
     # macOS and Windows through their result jobs: the pool job or the hosted
     # legs, wherever the gates ran (§6).
-    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, cli-pty, cli-pty-windows, sdk-bindings, sdk-bindings-macos-result, tui-rs-linux]
+    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, cli-pty, cli-pty-windows, sdk-bindings, sdk-bindings-linux-result, sdk-bindings-macos-result, tui-rs-linux]
     if: ${{ always() && github.event_name == 'pull_request' && needs.scope.outputs.scope == 'full' && needs.release-fast-path.outputs.fast == 'false' }}
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -2156,7 +2307,7 @@ jobs:
       - name: Every full-suite job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: echo "$NEEDS" | jq -e 'length == 10 and all(.[]; .result == "success")' > /dev/null
+        run: echo "$NEEDS" | jq -e 'length == 11 and all(.[]; .result == "success")' > /dev/null
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
@@ -2188,3 +2339,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci_scope.py merged --since "24 hours ago" --repository "$GITHUB_REPOSITORY"
+
+  prune-warm-caches:
+    name: Prune superseded warm caches
+    needs: [gates-linux, gates-macos, windows-gates, cli-pty, cli-pty-windows, sdk-bindings, sdk-bindings-linux, sdk-bindings-macos]
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Prune superseded Zig warm caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_cache_prune.py --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --best-effort

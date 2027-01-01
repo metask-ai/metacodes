@@ -19,6 +19,7 @@ test {
     _ = @import("component/gateway_catalog_request_test.zig");
     _ = @import("component/gemini_thought_signature_test.zig");
     _ = @import("component/redirect_credential_test.zig");
+    _ = @import("component/proxy_env_test.zig");
     _ = @import("component/http_send_failure_test.zig");
     _ = @import("component/request_body_transport_test.zig");
     _ = @import("component/tls_front_test.zig");
@@ -179,6 +180,7 @@ test {
     _ = @import("component/openai_responses_test.zig");
     _ = @import("component/openrouter_login_test.zig");
     _ = @import("component/output_semantics_test.zig");
+    _ = @import("component/refused_turn_test.zig");
     _ = @import("component/plugin_process_test.zig");
     _ = @import("component/plugin_runtime_test.zig");
     _ = @import("component/prompt_tool_coupling_test.zig");

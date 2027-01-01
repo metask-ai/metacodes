@@ -5,7 +5,8 @@ mod kernel_support;
 use kernel_support::SkipKind;
 
 fn tests_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    std::path::PathBuf::from(dir).join("tests")
 }
 
 fn test_sources() -> Vec<(String, String)> {

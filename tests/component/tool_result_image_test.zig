@@ -735,8 +735,9 @@ test "L2 ㉒: 请求级图片字节上限——历史里最老的已送达图片
 
     const body = srv.lastRequest().?.body();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\""));
-    try std.testing.expect(std.mem.indexOf(u8, body, "BBBB") != null); // the newer picture survives
-    try std.testing.expect(std.mem.startsWith(u8, conv.messages.items[2].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+    try std.testing.expect(std.mem.indexOf(u8, body, "BBBB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, cc.conversation.TOOL_RESULT_CLEARED_STUB) != null);
+    try std.testing.expect(!std.mem.startsWith(u8, conv.messages.items[2].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
 }
 
 /// 一轮 Read(image):assistant tool_use + user 图像结果(4096 字节 `fill` 的 base64 载荷)。
@@ -823,9 +824,228 @@ test "L2 image budget: a history whose images fill the image cap while its text 
     const result = try runOneImageTurn(&conv, a, srv);
     try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expect(try requestContentLength(srv.lastRequest().?) <= cc.types_mod.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+    const body = srv.lastRequest().?.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, cc.conversation.TOOL_RESULT_CLEARED_STUB) != null);
     const items = conv.messages.items;
-    try std.testing.expect(std.mem.startsWith(u8, items[4].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+    try std.testing.expect(!std.mem.startsWith(u8, items[4].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
     try std.testing.expect(!std.mem.startsWith(u8, items[12].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+}
+
+test "L2 image budget: an over-budget new image under a smaller cap is replaced with a descriptive placeholder and emits a notification" {
+    const a = std.testing.allocator;
+    const cap: usize = 4 * 1024 * 1024;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);
+    defer srv.stop();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+
+    const blocks = try a.alloc(cc.core_message.Block, 1);
+    const data = try a.alloc(u8, 4_500_000);
+    @memset(data, 'A');
+    blocks[0] = .{ .image = .{ .media_type = try a.dupe(u8, "image/png"), .data = data } };
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const Recorder = struct {
+        notifications: std.ArrayList([]u8) = .empty,
+        allocator: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            for (self.notifications.items) |msg| self.allocator.free(msg);
+            self.notifications.deinit(self.allocator);
+        }
+
+        fn backend(self: *@This()) cc.ui_backend.UiBackend {
+            return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn };
+        }
+
+        fn emitFn(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_backend.CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .notification => |n| {
+                    const copy = self.allocator.dupe(u8, n.message) catch return;
+                    self.notifications.append(self.allocator, copy) catch self.allocator.free(copy);
+                },
+                else => {},
+            }
+        }
+
+        fn pollFn(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_backend.UiEvent {
+            return null;
+        }
+    };
+
+    var rec = Recorder{ .allocator = a };
+    defer rec.deinit();
+    const be = rec.backend();
+
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const result = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+        .max_turns = 1,
+        .auto_compact_threshold = std.math.maxInt(usize),
+        .provider_request_bytes_cap = cap,
+    }, &be, a);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expect(try requestContentLength(srv.lastRequest().?) <= cap);
+    try std.testing.expect(conv.messages.items[0].blocks[0] == .text);
+    const placeholder = conv.messages.items[0].blocks[0].text;
+    try std.testing.expect(std.mem.indexOf(u8, placeholder, "image 1 of 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, placeholder, "4500000 bytes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, placeholder, "request cap 4194304 bytes") != null);
+    try std.testing.expectEqual(@as(usize, 1), rec.notifications.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, rec.notifications.items[0], "image 1 of 1") != null);
+}
+
+test "L2 image budget: many delivered images whose cleared stubs exceed a tight cap refuse the request instead of sending over cap" {
+    const a = std.testing.allocator;
+    const cap: usize = 512;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);
+    defer srv.stop();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+
+    const blocks = try a.alloc(cc.core_message.Block, 10);
+    for (blocks) |*b| {
+        const data = try a.alloc(u8, 64);
+        @memset(data, 'D');
+        b.* = .{ .image = .{ .media_type = try a.dupe(u8, "image/png"), .data = data } };
+    }
+    try conv.append(.{ .role = .user, .blocks = blocks });
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+
+    const Recorder = struct {
+        notifications: std.ArrayList([]u8) = .empty,
+        allocator: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            for (self.notifications.items) |msg| self.allocator.free(msg);
+            self.notifications.deinit(self.allocator);
+        }
+
+        fn backend(self: *@This()) cc.ui_backend.UiBackend {
+            return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn };
+        }
+
+        fn emitFn(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_backend.CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .notification => |n| {
+                    const copy = self.allocator.dupe(u8, n.message) catch return;
+                    self.notifications.append(self.allocator, copy) catch self.allocator.free(copy);
+                },
+                else => {},
+            }
+        }
+
+        fn pollFn(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_backend.UiEvent {
+            return null;
+        }
+    };
+
+    var rec = Recorder{ .allocator = a };
+    defer rec.deinit();
+    const be = rec.backend();
+
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const result = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+        .max_turns = 1,
+        .auto_compact_threshold = std.math.maxInt(usize),
+        .provider_request_bytes_cap = cap,
+    }, &be, a);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, result.stop_reason);
+    try std.testing.expect(srv.lastRequest() == null);
+    try std.testing.expectEqual(@as(usize, 1), rec.notifications.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, rec.notifications.items[0], "exceeds request cap after clearing images") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.notifications.items[0], "> 512 bytes") != null);
+}
+
+test "L2 image budget: default 16 MiB cap degrades undelivered new images exceeding 16 MiB and emits a notification" {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);
+    defer srv.stop();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+
+    const blocks = try a.alloc(cc.core_message.Block, 4);
+    for (blocks, "ABCD") |*b, fill| {
+        const data = try a.alloc(u8, 5_000_000);
+        @memset(data, fill);
+        b.* = .{ .image = .{ .media_type = try a.dupe(u8, "image/png"), .data = data } };
+    }
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const Recorder = struct {
+        notifications: std.ArrayList([]u8) = .empty,
+        allocator: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            for (self.notifications.items) |msg| self.allocator.free(msg);
+            self.notifications.deinit(self.allocator);
+        }
+
+        fn backend(self: *@This()) cc.ui_backend.UiBackend {
+            return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn };
+        }
+
+        fn emitFn(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_backend.CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .notification => |n| {
+                    const copy = self.allocator.dupe(u8, n.message) catch return;
+                    self.notifications.append(self.allocator, copy) catch self.allocator.free(copy);
+                },
+                else => {},
+            }
+        }
+
+        fn pollFn(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_backend.UiEvent {
+            return null;
+        }
+    };
+
+    var rec = Recorder{ .allocator = a };
+    defer rec.deinit();
+    const be = rec.backend();
+
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const result = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+        .max_turns = 1,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    const req = srv.lastRequest().?;
+    const content_len = try requestContentLength(req);
+    try std.testing.expect(content_len > 15_000_000);
+    try std.testing.expect(content_len <= cc.types_mod.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+    const body = req.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\"") != null);
+    try std.testing.expect(conv.messages.items[0].blocks[0] == .image);
+    try std.testing.expect(conv.messages.items[0].blocks[1] == .image);
+    try std.testing.expect(conv.messages.items[0].blocks[2] == .image);
+    try std.testing.expect(conv.messages.items[0].blocks[3] == .text);
+    try std.testing.expect(std.mem.indexOf(u8, conv.messages.items[0].blocks[3].text, "image 4 of 4") != null);
+    try std.testing.expectEqual(@as(usize, 1), rec.notifications.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, rec.notifications.items[0], "image 4 of 4") != null);
 }
 
 fn parallelReadSse(allocator: std.mem.Allocator, paths: []const []const u8) ![]u8 {
@@ -972,8 +1192,8 @@ test "L2 ㉔: 已送达的用户图片不再永久挤占工具图片额度——
     try std.testing.expect(std.mem.indexOf(u8, body, "QkJCQkJC") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, cc.conversation.USER_IMAGE_CLEARED_STUB) != null);
     try std.testing.expect(std.mem.indexOf(u8, body, user_png) == null);
-    try std.testing.expect(conv.messages.items[0].blocks[1] == .text);
-    try std.testing.expectEqualStrings(cc.conversation.USER_IMAGE_CLEARED_STUB, conv.messages.items[0].blocks[1].text);
+    try std.testing.expect(conv.messages.items[0].blocks[1] == .image);
+    try std.testing.expectEqualStrings(user_png, conv.messages.items[0].blocks[1].image.data);
 }
 
 test "L2 ㉓: transcript resume 后(送达标记随 transcript 持久化)请求级图片上限仍生效——最老的已送达图片被裁掉,wire 上只剩一张" {
@@ -1030,7 +1250,8 @@ test "L2 ㉓: transcript resume 后(送达标记随 transcript 持久化)请求�
     const body = srv.lastRequest().?.body();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\""));
     try std.testing.expect(std.mem.indexOf(u8, body, "BBBB") != null);
-    try std.testing.expect(std.mem.startsWith(u8, conv.messages.items[2].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+    try std.testing.expect(std.mem.indexOf(u8, body, cc.conversation.TOOL_RESULT_CLEARED_STUB) != null);
+    try std.testing.expect(!std.mem.startsWith(u8, conv.messages.items[2].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
 }
 
 test "L2 ⑲: model_override 决定门控与送达——基础模型非 vision、override 为 vision 时 Read 放行,图片上 wire 且送达" {
@@ -1305,7 +1526,7 @@ test "L2 ㉙: 多轮用户图片超上限时仅裁最老的已送达图片并重
     try conv.appendUserParts(&.{ .{ .text = "second image" }, .{ .image = .{ .media_type = "image/png", .data = img2 } } });
     const r2 = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, opts, &be, a);
     try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, r2.stop_reason);
-    try std.testing.expect(conv.shrink_epoch != epoch_before);
+    try std.testing.expectEqual(epoch_before, conv.shrink_epoch);
 
     const body = srv.lastRequest().?.body();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\""));
@@ -1317,8 +1538,8 @@ test "L2 ㉙: 多轮用户图片超上限时仅裁最老的已送达图片并重
     var resumed = cc.conversation.Conversation.init(a);
     defer resumed.deinit();
     try cc.transcript.loadTranscript(&resumed, writer.dir, a);
-    try std.testing.expect(resumed.messages.items[0].blocks[1] == .text);
-    try std.testing.expectEqualStrings(cc.conversation.USER_IMAGE_CLEARED_STUB, resumed.messages.items[0].blocks[1].text);
+    try std.testing.expect(resumed.messages.items[0].blocks[1] == .image);
+    try std.testing.expectEqualStrings(img1, resumed.messages.items[0].blocks[1].image.data);
     try std.testing.expect(resumed.messages.items[2].blocks[1] == .image);
     try std.testing.expect(resumed.messages.items[2].delivered);
 }
@@ -1477,4 +1698,316 @@ test "L2 Read JPEG bytes named .png sends image/jpeg block to provider" {
 
     const body = srv.lastRequest().?.body();
     try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"/9j/4AAQ\"}}") != null);
+}
+
+const NotificationRecorder = struct {
+    notifications: std.ArrayList([]u8) = .empty,
+    allocator: std.mem.Allocator,
+
+    fn deinit(self: *NotificationRecorder) void {
+        for (self.notifications.items) |entry| self.allocator.free(entry);
+        self.notifications.deinit(self.allocator);
+    }
+
+    fn backend(self: *NotificationRecorder) cc.ui_backend.UiBackend {
+        return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn };
+    }
+
+    fn emitFn(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_backend.CoreEvent) void {
+        const self: *NotificationRecorder = @ptrCast(@alignCast(ctx));
+        switch (ev) {
+            .notification => |n| {
+                const copy = self.allocator.dupe(u8, n.message) catch return;
+                self.notifications.append(self.allocator, copy) catch self.allocator.free(copy);
+            },
+            else => {},
+        }
+    }
+
+    fn pollFn(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_backend.UiEvent {
+        return null;
+    }
+};
+
+test "L2 image budget: clearing delivered user image over limit emits a user-visible notification" {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);
+    defer srv.stop();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+
+    const img1 = "A" ** 4096;
+    const img2 = "B" ** 4096;
+    try conv.appendUserParts(&.{ .{ .text = "first image" }, .{ .image = .{ .media_type = "image/png", .data = img1 } } });
+    try conv.appendText(.assistant, "seen first image");
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+    try conv.appendUserParts(&.{ .{ .text = "second image" }, .{ .image = .{ .media_type = "image/png", .data = img2 } } });
+
+    var rec = NotificationRecorder{ .allocator = a };
+    defer rec.deinit();
+    const be = rec.backend();
+
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const cap = img1.len + 128;
+    const result = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+        .max_turns = 1,
+        .image_request_bytes_cap = cap,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expect(std.mem.indexOf(u8, srv.lastRequest().?.body(), cc.conversation.USER_IMAGE_CLEARED_STUB) != null);
+    try std.testing.expect(conv.messages.items[0].blocks[1] == .image);
+    try std.testing.expectEqualStrings(img1, conv.messages.items[0].blocks[1].image.data);
+    try std.testing.expect(conv.messages.items[2].blocks[1] == .image);
+    try std.testing.expectEqual(@as(usize, 1), rec.notifications.items.len);
+    try std.testing.expectEqualStrings(
+        "image limit: replaced 1 earlier image in conversation history with a placeholder (4096 bytes) to fit the 4224-byte image budget",
+        rec.notifications.items[0],
+    );
+}
+
+test "L2 image budget: clearing multiple delivered images emits a plural notification" {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);
+    defer srv.stop();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+
+    const img1 = "A" ** 4096;
+    const img3 = "C" ** 4096;
+    try conv.appendUserParts(&.{ .{ .text = "first image" }, .{ .image = .{ .media_type = "image/png", .data = img1 } } });
+    try appendImageTurn(&conv, a, "t1", 'B');
+    try conv.appendText(.assistant, "noted");
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+    const tool_img_bytes = conv.messages.items[2].blocks[0].tool_result.content.len;
+    try conv.appendUserParts(&.{ .{ .text = "third image" }, .{ .image = .{ .media_type = "image/png", .data = img3 } } });
+
+    var rec = NotificationRecorder{ .allocator = a };
+    defer rec.deinit();
+    const be = rec.backend();
+
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const cap = img3.len + 128;
+    const result = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+        .max_turns = 1,
+        .image_request_bytes_cap = cap,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    const body = srv.lastRequest().?.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, cc.conversation.USER_IMAGE_CLEARED_STUB) != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, cc.conversation.TOOL_RESULT_CLEARED_STUB) != null);
+    try std.testing.expect(conv.messages.items[0].blocks[1] == .image);
+    try std.testing.expect(!std.mem.startsWith(u8, conv.messages.items[2].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+    try std.testing.expect(conv.messages.items[4].blocks[1] == .image);
+    try std.testing.expectEqual(@as(usize, 1), rec.notifications.items.len);
+    var expected_buf: [256]u8 = undefined;
+    const expected = try std.fmt.bufPrint(
+        &expected_buf,
+        "image limit: replaced 2 earlier images in conversation history with placeholders ({d} bytes total) to fit the {d}-byte image budget",
+        .{ img1.len + tool_img_bytes, cap },
+    );
+    try std.testing.expectEqualStrings(expected, rec.notifications.items[0]);
+}
+
+test "L2 image budget: clearing delivered images at the default 16 MiB cap emits a notification" {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);
+    defer srv.stop();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+
+    try conv.appendText(.user, "inspect the screenshots");
+    for ([_][]const u8{ "t1", "t2", "t3" }, "ABC") |id, fill| try appendLargeImageTurn(&conv, a, id, fill, 5_000_000);
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+    try appendLargeImageTurn(&conv, a, "t4", 'D', 5_000_000);
+    const first_img_bytes = conv.messages.items[2].blocks[0].tool_result.content.len;
+
+    var rec = NotificationRecorder{ .allocator = a };
+    defer rec.deinit();
+    const be = rec.backend();
+
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const result = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+        .max_turns = 1,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expect(try requestContentLength(srv.lastRequest().?) <= cc.types_mod.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+    try std.testing.expect(std.mem.indexOf(u8, srv.lastRequest().?.body(), cc.conversation.TOOL_RESULT_CLEARED_STUB) != null);
+    try std.testing.expect(!std.mem.startsWith(u8, conv.messages.items[2].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+    try std.testing.expect(!std.mem.startsWith(u8, conv.messages.items[8].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+    try std.testing.expectEqual(@as(usize, 1), rec.notifications.items.len);
+    var prefix_buf: [192]u8 = undefined;
+    const expected_prefix = try std.fmt.bufPrint(
+        &prefix_buf,
+        "image limit: replaced 1 earlier image in conversation history with a placeholder ({d} bytes) to fit the ",
+        .{first_img_bytes},
+    );
+    try std.testing.expect(std.mem.startsWith(u8, rec.notifications.items[0], expected_prefix));
+    try std.testing.expect(std.mem.endsWith(u8, rec.notifications.items[0], "-byte image budget"));
+}
+
+test "L2 image budget: projecting out an older delivered image does not cause new images that fit to be degraded (#1797)" {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);
+    defer srv.stop();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+
+    try conv.appendText(.user, "earlier image");
+    try appendLargeImageTurn(&conv, a, "t_old", 'A', 5_000_000);
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+    const old_img_bytes = conv.messages.items[2].blocks[0].tool_result.content.len;
+    const epoch_before = conv.shrink_epoch;
+
+    const blocks = try a.alloc(cc.core_message.Block, 3);
+    for (blocks, "BCD") |*b, fill| {
+        const data = try a.alloc(u8, 5_000_000);
+        @memset(data, fill);
+        b.* = .{ .image = .{ .media_type = try a.dupe(u8, "image/png"), .data = data } };
+    }
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    var rec = NotificationRecorder{ .allocator = a };
+    defer rec.deinit();
+    const be = rec.backend();
+
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const result = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+        .max_turns = 1,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(epoch_before, conv.shrink_epoch);
+    try std.testing.expect(!std.mem.startsWith(u8, conv.messages.items[2].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+    for (conv.messages.items[3].blocks) |block| {
+        try std.testing.expect(block == .image);
+    }
+    const req = srv.lastRequest().?;
+    const content_len = try requestContentLength(req);
+    try std.testing.expect(content_len > 15_000_000);
+    try std.testing.expect(content_len <= cc.types_mod.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+    const body = req.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, cc.conversation.TOOL_RESULT_CLEARED_STUB) != null);
+    try std.testing.expectEqual(@as(usize, 1), rec.notifications.items.len);
+    var cleared_buf: [192]u8 = undefined;
+    const cleared_prefix = try std.fmt.bufPrint(&cleared_buf, "image limit: replaced 1 earlier image in conversation history with a placeholder ({d} bytes)", .{old_img_bytes});
+    try std.testing.expect(std.mem.startsWith(u8, rec.notifications.items[0], cleared_prefix));
+}
+
+test "L2 image budget: projecting out an older delivered image only degrades the overflowing new image (#1797)" {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);
+    defer srv.stop();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+
+    try conv.appendText(.user, "earlier image");
+    try appendLargeImageTurn(&conv, a, "t_old", 'A', 5_000_000);
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+    const old_img_bytes = conv.messages.items[2].blocks[0].tool_result.content.len;
+    const epoch_before = conv.shrink_epoch;
+
+    const blocks = try a.alloc(cc.core_message.Block, 4);
+    for (blocks, "BCDE") |*b, fill| {
+        const data = try a.alloc(u8, 5_000_000);
+        @memset(data, fill);
+        b.* = .{ .image = .{ .media_type = try a.dupe(u8, "image/png"), .data = data } };
+    }
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    var rec = NotificationRecorder{ .allocator = a };
+    defer rec.deinit();
+    const be = rec.backend();
+
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const result = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+        .max_turns = 1,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expect(conv.shrink_epoch != epoch_before);
+    try std.testing.expect(!std.mem.startsWith(u8, conv.messages.items[2].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+    try std.testing.expect(conv.messages.items[3].blocks[0] == .image);
+    try std.testing.expect(conv.messages.items[3].blocks[1] == .image);
+    try std.testing.expect(conv.messages.items[3].blocks[2] == .image);
+    try std.testing.expect(conv.messages.items[3].blocks[3] == .text);
+    try std.testing.expect(std.mem.indexOf(u8, conv.messages.items[3].blocks[3].text, "image 4 of 4") != null);
+    const req = srv.lastRequest().?;
+    const content_len = try requestContentLength(req);
+    try std.testing.expect(content_len > 15_000_000);
+    try std.testing.expect(content_len <= cc.types_mod.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+    const body = req.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, cc.conversation.TOOL_RESULT_CLEARED_STUB) != null);
+    try std.testing.expectEqual(@as(usize, 2), rec.notifications.items.len);
+    var cleared_buf: [192]u8 = undefined;
+    const cleared_prefix = try std.fmt.bufPrint(&cleared_buf, "image limit: replaced 1 earlier image in conversation history with a placeholder ({d} bytes)", .{old_img_bytes});
+    try std.testing.expect(std.mem.indexOf(u8, rec.notifications.items[0], "image 4 of 4") != null);
+    try std.testing.expect(std.mem.startsWith(u8, rec.notifications.items[1], cleared_prefix));
+}
+
+test "L2 image budget: refused delivered images do not consume budget or get degraded (#1797)" {
+    const a = std.testing.allocator;
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+
+    try conv.appendText(.user, "refused image turn");
+    try appendLargeImageTurn(&conv, a, "t_refused", 'R', 6_000_000);
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+    try std.testing.expect(try conv.markLastTurnRefused());
+
+    const blocks = try a.alloc(cc.core_message.Block, 2);
+    for (blocks, "XY") |*b, fill| {
+        const data = try a.alloc(u8, 6_000_000);
+        @memset(data, fill);
+        b.* = .{ .image = .{ .media_type = try a.dupe(u8, "image/png"), .data = data } };
+    }
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const out = try cc.result_projection.trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 10_000_000,
+        .request_cap = 16_000_000,
+        .max_extra_placeholder_bytes = 2_000_000,
+    });
+    try std.testing.expectEqual(@as(usize, 1), out.degraded);
+    try std.testing.expect(conv.messages.items[3].blocks[0] == .image);
+    try std.testing.expect(conv.messages.items[3].blocks[1] == .text);
+    try std.testing.expect(std.mem.indexOf(u8, conv.messages.items[3].blocks[1].text, "image 2 of 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conv.messages.items[2].blocks[0].tool_result.content, "image/png") != null);
 }

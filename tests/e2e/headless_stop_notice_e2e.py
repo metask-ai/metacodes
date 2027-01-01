@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -138,6 +139,12 @@ PAYMENT_REQUIRED = {"error": {"code": "insufficient_balance", "message": "Balanc
 
 class Mock(http.server.ThreadingHTTPServer):
     daemon_threads = True
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), Handler)

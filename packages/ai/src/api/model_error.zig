@@ -28,6 +28,7 @@
 //! not fail for memory.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const error_class = @import("error_class.zig");
 const last_error = @import("last_error.zig");
 const http_status = @import("http_status.zig");
@@ -533,12 +534,15 @@ fn redactLine(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!?[]
 fn redactJson(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!JsonRedaction {
     const trimmed = std.mem.trim(u8, text, " \t\r");
     if (trimmed.len == 0 or (trimmed[0] != '{' and trimmed[0] != '[')) return .not_json;
-    var value = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch |err| switch (err) {
+    var value = json_depth.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .not_json,
     };
     if (!try redactValue(arena, &value)) return .clean;
-    return .{ .redacted = std.json.Stringify.valueAlloc(arena, value, .{}) catch return error.OutOfMemory };
+    return .{ .redacted = json_depth.writeAlloc(arena, value, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.JsonNestingTooDeep => return .not_json,
+    } };
 }
 
 fn redactValue(arena: std.mem.Allocator, value: *std.json.Value) error{OutOfMemory}!bool {
@@ -704,6 +708,13 @@ pub fn ensureAbnormalStop(category: Category, code: []const u8, message: []const
     noteAbnormalStop(category, code, message);
 }
 
+pub fn isAbnormalStopCode(expected: []const u8) bool {
+    const capture = active orelse return false;
+    if (!capture.has_failure) return false;
+    const code = capture.failure.view().code orelse return false;
+    return std.mem.eql(u8, code, expected);
+}
+
 /// The Run stops on a context-window rejection that automatic compaction could
 /// not recover from. The provider's own rejection stays the reported failure
 /// when it is still the latest one; when a later recovery request replaced or
@@ -811,12 +822,12 @@ fn categoryForStatus(status: u16) Category {
         402 => .payment_required,
         403 => .permission,
         404 => .not_found,
-        408, 504 => .timeout,
+        408, 504, 524 => .timeout,
         429 => .rate_limited,
         503, 529 => .overloaded,
         300...399 => .invalid_request,
         400, 405...407, 409...428, 430...499 => .invalid_request,
-        500...502, 505...528, 530...599 => .server_error,
+        500...502, 505...523, 525...528, 530...599 => .server_error,
         else => .unknown,
     };
 }
@@ -825,9 +836,9 @@ fn retryForStatus(status: u16, has_retry_after: bool, parsed: Parsed) Retry {
     // A server that names a time to come back has answered the question.
     if (has_retry_after and status >= 400) return .retryable;
     return switch (status) {
-        408, 429, 500...599 => if (upstreamIsTechnical(parsed)) .retryable else .unknown,
+        408, 429, 500, 502...599 => if (upstreamIsTechnical(parsed)) .retryable else .unknown,
         409, 425 => .unknown,
-        300...399, 400...407, 410...424, 426...428, 430...499 => .not_retryable,
+        300...399, 400...407, 410...424, 426...428, 430...499, 501 => .not_retryable,
         else => .unknown,
     };
 }
@@ -1431,6 +1442,15 @@ test "redactAlloc masks secrets inside JSON strings and keeps every JSONL record
     try testing.expect(std.mem.indexOf(u8, redacted.text, "\"input_tokens\":5") != null);
 }
 
+test "redactAlloc masks a record nested 300 levels deep as text instead of rewriting it" {
+    const deep = try json_depth.nested(testing.allocator, "{\"api_key\":\"opaqueCredential789\",\"x\":", 300, "}");
+    defer testing.allocator.free(deep);
+    var redacted = try redactAlloc(testing.allocator, deep);
+    defer redacted.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, redacted.text, "opaqueCredential789") == null);
+    try testing.expectEqualSlices(u32, &.{1}, redacted.hit_lines);
+}
+
 test "a credential cut at a bound leaves nothing behind" {
     const print = SecretPrint.of("plainsecretvalue");
     const cut = "body plainsec";
@@ -1707,4 +1727,35 @@ test "a held failure comes back whole after a later one, in the Run's detail and
     try testing.expectEqual(@as(u32, 1), detail.view().attempts);
     var summary: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
     try testing.expectEqualStrings("HTTP 400: the first", last_error.take(&summary).?);
+}
+
+test "transient HTTP statuses classify as retryable when upstream error is absent or technical" {
+    var capture = Capture{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    for ([_]u16{ 408, 504, 507, 520, 522, 524 }) |status| {
+        noteResponseHead(status, null, null, "");
+        noteHttpFailure(status, "");
+        var detail: Detail = .{};
+        capture.finish(&detail);
+        try testing.expectEqual(Retry.retryable, detail.view().retry);
+        if (status == 408 or status == 504 or status == 524) {
+            try testing.expectEqual(Category.timeout, detail.view().category);
+        }
+    }
+    noteResponseHead(501, null, null, "");
+    noteHttpFailure(501, "");
+    var not_impl: Detail = .{};
+    capture.finish(&not_impl);
+    try testing.expectEqual(Retry.not_retryable, not_impl.view().retry);
+    noteResponseHead(409, null, null, "");
+    noteHttpFailure(409, "");
+    var bare_conflict: Detail = .{};
+    capture.finish(&bare_conflict);
+    try testing.expectEqual(Retry.unknown, bare_conflict.view().retry);
+    noteResponseHead(409, null, null, "");
+    noteHttpFailure(409, "{\"error\":{\"code\":\"business_conflict\",\"message\":\"nope\"}}");
+    var business: Detail = .{};
+    capture.finish(&business);
+    try testing.expectEqual(Retry.unknown, business.view().retry);
 }

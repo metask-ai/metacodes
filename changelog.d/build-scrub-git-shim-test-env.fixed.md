@@ -1,0 +1,1 @@
+- Fixed `zig build` tests failing to create temporary Git repositories under a read-only MetaFS Git shim while preserving the build commit in `--version`.

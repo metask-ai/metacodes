@@ -4,6 +4,7 @@ const pfs = platform.fs;
 const time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
 const catalog_fetch = @import("catalog_fetch.zig");
+const core_auth = @import("../core/auth.zig");
 const models_cache = @import("models_cache.zig");
 const profile_mod = @import("../provider/profile.zig");
 const metask_profile = @import("../provider/profiles/metask.zig");
@@ -13,7 +14,7 @@ pub const Route = union(enum) {
     key: struct { messages_url: []const u8, api_key: []const u8 },
 };
 
-pub const Fetched = union(enum) { body: []u8, refused, failed: []const u8 };
+pub const Fetched = union(enum) { body: []u8, truncated: []u8, refused, failed: []const u8 };
 
 pub const LISTING_DEADLINE_MS: u32 = models_cache.STARTUP_WAIT_MS;
 
@@ -112,6 +113,21 @@ pub fn rememberInMemory(state_root: []const u8, route: Route, body: []const u8) 
     mem_generation +%= 1;
 }
 
+pub fn hasRemembered(state_root: []const u8, route: Route) bool {
+    const ident = routeIdentity(route) orelse return false;
+    _ = mem_mutex.lock();
+    defer _ = mem_mutex.unlock();
+    var i: usize = mem_count;
+    while (i > 0) {
+        i -= 1;
+        const cur = mem_entries[i] orelse continue;
+        if (std.mem.eql(u8, cur.root, state_root) and std.mem.eql(u8, cur.gateway, ident.gateway) and cur.route.eql(ident.id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 pub fn rememberedCopy(gpa: std.mem.Allocator, state_root: []const u8, route: Route) ?[]u8 {
     const ident = routeIdentity(route) orelse return null;
     _ = mem_mutex.lock();
@@ -179,8 +195,8 @@ pub fn requestGateway(buffer: []u8, base_url: []const u8) ?[]const u8 {
 }
 
 pub fn keyBaseUrl() []const u8 {
-    if (std.c.getenv("METASK_API_BASE_URL")) |raw| {
-        const trimmed = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+    if (core_auth.overrideFromEnv("METASK_API_BASE_URL")) |raw| {
+        const trimmed = std.mem.trimEnd(u8, raw, "/");
         if (trimmed.len > 0) return trimmed;
     }
     return metask_profile.BASE_URL;
@@ -251,7 +267,7 @@ pub fn fetch(gpa: std.mem.Allocator, io: std.Io, route: Route, deadline_ms: u32)
         error.OutOfMemory => .{ .failed = "out of memory" },
         else => .{ .failed = "no connection" },
     };
-    return .{ .body = answer.body };
+    return if (answer.complete) .{ .body = answer.body } else .{ .truncated = answer.body };
 }
 
 pub fn forgetKept(gpa: std.mem.Allocator, state_root: []const u8, gateway: []const u8) void {
@@ -347,7 +363,7 @@ test "a key route lists the Metask gateway, or the address --base-url would rout
     try testing.expectError(error.InsecureEndpoint, keyMessagesUrl(&buffer, "http://gateway.example.com"));
 }
 
-test "matchesKeyGateway matches napi and METASK_API_BASE_URL origins" {
+test "matchesKeyGateway matches the built-in and METASK_API_BASE_URL origins" {
     const paths = @import("platform").paths;
     const saved = if (std.c.getenv("METASK_API_BASE_URL")) |raw| try testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
     defer {
@@ -358,9 +374,9 @@ test "matchesKeyGateway matches napi and METASK_API_BASE_URL origins" {
     }
     paths.unsetEnv("METASK_API_BASE_URL");
     try testing.expectEqualStrings(metask_profile.BASE_URL, keyBaseUrl());
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com"));
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/messages"));
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/chat/completions"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com/v1/messages"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com/v1/chat/completions"));
     try testing.expect(!matchesKeyGateway("https://api.openai.com/v1/chat/completions"));
     try testing.expect(!matchesKeyGateway("http://127.0.0.1:9000/v1/messages"));
     try testing.expect(!matchesKeyGateway(null));
@@ -369,7 +385,7 @@ test "matchesKeyGateway matches napi and METASK_API_BASE_URL origins" {
     try testing.expectEqualStrings("http://127.0.0.1:9000", keyBaseUrl());
     try testing.expect(matchesKeyGateway("http://127.0.0.1:9000/v1/messages"));
     try testing.expect(matchesKeyGateway("http://127.0.0.1:9000/v1/chat/completions"));
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/messages"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com/v1/messages"));
     try testing.expect(!matchesKeyGateway("http://127.0.0.1:9001/v1/messages"));
 }
 
@@ -380,4 +396,54 @@ test "a listing request to a gateway that refuses the connection fails at once" 
     const fetched = fetch(testing.allocator, threaded.io(), .{ .key = .{ .messages_url = "http://127.0.0.1:9/v1/messages", .api_key = "sk-unit" } }, LISTING_DEADLINE_MS);
     try testing.expect(fetched == .failed);
     try testing.expect(time.nowMs() - started < LISTING_DEADLINE_MS);
+}
+
+test "fetch returns truncated when a continuation page fails" {
+    const net = platform.net;
+    const Server = struct {
+        listener: net.Socket,
+        answers: []const []const u8,
+
+        fn run(self: *@This()) void {
+            for (self.answers) |reply| {
+                const conn = net.acceptConn(self.listener) orelse return;
+                defer net.closeSocket(conn);
+                var req_buf: [2048]u8 = undefined;
+                var total: usize = 0;
+                while (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") == null and total < req_buf.len) {
+                    const n = net.recv(conn, req_buf[total..]);
+                    if (n < 0 and net.lastSocketFailure() == .interrupted) continue;
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                }
+                var sent: usize = 0;
+                while (sent < reply.len) {
+                    const n = net.send(conn, reply[sent..]);
+                    if (n < 0 and net.lastSocketFailure() == .interrupted) continue;
+                    if (n <= 0) break;
+                    sent += @intCast(n);
+                }
+            }
+        }
+    };
+    const page_one = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\"}],\"has_more\":true,\"last_id\":\"glm-5\"}";
+    const ok_one = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ page_one.len, page_one });
+    const fail_two = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const bound = try net.listenLoopback(0, 4);
+    defer net.closeSocket(bound.sock);
+    var server = Server{ .listener = bound.sock, .answers = &.{ ok_one, fail_two } };
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    defer thread.join();
+    var gw_buf: [64]u8 = undefined;
+    const gw = try std.fmt.bufPrint(&gw_buf, "http://127.0.0.1:{d}", .{bound.port});
+    var threaded = platform.signal.threadedIo(testing.allocator, .{});
+    defer threaded.deinit();
+    const fetched = fetch(testing.allocator, threaded.io(), .{ .session = .{ .gateway = gw, .bearer = "at-test" } }, LISTING_DEADLINE_MS);
+    switch (fetched) {
+        .truncated => |body| {
+            defer testing.allocator.free(body);
+            try testing.expectEqualStrings(page_one, body);
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }

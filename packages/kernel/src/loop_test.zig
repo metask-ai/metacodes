@@ -25,6 +25,7 @@ const FakeProvider = struct {
     scripts: []const Script,
     requests: usize = 0,
     seen_messages: [8]usize = @splat(0),
+    seen_first_text: [8][]const u8 = @splat(""),
     seen_tools: usize = 0,
     seen_system: ?[]const u8 = null,
 
@@ -59,6 +60,9 @@ const FakeProvider = struct {
         const fake: *FakeProvider = @ptrCast(@alignCast(ctx));
         const script = fake.scripts[@min(fake.requests, fake.scripts.len - 1)];
         fake.seen_messages[@min(fake.requests, fake.seen_messages.len - 1)] = messages.len;
+        if (messages.len > 0 and messages[0].content.len > 0 and messages[0].content[0] == .text) {
+            fake.seen_first_text[@min(fake.requests, fake.seen_first_text.len - 1)] = messages[0].content[0].text;
+        }
         fake.seen_tools = if (tools) |list| list.len else 0;
         fake.seen_system = system;
         fake.requests += 1;
@@ -654,4 +658,26 @@ test "an abnormal stop discards the reply and runs none of its tools" {
             log.text(),
         );
     }
+}
+
+test "a refusal omits the refused turn from the next request while other abnormal stops keep it" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    var fake: FakeProvider = .{ .scripts = &.{
+        .{ .events = &.{.{ .text = "refused" }}, .stop_reason = .refusal },
+        .{ .events = &.{.{ .text = "ok" }}, .stop_reason = .end_turn },
+    } };
+    var log: Log = .{};
+    var observer: Observer = .{ .log = &log, .label = "A" };
+
+    const first = harness.run(&fake, &.{}, &.{observer.hook()}, 4);
+    try std.testing.expectEqual(kernel.Stop{ .failed = error.AbnormalStop }, first.stop);
+    try std.testing.expectEqual(ai.StopReason.refusal, first.stop_reason);
+    try std.testing.expect(harness.conversation.isRefused(0));
+
+    try harness.conversation.appendText(.user, "UNRELATED-QUESTION");
+    const second = harness.run(&fake, &.{}, &.{observer.hook()}, 4);
+    try std.testing.expectEqual(kernel.Stop.completed, second.stop);
+    try std.testing.expectEqual(@as(usize, 1), fake.seen_messages[1]);
+    try std.testing.expectEqualStrings("UNRELATED-QUESTION", fake.seen_first_text[1]);
 }

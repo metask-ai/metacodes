@@ -33,8 +33,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
-  cancel-in-progress: false
+  group: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)) && 'release-rehearsal' || format('release-{0}', inputs.tag || github.ref_name) }}
+  cancel-in-progress: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
 
 # bindgen for the AgentCore bindings-regen gate; the hosted images ship cargo
 # but not bindgen. Pinned to the version doc/RELEASE_RUNNER.md names.
@@ -146,7 +146,7 @@ jobs:
   build-posix:
     name: Release (${{ matrix.os }} ${{ matrix.arch }})
     needs: release-source
-    timeout-minutes: 150
+    timeout-minutes: 180
     strategy:
       # Every platform reports its own verdict: a rehearsal needs all of them,
       # and the publish job already waits for all of them.
@@ -268,7 +268,8 @@ jobs:
           echo "$prefix/bin" >> "$GITHUB_PATH"
           "$prefix/bin/openssl" version
           python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"
-      - name: Install bubblewrap for the sandboxed suites
+      - &setup-release-bubblewrap
+        name: Install bubblewrap for the sandboxed suites
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -304,12 +305,6 @@ jobs:
           fi
           bin_pin=$(python3 scripts/kernel_pins.py "$lean_prefix")
           echo "KERNEL_BIN_PIN=$bin_pin" >> "$GITHUB_ENV"
-      # Same test watchdog as ci.yml: the build runner's one-minute default
-      # is what the Windows dry runs tripped (a few I/O-bound unit tests sit
-      # near a minute on that box).
-      - name: Full suite in release configuration
-        if: matrix.runner != 'macos-15-intel'
-        run: zig build test -Doptimize=ReleaseSafe --test-timeout 5m -Dlean-kernels=on
       - name: Build the Rust terminal interface
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: bash
@@ -344,12 +339,12 @@ jobs:
       - name: Installed prefix matches the release layout
         if: env.RELEASE_PRODUCT != 'agentcore'
         run: python3 scripts/verify_install_prefix.py "$RUNNER_TEMP/release" --release --doctor
-      # The same watchdog again, as agentcore-windows.yml runs this gate: at
+      # Five-minute test watchdog (same as ci.yml and agentcore-windows.yml): at
       # the one-minute default the 0.2.1 Windows dry run killed an
       # agentcore-abi-unit test ("test runner failed to respond for 1m6s").
       # Release-only coverage: PR CI keeps Linux x86_64, macOS ARM64 and
-      # Windows x86_64. The ARM64 Linux and Intel macOS matrix entries above
-      # run their entire release suite natively here.
+      # Windows x86_64; ARM64 Linux and Intel macOS run natively across
+      # build-posix and test-posix.
       - name: Linux ARM64 cross-stage contract
         if: matrix.os == 'Linux' && matrix.arch == 'X64' && env.RELEASE_PRODUCT != 'agentcore'
         run: |
@@ -464,13 +459,33 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  test-macos-intel:
-    name: Release tests (macOS X64)
+  test-posix:
+    name: Release tests (${{ matrix.os }} ${{ matrix.arch }})
     needs: release-source
-    timeout-minutes: 150
-    runs-on: macos-15-intel
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: Linux
+            arch: X64
+            runner: ubuntu-latest
+            zig_target: x86_64-linux-gnu
+          - os: Linux
+            arch: ARM64
+            runner: ubuntu-24.04-arm
+            zig_target: aarch64-linux-gnu
+          - os: macOS
+            arch: ARM64
+            runner: macos-latest
+            zig_target: aarch64-macos
+          - os: macOS
+            arch: X64
+            runner: macos-15-intel
+            zig_target: x86_64-macos
+    runs-on: ${{ matrix.runner }}
     env:
-      ZIG_TARGET: x86_64-macos
+      ZIG_TARGET: ${{ matrix.zig_target }}
     steps:
       - *checkout-release
       - *check-release-source
@@ -479,6 +494,7 @@ jobs:
       - *verify-release-assets
       - *setup-release-ripgrep
       - *setup-release-openssl
+      - *setup-release-bubblewrap
       - *install-release-elan
       - name: Full suite in release configuration
         run: zig build test -Doptimize=ReleaseSafe --test-timeout 5m -Dlean-kernels=on --summary all
@@ -676,15 +692,33 @@ jobs:
           zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% %TUI_OPTIONS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist-again" || exit /b 1
           python scripts\release_archive.py --kind lean-kernel "%RUNNER_TEMP%\lean-prefix" "%RUNNER_TEMP%\dist-again" --version "%REL_VER%" --target-id x86_64-windows-gnu --os windows || exit /b 1
           for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do fc /b "%%F" "%RUNNER_TEMP%\dist-again\%%~nxF" > nul || exit /b 1
-      - name: Full suite in release configuration
-        shell: cmd
-        run: zig build test -Doptimize=ReleaseSafe --test-timeout 5m -Dlean-kernels=on
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: archives-Windows-X64
           path: ${{ runner.temp }}\dist\*
           if-no-files-found: error
           retention-days: 7
+
+  test-windows:
+    name: Release tests (Windows)
+    needs: release-source
+    timeout-minutes: 150
+    runs-on: windows-latest
+    steps:
+      - *checkout-release
+      - *check-release-source
+      - *setup-release-zig
+      - name: Install Python development dependencies
+        shell: cmd
+        run: python -m pip install -r requirements-dev.txt
+      - name: Vendored runtime assets are attested
+        shell: cmd
+        run: python scripts\verify_tinykg_binary.py && python scripts\verify_ripgrep_binary.py && python scripts\verify_busybox_binary.py
+      - *install-windows-elan
+      - name: Full suite in release configuration
+        shell: cmd
+        run: zig build test -Doptimize=ReleaseSafe --test-timeout 5m -Dlean-kernels=on --summary all
+      - *check-release-tree
 
   windows-arm-cross:
     name: Release (Windows ARM64 cross / ${{ matrix.target }})
@@ -790,8 +824,8 @@ jobs:
 
   publish:
     name: Draft release
-    needs: [release-source, build-posix, test-macos-intel, build-windows, windows-arm-cross, test-windows-arm]
-    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.test-macos-intel.result == 'success' && needs.build-windows.result == 'success' && needs.windows-arm-cross.result == 'success' && (needs.test-windows-arm.result == 'success' || needs.release-source.outputs.product == 'metacodes') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) }}
+    needs: [release-source, build-posix, test-posix, build-windows, test-windows, windows-arm-cross, test-windows-arm]
+    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.test-posix.result == 'success' && needs.build-windows.result == 'success' && needs.test-windows.result == 'success' && needs.windows-arm-cross.result == 'success' && (needs.test-windows-arm.result == 'success' || needs.release-source.outputs.product == 'metacodes') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
     # The only job that can write to the repository, and only through the

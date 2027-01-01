@@ -2169,7 +2169,7 @@ const AbiSession = struct {
             var buf: [192]u8 = undefined;
             return fail(status, std.fmt.bufPrint(&buf, "{s} ({s})", .{ STOPPED_BY_FULL_DISK, @errorName(err) }) catch STOPPED_BY_FULL_DISK, out_error);
         }
-        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or err == error.ProjectRulesLookupUnavailable or err == error.ProjectRulesUnsupportedForIsolatedRun or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
+        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or err == error.ProjectRulesLookupUnavailable or err == error.ProjectRulesUnsupportedForIsolatedRun or err == error.ProjectKernelDigestMismatch or err == error.PromotionReattestationFailed or err == error.ProjectKernelConfigurationMissing or err == error.ProjectKernelConfigurationInvalid or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
             return fail(status, notice, out_error);
         return failError(status, err, out_error);
     }
@@ -3208,12 +3208,29 @@ const AbiSession = struct {
     fn catchUpTranscript(self: *AbiSession, claim: *core.transcript.Claim, plan: core.transcript.CatchUp, writer: *core.transcript.Writer) !void {
         var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
-        writer.follow(try claim.catchUp(plan, self.transcript_model, lease.conversation));
+        var deletion: ?core.transcript.ForgottenDeletion = if (plan.write != .nothing and lease.conversation.len() > 0)
+            deletionForSessionDir(writer.dir, self.core_session.session_id)
+        else
+            null;
+        var persisted = false;
+        errdefer if (!persisted) if (deletion) |*forgotten| forgotten.remember(allocator);
+        if (deletion) |*forgotten| try forgotten.forget();
+        const saved = try claim.catchUp(plan, self.transcript_model, lease.conversation);
+        persisted = true;
+        writer.follow(saved);
         writer.markFlushed(lease.conversation);
         self.last_transcript_outcome = if (plan.write == .nothing) .none else .written;
     }
 
-    fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript, writer_product: []const u8, sync_gate: bool) !core.transcript.Writer {
+    fn deletionForSessionDir(dir: []const u8, id: core.session_id.SessionId) ?core.transcript.ForgottenDeletion {
+        const project_dir = std.fs.path.dirname(dir) orelse return null;
+        const projects_dir = std.fs.path.dirname(project_dir) orelse return null;
+        if (!std.mem.eql(u8, std.fs.path.basename(projects_dir), "projects")) return null;
+        const sessions_root = std.fs.path.dirname(projects_dir) orelse return null;
+        return .{ .sessions_root = sessions_root, .id = id };
+    }
+
+    fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript, session_cwd: []const u8, writer_product: []const u8, sync_gate: bool) !core.transcript.Writer {
         const dir = try allocator.dupe(u8, restored.claim.dir);
         const held_lock = restored.session_lock.* orelse {
             allocator.free(dir);
@@ -3223,6 +3240,7 @@ const AbiSession = struct {
         var writer = core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, restored.on_disk_messages, held_lock);
         errdefer writer.deinit();
         writer.setWriterProduct(writer_product);
+        writer.setFolderCwd(session_cwd);
         writer.follow(restored.on_disk);
         if (sync_gate) {
             self.hold = .{ .syncing = .{ .opened = restored.on_disk.content, .overdue = .{ .catch_up = restored.plan } } };
@@ -4896,6 +4914,10 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
+        const prev_request_cap = self.core_session.provider_request_bytes_cap;
+        const request_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
+        self.core_session.setProviderRequestBytesCap(request_cap);
+        defer self.core_session.setProviderRequestBytesCap(prev_request_cap);
         // Host input submitted during the Run is budgeted by the same controller.
         self.core_session.setRunInputAdmission(SubmittedInputBudget.admission(&budget_controller));
         defer self.core_session.finishRunInputAdmission();
@@ -5090,6 +5112,10 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
+        const prev_request_cap = self.core_session.provider_request_bytes_cap;
+        const request_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
+        self.core_session.setProviderRequestBytesCap(request_cap);
+        defer self.core_session.setProviderRequestBytesCap(prev_request_cap);
         // Host input submitted during the Run is budgeted by the same controller.
         self.core_session.setRunInputAdmission(SubmittedInputBudget.admission(&budget_controller));
         defer self.core_session.finishRunInputAdmission();
@@ -6154,6 +6180,8 @@ comptime {
     if (wire.MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1 !=
         std.base64.standard.Encoder.calcSize(core.tool_read.MAX_IMAGE_BYTES))
         @compileError("MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1 must match the Read tool image cap");
+    if (session_budget.DEFAULT_PROVIDER_REQUEST_CAP_BYTES != core.types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST)
+        @compileError("DEFAULT_PROVIDER_REQUEST_CAP_BYTES must equal types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST");
 }
 
 /// The image media types every wired provider dialect accepts, and the
@@ -6597,9 +6625,47 @@ fn fail(status: u32, message: []const u8, out_error: ?*wire.OwnedBytesV1) u32 {
     return status;
 }
 
+threadlocal var last_mkdir_diag: [320]u8 = undefined;
+threadlocal var last_mkdir_diag_len: usize = 0;
+
+fn noteMkdirFailure(path: []const u8) void {
+    var projects_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const projects_z = std.fmt.bufPrintZ(&projects_buf, "{s}/projects", .{std.mem.trimEnd(u8, path, "/\\")}) catch null;
+    if (projects_z) |pz| {
+        if (pfs.statNoFollow(pz.ptr)) |st| {
+            if (st.kind != .directory) {
+                const msg = std.fmt.bufPrint(&last_mkdir_diag, "cannot create directory {s}: path is occupied by a non-directory file (MkdirFailed)", .{pz}) catch return;
+                last_mkdir_diag_len = msg.len;
+                return;
+            }
+        } else |_| {}
+    }
+    const msg = std.fmt.bufPrint(&last_mkdir_diag, "cannot create directory {s} (MkdirFailed)", .{path}) catch return;
+    last_mkdir_diag_len = msg.len;
+}
+
+fn takeMkdirDiag() ?[]const u8 {
+    if (last_mkdir_diag_len == 0) return null;
+    const n = last_mkdir_diag_len;
+    last_mkdir_diag_len = 0;
+    return last_mkdir_diag[0..n];
+}
+
 fn failError(status: u32, err: anyerror, out_error: ?*wire.OwnedBytesV1) u32 {
     var buf: [192]u8 = undefined;
-    const message = std.fmt.bufPrint(&buf, "{s}: {s}", .{ statusText(status), @errorName(err) }) catch "AgentCore operation failed";
+    if (err == error.MkdirFailed) {
+        if (takeMkdirDiag()) |diag| return fail(status, diag, out_error);
+    }
+    const detail: []const u8 = switch (err) {
+        error.NoSpace => "not enough disk space; free some space and try again (NoSpace)",
+        error.NoParentDir => "the session directory no longer exists (NoParentDir)",
+        error.MkdirFailed => "cannot create session directory (MkdirFailed)",
+        else => @errorName(err),
+    };
+    const message = if (status == wire.STATUS_CORE_ERROR and (err == error.NoSpace or err == error.NoParentDir or err == error.MkdirFailed))
+        detail
+    else
+        std.fmt.bufPrint(&buf, "{s}: {s}", .{ statusText(status), detail }) catch "AgentCore operation failed";
     return fail(status, message, out_error);
 }
 
@@ -7304,7 +7370,92 @@ fn parseSchema(arena: std.mem.Allocator, encoded: []const u8) !core.json.InputSc
         if (additional != .bool) return error.InvalidSchema;
         schema.additional_properties = additional.bool;
     }
+    if (schema.properties) |*props| {
+        try normalizeSchemaMap(arena, props, 0);
+    }
     return schema;
+}
+
+const MAX_SCHEMA_NORMALIZE_DEPTH: u32 = 100;
+
+fn schemaTypeIncludesArray(object: std.json.ObjectMap) bool {
+    const ty = object.get("type") orelse return false;
+    return switch (ty) {
+        .string => |s| std.mem.eql(u8, s, "array"),
+        .array => |type_list| for (type_list.items) |t| {
+            if (t == .string and std.mem.eql(u8, t.string, "array")) break true;
+        } else false,
+        else => false,
+    };
+}
+
+fn isSubschemaMapKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "properties") or
+        std.mem.eql(u8, key, "patternProperties") or
+        std.mem.eql(u8, key, "$defs") or
+        std.mem.eql(u8, key, "definitions") or
+        std.mem.eql(u8, key, "dependentSchemas");
+}
+
+fn isSingleSubschemaKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "additionalProperties") or
+        std.mem.eql(u8, key, "not") or
+        std.mem.eql(u8, key, "if") or
+        std.mem.eql(u8, key, "then") or
+        std.mem.eql(u8, key, "else") or
+        std.mem.eql(u8, key, "contains") or
+        std.mem.eql(u8, key, "propertyNames") or
+        std.mem.eql(u8, key, "unevaluatedItems") or
+        std.mem.eql(u8, key, "unevaluatedProperties");
+}
+
+fn isSubschemaArrayKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "prefixItems") or
+        std.mem.eql(u8, key, "anyOf") or
+        std.mem.eql(u8, key, "oneOf") or
+        std.mem.eql(u8, key, "allOf");
+}
+
+fn normalizeSchemaMap(arena: std.mem.Allocator, map: *std.json.ObjectMap, depth: u32) error{OutOfMemory}!void {
+    if (depth >= MAX_SCHEMA_NORMALIZE_DEPTH) return;
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* == .object) {
+            try normalizeSchemaObject(arena, &entry.value_ptr.object, depth + 1);
+        }
+    }
+}
+
+fn normalizeSchemaObject(arena: std.mem.Allocator, object: *std.json.ObjectMap, depth: u32) error{OutOfMemory}!void {
+    if (depth >= MAX_SCHEMA_NORMALIZE_DEPTH) return;
+    var it = object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        switch (entry.value_ptr.*) {
+            .object => |*child| {
+                if (isSubschemaMapKeyword(key)) {
+                    try normalizeSchemaMap(arena, child, depth + 1);
+                } else if (isSingleSubschemaKeyword(key)) {
+                    try normalizeSchemaObject(arena, child, depth + 1);
+                }
+            },
+            .array => |*arr| {
+                if (isSubschemaArrayKeyword(key)) {
+                    for (arr.items) |*item| {
+                        if (item.* == .object) {
+                            try normalizeSchemaObject(arena, &item.object, depth + 1);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    if (schemaTypeIncludesArray(object.*) and object.get("items") == null) {
+        try object.put(arena, "items", .{ .object = .empty });
+    }
 }
 
 fn validateSchemaDepth(value: std.json.Value, depth: u32) !void {
@@ -8256,6 +8407,7 @@ const SessionBuildConfig = struct {
     permission_mode: core.types.PermissionMode,
     permission_rules: ?core.permission_settings.RuleSetInput,
     workspace: core.agent_session.WorkspaceConfig,
+    raw_workspace_root: ?[]const u8 = null,
     allowed_tools: []const []const u8,
     workspace_scope_id: [64]u8,
     repository_scope_id: ?[64]u8 = null,
@@ -8398,6 +8550,7 @@ const RestoreHostConfig = struct {
     permission_mode: core.types.PermissionMode,
     permission_rules: ?core.permission_settings.RuleSetInput,
     workspace: core.agent_session.WorkspaceConfig,
+    raw_workspace_root: ?[]const u8 = null,
     allowed_tools: []const []const u8,
     mcp_selectors: []const mcp_session.Selector = &.{},
     workspace_scope_id: [64]u8,
@@ -8660,6 +8813,7 @@ fn prepareSavedSessionDirForResume(
             return error.SessionAlreadyOpen;
         },
         error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
+        error.SessionDeleted => return error.TranscriptNotFound,
         error.MigrationLockBusy, error.OutOfMemory => |e| return e,
     };
     switch (place) {
@@ -8845,14 +8999,16 @@ fn buildAbiSession(
         resolved.path
     else |_|
         "";
+    const lookup_root = config.raw_workspace_root orelse config.workspace.root;
     const session_cwd = try canonicalSessionCwdOwned(allocator, config.workspace.root);
     defer allocator.free(session_cwd);
     const saved_id = if (config.transcript) |persistence| persistence.saved_id else null;
     var saved_dir: ?[]u8 = if (saved_id) |id|
-        try prepareSavedSessionDirForResume(allocator, config.transcript.?.state_root, config.workspace.root, session_cwd, id, config.lock_holder_out)
+        try prepareSavedSessionDirForResume(allocator, config.transcript.?.state_root, lookup_root, session_cwd, id, config.lock_holder_out)
     else
         null;
     defer if (saved_dir) |dir| allocator.free(dir);
+    const exact_session_dir: ?[]const u8 = saved_dir orelse if (config.restored_transcript) |rt| rt.claim.dir else null;
     const oauth_gateway = usesMetaskGateway(workspace.state_root, config.base_url);
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
@@ -8877,11 +9033,11 @@ fn buildAbiSession(
         .require_rules_state_root = true,
         .metask_ledger = oauth_gateway,
         .artifact_store = if (config.transcript) |persistence|
-            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = saved_dir } }
+            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = exact_session_dir } }
         else
             .session_under_workspace_home,
         .run_journal = if (config.transcript) |persistence| switch (config.run_journal) {
-            .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = saved_dir } },
+            .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = exact_session_dir } },
             else => config.run_journal,
         } else config.run_journal,
         .run_control = config.run_control,
@@ -8909,6 +9065,9 @@ fn buildAbiSession(
         .left_in_place = if (shared_dir) |dir| if (std.mem.eql(u8, dir, saved_dir.?)) null else .{
             .sessions_root = config.transcript.?.state_root.path,
             .shared_dir = dir,
+            .current_dir = saved_dir.?,
+            .raw_cwd = lookup_root,
+            .session_id = saved_id,
         } else null,
     };
     defer if (saved_read.session_lock) |*lock| lock.release();
@@ -9018,17 +9177,21 @@ fn buildAbiSession(
             }
             return error.TranscriptBindingFailed;
         } else if (config.restored != null)
-            try self.bindRestoredTranscript(config.restored_transcript orelse return error.TranscriptBindingFailed, runtime_settings.writerProduct(), config.sync_gate)
+            try self.bindRestoredTranscript(config.restored_transcript orelse return error.TranscriptBindingFailed, session_cwd, runtime_settings.writerProduct(), config.sync_gate)
         else if (new_dir) |dir| blk: {
             try core.transcript.checkWritableFormat(dir, allocator);
             try deletion.?.forget();
-            try core.util_fs.mkdirParents(dir);
+            core.util_fs.mkdirParents(dir) catch |err| {
+                if (err == error.MkdirFailed) noteMkdirFailure(persistence.state_root.path);
+                return err;
+            };
             var held_lock = try core.session_lock.SessionLock.acquireWith(dir, lock_options);
             errdefer held_lock.release();
             var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
             const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.PathTooLong;
             if (pfs.exists(file.ptr)) return error.TranscriptExists;
-            try deletion.?.forget();
+            deletion.?.remember(allocator);
+            deletion = null;
             new_dir = null;
             var writer = core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, 0, held_lock);
             writer.follow(.absent);
@@ -9037,10 +9200,12 @@ fn buildAbiSession(
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.SessionAlreadyOpen) return error.SessionAlreadyOpen;
             if (err == error.UnsupportedTranscriptFormat) return error.UnsupportedTranscriptFormat;
+            if (err == error.MkdirFailed) noteMkdirFailure(persistence.state_root.path);
             return err;
         };
         if (self.transcript_writer) |*writer| {
             writer.setWriterProduct(runtime_settings.writerProduct());
+            writer.setFolderCwd(session_cwd);
             self.presence.adopt(lock_options.presence, writer.session_lock.acquired_wall_ns);
         }
     }
@@ -9101,24 +9266,45 @@ fn restoreCheckpointReporting(
         null;
     errdefer if (deletion) |*forgotten| forgotten.remember(allocator);
     if (config.transcript) |persistence| {
+        const lookup_root = config.raw_workspace_root orelse config.workspace.root;
         const session_cwd = try canonicalSessionCwdOwned(allocator, config.workspace.root);
         defer allocator.free(session_cwd);
-        const dir = try core.transcript.sessionDir(allocator, persistence.state_root, session_cwd, decoded.descriptor.session_id);
-        defer allocator.free(dir);
         const session_id = decoded.descriptor.session_id;
         if (!(try runtime.core_runtime.tryReserveSessionId(session_id))) return error.SessionAlreadyOpen;
         runtime.core_runtime.releaseSessionIdReservation(session_id);
+        const shared_dir = try core.transcript.sessionDir(allocator, persistence.state_root, session_cwd, session_id);
+        defer allocator.free(shared_dir);
+        const dir = prepareSavedSessionDirForResume(allocator, persistence.state_root, lookup_root, session_cwd, session_id, config.lock_holder_out) catch |err| switch (err) {
+            error.TranscriptNotFound => {
+                supersession.* = .{ .checkpoint_messages = decoded.conversation.len(), .transcript = .missing };
+                return error.CheckpointSuperseded;
+            },
+            else => return err,
+        };
+        defer allocator.free(dir);
+        const left_in_place: ?core.session_migrate.LeftInPlace = if (std.mem.eql(u8, dir, shared_dir)) null else .{
+            .sessions_root = persistence.state_root.path,
+            .shared_dir = shared_dir,
+            .current_dir = dir,
+            .raw_cwd = lookup_root,
+            .session_id = session_id,
+        };
         core.transcript.checkRestorableFormat(dir, allocator) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
             else => error.TranscriptBindingFailed,
         };
         const checkpoint_messages = decoded.conversation.len();
+        const marked_deleted = core.transcript.isSessionDeleted(persistence.state_root.path, session_id.asSlice());
         if (decoded.content_id != null and decoded.content_id.? != .none and core.transcript.isDeleted(dir)) {
             supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
             return error.CheckpointSuperseded;
         }
-        const starts_over = (decoded.content_id == null or decoded.content_id.? == .none) and !core.transcript.hasTranscriptFile(dir);
+        if (decoded.content_id == null and marked_deleted and !core.transcript.hasTranscriptFile(dir)) {
+            supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
+            return error.CheckpointSuperseded;
+        }
+        const starts_over = decoded.content_id != null and decoded.content_id.? == .none and !core.transcript.hasTranscriptFile(dir) and decoded.conversation.len() > 0 and !config.sync_gate;
         if (starts_over) try deletion.?.forget();
         core.util_fs.mkdirParents(dir) catch return error.TranscriptBindingFailed;
         const own_requests = runtime.handoffs.snapshot();
@@ -9126,6 +9312,13 @@ fn restoreCheckpointReporting(
             error.SessionAlreadyOpen => error.SessionAlreadyOpen,
             error.HandoffInProgress => error.HandoffInProgress,
             else => error.TranscriptBindingFailed,
+        };
+        if (left_in_place) |left| left.confirm() catch |err| switch (err) {
+            error.MigrationLockBusy => return error.MigrationLockBusy,
+            error.TranscriptNotFound => {
+                supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
+                return error.CheckpointSuperseded;
+            },
         };
         claim = core.transcript.Claim.acquire(allocator, dir) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -9142,6 +9335,10 @@ fn restoreCheckpointReporting(
             },
             else => return error.TranscriptBindingFailed,
         };
+        if (inspected == .absent and decoded.content_id == null and core.transcript.isSessionDeleted(persistence.state_root.path, session_id.asSlice())) {
+            supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
+            return error.CheckpointSuperseded;
+        }
         const plan = catchUpPlan(&decoded, &inspected) orelse {
             supersession.* = .{
                 .checkpoint_messages = checkpoint_messages,
@@ -9152,7 +9349,7 @@ fn restoreCheckpointReporting(
             };
             return error.CheckpointSuperseded;
         };
-        if (inspected == .absent) try deletion.?.forget();
+        if (inspected == .absent and decoded.content_id != null and decoded.content_id.? == .none and decoded.conversation.len() > 0 and !config.sync_gate) try deletion.?.forget();
         restored_transcript = .{
             .session_lock = &session_lock,
             .claim = &claim.?,
@@ -9411,6 +9608,7 @@ fn restoreCheckpointReporting(
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
         .workspace = config.workspace,
+        .raw_workspace_root = config.raw_workspace_root,
         .allowed_tools = config.allowed_tools,
         .workspace_scope_id = config.workspace_scope_id,
         .repository_scope_id = config.repository_scope_id,
@@ -9965,6 +10163,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         .permission_mode = mode,
         .permission_rules = initial_permission_rules,
         .workspace = .{ .root = workspace.root, .home = workspace.home, .shell = shell },
+        .raw_workspace_root = root,
         .allowed_tools = allowed,
         .workspace_scope_id = workspace_scope_id,
         .repository_scope_id = repository_scope_id,
@@ -9994,7 +10193,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
             defer diag_arena.deinit();
             const info: core.transcript.FormatInfo = if (transcript_persistence) |p| blk: {
                 const sid = p.saved_id orelse new_session_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
-                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), workspace.root, sid) catch null;
+                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), root, sid) catch null;
                 const dir = if (found) |f| f.path else core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
                 break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
@@ -10201,6 +10400,7 @@ fn sessionRestoreWithState(
             .permission_mode = mode,
             .permission_rules = permission_rules,
             .workspace = .{ .root = workspace.root, .home = workspace.home, .shell = shell },
+            .raw_workspace_root = root,
             .allowed_tools = allowed,
             .mcp_selectors = mcp_selectors,
             .workspace_scope_id = workspace_scope_id,
@@ -10223,6 +10423,7 @@ fn sessionRestoreWithState(
     ) catch |err| {
         if (supersession) |refused| return failSuperseded(refused, out_error);
         if (err == error.HandoffInProgress) return fail(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, handoff_refusal, out_error);
+        if (err == error.MigrationLockBusy) return fail(wire.STATUS_BUSY, core.session_migrate.moving_elsewhere, out_error);
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
             var msg_buf: [core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
@@ -10232,7 +10433,7 @@ fn sessionRestoreWithState(
             defer diag_arena.deinit();
             const info: core.transcript.FormatInfo = if (transcript) |p| blk: {
                 const sid = restored_session_id orelse p.saved_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
-                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), workspace.root, sid) catch null;
+                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), root, sid) catch null;
                 const dir = if (found) |f| f.path else core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
                 break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
@@ -12292,6 +12493,32 @@ fn notReady(reason: NotReady, failure: *auth_login.Failure) auth_login.Error![]u
     return std.fmt.allocPrint(allocator, "{{\"ready\":false,\"reason\":\"{s}\"}}", .{@tagName(reason)}) catch auth_login.outOfMemory(failure);
 }
 
+fn notReadyWithUnsaved(reason: NotReady, turn_unsaved: bool, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (reason == .background_job and turn_unsaved) {
+        return std.fmt.allocPrint(allocator, "{{\"ready\":false,\"reason\":\"{s}\",\"turn_unsaved\":true}}", .{@tagName(reason)}) catch auth_login.outOfMemory(failure);
+    }
+    return notReady(reason, failure);
+}
+
+fn backgroundJobNotReady(self: *AbiSession, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    const outcome: enum { clean, retry, still_unsaved } = blk: {
+        self.call_mutex.lock();
+        defer self.call_mutex.unlock();
+        if (!self.last_transcript_outcome.owesSave()) break :blk .clean;
+        if (self.hold == .none and self.call_state == .idle) {
+            self.call_state = .mutating;
+            break :blk .retry;
+        }
+        break :blk .still_unsaved;
+    };
+    if (outcome == .clean) return notReady(.background_job, failure);
+    const turn_unsaved = if (outcome == .retry) blk: {
+        defer self.finishMutation();
+        break :blk self.last_transcript_outcome.owesSave() and self.persistTranscript().owesSave();
+    } else true;
+    return notReadyWithUnsaved(.background_job, turn_unsaved, failure);
+}
+
 fn prepareYield(self: *AbiSession, dir: []const u8, request_id: ?core.session_handoff.RequestId, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (request_id) |asked| {
         const pending = core.session_handoff.readRequest(dir) orelse return notReady(.request_cancelled, failure);
@@ -12304,6 +12531,7 @@ fn prepareYield(self: *AbiSession, dir: []const u8, request_id: ?core.session_ha
         .busy => |busy| switch (busy) {
             inline .run, .compact, .awaiting_user, .background_job => |reason| {
                 if (request_id) |asked| core.session_handoff.refuse(dir, asked, @field(core.session_handoff.RefusalReason, @tagName(reason)));
+                if (reason == .background_job) return backgroundJobNotReady(self, failure);
                 return notReady(@field(NotReady, @tagName(reason)), failure);
             },
             .migrating => return notReady(.retry_later, failure),
@@ -12336,10 +12564,14 @@ fn prepareYield(self: *AbiSession, dir: []const u8, request_id: ?core.session_ha
     else
         null;
     if (obstacle) |reason| {
+        const turn_unsaved = if (reason == .background_job)
+            self.last_transcript_outcome.owesSave() and self.persistTranscript().owesSave()
+        else
+            false;
         self.setHold(.none);
         _ = self.publishPresence(.{ .session = self });
         if (request_id) |asked| core.session_handoff.refuse(dir, asked, reason);
-        return notReady(if (reason == .background_job) .background_job else .share_copy_unsaved, failure);
+        return notReadyWithUnsaved(if (reason == .background_job) .background_job else .share_copy_unsaved, turn_unsaved, failure);
     }
     _ = self.publishPresence(.{ .session = self });
     var id_buf: [core.content_id.MAX_TEXT_BYTES]u8 = undefined;
@@ -16838,6 +17070,51 @@ test "a Session stopped after a turn did not fit on the disk says so, then and o
     }
 }
 
+test "failError and reconcileRunFailure name full disk and missing session directory clearly" {
+    var no_space_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&no_space_diag);
+    try std.testing.expectEqual(wire.STATUS_CORE_ERROR, failError(wire.STATUS_CORE_ERROR, error.NoSpace, &no_space_diag));
+    const no_space_text = no_space_diag.ptr.?[0..@intCast(no_space_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, no_space_text, "not enough disk space") != null);
+    try std.testing.expect(!std.mem.eql(u8, no_space_text, "AgentCore error: NoSpace"));
+
+    var fake = AbiSession{
+        .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = undefined,
+        .run_state_projector = run_state.Projector.init(std.testing.allocator),
+        .last_transcript_outcome = .written,
+    };
+    defer fake.run_state_projector.deinit();
+    fake.run_state_projector.begin(41);
+    var missing_dir_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&missing_dir_diag);
+    try std.testing.expectEqual(
+        wire.STATUS_CORE_ERROR,
+        fake.reconcileRunFailure(.single, 41, wire.STATUS_CORE_ERROR, error.NoParentDir, true, &missing_dir_diag),
+    );
+    const missing_dir_text = missing_dir_diag.ptr.?[0..@intCast(missing_dir_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, missing_dir_text, "session directory no longer exists") != null);
+    try std.testing.expect(!std.mem.startsWith(u8, missing_dir_text, STOPPED_BY_FULL_DISK));
+    try std.testing.expect(std.mem.indexOf(u8, missing_dir_text, "LeaseOpenFailed") == null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "projects", .data = "not a dir" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root_path = root_buf[0..root_len];
+    noteMkdirFailure(root_path);
+    var mkdir_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&mkdir_diag);
+    try std.testing.expectEqual(wire.STATUS_CORE_ERROR, failError(wire.STATUS_CORE_ERROR, error.MkdirFailed, &mkdir_diag));
+    const mkdir_text = mkdir_diag.ptr.?[0..@intCast(mkdir_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, mkdir_text, "projects") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mkdir_text, "non-directory file") != null);
+    try std.testing.expect(!std.mem.eql(u8, mkdir_text, "AgentCore error: MkdirFailed"));
+}
+
 test "reconcileRunFailure: forwards run_refusal_notice for Lean refusal errors only" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16857,7 +17134,7 @@ test "reconcileRunFailure: forwards run_refusal_notice for Lean refusal errors o
         .allowed_tools = &.{},
     });
     defer native_session.destroy() catch unreachable;
-    const notice_text = "Lean component is not installed and auto_download is disabled; run metacodes lean install --from <path>";
+    const notice_text = "project rule activation refused for /example/project-rules: Lean component failed; run metacodes doctor or metacodes lean install --from <path>";
     native_session.run_refusal_notice = try std.testing.allocator.dupe(u8, notice_text);
 
     var fake = AbiSession{
@@ -16876,7 +17153,21 @@ test "reconcileRunFailure: forwards run_refusal_notice for Lean refusal errors o
         fake.reconcileRunFailure(native_session.session_id, 30, wire.STATUS_CORE_ERROR, error.AutoDownloadDisabled, false, &lean_diag),
     );
     const lean_detail = lean_diag.ptr.?[0..@intCast(lean_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, lean_detail, "/example/project-rules") != null);
     try std.testing.expect(std.mem.indexOf(u8, lean_detail, "metacodes lean install") != null);
+
+    for ([_]anyerror{ error.ProjectKernelDigestMismatch, error.PromotionReattestationFailed }) |refusal| {
+        fake.run_state_projector.begin(30);
+        var rule_diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer bufferRelease(&rule_diag);
+        try std.testing.expectEqual(
+            wire.STATUS_CORE_ERROR,
+            fake.reconcileRunFailure(native_session.session_id, 30, wire.STATUS_CORE_ERROR, refusal, false, &rule_diag),
+        );
+        const rule_detail = rule_diag.ptr.?[0..@intCast(rule_diag.len)];
+        try std.testing.expect(std.mem.indexOf(u8, rule_detail, "/example/project-rules") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rule_detail, "metacodes doctor") != null);
+    }
 
     fake.run_state_projector.begin(31);
     var oom_diag = std.mem.zeroes(wire.OwnedBytesV1);
@@ -20760,7 +21051,7 @@ test "issue #430: context-window recovery is bounded and never trims durable his
         };
         const execution = try fixture.run(1, "again", &script);
         try std.testing.expectEqual(core.agent_loop.StopReason.api_error, try completedStop(execution));
-        try std.testing.expectEqual(@as(u32, 1), script.summary_calls);
+        try std.testing.expectEqual(@as(u32, 3), script.summary_calls);
         try std.testing.expect(script.sampling_calls <= 2);
         const recorded = fixture.session.core_session.last_model_error orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(core.api_model_error.Category.context_window, recorded.category);
@@ -21943,6 +22234,27 @@ test "issue #1622: concurrent EnterWorktree/ExitWorktree mutations cannot tear m
     try std.testing.expect(shared.checks.load(.monotonic) >= 20);
 }
 
+test "parseSchema synthesizes items for host array schemas recursively" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const encoded =
+        "{\"type\":\"object\",\"properties\":{" ++
+        "\"tags\":{\"type\":\"array\"}," ++
+        "\"matrix\":{\"type\":\"array\",\"items\":{\"type\":\"array\"}}," ++
+        "\"opt\":{\"type\":[\"array\",\"null\"]}," ++
+        "\"trap\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"}}}," ++
+        "\"enum_trap\":{\"type\":\"string\",\"enum\":[\"array\"]}" ++
+        "}}";
+    const schema = try parseSchema(a, encoded);
+    const props = schema.properties.?;
+    try std.testing.expect(props.get("tags").?.object.get("items") != null);
+    try std.testing.expect(props.get("matrix").?.object.get("items").?.object.get("items") != null);
+    try std.testing.expect(props.get("opt").?.object.get("items") != null);
+    try std.testing.expect(props.get("trap").?.object.get("items") == null);
+    try std.testing.expect(props.get("enum_trap").?.object.get("items") == null);
+}
+
 test "metask_renewal runtime registration serializes 1->0 drain against concurrent new runtime registration" {
     const start_count = metask_renewal.activeRuntimeCountForTest();
     const Worker = struct {
@@ -21970,5 +22282,6 @@ test "metask_renewal runtime registration serializes 1->0 drain against concurre
 }
 
 test {
+    std.testing.refAllDecls(offer_catalog);
     std.testing.refAllDecls(metask_renewal);
 }

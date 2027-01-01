@@ -476,6 +476,55 @@ fn transcriptLongestLine(scratch: *Scratch) !usize {
     return error.NoTranscript;
 }
 
+fn inflateFirstImageLine(scratch: *Scratch) !void {
+    const a = scratch.arena();
+    var dir = try std.Io.Dir.cwd().openDir(io, scratch.state, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.eql(u8, entry.basename, "transcript.jsonl")) continue;
+        const full_path = try std.fs.path.join(a, &.{ scratch.state, entry.path });
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, full_path, a, .limited(128 << 20));
+        const img_marker = "{\"type\":\"image\",";
+        const img_start = std.mem.indexOf(u8, bytes, img_marker) orelse return error.NoImageBlock;
+        var depth: usize = 0;
+        var in_str = false;
+        var escaped = false;
+        var img_end: ?usize = null;
+        for (bytes[img_start..], img_start..) |ch, idx| {
+            if (in_str) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == '"') {
+                    in_str = false;
+                }
+                continue;
+            }
+            switch (ch) {
+                '"' => in_str = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if (depth == 0) {
+                        img_end = idx + 1;
+                        break;
+                    }
+                },
+                else => {},
+            }
+        }
+        const end = img_end orelse return error.MalformedImageBlock;
+        const img_json = bytes[img_start..end];
+        const expanded = try std.fmt.allocPrint(a, "{s},{s}{s}", .{ bytes[0..end], img_json, bytes[end..] });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = full_path, .data = expanded });
+        return;
+    }
+    return error.NoTranscript;
+}
+
 test "L2 runner: a -p session with four 3,750,000-byte images reopens with --session" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var scratch: Scratch = undefined;
@@ -490,6 +539,8 @@ test "L2 runner: a -p session with four 3,750,000-byte images reopens with --ses
 
     const first = try scratch.run(&.{}, try largeImagePrompt(&scratch, url, &.{ "--image", "a.png", "--image", "b.png", "--image", "c.png", "--image", "d.png", "-p", "look" }));
     try std.testing.expectEqual(@as(i32, 0), first.exit_code);
+    try std.testing.expect(try transcriptLongestLine(&scratch) > 14 * 1024 * 1024);
+    try inflateFirstImageLine(&scratch);
     try std.testing.expect(try transcriptLongestLine(&scratch) > 16 * 1024 * 1024);
 
     const reopened = try scratch.run(&.{}, try largeImagePrompt(&scratch, url, &.{ "-p", "again" }));

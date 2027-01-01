@@ -105,7 +105,7 @@ test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Sk
     var wb = cc.web_backend.WebBackend.init(a, &journal);
     defer wb.deinit();
 
-    for ([_][]const u8{ "/status", "/login", "/logout", "/teamwork", "/transcript", "/release", "/rewind" }) |line| {
+    for ([_][]const u8{ "/status", "/login", "/logout", "/teamwork", "/transcript", "/release", "/rewind", "/language" }) |line| {
         const intent = session_intent.parse(line);
         try std.testing.expect(intent == .command);
         try std.testing.expectEqual(session_intent.VerbClass.local, intent.command.class);
@@ -131,18 +131,35 @@ fn tuiCommandsDir(a: std.mem.Allocator) ![]u8 {
 test "parity: serve's note for an unregistered name is metacodes-tui's, word for word" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const dir_path = try tuiCommandsDir(a);
-    defer a.free(dir_path);
-    const mod_path = try std.fs.path.join(a, &.{ dir_path, "mod.rs" });
-    defer a.free(mod_path);
-    const source = try std.Io.Dir.cwd().readFileAlloc(io, mod_path, a, .limited(1 << 20));
+    const table_path = try std.fs.path.join(a, &.{ "apps", "cli", "tui-rs", "l10n", "en.json" });
+    defer a.free(table_path);
+    const source = try std.Io.Dir.cwd().readFileAlloc(io, table_path, a, .limited(1 << 20));
     defer a.free(source);
-    var buffer: [256]u8 = undefined;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, source, .{});
+    defer parsed.deinit();
+    const value = parsed.value.object.get("cmd.unregistered") orelse return error.MissingUnregisteredNote;
+    const template = switch (value) {
+        .string => |text| text,
+        else => return error.InvalidUnregisteredNote,
+    };
+    var buffer: [320]u8 = undefined;
     const note = session_intent.unregisteredNote(&buffer, "x");
     try std.testing.expect(std.mem.startsWith(u8, note, "/x "));
-    const rust = try std.fmt.allocPrint(a, "\"{{head}}{s}\"", .{note[2..]});
-    defer a.free(rust);
-    try std.testing.expect(std.mem.indexOf(u8, source, rust) != null);
+    const expected = try std.fmt.allocPrint(a, "{{head}}{s}", .{note[2..]});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, template);
+
+    const suggest_value = parsed.value.object.get("cmd.unregistered_suggest") orelse return error.MissingUnregisteredNote;
+    const suggest_template = switch (suggest_value) {
+        .string => |text| text,
+        else => return error.InvalidUnregisteredNote,
+    };
+    const suggest_note = session_intent.unregisteredNote(&buffer, "modle");
+    try std.testing.expectEqualStrings("/modle is not a registered command or skill, so it was sent as a message. Did you mean /model?", suggest_note);
+    const tail_idx = std.mem.indexOf(u8, suggest_note, "/model?").?;
+    const expected_suggest = try std.fmt.allocPrint(a, "{{head}}{s}{{suggestion}}{s}", .{ suggest_note[6..tail_idx], suggest_note[tail_idx + "/model".len ..] });
+    defer a.free(expected_suggest);
+    try std.testing.expectEqualStrings(expected_suggest, suggest_template);
 }
 
 test "parity: the terminal commands serve knows are the ones metacodes-tui registers" {
@@ -215,6 +232,8 @@ test "SessionService: compact acts past half of the model's input window" {
     const a = std.testing.allocator;
     var app: App = undefined;
     app.conversation = .init(a);
+    app.transcript_writer = null;
+    app.transcript_not_opened = null;
     defer app.conversation.deinit();
     app.api_client.model = "small-window";
     app.api_client.model_context = null;

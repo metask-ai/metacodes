@@ -178,7 +178,7 @@ fn a_started_session_shows_the_suggestion_under_the_banner() {
     let script = dir.path().join("demo.script");
     std::fs::write(&script, "user hi\n").unwrap();
     let spec = Spawn {
-        program: BIN,
+        program: common::bin(),
         args: vec![
             "--demo-script".into(),
             script.to_string_lossy().into_owned(),
@@ -293,7 +293,7 @@ fn a_long_chinese_file_name_takes_one_row_and_follows_the_width() {
     let script = dir.path().join("demo.script");
     std::fs::write(&script, "user hi\n").unwrap();
     let spec = Spawn {
-        program: BIN,
+        program: common::bin(),
         args: vec![
             "--demo-script".into(),
             script.to_string_lossy().into_owned(),
@@ -363,7 +363,7 @@ fn behind_a_shell(spec: &mut Spawn<'_>) {
     let mut args = vec![
         "-c".to_string(),
         "\"$0\" \"$@\"; echo; echo tui-ended-$?; sleep 3".to_string(),
-        BIN.to_string(),
+        common::bin().to_string(),
     ];
     args.append(&mut spec.args);
     spec.program = "/bin/sh";

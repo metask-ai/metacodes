@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const auth = @import("../core/auth.zig");
 const oauth = @import("../provider/oauth.zig");
 const ids = @import("../provider/ids.zig");
@@ -297,7 +298,7 @@ fn readAuthObject(arena: std.mem.Allocator, path: []const u8) !std.json.ObjectMa
         if (n == 0) break;
         try content.appendSlice(arena, buf[0..@intCast(n)]);
     }
-    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, content.items, .{});
+    const value = try json_depth.parseFromSliceLeaky(std.json.Value, arena, content.items, .{});
     return switch (value) {
         .object => |object| object,
         else => error.InvalidCredentials,
@@ -352,7 +353,7 @@ fn unlinkAuthFile(path_z: [*:0]const u8) error{UnlinkFailed}!void {
 }
 
 fn writeAuthObject(allocator: std.mem.Allocator, path: []const u8, object: std.json.ObjectMap) !void {
-    const bytes = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = object }, .{ .whitespace = .indent_2 });
+    const bytes = try json_depth.writeAlloc(allocator, std.json.Value{ .object = object }, .{ .whitespace = .indent_2 });
     defer allocator.free(bytes);
     try fs_util.writeAtomicPrivate(allocator, path, bytes);
 }
@@ -647,4 +648,23 @@ test "setSessionChoice through a symlink keeps the link and writes the choice in
     try std.testing.expectEqualStrings("sk-kept", parsed.value.object.get("api_key").?.string);
     try std.testing.expect(parsed.value.object.get("unknown").?.bool);
     try std.testing.expectEqualStrings("glm-5", parsed.value.object.get("selected_model").?.string);
+}
+
+test "setSessionChoice refuses an auth.json nested 300 levels deep and leaves its bytes whole" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "auth.json" });
+    defer a.free(path);
+    const deep = try json_depth.nested(a, "{\"api_key\":\"sk-kept\",\"x\":", 300, "}");
+    defer a.free(deep);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = deep });
+
+    try std.testing.expect(std.meta.isError(setSessionChoice(a, path, "glm-5", null)));
+
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "auth.json", a, .limited(1 << 16));
+    defer a.free(after);
+    try std.testing.expectEqualStrings(deep, after);
 }

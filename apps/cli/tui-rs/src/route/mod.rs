@@ -1,6 +1,8 @@
+pub mod auth_store;
 pub mod catalog;
 pub mod config_store;
 pub mod credentials;
+pub mod model_family;
 pub mod openrouter_listing;
 pub mod order;
 pub mod start;
@@ -191,24 +193,20 @@ pub const GUIDE_URL: &str = credentials::dotenv::GUIDE_URL;
 pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
     let mut w = String::new();
     let template = if r.template {
-        " (template: .env.example)"
+        crate::l10n::route_env_template()
     } else {
         ""
     };
     match reason {
-        Unbound::NothingConfigured => w.push_str("No model is set up.\n"),
-        Unbound::MetaskLoginIncomplete => w.push_str(
-            "No model is set up: the Metask sign-in has no API key and model chosen yet.\n",
-        ),
+        Unbound::NothingConfigured => w.push_str(crate::l10n::route_nothing()),
+        Unbound::MetaskLoginIncomplete => w.push_str(crate::l10n::route_metask_incomplete()),
         Unbound::MetaskModelUnchosen => {
-            w.push_str(
-                "No model is set up: the Metask sign-in has no model chosen yet; /model chooses one.\n",
-            );
-            w.push_str("  Choose a model:               /model\n");
+            w.push_str(crate::l10n::route_metask_unchosen());
+            w.push_str(crate::l10n::route_choose_model());
             append_other_routes(&mut w, r, template);
             return w;
         }
-        Unbound::SignedOut => w.push_str("No model is set up: you signed out of Metask.\n"),
+        Unbound::SignedOut => w.push_str(crate::l10n::route_signed_out()),
         Unbound::MissingCredential {
             display_name,
             variables,
@@ -216,27 +214,25 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
             metask,
         } => {
             if *metask || variables.is_empty() {
-                w.push_str(&format!(
-                    "No model is set up: {display_name} has no sign-in.\n"
-                ));
+                w.push_str(&crate::l10n::route_missing_signin(&display_name));
                 if *metask {
-                    w.push_str("  Sign in to Metask:            /login metask\n");
+                    w.push_str(crate::l10n::route_login_metask_explicit());
                 }
             } else {
-                w.push_str(&format!("No model is set up: {display_name} has no key.\n"));
-                w.push_str(&format!("  Put {}", variables.join(" or ")));
+                w.push_str(&crate::l10n::route_missing_key(&display_name));
+                let vars = variables.join(" or ");
                 match &r.env_path {
-                    Some(path) => w.push_str(&format!(
-                        " in your shell, or in {path}{template}, then restart\n"
-                    )),
-                    None => w.push_str(" in your shell, then restart\n"),
+                    Some(path) => {
+                        w.push_str(&crate::l10n::route_put_vars_env(&vars, &path, &template))
+                    }
+                    None => w.push_str(&crate::l10n::route_put_vars_shell(&vars)),
                 }
             }
             if let Some(id) = login_id {
-                w.push_str(&format!("  Or store a key for it:        /login {id}\n"));
+                w.push_str(&crate::l10n::route_store_key(&id));
             }
-            w.push_str("  Or choose another model:      /model\n");
-            w.push_str(&format!("  How to: {GUIDE_URL}\n"));
+            w.push_str(crate::l10n::route_choose_other());
+            w.push_str(&crate::l10n::route_how_to(&GUIDE_URL));
             return w;
         }
         Unbound::DirectoryUnchosen {
@@ -251,25 +247,25 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
                 config_path
             };
             if let Some(why) = unreadable {
-                w.push_str(&format!("No model is chosen for this directory: {config_path} cannot be read ({why}), so no preset can be looked up, and global_default is off.\n"));
-                w.push_str("  Choose one for this session:  /model\n");
-                w.push_str(&format!("  How to: {GUIDE_URL}\n"));
+                w.push_str(&crate::l10n::route_dir_unreadable(&config_path, &why));
+                w.push_str(crate::l10n::route_choose_session());
+                w.push_str(&crate::l10n::route_how_to(&GUIDE_URL));
                 return w;
             }
-            w.push_str("No model is chosen for this directory: it remembers no preset, and global_default is off.\n");
-            w.push_str("  Choose one for this session:  /model\n");
-            w.push_str("  Or start with a preset:       metacodes --preset <name>");
+            w.push_str(crate::l10n::route_dir_missing());
+            w.push_str(crate::l10n::route_choose_session());
+            w.push_str(crate::l10n::route_dir_preset_cmd());
             if !presets.is_empty() {
-                w.push_str(&format!(" (presets: {})", presets.join(", ")));
+                w.push_str(&crate::l10n::route_dir_presets(&presets.join(", ")));
             }
             w.push('\n');
             if !directory.is_empty() {
-                w.push_str(&format!(
-                    "  Or remember one here:         {}: \"<name>\" under directory_presets in {config_path}\n",
-                    Value::String(directory.clone())
+                w.push_str(&crate::l10n::route_dir_remember(
+                    &Value::String(directory.clone()),
+                    &config_path,
                 ));
             }
-            w.push_str(&format!("  How to: {GUIDE_URL}\n"));
+            w.push_str(&crate::l10n::route_how_to(&GUIDE_URL));
             return w;
         }
         Unbound::PresetUnavailable {
@@ -277,45 +273,37 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
             config_path,
             why,
         } => {
-            w.push_str(&format!(
-                "No model is set up: the preset {name} cannot be used ({why}).\n"
-            ));
-            w.push_str("  Choose one for this session:  /model\n");
-            w.push_str(&format!(
-                "  Or edit the preset in {}, then restart\n",
-                if config_path.is_empty() {
-                    "config.json"
-                } else {
-                    config_path
-                }
-            ));
-            w.push_str(&format!("  How to: {GUIDE_URL}\n"));
+            w.push_str(&crate::l10n::route_preset_unavailable(&name, &why));
+            w.push_str(crate::l10n::route_choose_session());
+            let cfg = if config_path.is_empty() {
+                "config.json"
+            } else {
+                config_path
+            };
+            w.push_str(&crate::l10n::route_preset_edit(&cfg));
+            w.push_str(&crate::l10n::route_how_to(&GUIDE_URL));
             return w;
         }
     }
-    w.push_str("  Sign in to Metask:            /login\n");
+    w.push_str(crate::l10n::route_login_metask());
     append_other_routes(&mut w, r, template);
     w
 }
 
 fn append_other_routes(w: &mut String, r: &ReminderContext, template: &str) {
     if !r.unchosen_local.is_empty() && r.env_path.is_some() {
-        w.push_str(&format!(
-            "  Or use a key in .env:         /model ({})\n",
-            r.unchosen_local.join(", ")
+        w.push_str(&crate::l10n::route_use_env_key(
+            &r.unchosen_local.join(", "),
         ));
     } else if let Some(path) = &r.env_path {
-        w.push_str(&format!(
-            "  Or use your own provider key: edit {path}{template}, then restart\n"
-        ));
+        w.push_str(&crate::l10n::route_edit_env(&path, &template));
     }
     if !r.environment_keys.is_empty() {
-        w.push_str(&format!(
-            "  Or use a key in your shell:   /model ({})\n",
-            r.environment_keys.join(", ")
+        w.push_str(&crate::l10n::route_use_shell_key(
+            &r.environment_keys.join(", "),
         ));
     }
-    w.push_str(&format!("  How to: {GUIDE_URL}\n"));
+    w.push_str(&crate::l10n::route_how_to(&GUIDE_URL));
 }
 
 pub fn unchosen_local_notice(names: &[String]) -> String {
@@ -346,6 +334,42 @@ pub fn skipped_default_notice(label: &str, instead: Option<&Route>) -> String {
     }
 }
 
+pub fn reason_summary(reason: &Unbound) -> String {
+    match reason {
+        Unbound::NothingConfigured => crate::l10n::route_nothing_short().to_string(),
+        Unbound::MetaskLoginIncomplete => crate::l10n::route_metask_incomplete_short().to_string(),
+        Unbound::MetaskModelUnchosen => crate::l10n::route_metask_unchosen_short().to_string(),
+        Unbound::SignedOut => crate::l10n::route_signed_out_short().to_string(),
+        Unbound::MissingCredential {
+            display_name,
+            variables,
+            metask,
+            ..
+        } if *metask || variables.is_empty() => {
+            crate::l10n::route_missing_signin_short(&display_name)
+        }
+        Unbound::MissingCredential { display_name, .. } => {
+            crate::l10n::route_missing_key_short(&display_name)
+        }
+        Unbound::DirectoryUnchosen {
+            config_path,
+            unreadable: Some(why),
+            ..
+        } => {
+            let cfg = if config_path.is_empty() {
+                "config.json"
+            } else {
+                config_path
+            };
+            crate::l10n::route_dir_unreadable_short(&cfg, &why)
+        }
+        Unbound::DirectoryUnchosen { .. } => crate::l10n::route_dir_missing_short().to_string(),
+        Unbound::PresetUnavailable { name, why, .. } => {
+            crate::l10n::route_preset_unavailable_short(&name, &why)
+        }
+    }
+}
+
 pub fn unavailable_default_notice(
     pin: &str,
     why: &str,
@@ -353,22 +377,14 @@ pub fn unavailable_default_notice(
     instead: Option<&Route>,
 ) -> String {
     let instead = match instead {
-        Some(route) => format!("this session uses {}", route.model_line()),
-        None => "nothing else is set up".to_string(),
+        Some(route) => crate::l10n::route_default_instead_route(&route.model_line()),
+        None => crate::l10n::route_default_instead_none().to_string(),
     };
-    format!(
-        "The default model stored with /model ({pin}) is unavailable for now: {why}; {instead}. It stays the default in {config_path} and is used again once a model list has it; /model chooses another."
-    )
+    crate::l10n::route_default_unavailable(&pin, &why, &instead, &config_path)
 }
 
 pub fn short_reason(reason: &Unbound) -> String {
-    let text = reminder(reason, &ReminderContext::default());
-    let first = text.lines().next().unwrap_or_default();
-    first
-        .strip_prefix("No model is set up: ")
-        .unwrap_or(first)
-        .trim_end_matches('.')
-        .to_string()
+    reason_summary(reason)
 }
 
 #[cfg(test)]

@@ -264,6 +264,28 @@ mod tests {
         }
         assert!(Env::process().is_set("METACODES_FOLD_PROBE"));
     }
+
+    #[test]
+    fn whitespace_only_metask_api_key_is_treated_as_unset() {
+        use std::path::PathBuf;
+
+        use super::Credentials;
+        use super::Secret;
+        use super::dotenv;
+
+        let env = Env::from_pairs([("METASK_API_KEY", "   \t \n ")]);
+        let mut local = dotenv::Loaded::default();
+        local.accepted.push(dotenv::Assignment {
+            name: "METASK_API_KEY".to_string(),
+            value: Secret::new("  \t "),
+            line: 1,
+        });
+        let creds = Credentials::new(PathBuf::from("test-state"), env, local, None);
+        assert!(!creds.local_metask_key_counts(None));
+        assert_eq!(creds.metask_env_key(true), None);
+        assert!(creds.metask_key(true).is_none());
+        assert!(!creds.metask_key_requested(true));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -593,8 +615,19 @@ impl Credentials {
         self.oauth_login("metask")
     }
 
+    fn trimmed_non_empty(value: &str) -> Option<Secret> {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| Secret::new(trimmed))
+    }
+
+    fn local_metask_key(&self) -> Option<Secret> {
+        self.local
+            .get(METASK_API_KEY_ENV)
+            .and_then(Self::trimmed_non_empty)
+    }
+
     pub fn local_metask_key_counts(&self, local_preset_on_metask: Option<bool>) -> bool {
-        if self.local.get(METASK_API_KEY_ENV).is_none() {
+        if self.local_metask_key().is_none() {
             return false;
         }
         if let Some(on_metask) = local_preset_on_metask {
@@ -604,6 +637,20 @@ impl Credentials {
             None => true,
             Some(named) => named == "metask" || named == "anthropic",
         }
+    }
+
+    pub fn metask_env_key(&self, file_key_counts: bool) -> Option<Secret> {
+        if let Some(key) = self
+            .env
+            .non_empty(METASK_API_KEY_ENV)
+            .and_then(Self::trimmed_non_empty)
+        {
+            return Some(key);
+        }
+        if file_key_counts {
+            return self.local_metask_key();
+        }
+        None
     }
 
     pub fn metask_key(&self, file_key_counts: bool) -> Option<Found> {
@@ -621,15 +668,9 @@ impl Credentials {
                 origin: Origin::Metask,
             });
         }
-        if let Some(value) = self.env.non_empty(METASK_API_KEY_ENV) {
+        if let Some(key) = self.metask_env_key(file_key_counts) {
             return Some(Found {
-                key: Secret::new(value),
-                origin: Origin::Metask,
-            });
-        }
-        if file_key_counts && let Some(value) = self.local.get(METASK_API_KEY_ENV) {
-            return Some(Found {
-                key: Secret::new(value),
+                key,
                 origin: Origin::Metask,
             });
         }
@@ -646,9 +687,7 @@ impl Credentials {
 
     pub fn metask_key_requested(&self, file_key_counts: bool) -> bool {
         self.flag_key_for(METASK_PROVIDER).is_some()
-            || (self.api_key_first()
-                && (self.env.is_set(METASK_API_KEY_ENV)
-                    || (file_key_counts && self.local.get(METASK_API_KEY_ENV).is_some())))
+            || (self.api_key_first() && self.metask_env_key(file_key_counts).is_some())
     }
 
     pub fn provider_key(&self, provider: &str, env_names: &[String], now: i64) -> Option<Found> {

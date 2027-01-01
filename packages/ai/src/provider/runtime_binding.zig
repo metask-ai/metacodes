@@ -482,7 +482,7 @@ test "a pinned selection binds end to end" {
         &buffer,
     );
     try std.testing.expectEqual(types.ProviderKind.anthropic, binding.transport);
-    try std.testing.expectEqualStrings("https://napi.metask-ai.com/v1/messages", binding.endpoint_url);
+    try std.testing.expectEqualStrings("https://www.metask-ai.com/v1/messages", binding.endpoint_url);
     try std.testing.expectEqualStrings("claude-sonnet-4-6", binding.request_model_id);
     try std.testing.expect(binding.auth_scheme == .bearer);
 }

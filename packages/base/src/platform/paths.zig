@@ -60,12 +60,122 @@ fn envNonEmptyWZ(name: [*:0]const u16, out: []u8) ?[:0]const u8 {
     return out[0..s.len :0];
 }
 
+const WIDE_ENV_FAST_CAP: usize = 512;
+const WIDE_ENV_MAX_ATTEMPTS: usize = 4;
+
+const WideEnvProbe = union(enum) {
+    unset,
+    empty,
+    failed,
+    read: usize,
+    need: usize,
+};
+
+const WideEnvResult = union(enum) {
+    unset,
+    empty,
+    too_long,
+    failed,
+    slice: WideEnvSlice,
+};
+
+const WideEnvSlice = struct {
+    data: []const u16,
+    owned: ?[]u16 = null,
+
+    fn deinit(self: WideEnvSlice, gpa: std.mem.Allocator) void {
+        if (self.owned) |buf| gpa.free(buf);
+    }
+};
+
+fn readWideEnvWith(
+    gpa: std.mem.Allocator,
+    small: *[WIDE_ENV_FAST_CAP]u16,
+    max_units: ?usize,
+    ctx: anytype,
+    comptime fetch: fn (@TypeOf(ctx), []u16) WideEnvProbe,
+) error{OutOfMemory}!WideEnvResult {
+    var need: usize = 0;
+    switch (fetch(ctx, small[0..])) {
+        .unset => return .unset,
+        .empty => return .empty,
+        .failed => return .failed,
+        .read => |n| {
+            if (max_units) |limit| if (n > limit) return .too_long;
+            return .{ .slice = .{ .data = small[0..n] } };
+        },
+        .need => |req| need = req,
+    }
+    var attempt: usize = 0;
+    while (attempt < WIDE_ENV_MAX_ATTEMPTS) : (attempt += 1) {
+        if (need == 0) return .failed;
+        const value_units = need - 1;
+        if (max_units) |limit| if (value_units > limit) return .too_long;
+        const heap_buf = try gpa.alloc(u16, need);
+        switch (fetch(ctx, heap_buf)) {
+            .unset => {
+                gpa.free(heap_buf);
+                return .unset;
+            },
+            .empty => {
+                gpa.free(heap_buf);
+                return .empty;
+            },
+            .failed => {
+                gpa.free(heap_buf);
+                return .failed;
+            },
+            .read => |n| {
+                if (max_units) |limit| if (n > limit) {
+                    gpa.free(heap_buf);
+                    return .too_long;
+                };
+                return .{ .slice = .{ .data = heap_buf[0..n], .owned = heap_buf } };
+            },
+            .need => |next_req| {
+                gpa.free(heap_buf);
+                need = next_req;
+            },
+        }
+    }
+    return .failed;
+}
+
+fn win32FetchWideEnv(wname: [*:0]const u16, buf: []u16) WideEnvProbe {
+    if (buf.len == 0 or buf.len > std.math.maxInt(u32)) return .failed;
+    SetLastError(0);
+    const n = GetEnvironmentVariableW(wname, buf.ptr, @intCast(buf.len));
+    if (n == 0) {
+        return switch (std.os.windows.GetLastError()) {
+            .ENVVAR_NOT_FOUND => .unset,
+            .SUCCESS => .empty,
+            else => .failed,
+        };
+    }
+    const count: usize = @intCast(n);
+    if (count >= buf.len) return .{ .need = if (count == buf.len) count + 1 else count };
+    return .{ .read = count };
+}
+
+fn encodeWideName(name: []const u8, wname: *[256:0]u16) ?[*:0]const u16 {
+    if (name.len == 0 or name.len >= wname.len) return null;
+    const wlen = std.unicode.utf8ToUtf16Le(wname, name) catch return null;
+    if (wlen >= wname.len) return null;
+    wname[wlen] = 0;
+    return wname[0..wlen :0].ptr;
+}
+
 fn envNonEmptyW(name: [*:0]const u16, out: []u8) ?[]const u8 {
-    var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
-    const n = GetEnvironmentVariableW(name, &wbuf, wbuf.len);
-    if (n == 0 or n >= wbuf.len) return null;
-    if (out.len < @as(usize, n) * 3) return null; // utf16LeToUtf8 不做输出边界检查
-    const len = std.unicode.utf16LeToUtf8(out, wbuf[0..n]) catch return null;
+    var small: [WIDE_ENV_FAST_CAP]u16 = undefined;
+    const res = readWideEnvWith(std.heap.page_allocator, &small, out.len, name, win32FetchWideEnv) catch return null;
+    const wide = switch (res) {
+        .slice => |s| s,
+        else => return null,
+    };
+    defer wide.deinit(std.heap.page_allocator);
+    const utf8_len = wideEnvUtf8Len(wide.data) orelse return null;
+    if (utf8_len == 0 or utf8_len > out.len) return null;
+    const len = std.unicode.utf16LeToUtf8(out[0..utf8_len], wide.data) catch return null;
     return if (len > 0) out[0..len] else null;
 }
 extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;
@@ -208,22 +318,48 @@ pub fn launcherEnv() ?[]const u8 {
 }
 
 pub fn envOwned(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[]u8 {
-    const z = (try envOwnedZ(gpa, name)) orelse return null;
-    defer gpa.free(z);
-    return try gpa.dupe(u8, z);
+    if (is_windows) {
+        var wname: [256:0]u16 = undefined;
+        const wname_ptr = encodeWideName(name, &wname) orelse return null;
+        var small: [WIDE_ENV_FAST_CAP]u16 = undefined;
+        const wide = switch (try readWideEnvWith(gpa, &small, null, wname_ptr, win32FetchWideEnv)) {
+            .slice => |s| s,
+            else => return null,
+        };
+        defer wide.deinit(gpa);
+        if (wideEnvUtf8Len(wide.data) == null) return null;
+        const value = std.unicode.utf16LeToUtf8Alloc(gpa, wide.data) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        if (value.len == 0) {
+            gpa.free(value);
+            return null;
+        }
+        return value;
+    }
+    var zname: [256:0]u8 = undefined;
+    if (name.len >= zname.len) return null;
+    @memcpy(zname[0..name.len], name);
+    zname[name.len] = 0;
+    const raw = std.c.getenv(zname[0..name.len :0].ptr) orelse return null;
+    const value = std.mem.span(raw);
+    if (value.len == 0) return null;
+    return try gpa.dupe(u8, value);
 }
 
 pub fn envOwnedZ(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[:0]u8 {
     if (is_windows) {
         var wname: [256:0]u16 = undefined;
-        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return null;
-        if (wlen >= wname.len) return null;
-        wname[wlen] = 0;
-        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
-        const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
-        if (n == 0 or n >= wbuf.len) return null;
-        if (wideEnvUtf8Len(wbuf[0..n]) == null) return null;
-        const value = std.unicode.utf16LeToUtf8AllocZ(gpa, wbuf[0..n]) catch |err| switch (err) {
+        const wname_ptr = encodeWideName(name, &wname) orelse return null;
+        var small: [WIDE_ENV_FAST_CAP]u16 = undefined;
+        const wide = switch (try readWideEnvWith(gpa, &small, null, wname_ptr, win32FetchWideEnv)) {
+            .slice => |s| s,
+            else => return null,
+        };
+        defer wide.deinit(gpa);
+        if (wideEnvUtf8Len(wide.data) == null) return null;
+        const value = std.unicode.utf16LeToUtf8AllocZ(gpa, wide.data) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
@@ -246,19 +382,16 @@ pub fn envOwnedZ(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[
 pub fn envUtf8(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[:0]u8 {
     if (is_windows) {
         var wname: [256:0]u16 = undefined;
-        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return null;
-        if (wlen >= wname.len) return null;
-        wname[wlen] = 0;
-        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
-        SetLastError(0);
-        const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
-        if (n == 0) return switch (std.os.windows.GetLastError()) {
-            .SUCCESS => try gpa.dupeZ(u8, ""),
-            else => null,
+        const wname_ptr = encodeWideName(name, &wname) orelse return null;
+        var small: [WIDE_ENV_FAST_CAP]u16 = undefined;
+        const wide = switch (try readWideEnvWith(gpa, &small, null, wname_ptr, win32FetchWideEnv)) {
+            .empty => return try gpa.dupeZ(u8, ""),
+            .slice => |s| s,
+            else => return null,
         };
-        if (n >= wbuf.len) return null;
-        if (wideEnvUtf8Len(wbuf[0..n]) == null) return null;
-        return std.unicode.utf16LeToUtf8AllocZ(gpa, wbuf[0..n]) catch |err| switch (err) {
+        defer wide.deinit(gpa);
+        if (wideEnvUtf8Len(wide.data) == null) return null;
+        return std.unicode.utf16LeToUtf8AllocZ(gpa, wide.data) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
@@ -343,18 +476,16 @@ pub fn envInterned(name: []const u8) InternedEnv {
 fn envInternedIn(comptime capacity: usize, table: *EnvInternTable(capacity), name: []const u8) InternedEnv {
     if (is_windows) {
         var wname: [256:0]u16 = undefined;
-        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return .unset;
-        if (wlen >= wname.len) return .unset;
-        wname[wlen] = 0;
-        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
-        SetLastError(0);
-        const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
-        if (n == 0) return switch (std.os.windows.GetLastError()) {
-            .SUCCESS => table.intern(name, ""),
-            else => .unset,
+        const wname_ptr = encodeWideName(name, &wname) orelse return .unset;
+        var small_w: [WIDE_ENV_FAST_CAP]u16 = undefined;
+        const res = readWideEnvWith(std.heap.page_allocator, &small_w, null, wname_ptr, win32FetchWideEnv) catch return table.unstored(name);
+        const wide = switch (res) {
+            .empty => return table.intern(name, ""),
+            .slice => |s| s,
+            else => return .unset,
         };
-        if (n >= wbuf.len) return .unset;
-        const utf8_len = wideEnvUtf8Len(wbuf[0..n]) orelse return .unset;
+        defer wide.deinit(std.heap.page_allocator);
+        const utf8_len = wideEnvUtf8Len(wide.data) orelse return .unset;
         var small: [4096]u8 = undefined;
         const on_heap = utf8_len > small.len;
         const utf8 = if (on_heap)
@@ -362,7 +493,7 @@ fn envInternedIn(comptime capacity: usize, table: *EnvInternTable(capacity), nam
         else
             small[0..utf8_len];
         defer if (on_heap) std.heap.page_allocator.free(utf8);
-        const len = std.unicode.utf16LeToUtf8(utf8, wbuf[0..n]) catch return .unset;
+        const len = std.unicode.utf16LeToUtf8(utf8, wide.data) catch return .unset;
         return table.intern(name, utf8[0..len]);
     }
     var zname: [256:0]u8 = undefined;
@@ -383,24 +514,23 @@ pub const RawEnvValue = union(enum) {
 pub fn envRaw(name: []const u8, out: []u8) RawEnvValue {
     if (is_windows) {
         var wname: [256:0]u16 = undefined;
+        if (name.len >= wname.len) return .too_long;
         const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return .too_long;
         if (wlen >= wname.len) return .too_long;
         wname[wlen] = 0;
-        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
-        SetLastError(0);
-        const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
-        if (n == 0) {
-            return switch (std.os.windows.GetLastError()) {
-                .ENVVAR_NOT_FOUND => .unset,
-                .SUCCESS => .empty,
-                else => .too_long,
-            };
-        }
-        if (n >= wbuf.len) return .too_long;
-        const utf8_len = wideEnvUtf8Len(wbuf[0..n]) orelse return .too_long;
+        var small: [WIDE_ENV_FAST_CAP]u16 = undefined;
+        const res = readWideEnvWith(std.heap.page_allocator, &small, out.len, wname[0..wlen :0].ptr, win32FetchWideEnv) catch return .too_long;
+        const wide = switch (res) {
+            .unset => return .unset,
+            .empty => return .empty,
+            .too_long, .failed => return .too_long,
+            .slice => |s| s,
+        };
+        defer wide.deinit(std.heap.page_allocator);
+        const utf8_len = wideEnvUtf8Len(wide.data) orelse return .too_long;
         if (utf8_len == 0) return .empty;
         if (utf8_len > out.len) return .too_long;
-        const len = std.unicode.utf16LeToUtf8(out[0..utf8_len], wbuf[0..n]) catch return .too_long;
+        const len = std.unicode.utf16LeToUtf8(out[0..utf8_len], wide.data) catch return .too_long;
         return if (len == 0) .empty else .{ .value = out[0..len] };
     }
     var zname: [256:0]u8 = undefined;
@@ -418,6 +548,7 @@ pub fn envRaw(name: []const u8, out: []u8) RawEnvValue {
 pub fn envIsPresent(name: []const u8) bool {
     if (is_windows) {
         var wname: [256:0]u16 = undefined;
+        if (name.len >= wname.len) return true;
         const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return true;
         if (wlen >= wname.len) return true;
         wname[wlen] = 0;
@@ -436,13 +567,23 @@ pub fn envIsPresent(name: []const u8) bool {
 pub fn envIsSet(name: []const u8) bool {
     if (is_windows) {
         var wname: [256:0]u16 = undefined;
-        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return false;
-        if (wlen >= wname.len) return false;
-        wname[wlen] = 0;
-        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
-        const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
-        if (n == 0 or n >= wbuf.len) return false;
-        const len = wideEnvUtf8Len(wbuf[0..n]) orelse return false;
+        const wname_ptr = encodeWideName(name, &wname) orelse return false;
+        var tiny: [2]u16 = undefined;
+        SetLastError(0);
+        const n = GetEnvironmentVariableW(wname_ptr, &tiny, tiny.len);
+        if (n == 0) return false;
+        if (n == 1) {
+            const len = wideEnvUtf8Len(tiny[0..1]) orelse return false;
+            return len > 0;
+        }
+        var small: [WIDE_ENV_FAST_CAP]u16 = undefined;
+        const res = readWideEnvWith(std.heap.page_allocator, &small, null, wname_ptr, win32FetchWideEnv) catch return false;
+        const wide = switch (res) {
+            .slice => |s| s,
+            else => return false,
+        };
+        defer wide.deinit(std.heap.page_allocator);
+        const len = wideEnvUtf8Len(wide.data) orelse return false;
         return len > 0;
     }
     var zname: [256:0]u8 = undefined;
@@ -577,9 +718,20 @@ pub fn unsetEnv(name: [*:0]const u8) void {
 ///
 /// 凭证等安全边界不能沿用 `unsetEnv` 的 best-effort 语义：若删除失败，调用方必须
 /// fail closed，而不是继续启动会继承父环境的工具子进程。
+fn win32DeleteWideEnv(wname: [*:0]const u16) bool {
+    SetLastError(0);
+    return SetEnvironmentVariableW(wname, null) != 0 or std.os.windows.GetLastError() == .ENVVAR_NOT_FOUND;
+}
+
 pub fn unsetEnvChecked(name: [*:0]const u8) bool {
+    const slice = std.mem.span(name);
+    if (slice.len == 0 or std.mem.indexOfScalar(u8, slice, '=') != null) return false;
     if (is_windows) {
-        return _putenv_s(name, "") == 0; // 空值 = 删除
+        var wname: [256:0]u16 = undefined;
+        const wname_ptr = encodeWideName(slice, &wname) orelse return false;
+        const wide_ok = win32DeleteWideEnv(wname_ptr);
+        const crt_ok = _putenv_s(name, "") == 0;
+        return wide_ok and crt_ok;
     } else {
         return unsetenv(name) == 0;
     }
@@ -771,6 +923,150 @@ pub fn hashCwd(cwd: []const u8) [16]u8 {
     return out;
 }
 
+pub const CwdHashes = struct {
+    canonical: [16]u8,
+    legacy: [2][16]u8 = @splat(@splat(0)),
+    legacy_len: usize = 0,
+
+    pub fn legacySlice(self: *const CwdHashes) []const [16]u8 {
+        return self.legacy[0..self.legacy_len];
+    }
+
+    fn addLegacy(self: *CwdHashes, h: [16]u8) void {
+        if (std.mem.eql(u8, &h, &self.canonical)) return;
+        for (self.legacy[0..self.legacy_len]) |existing| {
+            if (std.mem.eql(u8, &existing, &h)) return;
+        }
+        if (self.legacy_len < self.legacy.len) {
+            self.legacy[self.legacy_len] = h;
+            self.legacy_len += 1;
+        }
+    }
+};
+
+pub fn canonicalSessionCwd(allocator: std.mem.Allocator, raw_cwd: []const u8) error{ InvalidCwd, OutOfMemory }![]u8 {
+    if (raw_cwd.len == 0 or raw_cwd.len >= std.fs.max_path_bytes) return error.InvalidCwd;
+    if (std.mem.indexOfScalar(u8, raw_cwd, 0) != null) return error.InvalidCwd;
+    if (!std.fs.path.isAbsolute(raw_cwd)) return error.InvalidCwd;
+    var path_z: [std.fs.max_path_bytes + 1]u8 = undefined;
+    @memcpy(path_z[0..raw_cwd.len], raw_cwd);
+    path_z[raw_cwd.len] = 0;
+    var resolved_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const resolved_ptr = @import("fs.zig").finalPath(path_z[0..raw_cwd.len :0].ptr, &resolved_buf) orelse return error.InvalidCwd;
+    return normalizeCanonicalSessionCwd(allocator, std.mem.span(resolved_ptr), is_windows);
+}
+
+pub fn normalizeCanonicalSessionCwd(allocator: std.mem.Allocator, resolved: []const u8, windows_style: bool) error{ InvalidCwd, OutOfMemory }![]u8 {
+    if (resolved.len == 0) return error.InvalidCwd;
+    var buf = if (windows_style)
+        @import("fs.zig").plainWin32Path(allocator, resolved) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.UnsupportedVerbatimPath => error.InvalidCwd,
+        }
+    else
+        try allocator.dupe(u8, resolved);
+    errdefer allocator.free(buf);
+    if (!windows_style) {
+        if (buf.len > 1 and buf[buf.len - 1] == '/') {
+            var end = buf.len;
+            while (end > 1 and buf[end - 1] == '/') end -= 1;
+            buf = try allocator.realloc(buf, end);
+        }
+        return buf;
+    }
+
+    for (buf) |*ch| {
+        if (ch.* == '\\') ch.* = '/';
+    }
+    if (buf.len >= 2 and std.ascii.isAlphabetic(buf[0]) and buf[1] == ':') {
+        buf[0] = std.ascii.toUpper(buf[0]);
+    }
+    if (buf.len > 3 and buf[buf.len - 1] == '/') {
+        var end = buf.len;
+        while (end > 3 and buf[end - 1] == '/') end -= 1;
+        buf = try allocator.realloc(buf, end);
+    }
+    return buf;
+}
+
+pub fn sessionCwdHash(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}![16]u8 {
+    if (canonicalSessionCwd(allocator, raw_cwd)) |canon| {
+        defer allocator.free(canon);
+        return hashCwd(canon);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => {},
+    }
+    if (normalizeCanonicalSessionCwd(allocator, raw_cwd, is_windows)) |norm| {
+        defer allocator.free(norm);
+        return hashCwd(norm);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => return hashCwd(raw_cwd),
+    }
+}
+
+pub fn sessionCwdHashesForStyle(
+    allocator: std.mem.Allocator,
+    raw_cwd: []const u8,
+    resolved_cwd: ?[]const u8,
+    windows_style: bool,
+) error{OutOfMemory}!CwdHashes {
+    const canon_owned = if (resolved_cwd) |resolved|
+        normalizeCanonicalSessionCwd(allocator, resolved, windows_style) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidCwd => null,
+        }
+    else
+        normalizeCanonicalSessionCwd(allocator, raw_cwd, windows_style) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidCwd => null,
+        };
+    defer if (canon_owned) |c| allocator.free(c);
+
+    const canonical_hash = if (canon_owned) |c| hashCwd(c) else hashCwd(raw_cwd);
+    var out: CwdHashes = .{ .canonical = canonical_hash };
+    if (raw_cwd.len > 0) {
+        out.addLegacy(hashCwd(raw_cwd));
+    }
+    if (resolved_cwd) |resolved| {
+        if (resolved.len > 0) out.addLegacy(hashCwd(resolved));
+    }
+    if (windows_style) {
+        if (canon_owned) |c| {
+            const backslash = try allocator.dupe(u8, c);
+            defer allocator.free(backslash);
+            for (backslash) |*ch| {
+                if (ch.* == '/') ch.* = '\\';
+            }
+            out.addLegacy(hashCwd(backslash));
+        }
+    }
+    return out;
+}
+
+pub fn sessionCwdHashes(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}!CwdHashes {
+    const canon_opt: ?[]u8 = canonicalSessionCwd(allocator, raw_cwd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => null,
+    };
+    defer if (canon_opt) |c| allocator.free(c);
+    if (canon_opt) |canon| {
+        var out: CwdHashes = .{ .canonical = hashCwd(canon) };
+        if (raw_cwd.len > 0) out.addLegacy(hashCwd(raw_cwd));
+        if (is_windows) {
+            const backslash = try allocator.dupe(u8, canon);
+            defer allocator.free(backslash);
+            for (backslash) |*ch| {
+                if (ch.* == '/') ch.* = '\\';
+            }
+            out.addLegacy(hashCwd(backslash));
+        }
+        return out;
+    }
+    return sessionCwdHashesForStyle(allocator, raw_cwd, null, is_windows);
+}
+
 test "null_device 平台正确" {
     const nd = std.mem.span(null_device);
     if (is_windows) {
@@ -951,19 +1247,57 @@ test "W-P1-08 windowsHomeFrom: without USERPROFILE, HOMEDRIVE+HOMEPATH must form
 pub const ENV_NAME_MAX = 255;
 pub const ENV_VALUE_MAX = 1023;
 
-pub fn setEnvUtf8(name: []const u8, value: ?[]const u8) !void {
-    if (name.len > ENV_NAME_MAX) return error.NameTooLong;
-    if (value) |v| if (v.len > ENV_VALUE_MAX) return error.ValueTooLong;
+pub fn setEnvUtf8Alloc(gpa: std.mem.Allocator, name: []const u8, value: ?[]const u8) !void {
+    if (name.len == 0 or std.mem.indexOfAny(u8, name, "=\x00") != null) return error.InvalidName;
+    if (value) |v| {
+        if (std.mem.indexOfScalar(u8, v, 0) != null) return error.InvalidValue;
+    }
     if (!is_windows) {
-        var zname: [ENV_NAME_MAX:0]u8 = undefined;
-        @memcpy(zname[0..name.len], name);
-        zname[name.len] = 0;
+        const zname = try gpa.dupeZ(u8, name);
+        defer gpa.free(zname);
+        if (value) |v| {
+            const zvalue = try gpa.dupeZ(u8, v);
+            defer gpa.free(zvalue);
+            if (setenv(zname.ptr, zvalue.ptr, 1) != 0) return error.SetEnvFailed;
+        } else {
+            if (unsetenv(zname.ptr) != 0) return error.SetEnvFailed;
+        }
+        return;
+    }
+    const wname = try std.unicode.utf8ToUtf16LeAllocZ(gpa, name);
+    defer gpa.free(wname);
+    if (value) |v| {
+        const wval = try std.unicode.utf8ToUtf16LeAllocZ(gpa, v);
+        defer gpa.free(wval);
+        if (SetEnvironmentVariableW(wname.ptr, wval.ptr) == 0) return error.SetEnvFailed;
+    } else {
+        const zname = try gpa.dupeZ(u8, name);
+        defer gpa.free(zname);
+        const wide_ok = win32DeleteWideEnv(wname.ptr);
+        const crt_ok = _putenv_s(zname.ptr, "") == 0;
+        if (!wide_ok or !crt_ok) return error.SetEnvFailed;
+    }
+}
+
+pub fn setEnvUtf8(name: []const u8, value: ?[]const u8) !void {
+    if (name.len == 0 or std.mem.indexOfAny(u8, name, "=\x00") != null) return error.InvalidName;
+    if (name.len > ENV_NAME_MAX) return error.NameTooLong;
+    if (value) |v| {
+        if (std.mem.indexOfScalar(u8, v, 0) != null) return error.InvalidValue;
+        if (v.len > ENV_VALUE_MAX) return error.ValueTooLong;
+    }
+    var zname: [ENV_NAME_MAX:0]u8 = undefined;
+    @memcpy(zname[0..name.len], name);
+    zname[name.len] = 0;
+    if (!is_windows) {
         if (value) |v| {
             var zvalue: [ENV_VALUE_MAX:0]u8 = undefined;
             @memcpy(zvalue[0..v.len], v);
             zvalue[v.len] = 0;
-            setEnv(zname[0..name.len :0].ptr, zvalue[0..v.len :0].ptr);
-        } else unsetEnv(zname[0..name.len :0].ptr);
+            if (setenv(zname[0..name.len :0].ptr, zvalue[0..v.len :0].ptr, 1) != 0) return error.SetEnvFailed;
+        } else {
+            if (!unsetEnvChecked(zname[0..name.len :0].ptr)) return error.SetEnvFailed;
+        }
         return;
     }
     var wname: [ENV_NAME_MAX:0]u16 = undefined;
@@ -973,8 +1307,12 @@ pub fn setEnvUtf8(name: []const u8, value: ?[]const u8) !void {
         var wval: [ENV_VALUE_MAX:0]u16 = undefined;
         const wv = try std.unicode.utf8ToUtf16Le(&wval, v);
         wval[wv] = 0;
-        _ = SetEnvironmentVariableW(&wname, &wval);
-    } else _ = SetEnvironmentVariableW(&wname, null);
+        if (SetEnvironmentVariableW(&wname, &wval) == 0) return error.SetEnvFailed;
+    } else {
+        const wide_ok = win32DeleteWideEnv(&wname);
+        const crt_ok = _putenv_s(zname[0..name.len :0].ptr, "") == 0;
+        if (!wide_ok or !crt_ok) return error.SetEnvFailed;
+    }
 }
 
 test "W-P0-05 envOwnedZ: a set variable comes back as UTF-8, an empty or unset one as null" {
@@ -1250,4 +1588,165 @@ test "metaskHomeEnv returns UTF-8 for a CJK value and treats empty as unset" {
     try std.testing.expectEqualStrings(sample, metaskHomeEnv().?);
     try setEnvUtf8("METASK_HOME", null);
     try std.testing.expect(metaskHomeEnv() == null);
+}
+
+test "two-phase env readers return an overlong multi-byte UTF-8 value intact" {
+    const a = std.testing.allocator;
+    const name = "METACODES_TEST_ENV_OVERLONG";
+    const wname = std.unicode.utf8ToUtf16LeStringLiteral(name);
+    const expected = "甲乙丙丁-0123456789-" ** 260;
+
+    if (is_windows) {
+        const wval = try std.unicode.utf8ToUtf16LeAllocZ(a, expected);
+        defer a.free(wval);
+        try std.testing.expect(SetEnvironmentVariableW(wname, wval.ptr) != 0);
+    } else {
+        const val_z = try a.dupeZ(u8, expected);
+        defer a.free(val_z);
+        try std.testing.expectEqual(@as(c_int, 0), setenv(name, val_z.ptr, 1));
+    }
+    defer {
+        if (is_windows) {
+            _ = SetEnvironmentVariableW(wname, null);
+        } else {
+            _ = unsetenv(name);
+        }
+    }
+
+    const got_utf8 = (try envUtf8(a, name)) orelse return error.TestUnexpectedResult;
+    defer a.free(got_utf8);
+    try std.testing.expect(std.mem.eql(u8, got_utf8, expected));
+
+    const got_owned = (try envOwned(a, name)) orelse return error.TestUnexpectedResult;
+    defer a.free(got_owned);
+    try std.testing.expect(std.mem.eql(u8, got_owned, expected));
+
+    const got_owned_z = (try envOwnedZ(a, name)) orelse return error.TestUnexpectedResult;
+    defer a.free(got_owned_z);
+    try std.testing.expect(std.mem.eql(u8, got_owned_z, expected));
+
+    try std.testing.expect(envIsSet(name));
+
+    var tiny_buf: [64]u8 = undefined;
+    try std.testing.expectEqual(RawEnvValue.too_long, envRaw(name, &tiny_buf));
+
+    const large_buf = try a.alloc(u8, expected.len);
+    defer a.free(large_buf);
+    switch (envRaw(name, large_buf)) {
+        .value => |v| try std.testing.expect(std.mem.eql(u8, v, expected)),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "readWideEnvWith handles overlong UTF-16 and retries when value grows between reads" {
+    const a = std.testing.allocator;
+    const expected = "中文值-0123456-" ** 100;
+    const wide_expected = try std.unicode.utf8ToUtf16LeAlloc(a, expected);
+    defer a.free(wide_expected);
+    try std.testing.expectEqual(@as(usize, 1200), wide_expected.len);
+
+    const GrowingMock = struct {
+        calls: usize = 0,
+        final_wide: []const u16,
+
+        fn fetch(self: *@This(), buf: []u16) WideEnvProbe {
+            const call = self.calls;
+            self.calls += 1;
+            if (call == 0) {
+                if (buf.len <= 600) return .{ .need = 601 };
+                return .failed;
+            }
+            if (call == 1) {
+                if (buf.len < self.final_wide.len + 1) return .{ .need = self.final_wide.len + 1 };
+                return .failed;
+            }
+            if (buf.len < self.final_wide.len + 1) return .{ .need = self.final_wide.len + 1 };
+            @memcpy(buf[0..self.final_wide.len], self.final_wide);
+            return .{ .read = self.final_wide.len };
+        }
+    };
+
+    var mock: GrowingMock = .{ .final_wide = wide_expected };
+    var small: [WIDE_ENV_FAST_CAP]u16 = undefined;
+    const res = try readWideEnvWith(a, &small, null, &mock, GrowingMock.fetch);
+    const wide = switch (res) {
+        .slice => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    defer wide.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), mock.calls);
+    try std.testing.expect(wide.owned != null);
+    try std.testing.expectEqual(wide_expected.len, wide.data.len);
+    const decoded = try std.unicode.utf16LeToUtf8Alloc(a, wide.data);
+    defer a.free(decoded);
+    try std.testing.expect(std.mem.eql(u8, decoded, expected));
+
+    var bounded_mock: GrowingMock = .{ .final_wide = wide_expected };
+    const bounded = try readWideEnvWith(std.testing.failing_allocator, &small, 256, &bounded_mock, GrowingMock.fetch);
+    try std.testing.expect(bounded == .too_long);
+    try std.testing.expectEqual(@as(usize, 1), bounded_mock.calls);
+}
+
+test "setEnvUtf8 rejects invalid names and values and checks unset across PEB and CRT" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidName, setEnvUtf8("", "x"));
+    try std.testing.expectError(error.InvalidName, setEnvUtf8("BAD=NAME", "x"));
+    try std.testing.expectError(error.InvalidName, setEnvUtf8("BAD\x00NAME", "x"));
+    try std.testing.expectError(error.InvalidValue, setEnvUtf8("METACODES_TEST_ENV_NUL", "a\x00b"));
+    try std.testing.expect(!unsetEnvChecked(""));
+    try std.testing.expect(!unsetEnvChecked("BAD=NAME"));
+
+    const name = "METACODES_TEST_ENV_UNSET_SYNC";
+    defer setEnvUtf8(name, null) catch {};
+    try setEnvUtf8(name, "中文-值");
+    try std.testing.expect(envIsSet(name));
+    try std.testing.expect(unsetEnvChecked(name));
+    try std.testing.expect(!envIsPresent(name));
+    try std.testing.expect((try envUtf8(a, name)) == null);
+    if (is_windows) try std.testing.expect(std.c.getenv(name) == null);
+
+    setEnv(name, "crt-value");
+    try std.testing.expect(envIsPresent(name));
+    if (is_windows) try std.testing.expect(std.c.getenv(name) != null);
+    try setEnvUtf8(name, null);
+    try std.testing.expect(!envIsPresent(name));
+    try std.testing.expect((try envUtf8(a, name)) == null);
+    if (is_windows) try std.testing.expect(std.c.getenv(name) == null);
+
+    setEnv(name, "crt-value-2");
+    if (is_windows) try std.testing.expect(std.c.getenv(name) != null);
+    try std.testing.expect(unsetEnvChecked(name));
+    try std.testing.expect(!envIsPresent(name));
+    if (is_windows) try std.testing.expect(std.c.getenv(name) == null);
+
+    try std.testing.expect(unsetEnvChecked(name));
+    try setEnvUtf8(name, null);
+
+    try setEnvUtf8(name, "");
+    try std.testing.expect(envIsPresent(name));
+    try std.testing.expect(!envIsSet(name));
+    const empty = (try envUtf8(a, name)) orelse return error.TestUnexpectedResult;
+    defer a.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    try std.testing.expect(unsetEnvChecked(name));
+    try std.testing.expect(!envIsPresent(name));
+    if (is_windows) try std.testing.expect(std.c.getenv(name) == null);
+}
+
+test "setEnvUtf8Alloc: round-trips values longer than 1023 bytes and clears on null" {
+    const a = std.testing.allocator;
+    const name = "METACODES_TEST_ENV_ALLOC_LONG";
+    defer setEnvUtf8Alloc(a, name, null) catch {};
+    const long_val = "A" ** 2500;
+    try std.testing.expectError(error.ValueTooLong, setEnvUtf8(name, long_val));
+    try setEnvUtf8Alloc(a, name, long_val);
+    const got = (try envOwned(a, name)) orelse return error.TestUnexpectedResult;
+    defer a.free(got);
+    try std.testing.expectEqualStrings(long_val, got);
+    try setEnvUtf8Alloc(a, name, null);
+    try std.testing.expect((try envOwned(a, name)) == null);
+    try std.testing.expectError(error.InvalidName, setEnvUtf8Alloc(a, "", "x"));
+    try std.testing.expectError(error.InvalidName, setEnvUtf8Alloc(a, "BAD=NAME", "x"));
+    try std.testing.expectError(error.InvalidName, setEnvUtf8Alloc(a, "BAD\x00NAME", "x"));
+    try std.testing.expectError(error.InvalidValue, setEnvUtf8Alloc(a, name, "a\x00b"));
 }

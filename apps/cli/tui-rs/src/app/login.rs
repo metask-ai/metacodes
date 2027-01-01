@@ -107,9 +107,9 @@ pub enum Method {
 impl Method {
     pub fn text(self) -> &'static str {
         match self {
-            Self::ApiKey => "API key",
-            Self::KeyGrant | Self::Browser => "browser sign-in",
-            Self::DeviceCode => "device code",
+            Self::ApiKey => crate::l10n::login_method_api_key(),
+            Self::KeyGrant | Self::Browser => crate::l10n::login_method_browser(),
+            Self::DeviceCode => crate::l10n::login_method_device_code(),
         }
     }
 }
@@ -283,17 +283,15 @@ pub fn failure_advice(name: &str, provider_id: &str) -> String {
 
 pub fn key_grant_failure_line(failure: &str, label: &str, retry: &str) -> String {
     if failure.starts_with("KeyGrantDeclined") {
-        format!("{label} did not create a key: the request was declined. Nothing was stored.")
+        crate::l10n::login_key_grant_declined(&label)
     } else if failure.starts_with("KeyGrantCodeExpired") {
-        format!("That code expired (codes last 10 minutes). Run {retry} again.")
+        crate::l10n::login_key_grant_expired(&retry)
     } else if failure.starts_with("KeyGrantCodeRefused") {
-        format!(
-            "{label} refused the code. Copy it whole from the page that showed it, or start over with {retry}."
-        )
+        crate::l10n::login_key_grant_refused(&label, &retry)
     } else if failure.starts_with("KeyGrantExchangeFailed") {
-        format!("{label} answered without a key. Nothing was stored; run {retry} again.")
+        crate::l10n::login_key_grant_exchange(&label, &retry)
     } else {
-        format!("Could not reach {label} ({failure}). Nothing was stored.")
+        crate::l10n::login_key_grant_unreachable(&label, &failure)
     }
 }
 
@@ -960,7 +958,7 @@ pub const FORGET_PARENT: &str = "/logout";
 fn row(name: String, desc: String, arg_of: &'static str) -> crate::composer::complete::SlashCmd {
     crate::composer::complete::SlashCmd {
         name: intern(name),
-        desc: intern(desc),
+        desc: crate::composer::complete::Desc::Raw(intern(desc)),
         hint: "",
         args: crate::composer::complete::Args::None,
         hidden: false,

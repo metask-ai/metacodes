@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const pfs = @import("platform").fs;
 const pdir = @import("platform").dir;
 const ids = @import("ids.zig");
@@ -123,7 +124,7 @@ pub fn suggestedKeyEnv(arena: std.mem.Allocator, id: []const u8) []const u8 {
 pub fn customSection(arena: std.mem.Allocator, text: []const u8) error{InvalidDocument}!?std.json.ObjectMap {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) return null;
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch return error.InvalidDocument;
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch return error.InvalidDocument;
     if (root != .object) return error.InvalidDocument;
     const section = root.object.get(config_store.CUSTOM_PROVIDERS_KEY) orelse return null;
     if (section != .object) return error.InvalidDocument;
@@ -132,7 +133,7 @@ pub fn customSection(arena: std.mem.Allocator, text: []const u8) error{InvalidDo
 
 pub fn entryText(arena: std.mem.Allocator, section: std.json.ObjectMap, id: []const u8) ?[]const u8 {
     const value = section.get(id) orelse return null;
-    return std.json.Stringify.valueAlloc(arena, value, .{}) catch null;
+    return json_depth.writeAlloc(arena, value, .{}) catch null;
 }
 
 pub fn buildHost(gpa: std.mem.Allocator, file: *const config_store.Store) ?*provider_host.Host {
@@ -142,7 +143,7 @@ pub fn buildHost(gpa: std.mem.Allocator, file: *const config_store.Store) ?*prov
 }
 
 pub fn storedOrigins(arena: std.mem.Allocator, entry_json: []const u8) []const []const u8 {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, entry_json, .{}) catch return &.{};
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, arena, entry_json, .{}) catch return &.{};
     if (root != .object) return &.{};
     const channels = root.object.get("channels") orelse return &.{};
     if (channels != .array) return &.{};
@@ -449,4 +450,28 @@ test "the ids and aliases metacodes ships are not a custom provider's" {
     try testing.expect(builtinNamed("openai") != null);
     try testing.expect(builtinNamed("google") != null);
     try testing.expect(builtinNamed("my-relay") == null);
+}
+
+test "storedOrigins ignores a document nested 300 levels deep" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "{\"channels\":[{\"id\":\"openai\",\"base_url\":\"https://relay.example.com/v1\"}],\"x\":", 300, "}");
+    try testing.expectEqual(@as(usize, 0), storedOrigins(arena, deep).len);
+}
+
+test "Check rejects colliding custom provider aliases" {
+    const colliding =
+        \\{"custom_providers": {
+        \\  "alpha": {"aliases": ["shared"],
+        \\            "channels": [{"id":"c","base_url":"https://a.example.com/v1","protocol":"openai_chat"}],
+        \\            "models": [{"request_model_id":"m-a"}]},
+        \\  "beta": {"aliases": ["shared"],
+        \\           "channels": [{"id":"c","base_url":"https://b.example.com/v1","protocol":"openai_chat"}],
+        \\           "models": [{"request_model_id":"m-b"}]}}}
+    ;
+    var check = Check.init(testing.allocator, "{}", .must_load);
+    const v = check.validator();
+    try testing.expectError(error.InvalidDocument, v.validateFn(v.ctx, colliding));
+    try testing.expectEqualStrings("custom_providers", check.failed.?.stage);
 }

@@ -515,7 +515,10 @@ the `publish` job stay. `share/doc/CHANGELOG-<version>.md` is the
   refuses any ref that is not a bare `X.Y.Z` or `agentcore-vX.Y.Z` tag at HEAD (and runs
   `check_version_state.py`), so a branch or SHA ref always stops at artifacts
   (fixes gap §9.3: `release_sums.py` and `gh release create` never see a
-  branch name). Concurrency groups on `RELEASE_REF`.
+  branch name). Tag pushes and `dry_run=false` dispatches group on
+  `release-<RELEASE_REF>` with `cancel-in-progress: false`; `schedule` runs and
+  `dry_run=true` rehearsals share a single `release-rehearsal` concurrency
+  group with `cancel-in-progress: true`.
 - reruns are safe: `gh release view <tag>` decides between `create --draft` and
   `upload --clobber` onto the existing draft, and a release a human already
   published (`isDraft == false`) is immutable to the job, which stops instead;

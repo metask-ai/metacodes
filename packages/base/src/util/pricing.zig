@@ -3,6 +3,7 @@
 //! 参考：https://www.anthropic.com/pricing （2026-04 snapshot）
 
 const std = @import("std");
+const json_depth = @import("json_depth.zig");
 const model_name = @import("../api/model_name.zig");
 
 pub const Rates = struct {
@@ -107,7 +108,7 @@ pub const ParseError = error{ InvalidModelPrices, OutOfMemory };
 /// `input` and `output` are required; `cached_input` and `cache_write`
 /// default to `input`. Unknown fields and negative prices are refused.
 pub fn parseConfigured(allocator: std.mem.Allocator, config_json: []const u8) ParseError!?[]ModelPrice {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch |err| switch (err) {
+    var parsed = json_depth.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidModelPrices,
     };
@@ -285,4 +286,11 @@ test "a malformed model_prices table is refused and an absent one is null" {
         "{\"model_prices\": {\"m\": {\"input\": \"1\", \"output\": 1}}}",
     };
     for (bad) |text| try std.testing.expectError(error.InvalidModelPrices, parseConfigured(gpa, text));
+}
+
+test "model_prices refuses config nested 300 levels deep" {
+    const gpa = std.testing.allocator;
+    const deep = try json_depth.nested(gpa, "{\"x\":", 300, "}");
+    defer gpa.free(deep);
+    try std.testing.expectError(error.InvalidModelPrices, parseConfigured(gpa, deep));
 }

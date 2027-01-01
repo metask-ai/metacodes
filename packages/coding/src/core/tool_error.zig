@@ -141,6 +141,9 @@ const ERROR_MAP = [_]ErrorSpec{
     .{ .name = "NotRead", .code = .not_read, .category = .user_error, .recoverable = true },
     .{ .name = "PartiallyRead", .code = .not_read, .category = .user_error, .recoverable = true },
     .{ .name = "NotRegularFile", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "IsADirectory", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "PathTooLong", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "NameTooLong", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "MoveTargetIsSource", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "MoveTargetExists", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "PatchSectionsConflict", .code = .invalid_args, .category = .user_error, .recoverable = true },
@@ -180,6 +183,7 @@ const ERROR_MAP = [_]ErrorSpec{
     // Arguments that name one key twice (issue #494): the model can resend the
     // call with each key once, so it is its argument error, not a deny.
     .{ .name = "DuplicateArgumentKey", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "ArgumentsTooDeep", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "TaskNotVerified", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "TaskAlreadyClosed", .code = .invalid_args, .category = .user_error, .recoverable = false },
     .{ .name = "VerificationMalformed", .code = .invalid_args, .category = .user_error, .recoverable = true },
@@ -508,7 +512,7 @@ test "fromErrorName: an MCP connection the Run cannot get back is an environment
 
 test "fromErrorName: malformed tool arguments are recoverable argument errors (#494)" {
     const a = std.testing.allocator;
-    for ([_][]const u8{ "DuplicateArgumentKey", "InvalidArgumentsJson" }) |name| {
+    for ([_][]const u8{ "DuplicateArgumentKey", "InvalidArgumentsJson", "ArgumentsTooDeep" }) |name| {
         const e = fromErrorName(name, try a.dupe(u8, "d"));
         defer e.deinit(a);
         try std.testing.expectEqual(Code.invalid_args, e.code);

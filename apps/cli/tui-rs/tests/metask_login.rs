@@ -530,7 +530,6 @@ fn models_only_chat_serves_are_offered_and_a_chosen_one_becomes_the_session_and_
         .json
         .insert(Slot::ProviderSetDefault, Ok("{}".into()));
     key(&mut d, KeyCode::Down);
-    key(&mut d, KeyCode::Down);
     key(&mut d, KeyCode::Right);
     key(&mut d, KeyCode::Enter);
     assert_eq!(
@@ -1418,7 +1417,7 @@ fn metask_model_unchosen_prompts_guide_model_not_login() {
         send(&mut d, "/status");
         let status_out: String = texts(&d).into_iter().map(|(_, t)| t + "\n").collect();
         assert!(
-            status_out.contains("  Model:       no model chosen — /model"),
+            status_out.contains("  Model:       not set — /model chooses one"),
             "{label}: {status_out}"
         );
         assert!(

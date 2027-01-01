@@ -18,7 +18,7 @@ fn start_with_state(dir: tempfile::TempDir, state: &std::path::Path) -> Session 
         std::fs::write(&script, "pace manual\n").unwrap();
     }
     let spec = Spawn {
-        program: common::BIN,
+        program: common::bin(),
         args: vec![
             "--fake-script".into(),
             script.to_string_lossy().into_owned(),
@@ -74,7 +74,21 @@ fn history_is_written_to_the_state_root_on_exit_and_read_back_on_start() {
     quit(&mut s);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "\"plain old entry\"\n\"two\\nlines\"\n"
+        "plain old entry\n\"two\\nlines\"\n"
+    );
+
+    let mut s = start_with_state(tempfile::tempdir().unwrap(), state.path());
+    s.send(b"third line");
+    s.settle(Duration::from_millis(150));
+    s.send(ENTER);
+    s.wait_for("echo", |s| {
+        s.lines().iter().any(|l| l == "❯ third line") && s.draft_lines() == [""]
+    });
+    s.settle(Duration::from_millis(150));
+    quit(&mut s);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "\"plain old entry\"\n\"two\\nlines\"\n\"third line\"\n"
     );
 }
 
@@ -237,7 +251,7 @@ fn start_with_erase(erase: &str) -> Session {
             "stty erase \"$1\"; shift; exec \"$@\"".into(),
             "sh".into(),
             erase.into(),
-            common::BIN.into(),
+            common::bin().into(),
             "--fake-script".into(),
             script.to_string_lossy().into_owned(),
             "--state-dir".into(),

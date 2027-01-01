@@ -9,6 +9,7 @@ const provider_factory = ai.api.provider_factory;
 
 const allocator = std.heap.c_allocator;
 const Provider = core.api_provider.Provider;
+const RetryReporter = core.api_provider.RetryReporter;
 const AgentSession = core.agent_session.AgentSession;
 const AbortSignal = core.util_abort.AbortSignal;
 
@@ -142,6 +143,44 @@ pub const ChatFallback = struct {
         };
     }
 
+    const RetryProgress = struct {
+        downstream: ?RetryReporter,
+        retries: u32 = 0,
+        not_sent: u32 = 0,
+
+        fn reporter(self: *RetryProgress) RetryReporter {
+            const original = self.downstream;
+            return .{
+                .state = self,
+                .failedFn = failed,
+                .beforeAttemptFn = beforeAttempt,
+                .failureFn = noteFailure,
+                .attempts_before = if (original) |rep| rep.attempts_before else 0,
+                .physical_attempts_before = if (original) |rep| @max(rep.physical_attempts_before, rep.attempts_before) else 0,
+                .connect_budget_enabled = if (original) |rep| rep.connect_budget_enabled else false,
+                .connect_not_sent_failures_out = &self.not_sent,
+            };
+        }
+
+        fn noteFailure(raw: *anyopaque, failure: []const u8) void {
+            const self: *RetryProgress = @ptrCast(@alignCast(raw));
+            if (self.downstream) |rep| rep.noteFailure(failure);
+        }
+
+        fn failed(raw: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool {
+            const self: *RetryProgress = @ptrCast(@alignCast(raw));
+            const rep = self.downstream orelse return true;
+            return rep.failed(attempt, max, delay_ms);
+        }
+
+        fn beforeAttempt(raw: *anyopaque, attempt: u32, max: u32) bool {
+            const self: *RetryProgress = @ptrCast(@alignCast(raw));
+            if (self.downstream) |rep| if (!rep.beforeAttempt(attempt, max)) return false;
+            self.retries += 1;
+            return true;
+        }
+    };
+
     fn sendStreamRetry(
         raw: *anyopaque,
         messages: []const core.types.ApiMessage,
@@ -156,9 +195,17 @@ pub const ChatFallback = struct {
         user_query: []const u8,
     ) anyerror!core.api_provider.StreamHandle {
         const self = cast(raw);
-        return self.current().sendStreamRetry(messages, system, tools, abort, model_override, tool_choice, max_retries, retry_base_ms, reporter, user_query) catch |err| {
+        var progress = RetryProgress{ .downstream = reporter };
+        var tracked = progress.reporter();
+        defer if (reporter) |rep| {
+            if (rep.connect_not_sent_failures_out) |out| out.* += progress.not_sent;
+        };
+        return self.current().sendStreamRetry(messages, system, tools, abort, model_override, tool_choice, max_retries, retry_base_ms, tracked, user_query) catch |err| {
             if (!self.reroute(model_override, abort)) return err;
-            return self.current().sendStreamRetry(messages, system, tools, abort, model_override, tool_choice, max_retries, retry_base_ms, reporter, user_query);
+            if (abort) |signal| try signal.throwIfAborted();
+            tracked.physical_attempts_before += progress.retries;
+            tracked.attempts_before += if (tracked.connect_budget_enabled) progress.retries -| progress.not_sent else progress.retries;
+            return self.current().sendStreamRetry(messages, system, tools, abort, model_override, tool_choice, max_retries, retry_base_ms, tracked, user_query);
         };
     }
 

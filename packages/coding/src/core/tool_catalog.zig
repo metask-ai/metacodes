@@ -379,7 +379,11 @@ pub fn cloneHostStreamTool(allocator: std.mem.Allocator, source: HostStreamTool)
 pub fn cloneInputSchema(allocator: std.mem.Allocator, source: json.InputSchema) std.mem.Allocator.Error!json.InputSchema {
     return .{
         .type = try allocator.dupe(u8, source.type),
-        .properties = if (source.properties) |properties| try cloneObject(allocator, properties) else null,
+        .properties = if (source.properties) |properties| blk: {
+            var cloned = try cloneObject(allocator, properties);
+            try normalizeSchemaMap(allocator, &cloned, 0);
+            break :blk cloned;
+        } else null,
         .prop_specs = if (source.prop_specs) |specs| try clonePropSpecs(allocator, specs) else null,
         .required = if (source.required) |required| try cloneStrings(allocator, required) else null,
         .additional_properties = source.additional_properties,
@@ -408,6 +412,88 @@ fn clonePropSpecs(allocator: std.mem.Allocator, source: []const json.PropSpec) s
         };
     }
     return out;
+}
+
+const MAX_SCHEMA_NORMALIZE_DEPTH: u32 = 100;
+
+fn schemaTypeIncludesArray(object: std.json.ObjectMap) bool {
+    const ty = object.get("type") orelse return false;
+    return switch (ty) {
+        .string => |s| std.mem.eql(u8, s, "array"),
+        .array => |type_list| for (type_list.items) |t| {
+            if (t == .string and std.mem.eql(u8, t.string, "array")) break true;
+        } else false,
+        else => false,
+    };
+}
+
+fn isSubschemaMapKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "properties") or
+        std.mem.eql(u8, key, "patternProperties") or
+        std.mem.eql(u8, key, "$defs") or
+        std.mem.eql(u8, key, "definitions") or
+        std.mem.eql(u8, key, "dependentSchemas");
+}
+
+fn isSingleSubschemaKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "additionalProperties") or
+        std.mem.eql(u8, key, "not") or
+        std.mem.eql(u8, key, "if") or
+        std.mem.eql(u8, key, "then") or
+        std.mem.eql(u8, key, "else") or
+        std.mem.eql(u8, key, "contains") or
+        std.mem.eql(u8, key, "propertyNames") or
+        std.mem.eql(u8, key, "unevaluatedItems") or
+        std.mem.eql(u8, key, "unevaluatedProperties");
+}
+
+fn isSubschemaArrayKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "prefixItems") or
+        std.mem.eql(u8, key, "anyOf") or
+        std.mem.eql(u8, key, "oneOf") or
+        std.mem.eql(u8, key, "allOf");
+}
+
+fn normalizeSchemaMap(allocator: std.mem.Allocator, map: *std.json.ObjectMap, depth: u32) std.mem.Allocator.Error!void {
+    if (depth >= MAX_SCHEMA_NORMALIZE_DEPTH) return;
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* == .object) {
+            try normalizeSchemaObject(allocator, &entry.value_ptr.object, depth + 1);
+        }
+    }
+}
+
+fn normalizeSchemaObject(allocator: std.mem.Allocator, object: *std.json.ObjectMap, depth: u32) std.mem.Allocator.Error!void {
+    if (depth >= MAX_SCHEMA_NORMALIZE_DEPTH) return;
+    var it = object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        switch (entry.value_ptr.*) {
+            .object => |*child| {
+                if (isSubschemaMapKeyword(key)) {
+                    try normalizeSchemaMap(allocator, child, depth + 1);
+                } else if (isSingleSubschemaKeyword(key)) {
+                    try normalizeSchemaObject(allocator, child, depth + 1);
+                }
+            },
+            .array => |*arr| {
+                if (isSubschemaArrayKeyword(key)) {
+                    for (arr.items) |*item| {
+                        if (item.* == .object) {
+                            try normalizeSchemaObject(allocator, &item.object, depth + 1);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    if (schemaTypeIncludesArray(object.*) and object.get("items") == null) {
+        try object.put(allocator, try allocator.dupe(u8, "items"), .{ .object = .empty });
+    }
 }
 
 fn cloneObject(allocator: std.mem.Allocator, source: std.json.ObjectMap) std.mem.Allocator.Error!std.json.ObjectMap {

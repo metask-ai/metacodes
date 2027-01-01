@@ -189,6 +189,79 @@ test "SignedReplays stops a route after two refusals in a row or four in all, an
     try std.testing.expect(replays.stopped(second));
 }
 
+const RefusedTurns = struct {
+    ranges: std.ArrayList(Range) = .empty,
+
+    const Range = struct {
+        start: usize,
+        end: usize,
+    };
+
+    fn deinit(self: *RefusedTurns, allocator: std.mem.Allocator) void {
+        self.ranges.deinit(allocator);
+    }
+
+    fn record(self: *RefusedTurns, allocator: std.mem.Allocator, start: usize, end: usize) error{OutOfMemory}!void {
+        if (start >= end) return;
+        var merged_start = start;
+        var merged_end = end;
+        var merged = false;
+        while (self.ranges.items.len > 0) {
+            const last = self.ranges.items[self.ranges.items.len - 1];
+            if (merged_start >= last.end) break;
+            merged_start = @min(merged_start, last.start);
+            merged_end = @max(merged_end, last.end);
+            _ = self.ranges.pop();
+            merged = true;
+        }
+        if (merged) {
+            self.ranges.appendAssumeCapacity(.{ .start = merged_start, .end = merged_end });
+            return;
+        }
+        try self.ranges.append(allocator, .{ .start = merged_start, .end = merged_end });
+    }
+
+    fn contains(self: *const RefusedTurns, index: usize) bool {
+        for (self.ranges.items) |range| {
+            if (index >= range.start and index < range.end) return true;
+        }
+        return false;
+    }
+
+    fn truncateFrom(self: *RefusedTurns, limit: usize) void {
+        var keep: usize = 0;
+        for (self.ranges.items) |range| {
+            if (range.start >= limit) continue;
+            self.ranges.items[keep] = .{
+                .start = range.start,
+                .end = @min(range.end, limit),
+            };
+            keep += 1;
+        }
+        self.ranges.shrinkRetainingCapacity(keep);
+    }
+
+    fn releaseFrom(self: *RefusedTurns, index: usize) bool {
+        var keep: usize = 0;
+        for (self.ranges.items) |range| {
+            if (range.end > index) continue;
+            self.ranges.items[keep] = range;
+            keep += 1;
+        }
+        const changed = keep != self.ranges.items.len;
+        self.ranges.shrinkRetainingCapacity(keep);
+        return changed;
+    }
+
+    fn clone(self: *const RefusedTurns, allocator: std.mem.Allocator) error{OutOfMemory}!RefusedTurns {
+        if (self.ranges.items.len == 0) return .{};
+        var out: RefusedTurns = .{};
+        errdefer out.deinit(allocator);
+        try out.ranges.appendSlice(allocator, self.ranges.items);
+        return out;
+    }
+};
+
 pub const Conversation = struct {
     allocator: std.mem.Allocator,
     messages: std.ArrayList(msg.Message),
@@ -216,6 +289,7 @@ pub const Conversation = struct {
     /// 避免估算器与各家 tokenizer 的偏差随会话长度放大(对齐 cc 用 usage 算 context%)。
     usage_anchor: ?UsageAnchor = null,
     signed_replays: SignedReplays = .{},
+    refused_turns: RefusedTurns = .{},
     // 快照锁:保护 messages.items 的结构性改动(append → 可能 realloc)与 transcript 快照
     // 遍历的互斥。生成期 watcher 线程按 Ctrl+O 调 transcript_viewer 遍历 messages.items,
     // 与主线程 agent_loop 的 append 并发——append 触发 ArrayList realloc 会使遍历中的旧
@@ -231,7 +305,33 @@ pub const Conversation = struct {
         if (self.code_runtime) |*runtime| runtime.deinit();
         for (self.messages.items) |m| m.deinit(self.allocator);
         self.messages.deinit(self.allocator);
+        self.refused_turns.deinit(self.allocator);
         if (self.compact_summary) |s| self.allocator.free(s);
+    }
+
+    pub fn isRefused(self: *const Conversation, index: usize) bool {
+        return self.refused_turns.contains(index);
+    }
+
+    pub fn markLastTurnRefused(self: *Conversation) error{OutOfMemory}!bool {
+        _ = self.snapshot_mutex.lock();
+        defer _ = self.snapshot_mutex.unlock();
+        const start = self.activeStart();
+        var i = self.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (isUserPrompt(self.messages.items[i])) {
+                try self.refused_turns.record(self.allocator, i, self.messages.items.len);
+                if (i < start) {
+                    if (self.compact_summary) |s| self.allocator.free(s);
+                    self.compact_summary = null;
+                }
+                self.mutation_version +%= 1;
+                self.usage_anchor = null;
+                return true;
+            }
+        }
+        return false;
     }
 
     pub fn codeRuntime(self: *Conversation) !*@import("code_runtime").Runtime {
@@ -425,6 +525,7 @@ pub const Conversation = struct {
             const m = self.messages.pop().?;
             m.deinit(self.allocator);
         }
+        if (self.refused_turns.releaseFrom(user_idx)) self.usage_anchor = null;
         const clamped = self.compact_boundary > user_idx;
         if (clamped) self.compact_boundary = user_idx;
         self.mutation_version +%= 1;
@@ -494,6 +595,7 @@ pub const Conversation = struct {
             const m = self.messages.pop().?;
             m.deinit(self.allocator);
         }
+        self.refused_turns.truncateFrom(len_after);
         self.noteShrinkAtLocked(len_after);
         self.mutation_version +%= 1;
         self.shrink_epoch +%= 1;
@@ -519,6 +621,7 @@ pub const Conversation = struct {
         out.compact_boundary = self.compact_boundary;
         if (self.compact_summary) |s| out.compact_summary = try dst.dupe(u8, s);
         out.signed_replays = self.signed_replays;
+        out.refused_turns = try self.refused_turns.clone(dst);
         return out;
     }
 
@@ -561,6 +664,7 @@ pub const Conversation = struct {
             errdefer mc.deinit(dst);
             try out.messages.append(dst, mc);
         }
+        out.refused_turns = try self.refused_turns.clone(dst);
 
         const suffix_len = self.messages.items.len - start_index;
         const suffix_items = try dst.alloc(msg.Message, suffix_len);
@@ -648,21 +752,22 @@ pub const Conversation = struct {
 
     fn replaceWithOwnedLocked(self: *Conversation, replacement: *Conversation) bool {
         if (!sameAllocator(self.allocator, replacement.allocator)) return false;
+        const changed = !messagesEqual(self.messages.items, replacement.messages.items);
         for (self.messages.items) |m| m.deinit(self.allocator);
         self.messages.deinit(self.allocator);
         self.messages = replacement.messages;
         replacement.messages = .empty;
-        // P1.5 投影:整体采用 replacement 的消息集时,也必须采用它的投影状态(boundary/summary)——
-        // 否则 self.compact_boundary 会指向旧消息数(越界)、compact_summary 描述已被替换的消息(错乱)。
-        // sameAllocator 已校验,summary 指针可安全 move。释放 self 旧摘要防泄漏,replacement 侧置 null 防 double-free。
         if (self.compact_summary) |old| self.allocator.free(old);
         self.compact_summary = replacement.compact_summary;
         self.compact_boundary = replacement.compact_boundary;
         replacement.compact_summary = null;
         replacement.compact_boundary = 0;
+        self.refused_turns.deinit(self.allocator);
+        self.refused_turns = replacement.refused_turns;
+        replacement.refused_turns = .{};
         self.mutation_version +%= 1;
-        self.shrink_epoch +%= 1; // 整体替换 = 前缀破坏(transcript 须全量重写)
-        self.usage_anchor = null; // 前缀被丢弃/替换,实计锚点作废
+        if (changed) self.shrink_epoch +%= 1;
+        self.usage_anchor = null;
         return true;
     }
 
@@ -690,7 +795,9 @@ pub const Conversation = struct {
     pub fn totalTokens(self: *const Conversation) usize {
         var total: usize = 0;
         if (self.compact_summary) |s| total += estimateTokens(s);
-        for (self.activeMessages()) |m| {
+        const start = self.activeStart();
+        for (self.messages.items[start..], start..) |m, index| {
+            if (self.isRefused(index)) continue;
             for (m.blocks) |b| switch (b) {
                 .text => |t| total += estimateTokens(t),
                 .tool_use => |tu| total += estimateTokens(tu.input) + estimateTokens(tu.name),
@@ -720,7 +827,8 @@ pub const Conversation = struct {
     pub fn contextTokens(self: *const Conversation) usize {
         const anchor = self.usageAnchor() orelse return self.totalTokens();
         var total: usize = anchor.context_tokens;
-        for (self.messages.items[anchor.msg_count..]) |message| {
+        for (self.messages.items[anchor.msg_count..], anchor.msg_count..) |message, index| {
+            if (self.isRefused(index)) continue;
             total += 8;
             for (message.blocks) |block| {
                 if (block == .unknown) continue;
@@ -876,13 +984,18 @@ pub const Conversation = struct {
 
             // 总结**全部**被投影掉的前缀 [0, new_boundary)(原始都在 → 完整摘要,替换旧摘要)。
             // dupe owned snapshot,不借用 messages.items(防 summarize 期间 append/realloc 悬挂)。
-            summary_input = try self.allocator.alloc(msg.Message, new_boundary);
+            var count: usize = 0;
+            for (0..new_boundary) |i| {
+                if (!self.refused_turns.contains(i)) count += 1;
+            }
+            summary_input = try self.allocator.alloc(msg.Message, count);
             errdefer self.allocator.free(summary_input);
             var copied: usize = 0;
             errdefer for (summary_input[0..copied]) |m| m.deinit(self.allocator);
             for (self.messages.items[0..new_boundary], 0..) |m, i| {
-                summary_input[i] = try m.dupe(self.allocator);
-                copied = i + 1;
+                if (self.refused_turns.contains(i)) continue;
+                summary_input[copied] = try m.dupe(self.allocator);
+                copied += 1;
             }
         }
         defer {
@@ -972,6 +1085,7 @@ pub const Conversation = struct {
                 m.delivered = true;
                 continue;
             }
+            if (self.isRefused(i)) continue;
             if (m.role == .assistant) {
                 if (assistantIsProviderVisible(m.*)) {
                     outstanding.clearRetainingCapacity();
@@ -1125,6 +1239,18 @@ fn compactBoundaryForItems(items: []const msg.Message, keep_n: usize) usize {
     }
     if (drop_count >= total) drop_count = total - 1;
     return drop_count;
+}
+
+fn messagesEqual(a: []const msg.Message, b: []const msg.Message) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |am, bm| {
+        if (am.delivered != bm.delivered or !messageEql(am, bm)) return false;
+        for (am.blocks, bm.blocks) |ab, bb| switch (ab) {
+            .tool_result => |at| if (at.delivered != bb.tool_result.delivered) return false,
+            else => {},
+        };
+    }
+    return true;
 }
 
 fn messageEql(a: msg.Message, b: msg.Message) bool {
@@ -2031,4 +2157,36 @@ test "MessagePosition.parse: a 1-based decimal count" {
     try std.testing.expectError(error.InvalidPosition, MessagePosition.parse("six"));
     try std.testing.expectError(error.InvalidPosition, MessagePosition.parse(""));
     try std.testing.expectError(error.PositionOutOfRange, MessagePosition.parse("99999999999999999999999"));
+}
+
+test "pure-projection replaceWithOwnedIfSuffixUnchanged preserves shrink_epoch" {
+    const a = std.testing.allocator;
+    var live = Conversation.init(a);
+    defer live.deinit();
+    try live.appendText(.user, "first");
+    try live.appendText(.assistant, "reply 1");
+    try live.appendText(.user, "second");
+    try live.appendText(.assistant, "reply 2");
+
+    var preview = try live.cloneForCompactPreview(a, 2);
+    defer preview.deinit();
+    const Summarizer = struct {
+        allocator: std.mem.Allocator,
+        fn summarize(self: *@This(), _: []const msg.Message) ?[]u8 {
+            return self.allocator.dupe(u8, "compact summary") catch null;
+        }
+    };
+    var summarizer = Summarizer{ .allocator = a };
+    _ = try preview.conversation.compactWithSummaryReport(2, &summarizer, Summarizer.summarize);
+    const epoch_before = live.shrink_epoch;
+    try std.testing.expect(live.replaceWithOwnedIfSuffixUnchanged(&preview.suffix, &preview.conversation));
+    try std.testing.expectEqual(epoch_before, live.shrink_epoch);
+    try std.testing.expectEqual(@as(usize, 2), live.compact_boundary);
+    try std.testing.expectEqualStrings("compact summary", live.compact_summary.?);
+
+    var mutated = try live.cloneForCompactPreview(a, 2);
+    defer mutated.deinit();
+    try mutated.conversation.appendText(.user, "extra");
+    try std.testing.expect(live.replaceWithOwnedIfSuffixUnchanged(&mutated.suffix, &mutated.conversation));
+    try std.testing.expect(live.shrink_epoch != epoch_before);
 }

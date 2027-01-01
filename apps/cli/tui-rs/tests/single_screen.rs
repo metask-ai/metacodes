@@ -320,19 +320,35 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
 }
 
 #[cfg(unix)]
-fn typed_around(s: &mut Session, bytes: &[u8]) -> &'static str {
+fn typed_around(
+    s: &mut Session,
+    send_key: impl FnOnce(&mut Session),
+) -> (&'static str, Vec<String>) {
+    let from = s.raw.len();
     s.send(b"a");
     s.wait_for("draft a", |s| {
         s.draft_lines().first().is_some_and(|l| l == "a")
     });
-    s.settle(Duration::from_millis(40));
-    s.send(bytes);
-    s.settle(Duration::from_millis(80));
+    send_key(s);
     s.send(b"b");
-    s.settle(Duration::from_millis(120));
+    s.wait_for("key b reported", |s| {
+        s.keys_since(from).iter().any(|k| k == "Char('b')")
+    });
+    let keys = s.keys_since(from);
+    let a = keys.iter().position(|k| k == "Char('a')");
+    let b = keys.iter().position(|k| k == "Char('b')");
+    let between = match (a, b) {
+        (Some(a), Some(b)) if a < b => keys[a + 1..b].to_vec(),
+        _ => panic!("keys a and b not reported in order: {keys:?}"),
+    };
+    s.try_wait_for(STEP_TIMEOUT, |s| {
+        s.draft_lines() == ["a", "b"]
+            || s.draft_lines() == ["ab"]
+            || s.transcript_rows().iter().any(|l| l == "❯ a")
+    });
     let draft = s.draft_lines();
-    let echoed = s.lines().iter().any(|l| l == "❯ a");
-    if draft == ["a", "b"] {
+    let echoed = s.transcript_rows().iter().any(|l| l == "❯ a");
+    let outcome = if draft == ["a", "b"] {
         "newline"
     } else if echoed {
         "submitted"
@@ -340,15 +356,16 @@ fn typed_around(s: &mut Session, bytes: &[u8]) -> &'static str {
         "dropped"
     } else {
         "other"
-    }
+    };
+    (outcome, between)
 }
 
 #[cfg(unix)]
 fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
-    let outcome = typed_around(s, bytes);
+    let (outcome, keys) = typed_around(s, |s| s.send(bytes));
+    assert_eq!(keys, ["shift+Enter"]);
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
-    s.settle(Duration::from_millis(40));
     outcome
 }
 
@@ -365,21 +382,11 @@ enum Arrival {
 #[cfg(unix)]
 fn esc_cr_attempt() -> (Arrival, &'static str, Vec<String>) {
     let mut s = start("user hi\n", 80, 24);
-    let from = s.raw.len();
-    let outcome = typed_around(&mut s, b"\x1b\r");
-    let b_seen = |s: &Session| s.keys_since(from).iter().any(|k| k == "Char('b')");
-    s.wait_for("key b reported", b_seen);
-    let keys = s.keys_since(from);
-    let a = keys.iter().position(|k| k == "Char('a')");
-    let b = keys.iter().position(|k| k == "Char('b')");
-    let between = match (a, b) {
-        (Some(a), Some(b)) if a < b => &keys[a + 1..b],
-        _ => panic!("keys a and b not reported in order: {keys:?}"),
-    };
-    let arrival = match between {
+    let (outcome, keys) = typed_around(&mut s, |s| s.send(b"\x1b\r"));
+    let arrival = match keys.as_slice() {
         [only] if only == "alt+Enter" => Arrival::OneRead,
         [esc, enter] if esc == "Esc" && enter == "Enter" => Arrival::Split,
-        _ => panic!("ESC CR reached the TUI as {between:?}"),
+        _ => panic!("ESC CR reached the TUI as {keys:?}"),
     };
     (arrival, outcome, keys)
 }
@@ -411,6 +418,19 @@ fn check5_shift_enter_bytes_written_straight_to_the_pty() {
     assert_eq!(kitty, "newline");
     assert_eq!(esc_cr, "newline");
     assert_eq!(xterm, "newline");
+}
+
+#[cfg(unix)]
+#[test]
+fn check5_shift_enter_xterm_split_between_pty_writes() {
+    let mut s = start("user hi\n", 80, 24);
+    let (outcome, keys) = typed_around(&mut s, |s| {
+        s.send(b"\x1b[27;2;");
+        s.settle(Duration::from_millis(40));
+        s.send(b"13~");
+    });
+    assert_eq!(keys, ["shift+Enter"]);
+    assert_eq!(outcome, "newline");
 }
 
 #[cfg(unix)]
@@ -470,7 +490,11 @@ fn tmux_outcomes(
             "-f".into(),
             conf_path.to_string_lossy().into_owned(),
             "new-session".into(),
-            format!("{pane_prefix}exec {BIN} --fake-script {}", script.display()),
+            format!(
+                "{pane_prefix}exec {} --fake-script {}",
+                bin(),
+                script.display()
+            ),
         ],
         cols: 80,
         rows: 24,
@@ -767,9 +791,7 @@ fn python_replay(
     dir: &std::path::Path,
 ) -> Option<(Vec<String>, String)> {
     let python = which("python3")?;
-    let support_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("support");
+    let support_dir = manifest_dir().join("tests/support");
     if !support_dir.join("screen.py").is_file() {
         return None;
     }
@@ -1042,7 +1064,7 @@ fn a_resize_that_brings_no_event_still_lays_the_screen_out_again() {
          sigprocmask(SIG_BLOCK, POSIX::SigSet->new($n{WINCH})) or die; exec @ARGV or die"
             .to_string(),
         "--".to_string(),
-        BIN.to_string(),
+        bin().to_string(),
     ];
     args.append(&mut spec.args);
     spec.args = args;
