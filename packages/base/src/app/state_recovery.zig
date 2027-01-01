@@ -1155,11 +1155,12 @@ test "a models.toml that cannot be read the second time is a failure, and the fi
     try fx.put(fx.legacy, "auth.json", "old-auth");
     try fx.put(fx.legacy, "models.toml", "edited-models");
     try fx.put(fx.shared, "models.toml", "bundled-models");
+    const models_z = try fx.arena().dupeZ(u8, try std.fs.path.join(fx.arena(), &.{ fx.shared, "models.toml" }));
+    defer _ = platform.fs.chmod(models_z.ptr, 0o600);
     const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{ .bundled_models = "bundled-models", .models_hook = secondReadFails });
     const failure = report.failure orelse return error.TestExpectedFailure;
     try testing.expectEqual(error.AccessDenied, failure.err);
     try testing.expectEqualStrings("models.toml", failure.path);
-    const models_z = try fx.arena().dupeZ(u8, try std.fs.path.join(fx.arena(), &.{ fx.shared, "models.toml" }));
     try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(models_z.ptr, 0o600));
     try testing.expectEqualStrings("bundled-models", try fx.get(fx.shared, "models.toml"));
 }

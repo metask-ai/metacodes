@@ -534,6 +534,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         "scripts/package_agentcore.py",
         "--self-test",
     });
+    root.scrubTestGitEnv(agentcore_archive_test_cmd);
     agentcore_archive_test_cmd.setCwd(b.path("."));
     const agentcore_archive_cmd = b.addSystemCommand(&.{
         agentcore_python,
@@ -692,6 +693,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
             rust_native_cmd.step.dependOn(&manifest_cmd.step);
             agentcore_gate_step.dependOn(&rust_native_cmd.step);
             const rust_test_cmd = b.addSystemCommand(&.{ "cargo", "test", "--locked" });
+            root.scrubTestGitEnv(rust_test_cmd);
             rust_test_cmd.addArgs(&.{
                 "--manifest-path",
                 b.fmt("{s}/bindings/rust/Cargo.toml", .{agentcore_install_root}),
@@ -1142,6 +1144,8 @@ fn addSdkLinkChecks(
             .optimize = optimize,
         }),
     });
-    step.dependOn(&b.addRunArtifact(contract_test).step);
+    const contract_run = b.addRunArtifact(contract_test);
+    root.scrubTestGitEnv(contract_run);
+    step.dependOn(&contract_run.step);
     return step;
 }

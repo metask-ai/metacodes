@@ -64,4 +64,5 @@ units	zig-spike-Debug	tests/unit	1
 units	zig-subsystem-boundary-gate-unit-ReleaseSafe	scripts	1
 units	zig-teamwork-test-Debug	packages/teamwork/src	1
 units	zig-telemetry-test-Debug	packages/telemetry/src	1
+units	zig-test-git-env-unit-ReleaseSafe	build	1
 units	zig-tool-dispatcher-metadata-Debug	tests/component	1

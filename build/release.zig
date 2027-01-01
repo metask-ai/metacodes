@@ -147,6 +147,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         "Output directory for the CLI release archive and SHA256SUMS (default: dist/)",
     ) orelse b.pathFromRoot("dist");
     const release_archive_test_cmd = b.addSystemCommand(&.{ release_python, "scripts/release_archive.py", "--self-test" });
+    root.scrubTestGitEnv(release_archive_test_cmd);
     release_archive_test_cmd.setCwd(b.path("."));
     const lean_target_id = if (target.result.os.tag == .macos)
         b.fmt("{s}-macos", .{@tagName(target.result.cpu.arch)})
@@ -204,6 +205,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     }
 
     const release_sums_test_cmd = b.addSystemCommand(&.{ release_python, "scripts/release_sums.py", "--self-test" });
+    root.scrubTestGitEnv(release_sums_test_cmd);
     release_sums_test_cmd.setCwd(b.path("."));
     const release_sums_cmd = b.addSystemCommand(&.{ release_python, "scripts/release_sums.py", release_archive_dir, manifest.version });
     release_sums_cmd.setCwd(b.path("."));

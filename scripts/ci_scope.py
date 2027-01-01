@@ -129,6 +129,7 @@ BUILD_DOMAINS = {
     "build/spawn_serial.zig": ("checks", "units", "integration", "product", "release", "sdk", "tui_kernel"),
     "build/spawn_serial_child.zig": ("checks", "units"),
     "build/spawn_serial_test.zig": ("checks", "units"),
+    "build/test_git_env.zig": ("checks", "units", "integration", "product", "release", "sdk", "tui_kernel"),
 }
 GATE_JOBS = ("gates-linux", "gates-macos", "gates-macos-vm", "windows-gates", "windows-gates-vm")
 TEST_ID_JOB = "gates-linux"

@@ -230,6 +230,17 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     spawn_serial_step.dependOn(&addTestRunArtifact(b, spawn_serial_unit).step);
     spawn_serial_step.dependOn(spawn_serial_wired);
     units_test_step.dependOn(spawn_serial_step);
+    const git_env_unit = addRecordedTest(b, .{
+        .name = "test-git-env-unit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build/test_git_env.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const git_env_step = b.step("test:git-env", "Test stripping external Git repository and shim variables from test runs");
+    git_env_step.dependOn(&addTestRunArtifact(b, git_env_unit).step);
+    units_test_step.dependOn(git_env_step);
     const test_ids_check_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "scripts/test_ids.py",
