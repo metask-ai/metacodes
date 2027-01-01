@@ -344,7 +344,7 @@ fn piped(args: &[&str], input: &str, env: &[(&str, &str)]) -> (String, i32) {
 
 fn piped_with_errors(args: &[&str], input: &str, env: &[(&str, &str)]) -> (String, String, i32) {
     let dir = tempfile::tempdir().unwrap();
-    let mut cmd = Command::new(BIN);
+    let mut cmd = Command::new(bin());
     cmd.args(args)
         .env_clear()
         .env("HOME", dir.path())
@@ -419,7 +419,7 @@ fn term_dumb_gets_the_line_prompt_and_no_terminal_sequences() {
     )
     .unwrap();
     let spec = Spawn {
-        program: BIN,
+        program: bin(),
         args: vec!["--fake-script".into(), path.to_string_lossy().into_owned()],
         cols: 80,
         rows: 24,

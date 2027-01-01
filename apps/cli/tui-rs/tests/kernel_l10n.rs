@@ -88,7 +88,7 @@ fn converse(fixed: &Fixed, language: &str) -> (Vec<Vec<u8>>, Vec<String>) {
         .1;
     let mut s = Session::start_in(
         Spawn {
-            program: BIN,
+            program: bin(),
             args: [
                 "--provider",
                 "anthropic",
@@ -249,7 +249,7 @@ fn switching_language_mid_run_sends_the_same_bytes() {
         let provider = MockProvider::start(script(&work));
         let mut s = Session::start_in(
             Spawn {
-                program: BIN,
+                program: bin(),
                 args: [
                     "--provider",
                     "anthropic",

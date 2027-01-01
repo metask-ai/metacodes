@@ -70,7 +70,7 @@ fn kernel_spawn(
         args.push(id.to_string());
     }
     Spawn {
-        program: BIN,
+        program: common::bin(),
         args,
         cols: 80,
         rows: 24,
@@ -457,7 +457,7 @@ fn a_piped_line_ending_in_a_line_feed_is_sent_as_one_message() {
     let home = tempfile::tempdir().expect("home");
     let work = tempfile::tempdir().expect("workspace");
     let provider = MockProvider::start(vec![Step::Text("piped reply".into())]);
-    let mut child = std::process::Command::new(BIN)
+    let mut child = std::process::Command::new(common::bin())
         .args([
             "--provider",
             "anthropic",
@@ -504,7 +504,7 @@ fn bin_layout_with(with_rg: bool, with_cli: bool) -> (tempfile::TempDir, String)
     let bin = layout.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
     let program = bin.join(kernel_support::exe("metacodes-tui"));
-    runnable::copy(std::path::Path::new(BIN), &program);
+    runnable::copy(std::path::Path::new(common::bin()), &program);
     let bundle = kernel_support::bundle_bin();
     let mut tools = vec!["metacodes-fs-helper"];
     if with_rg {
@@ -835,7 +835,7 @@ fn a_stored_password_never_reaches_the_output_transcript_hooks_file_changes_or_a
         Step::Text("credential run finished".into()),
     ]);
     let search_path = format!("{}:{}", bin.display(), kernel_support::SYSTEM_PATH);
-    let mut child = std::process::Command::new(BIN)
+    let mut child = std::process::Command::new(common::bin())
         .args([
             "--provider",
             "anthropic",
@@ -1553,7 +1553,7 @@ fn piped_run(
         state.display().to_string(),
     ];
     args.extend(extra.iter().map(|a| a.to_string()));
-    let mut child = std::process::Command::new(BIN)
+    let mut child = std::process::Command::new(common::bin())
         .args(&args)
         .env_clear()
         .env("HOME", home)

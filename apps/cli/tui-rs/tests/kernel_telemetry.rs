@@ -23,8 +23,6 @@ use kernel_support::MockProvider;
 use kernel_support::Step;
 use serde_json::Value;
 
-const BIN: &str = env!("CARGO_BIN_EXE_metacodes-tui");
-
 struct OtlpRequest {
     request_line: String,
     content_type: String,
@@ -193,7 +191,9 @@ fn run_tui_turn(provider: &MockProvider, extra_env: &[(&str, &str)], prompt: &st
     let state = tempfile::tempdir().expect("state");
     let home = tempfile::tempdir().expect("home");
     let work = tempfile::tempdir().expect("work");
-    let mut cmd = Command::new(BIN);
+    let bin = std::env::var_os("CARGO_BIN_EXE_metacodes-tui")
+        .expect("cargo sets CARGO_BIN_EXE_metacodes-tui");
+    let mut cmd = Command::new(bin);
     cmd.args([
         "--provider",
         "anthropic",

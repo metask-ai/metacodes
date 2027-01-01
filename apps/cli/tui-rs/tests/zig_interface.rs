@@ -29,6 +29,12 @@ struct Install {
     tui: PathBuf,
 }
 
+fn copy_tui(to: &Path) {
+    let bin = std::env::var_os("CARGO_BIN_EXE_metacodes-tui")
+        .expect("cargo sets CARGO_BIN_EXE_metacodes-tui");
+    runnable::copy(Path::new(&bin), to);
+}
+
 fn install(with_zig: bool) -> Install {
     let serial = SERIAL
         .lock()
@@ -41,7 +47,7 @@ fn install(with_zig: bool) -> Install {
     } else {
         "metacodes-tui"
     });
-    runnable::copy(Path::new(env!("CARGO_BIN_EXE_metacodes-tui")), &tui);
+    copy_tui(&tui);
     if with_zig {
         write_zig_stub(&bin.join(ZIG_PROGRAM), &bin.join("seen"));
     }
@@ -64,7 +70,7 @@ fn write_zig_stub(path: &Path, seen: &Path) {
 
 #[cfg(windows)]
 fn write_zig_stub(path: &Path, _seen: &Path) {
-    runnable::copy(Path::new(env!("CARGO_BIN_EXE_metacodes-tui")), path);
+    copy_tui(path);
 }
 
 fn run(program: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {

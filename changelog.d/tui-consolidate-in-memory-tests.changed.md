@@ -1,0 +1,1 @@
+- Group 55 Rust TUI integration test targets into one binary and skip 43 kernel-only targets in default builds, reducing the default integration test binaries from 153 to 56.

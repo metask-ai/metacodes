@@ -1,7 +1,6 @@
 mod common;
 
 use std::path::Path;
-use std::path::PathBuf;
 
 use common::Driver;
 use metacodes_tui::app::Event;
@@ -13,9 +12,7 @@ use metacodes_tui::l10n::Lang;
 use metacodes_tui::transcript::CellKind;
 
 fn repo_file(rel: &str) -> String {
-    let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .join(rel);
+    let path = common::repo_root().join(rel);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
 }

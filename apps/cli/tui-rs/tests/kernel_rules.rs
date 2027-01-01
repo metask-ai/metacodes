@@ -183,7 +183,9 @@ fn oversize_and_too_many_settings_rules_name_the_offending_rule() {
         std::fs::create_dir_all(&home).unwrap();
         let settings_path = dir.path().join("settings.json");
         std::fs::write(&settings_path, settings_json).unwrap();
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_metacodes-tui"));
+        let bin = std::env::var_os("CARGO_BIN_EXE_metacodes-tui")
+            .expect("cargo sets CARGO_BIN_EXE_metacodes-tui");
+        let mut command = std::process::Command::new(bin);
         command
             .current_dir(dir.path())
             .args([
