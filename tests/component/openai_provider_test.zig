@@ -321,6 +321,18 @@ fn echoInputExec(ctx: *const cc.tool_context.ToolContext, input: []const u8, _: 
     return ctx.allocator.dupe(u8, input); // 回显**实际执行**收到的输入
 }
 
+const HookFileTarget = struct { path: [:0]const u8 };
+
+fn writeHookFileExec(ctx: *const cc.tool_context.ToolContext, _: []const u8, user_data: ?*anyopaque) anyerror![]u8 {
+    const target: *const HookFileTarget = @ptrCast(@alignCast(user_data.?));
+    const pfs = @import("platform").fs;
+    const fd = pfs.open(target.path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    if (fd < 0) return error.OpenFailed;
+    defer pfs.close(fd);
+    if (!pfs.writeAll(fd, "called")) return error.WriteFailed;
+    return ctx.allocator.dupe(u8, "{\"called\":true}");
+}
+
 test "P0.2: PreToolUse ModifyInput 改写执行输入 + PostToolUse 注入上下文(端到端)" {
     const a = std.testing.allocator;
     var srv = try harness.MockServer.startCassette(&[_][]const u8{ OPENAI_ECHO_TOOLCALL_SSE, OPENAI_FINAL_SSE }, 0);
@@ -451,6 +463,58 @@ test "PreToolUse: a hook that times out blocks the call and tells the user which
     };
     try std.testing.expect(blocked);
     try std.testing.expect(!echoed);
+}
+
+test "PreToolUse: a signal-ended hook blocks before tool execution" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, "{s}/called", .{root_buf[0..root_len]});
+    var target = HookFileTarget{ .path = path };
+
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ OPENAI_ECHO_TOOLCALL_SSE, OPENAI_FINAL_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = openai.OpenAIClient.init(a, io_rt.io(), "test-key", "gpt-4o", url);
+    defer client.deinit();
+
+    var dyn = cc.tools_dynamic.DynRegistry.init(a);
+    defer dyn.deinit();
+    try dyn.register("echo_tool", "Echo input", &.{}, writeHookFileExec, @ptrCast(&target), false);
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "run echo");
+    const command = "kill -KILL $$";
+    const pre_cmds = [_]cc.permission_hooks.HookCommand{.{ .command = command }};
+    const pre_entries = [_]cc.permission_hooks.HookEntry{.{ .matcher = "echo_tool", .commands = &pre_cmds }};
+    const hookset = cc.permission_hooks.HookSet{ .pre_tool_use = &pre_entries, .allocator = a };
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.hooks = &hookset;
+    const tool_defs = try cc.tools.toToolDefinitionsFull(a, &dyn, null);
+    defer a.free(tool_defs);
+    var capture = NoticeCapture{};
+    const be = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&capture), .emit = NoticeCapture.emit, .poll = NoticeCapture.poll };
+
+    const result = try agent_loop.run(&conv, client.provider(), tool_defs, &perm, .{ .max_turns = 4, .dyn_registry = &dyn }, &be, a);
+    try std.testing.expectEqual(agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(u32, 1), capture.count);
+    try std.testing.expect(std.mem.indexOf(u8, capture.text(), "did not run to completion; the tool call was blocked.") != null);
+    var blocked = false;
+    for (conv.messages.items) |m| for (m.blocks) |b| switch (b) {
+        .tool_result => |tr| if (std.mem.indexOf(u8, tr.content, "blocked by PreToolUse hook") != null) {
+            blocked = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(blocked);
+    try std.testing.expect(!@import("platform").fs.exists(path.ptr));
 }
 
 // 缓存命中:OpenAI 自动前缀缓存,cached_tokens 在末尾 usage chunk(include_usage)。
@@ -833,4 +897,47 @@ test "issue#4: deepseek reasoning_content 增量解除转义(.thinking 字节含
     };
     try std.testing.expectEqualStrings("think\nline", thinking.items);
     try std.testing.expect(std.mem.indexOf(u8, thinking.items, "\\n") == null);
+}
+
+test "PostToolUse: 800 KiB additionalContext is truncated to 16 KiB before reaching the provider request" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ OPENAI_ECHO_TOOLCALL_SSE, OPENAI_FINAL_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = openai.OpenAIClient.init(a, io_rt.io(), "test-key", "gpt-4o", url);
+    defer client.deinit();
+
+    var dyn = cc.tools_dynamic.DynRegistry.init(a);
+    defer dyn.deinit();
+    try dyn.register("echo_tool", "Echo input", &.{}, echoInputExec, null, false);
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "run echo");
+
+    const post_cmds = [_]cc.permission_hooks.HookCommand{
+        .{ .command = "cat >/dev/null; printf '{\"additionalContext\":\"'; head -c 819200 /dev/zero | tr '\\000' x; printf '\"}'; exit 0" },
+    };
+    const post_entries = [_]cc.permission_hooks.HookEntry{.{ .matcher = "*", .commands = &post_cmds }};
+    const hookset = cc.permission_hooks.HookSet{ .pre_tool_use = &.{}, .post_tool_use = &post_entries, .allocator = a };
+
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.hooks = &hookset;
+    const tool_defs = try cc.tools.toToolDefinitionsFull(a, &dyn, null);
+    defer a.free(tool_defs);
+    var render = writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+
+    const result = try agent_loop.run(&conv, client.provider(), tool_defs, &perm, .{ .max_turns = 4, .dyn_registry = &dyn }, &be, a);
+    try std.testing.expectEqual(agent_loop.StopReason.end_turn, result.stop_reason);
+
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    const req1_body = srv.requestAt(0).?.body();
+    const body = srv.requestAt(1).?.body();
+    try std.testing.expect(body.len <= req1_body.len + 16 * 1024 + 4 * 1024);
+    try std.testing.expect(std.mem.indexOf(u8, body, "...[additionalContext truncated: omitted 802816 of 819200 bytes (16 KiB limit)]") != null);
 }

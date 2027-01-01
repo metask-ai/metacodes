@@ -73,7 +73,7 @@ fn driver(cwd: &Path) -> Driver {
 fn row(name: &str, arg_of: &'static str) -> SlashCmd {
     SlashCmd {
         name: Box::leak(name.to_string().into_boxed_str()),
-        desc: "forget a key",
+        desc: metacodes_tui::composer::complete::Desc::Raw("forget a key"),
         hint: "",
         args: Args::None,
         hidden: false,

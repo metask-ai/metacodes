@@ -28,8 +28,13 @@ Goals:
 - Rerunning converges. Whatever an interrupted or failed run left behind, the
   next `metacodes update` repairs it.
 - An install never moves backwards unless the user asks, never touches
-  another install, and writes only under its own prefix. The single exception
-  is the TinyKG daemon pin in its own state root (§6.3).
+  another install, and writes only under its own prefix. The two exceptions are
+  the TinyKG daemon pin in its own state root (§6.3) and, for a standard
+  install, the companion `metacode` launcher: `~/.local/bin/metacode` (and
+  renaming a proven legacy binary to `metacode-legacy`, or restoring it on
+  downgrade) on macOS and Linux, and moving `<prefix>\bin` ahead of a proven
+  legacy install's directory on the user `PATH` on Windows
+  ([INSTALL_DESIGN.md](INSTALL_DESIGN.md#companion-metacode-command)).
 
 Non-goals:
 
@@ -286,7 +291,10 @@ member, `update_source`, and only a development install writes it:
    `<unit>/bin/metacodes install --prefix <prefix> --upgrade [--sdk <bundle> | --no-sdk]
    [--release-base <base>] [--allow-downgrade] [--verbose]`, with stdin
    closed and the environment inherited. Its output is captured: its
-   `warning:` lines and the line naming what it recovered from an earlier
+   `warning:` lines (including companion `metacode` takeover notices naming
+   `metacode-legacy` and, when not yet signed in, reminding the user to sign in
+   again, so upgrades from 0.19.2 forward them) and the line naming what it
+   recovered from an earlier
    install's `<prefix>/state` are shown, and the rest only when it fails,
    because the update prints its own two lines;
    `--verbose` relays it as it runs. `--verbose` is passed only with
@@ -302,12 +310,40 @@ member, `update_source`, and only a development install writes it:
      relative `state` that `scripts/install.sh` and `install.ps1` would
      replace with `~/.metacodes`
      ([INSTALL_DESIGN.md](INSTALL_DESIGN.md) §4).
-   - **No `--link`:** the launcher execs `<prefix>/bin/metacodes`, and that
-     path does not change.
+   - **No `--link`:** the `metacodes` launcher execs `<prefix>/bin/metacodes`,
+     and that path does not change. For a standard install (default prefix and,
+     on macOS/Linux, `~/.local/bin/metacodes` owned by this install), the
+     delegated installer itself writes or updates the companion `metacode`
+     command (`~/.local/bin/metacode` on macOS/Linux; `<prefix>\bin\metacode.cmd`
+     on Windows) after `doctor --strict` passes, handling a proven legacy
+     `metacode` (renamed to `metacode-legacy` on macOS/Linux; kept untouched on
+     Windows while moving `<prefix>\bin` ahead of it on the user `PATH` and
+     writing `metacode-legacy.cmd`) and leaving anything else alone with a
+     message; `install.sh --no-link` opts out of writing launchers and
+     `install.ps1 -NoPath` skips modifying the user `PATH`
+     ([INSTALL_DESIGN.md](INSTALL_DESIGN.md#companion-metacode-command)).
+     `metacode uninstall` always refuses (exits non-zero, deletes nothing). On
+     Windows, `metacode` is for opening the program by hand: inside a `.cmd`,
+     an argument with quotes nested in quotes plus `&` or `|` may be run by
+     `cmd` as a command, so scripts and other programs call `metacodes`.
    - **Never `--force`.**
    - **`--allow-downgrade`** goes only to a unit whose `install --help` names
      it, and only when the release is older than the installed version (a
-     development build can be ahead of the latest release; §4.3).
+     development build can be ahead of the latest release; §4.3). After
+     delegating to an older release succeeds, `update` removes any leftover
+     Lean component files under `<prefix>/libexec/metacodes/` whose digest
+     does not match the target release's pin (plus transient installer
+     leftovers and emptied `libexec/` folders), so downgrades replace or clean
+     Lean without damaging the existing install if delegation fails; `--check`
+     notes this when Lean files are present without modifying disk. When the
+     target release predates the companion `metacode` command, `update` also
+     removes our `metacode` launcher (and `metacode-legacy.cmd` on Windows) and
+     on macOS/Linux renames `metacode-legacy` back to `metacode` when the
+     legacy install record is still present (if the record is gone, it leaves
+     the file and names where it is), leaving the install as if the feature had
+     not been present. Running an older install script directly instead keeps
+     `metacode` in place
+     ([INSTALL_DESIGN.md](INSTALL_DESIGN.md#companion-metacode-command)).
      **`--release-base`** goes to a unit older than 0.18.2, with CloudBase; a
      newer unit records nothing. Units up to 0.5.0 know neither and do not check
      the order, but update has already decided the order itself.
@@ -451,7 +487,10 @@ has them open.
   | Windows | `CreateToolhelp32Snapshot` (gives the parent pid) | `QueryFullProcessImageNameW` | — |
 
   Matching the executable path is exact; `install.sh --uninstall` matches
-  `ps` command lines instead. The update process itself is excluded.
+  `ps` command lines and `ppid` parentage instead, classifying a prefix
+  `bin/metacodes` or `bin/metacodes-runner` process as the TinyKG host only
+  when it is the direct parent of that prefix's `vendor/tinykg/tinykgd`. The
+  update process itself is excluded.
   Processes of other users may be invisible; the scan is best effort.
 - **Classes.** A process is this install's **TinyKG service** if it is
   `vendor/tinykg/tinykgd` from the prefix, a `bin/metacodes` or (for upgrades

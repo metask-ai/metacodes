@@ -914,14 +914,15 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::RunShell(command) => {
-                    let result = self.kernel.run_shell(&command);
-                    let now = self.state.clock;
-                    let fx = metacodes_tui::app::dispatch(
-                        &mut self.state,
-                        metacodes_tui::app::Event::ShellDone(result),
-                        now,
-                    );
-                    self.apply(fx);
+                    if let Err(err) = self.kernel.start_shell(&command) {
+                        let now = self.state.clock;
+                        let fx = metacodes_tui::app::dispatch(
+                            &mut self.state,
+                            metacodes_tui::app::Event::ShellDone(Err(err)),
+                            now,
+                        );
+                        self.apply(fx);
+                    }
                 }
                 Effect::PersistAllowRule { places, rule } => {
                     let result = metacodes_tui::app::settings::add_allow_rule(&places, &rule)
@@ -964,6 +965,7 @@ impl Driver {
                 }
                 Effect::InterviewFinished => self.kernel.interview_finished(),
                 Effect::CompactFinished => self.kernel.compact_finished(),
+                Effect::ShellFinished => self.kernel.shell_finished(),
                 Effect::MarkUnbound(why) => self.kernel.mark_unbound(&why),
                 Effect::RefreshOpenRouter(trigger) => {
                     let started = self.kernel.refresh_openrouter(trigger.when());
@@ -1072,6 +1074,26 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::ListAllSessions { seq, query } => {
+                    self.kernel.start_all_sessions_list(seq, &query);
+                    self.drain();
+                }
+                Effect::SwitchFolder {
+                    folder,
+                    folder_label,
+                    target,
+                } => {
+                    let event = metacodes_tui::app::calls::perform_switch_folder(
+                        &self.state,
+                        &mut self.kernel,
+                        &folder,
+                        folder_label,
+                        target,
+                    );
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(&mut self.state, event, now);
+                    self.apply(fx);
+                }
                 Effect::PollEvents => {
                     let _ = self.kernel.poll_events();
                 }
@@ -1120,6 +1142,8 @@ impl Driver {
                 self.apply(fx);
             }
         }
+        self.kernel
+            .set_pending_input(self.state.queued.iter().any(|q| !q.sent));
     }
 
     pub fn notice(&self) -> Option<String> {

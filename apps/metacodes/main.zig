@@ -72,6 +72,7 @@ fn runDirectTui(allocator: std.mem.Allocator, argv: []const [:0]const u8, entry:
 }
 
 pub fn main(init: std.process.Init) !void {
+    invocation.markKgServiceCapable();
     const allocator = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(allocator);
     const leading = process.Directories.parse(argv);

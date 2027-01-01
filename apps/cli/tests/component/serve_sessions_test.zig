@@ -1198,6 +1198,48 @@ test "#254 create {resume:true} restores the persisted conversation; /sessions/<
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, content, "remember the word PELICAN"));
 }
 
+test "#1826 create {resume:false} returns 409 without moving session when transcript exists in legacy root" {
+    const a = std.testing.allocator;
+    var fx: Fixture = undefined;
+    try fx.setup(.{});
+    defer fx.deinit();
+
+    const wanted = "00000000000000aa00001826";
+    const id = SessionId.fromSlice(wanted).?;
+    const legacy_root = try std.fmt.allocPrint(a, "{s}-legacy", .{fx.state_root});
+    defer a.free(legacy_root);
+    try core.util_fs.mkdirParents(legacy_root);
+    try core.util_state_root.setLegacySessionsRoot(legacy_root);
+    defer core.util_state_root.resetForTest();
+
+    const cwd = try core.util_fs.getCwd(a);
+    defer a.free(cwd);
+    const legacy_dir = try core.transcript.sessionDir(a, .{ .path = legacy_root }, cwd, id);
+    defer a.free(legacy_dir);
+    const shared_dir = try core.transcript.sessionDir(a, .{ .path = fx.state_root }, cwd, id);
+    defer a.free(shared_dir);
+    try core.util_fs.mkdirParents(legacy_dir);
+    const meta_path = try std.fs.path.join(a, &.{ legacy_dir, "meta.json" });
+    defer a.free(meta_path);
+    const tr_path = try std.fs.path.join(a, &.{ legacy_dir, "transcript.jsonl" });
+    defer a.free(tr_path);
+    const meta_bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":1,\"title_guess\":\"legacy\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr_bytes = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"legacy marker\"}]}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = meta_path, .data = meta_bytes });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = tr_path, .data = tr_bytes });
+
+    const response = try fx.call("POST", "/sessions/create", "{\"session_id\":\"" ++ wanted ++ "\"}");
+    defer a.free(response);
+    try expectStatus(response, "409");
+    try std.testing.expect(std.mem.indexOf(u8, response, "a transcript is persisted") != null);
+    const shared_tr = try std.fs.path.join(a, &.{ shared_dir, "transcript.jsonl" });
+    defer a.free(shared_tr);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, shared_tr, .{}));
+    const kept = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, tr_path, a, .limited(1 << 16));
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(tr_bytes, kept);
+}
+
 test "L2 daemon POST /sessions/create returns 422 with upgrade diagnostic and zero disk mutations on future format_version" {
     const a = std.testing.allocator;
     var fx: Fixture = undefined;
@@ -2145,4 +2187,414 @@ test "L2 rev 37 daemon fresh create and resume sessions make exactly one LLM req
     try std.testing.expectEqual(@as(u16, 200), try fx.status("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), ""));
     try fx.settle(id);
     try std.testing.expectEqual(@as(usize, 2), fx.provider.requestCount());
+}
+
+fn callPort(port: u16, method: []const u8, path: []const u8, body: []const u8) ![]u8 {
+    const a = std.testing.allocator;
+    const raw = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{s}", .{ method, path, body.len, body });
+    defer a.free(raw);
+    return harness.clientRoundtrip(a, port, raw, null);
+}
+
+fn createOnPort(port: u16, body: []const u8) !SessionId {
+    const response = try callPort(port, "POST", "/sessions/create", body);
+    defer std.testing.allocator.free(response);
+    try expectStatus(response, "201");
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bodyOf(response), .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.BadSessionId;
+    const field = parsed.value.object.get("session_id") orelse return error.BadSessionId;
+    if (field != .string) return error.BadSessionId;
+    return SessionId.fromSlice(field.string) orelse error.BadSessionId;
+}
+
+fn openSseOnPort(port: u16, id: SessionId) !*Stream {
+    const conn = try pnet.connectLoopback(port);
+    errdefer pnet.closeSocket(conn);
+    var request_buffer: [256]u8 = undefined;
+    const request = try std.fmt.bufPrint(&request_buffer, "GET /s/{s}/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{id.asSlice()});
+    try sendAll(conn, request);
+    return Stream.start(conn);
+}
+
+fn messageOnPort(port: u16, id: SessionId, text: []const u8) !void {
+    var path_buffer: [64]u8 = undefined;
+    var body_buffer: [256]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buffer, "{{\"text\":\"{s}\"}}", .{text});
+    const response = try callPort(port, "POST", Fixture.sessionPath(&path_buffer, id, "/message"), body);
+    defer std.testing.allocator.free(response);
+    try expectStatus(response, "200");
+}
+
+fn settleDaemon(md: *MultiDaemon, id: SessionId) !void {
+    const deadline = core.util_time.nowMs() + 5000;
+    while ((md.leasesOf(id) orelse 0) != 0) {
+        if (core.util_time.nowMs() >= deadline) return error.LeaseNeverReturned;
+        core.util_time.sleepMs(10);
+    }
+    md.reap();
+    if (md.leasesOf(id) != null) return error.NotReaped;
+}
+
+fn expectMessageModels(
+    gateway: *harness.MockServer,
+    expected_count: usize,
+    expected_model_json: []const u8,
+    forbidden_model: []const u8,
+) !void {
+    var seen: usize = 0;
+    const total = gateway.requestCount();
+    for (0..total) |i| {
+        const req = gateway.requestAt(i) orelse return error.MissingRequest;
+        if (!std.mem.startsWith(u8, req.raw, "POST /v1/messages ")) continue;
+        seen += 1;
+        const model = req.jsonField("model") orelse return error.MissingModelField;
+        try std.testing.expectEqualStrings(expected_model_json, model);
+        try std.testing.expect(std.mem.indexOf(u8, req.body(), forbidden_model) == null);
+    }
+    try std.testing.expectEqual(expected_count, seen);
+}
+
+test "serve multi-session syncs retired built-in Metask global_selection after first session closes" {
+    const a = std.testing.allocator;
+    const gpa = std.heap.c_allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "state");
+    const state_root = try std.fmt.allocPrint(arena, "{s}/state", .{root});
+
+    const saved_oauth_dir = try ppaths.envOwnedZ(a, "METACODES_OAUTH_DIR");
+    defer {
+        defer if (saved_oauth_dir) |v| a.free(v);
+        ppaths.setEnvUtf8("METACODES_OAUTH_DIR", saved_oauth_dir) catch {};
+    }
+    const saved_skip = try ppaths.envOwnedZ(a, "TTY_SKIP_MODEL");
+    defer {
+        defer if (saved_skip) |v| a.free(v);
+        ppaths.setEnvUtf8("TTY_SKIP_MODEL", saved_skip) catch {};
+    }
+    const saved_auto = try ppaths.envOwnedZ(a, "METACODES_AUTO_TITLE");
+    defer {
+        defer if (saved_auto) |v| a.free(v);
+        ppaths.setEnvUtf8("METACODES_AUTO_TITLE", saved_auto) catch {};
+    }
+    try ppaths.setEnvUtf8("METACODES_OAUTH_DIR", null);
+    try ppaths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var guards = [_]EnvGuard{
+        try EnvGuard.set("HOME", (try arena.dupeZ(u8, root)).ptr),
+        try EnvGuard.set("METACODES_NO_PROBE", "1"),
+        try EnvGuard.set("METACODES_KG_AUTOSTART", "0"),
+        try EnvGuard.set("METACODES_JEV_URL", "off"),
+        try EnvGuard.set("METASK_SITE_URL", "http://127.0.0.1:9"),
+    };
+    defer {
+        var i = guards.len;
+        while (i > 0) {
+            i -= 1;
+            guards[i].restore();
+        }
+    }
+
+    const live_models =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-4-20250929\"," ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}]}";
+    var routes = [_]harness.MockServer.Route{
+        .{ .needle = "GET /v1/models", .bodies = &.{live_models} },
+    };
+    var gateway = try harness.MockServer.startCassetteRouted(&.{textSse("second session answer")}, &routes);
+    defer gateway.stop();
+
+    const gw_origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{gateway.port});
+    const messages_url = try std.fmt.allocPrint(arena, "{s}/v1/messages", .{gw_origin});
+    const access_token = "at-serve-retired-first";
+    var oauth_session = try core.provider_oauth.Session.initHome(a, state_root, core.provider_ids.Slug.lit("metask"));
+    defer oauth_session.deinit();
+    try oauth_session.importOutcome(.{
+        .access_token = access_token,
+        .refresh_token = "rt-serve-retired-first",
+        .expires_in_seconds = 3600,
+        .gateway_url = gw_origin,
+    }, core.util_time.nowUnix());
+
+    resetKernelProcess();
+    try cc.kernel_runtime.start(.{
+        .state_dir = state_root,
+        .release_layout = false,
+        .quiet_stderr = true,
+        .builtin_tools = &cc.host_tools.builtin,
+        .enable_teams = false,
+    });
+    defer stopKernel();
+
+    var io_rt = @import("platform").signal.threadedIo(gpa, .{});
+    defer io_rt.deinit();
+
+    const base_cfg: core.types_mod.Config = .{
+        .state_root = state_root,
+        .sessions_root = state_root,
+        .provider_profile = "metask",
+        .resolved_provider_id = "metask",
+        .metask_oauth_selected = true,
+        .base_url = messages_url,
+        .model = "claude-sonnet-4-20250514",
+        .model_explicit = true,
+        .reasoning_effort = .xhigh,
+        .permission_mode = .bypass_permissions,
+        .permission_mode_explicit = true,
+        .mcp_connect = .disabled,
+        .lsp_enabled = false,
+    };
+
+    const first = try app_mod.App.initWithOptions(gpa, io_rt.io(), base_cfg, access_token, .{
+        .check_retired_stored_global = true,
+        .cli_reasoning_effort_explicit = false,
+    });
+    var first_owned = true;
+    errdefer if (first_owned) first.deinit();
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250929", first.activeModel());
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .medium), first.config.reasoning_effort);
+    const first_id = first.session_id;
+
+    first_owned = false;
+    const pool = try app_mod.SessionFactory.takePool(gpa, .{
+        .config = base_cfg,
+        .api_key = access_token,
+        .check_retired_stored_global = true,
+        .cli_reasoning_effort_explicit = false,
+    }, first, true);
+    const md = try MultiDaemon.start(gpa, pool, .{
+        .initial = 1,
+        .max_sessions = 4,
+        .surface = .{ .version = VERSION, .token = null },
+    });
+    defer {
+        md.stop();
+        md.destroy();
+    }
+
+    var path_buffer: [96]u8 = undefined;
+    {
+        const resp = try callPort(md.port(), "POST", Fixture.lifecyclePath(&path_buffer, first_id, "destroy"), "");
+        defer a.free(resp);
+        try expectStatus(resp, "200");
+    }
+    try settleDaemon(md, first_id);
+    try std.testing.expectEqual(@as(usize, 1), md.stats().reaped);
+
+    const second_id = try createOnPort(md.port(), "");
+    {
+        const held = md.resolve(second_id.asSlice()) orelse return error.NotResolvable;
+        defer held.release();
+        const state: *cc.web_session.StateSource = @ptrCast(@alignCast(held.view.state_ctx));
+        const binding: *cc.web_session.SessionBinding = @fieldParentPtr("state", state);
+        const app2: *app_mod.App = @alignCast(@fieldParentPtr("abort", binding.product.abort));
+        try std.testing.expectEqualStrings("claude-sonnet-4-20250929", app2.activeModel());
+        try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .medium), app2.config.reasoning_effort);
+    }
+
+    {
+        const sse = try openSseOnPort(md.port(), second_id);
+        defer sse.destroy();
+        try messageOnPort(md.port(), second_id, "hello second session");
+        try sse.waitFor("second session answer");
+        try sse.waitFor("\"run_done\"");
+    }
+    try expectMessageModels(gateway, 1, "\"claude-sonnet-4-20250929\"", "claude-sonnet-4-20250514");
+}
+
+test "serve --sessions 0 syncs retired built-in Metask global_selection from first opened session and honors gates" {
+    const a = std.testing.allocator;
+    const gpa = std.heap.c_allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "state");
+    const state_root = try std.fmt.allocPrint(arena, "{s}/state", .{root});
+
+    const saved_oauth_dir = try ppaths.envOwnedZ(a, "METACODES_OAUTH_DIR");
+    defer {
+        defer if (saved_oauth_dir) |v| a.free(v);
+        ppaths.setEnvUtf8("METACODES_OAUTH_DIR", saved_oauth_dir) catch {};
+    }
+    const saved_skip = try ppaths.envOwnedZ(a, "TTY_SKIP_MODEL");
+    defer {
+        defer if (saved_skip) |v| a.free(v);
+        ppaths.setEnvUtf8("TTY_SKIP_MODEL", saved_skip) catch {};
+    }
+    const saved_auto = try ppaths.envOwnedZ(a, "METACODES_AUTO_TITLE");
+    defer {
+        defer if (saved_auto) |v| a.free(v);
+        ppaths.setEnvUtf8("METACODES_AUTO_TITLE", saved_auto) catch {};
+    }
+    try ppaths.setEnvUtf8("METACODES_OAUTH_DIR", null);
+    try ppaths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var guards = [_]EnvGuard{
+        try EnvGuard.set("HOME", (try arena.dupeZ(u8, root)).ptr),
+        try EnvGuard.set("METACODES_NO_PROBE", "1"),
+        try EnvGuard.set("METACODES_KG_AUTOSTART", "0"),
+        try EnvGuard.set("METACODES_JEV_URL", "off"),
+        try EnvGuard.set("METASK_SITE_URL", "http://127.0.0.1:9"),
+    };
+    defer {
+        var i = guards.len;
+        while (i > 0) {
+            i -= 1;
+            guards[i].restore();
+        }
+    }
+
+    const live_models =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-4-20250929\"," ++
+        "\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\"],\"default_effort\":\"medium\"}}}]}";
+    var routes = [_]harness.MockServer.Route{
+        .{ .needle = "GET /v1/models", .bodies = &.{live_models} },
+    };
+    var gateway = try harness.MockServer.startCassetteRouted(&.{
+        textSse("first opened answer"),
+        textSse("second opened answer"),
+    }, &routes);
+    defer gateway.stop();
+
+    const gw_origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{gateway.port});
+    const messages_url = try std.fmt.allocPrint(arena, "{s}/v1/messages", .{gw_origin});
+    const access_token = "at-serve-retired-zero";
+    var oauth_session = try core.provider_oauth.Session.initHome(a, state_root, core.provider_ids.Slug.lit("metask"));
+    defer oauth_session.deinit();
+    try oauth_session.importOutcome(.{
+        .access_token = access_token,
+        .refresh_token = "rt-serve-retired-zero",
+        .expires_in_seconds = 3600,
+        .gateway_url = gw_origin,
+    }, core.util_time.nowUnix());
+
+    const base_cfg: core.types_mod.Config = .{
+        .state_root = state_root,
+        .sessions_root = state_root,
+        .provider_profile = "metask",
+        .resolved_provider_id = "metask",
+        .metask_oauth_selected = true,
+        .base_url = messages_url,
+        .model = "claude-sonnet-4-20250514",
+        .model_explicit = true,
+        .reasoning_effort = .xhigh,
+        .permission_mode = .bypass_permissions,
+        .permission_mode_explicit = true,
+        .mcp_connect = .disabled,
+        .lsp_enabled = false,
+    };
+
+    resetKernelProcess();
+    try cc.kernel_runtime.start(.{
+        .state_dir = state_root,
+        .release_layout = false,
+        .quiet_stderr = true,
+        .builtin_tools = &cc.host_tools.builtin,
+        .enable_teams = false,
+    });
+    defer stopKernel();
+
+    {
+        const pool = try app_mod.SessionFactory.takePool(gpa, .{
+            .config = base_cfg,
+            .api_key = access_token,
+            .check_retired_stored_global = true,
+            .cli_reasoning_effort_explicit = false,
+        }, null, false);
+        const md = try MultiDaemon.start(gpa, pool, .{
+            .initial = 0,
+            .max_sessions = 4,
+            .surface = .{ .version = VERSION, .token = null },
+        });
+        defer {
+            md.stop();
+            md.destroy();
+        }
+
+        const first_id = try createOnPort(md.port(), "");
+        {
+            const sse = try openSseOnPort(md.port(), first_id);
+            defer sse.destroy();
+            try messageOnPort(md.port(), first_id, "hello first opened session");
+            try sse.waitFor("first opened answer");
+            try sse.waitFor("\"run_done\"");
+        }
+        var path_buffer: [96]u8 = undefined;
+        {
+            const resp = try callPort(md.port(), "POST", Fixture.lifecyclePath(&path_buffer, first_id, "destroy"), "");
+            defer a.free(resp);
+            try expectStatus(resp, "200");
+        }
+        try settleDaemon(md, first_id);
+
+        const second_id = try createOnPort(md.port(), "");
+        {
+            const held = md.resolve(second_id.asSlice()) orelse return error.NotResolvable;
+            defer held.release();
+            const state: *cc.web_session.StateSource = @ptrCast(@alignCast(held.view.state_ctx));
+            const binding: *cc.web_session.SessionBinding = @fieldParentPtr("state", state);
+            const app2: *app_mod.App = @alignCast(@fieldParentPtr("abort", binding.product.abort));
+            try std.testing.expectEqualStrings("claude-sonnet-4-20250929", app2.activeModel());
+            try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .medium), app2.config.reasoning_effort);
+        }
+        {
+            const sse = try openSseOnPort(md.port(), second_id);
+            defer sse.destroy();
+            try messageOnPort(md.port(), second_id, "hello second opened session");
+            try sse.waitFor("second opened answer");
+            try sse.waitFor("\"run_done\"");
+        }
+        try expectMessageModels(gateway, 2, "\"claude-sonnet-4-20250929\"", "claude-sonnet-4-20250514");
+    }
+
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+
+    var custom_factory = try app_mod.SessionFactory.take(a, .{
+        .config = base_cfg,
+        .api_key = access_token,
+        .metask_custom_base_url = true,
+        .check_retired_stored_global = true,
+        .cli_reasoning_effort_explicit = false,
+    }, null, false);
+    defer custom_factory.deinit(a);
+    const custom_id = core.session_id.gen();
+    const custom_app = try custom_factory.open(a, io_rt.io(), &custom_id, false);
+    defer custom_app.deinit();
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250514", custom_app.activeModel());
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .xhigh), custom_app.config.reasoning_effort);
+
+    var explicit_factory = try app_mod.SessionFactory.take(a, .{
+        .config = base_cfg,
+        .api_key = access_token,
+        .metask_custom_base_url = false,
+        .check_retired_stored_global = true,
+        .cli_reasoning_effort_explicit = true,
+    }, null, false);
+    defer explicit_factory.deinit(a);
+    {
+        const explicit_id_1 = core.session_id.gen();
+        const explicit_app_1 = try explicit_factory.open(a, io_rt.io(), &explicit_id_1, false);
+        defer explicit_app_1.deinit();
+        try std.testing.expectEqualStrings("claude-sonnet-4-20250929", explicit_app_1.activeModel());
+        try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .xhigh), explicit_app_1.config.reasoning_effort);
+    }
+
+    const explicit_id_2 = core.session_id.gen();
+    const explicit_app_2 = try explicit_factory.open(a, io_rt.io(), &explicit_id_2, false);
+    defer explicit_app_2.deinit();
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250929", explicit_app_2.activeModel());
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .xhigh), explicit_app_2.config.reasoning_effort);
 }

@@ -117,7 +117,10 @@ fn runTurn(options: Options, events: *types.Dispatcher, turn: u32) !Step {
     const conversation = options.conversation;
     const reply = try streamReply(options, events);
     defer options.stream_gpa.free(reply.offered);
-    if (reply.stop_reason.isAbnormalTerminal()) return .{ .stop_reason = reply.stop_reason, .stop = .{ .failed = error.AbnormalStop } };
+    if (reply.stop_reason.isAbnormalTerminal()) {
+        if (reply.stop_reason == .refusal) _ = try conversation.markLastTurnRefused();
+        return .{ .stop_reason = reply.stop_reason, .stop = .{ .failed = error.AbnormalStop } };
+    }
     var calls: std.ArrayList(types.ToolCall) = .empty;
     defer calls.deinit(options.stream_gpa);
     if (reply.message) |assistant| {
@@ -300,13 +303,17 @@ fn buildRequest(arena: std.mem.Allocator, options: Options) !types.Request {
         content[0] = .{ .text = summary };
         try request.messages.append(arena, .{ .role = .user, .content = content });
     };
+    const active_start = conversation.activeStart();
     const active = conversation.activeMessages();
     if (request.messages.items.len == 0 and conversation.compact_boundary > 0 and active.len > 0 and active[0].role == .assistant) {
         const content = try arena.alloc(ai.ApiContent, 1);
         content[0] = .{ .text = "[Earlier conversation history was compacted.]" };
         try request.messages.append(arena, .{ .role = .user, .content = content });
     }
-    for (active) |item| try appendHistoryMessage(&request.messages, arena, item);
+    for (active, 0..) |item, index| {
+        if (conversation.isRefused(active_start + index)) continue;
+        try appendHistoryMessage(&request.messages, arena, item);
+    }
     for (options.tools) |tool| {
         try request.tools.append(arena, .{ .name = tool.name, .description = tool.description, .input_schema = tool.input_schema });
     }

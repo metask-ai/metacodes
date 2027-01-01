@@ -283,6 +283,38 @@ fn loop_continuation_waits_while_a_wakeup_is_scheduled() {
     );
 }
 
+#[test]
+fn a_continuation_the_wakeup_holds_back_leaves_no_remaining_count_behind() {
+    let mut d = driver(
+        "assistant step\nend\nawait-input\nassistant step\nend\nawait-input\nassistant step\nend\nawait-input\nassistant step\nend\n",
+    );
+    send(&mut d, "/goal set Ship");
+    send(&mut d, "/goal run 3");
+    assert_eq!(count(&d, "[loop continuation: 2 remaining]"), 1);
+    d.kernel.wakeup = scheduled("wake-1");
+    d.advance(2);
+    assert_eq!(d.state.loop_remaining, Some(2));
+    assert_eq!(
+        count(&d, "[loop continuation: 1 remaining]"),
+        0,
+        "{:#?}",
+        cells(&d)
+    );
+
+    d.kernel.wakeup = Ok(Wakeup::Absent);
+    d.kernel.due = vec!["wake up".into()];
+    d.state.cron_poll = true;
+    later(&mut d);
+    d.advance(2);
+    assert_eq!(continuations(&d), 2);
+    assert_eq!(
+        count(&d, "[loop continuation: 1 remaining]"),
+        1,
+        "{:#?}",
+        cells(&d)
+    );
+}
+
 fn continuations(d: &Driver) -> usize {
     d.kernel
         .calls

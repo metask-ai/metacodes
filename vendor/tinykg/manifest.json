@@ -112,7 +112,7 @@
       "key": "windows-x86_64",
       "path": "bin/tinykg-windows-x86_64.exe",
       "role": "cli",
-      "sha256": "61b9281880dda0eaadadf051e16191ee46b8c454771e4639171dd90aed5e8044",
+      "sha256": "2130dbf74be571eedb2f3a99d975a690e4b41cced5a55321e01662163f11a71b",
       "targets": [
         "x86_64-windows"
       ]
@@ -125,7 +125,7 @@
       "key": "windows-x86_64-daemon",
       "path": "bin/tinykgd-windows-x86_64.exe",
       "role": "daemon",
-      "sha256": "aca73b00590df898c65d0a2741dafd6e7805a78ff3fd4ec6ce7a7495a6481281",
+      "sha256": "276372433d64c2961efc52f7679722fafdeba52e05bb20a572fff047538689cf",
       "targets": [
         "x86_64-windows"
       ]

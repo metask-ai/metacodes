@@ -74,6 +74,28 @@ pub fn parseArgs(init: std.process.Init, allocator: std.mem.Allocator, help: Hel
     return config;
 }
 
+pub const MAX_TIMEOUT_SECONDS: u64 = 365 * 24 * 3600;
+
+pub const TimeoutParseError = error{
+    Invalid,
+    Zero,
+    TooLarge,
+};
+
+pub fn parseTimeoutSeconds(value: []const u8) TimeoutParseError!u64 {
+    if (!isAllDigits(value)) return error.Invalid;
+    const seconds = std.fmt.parseInt(u64, value, 10) catch |err| switch (err) {
+        error.Overflow => return error.TooLarge,
+        error.InvalidCharacter => return error.Invalid,
+    };
+    if (seconds == 0) return error.Zero;
+    if (seconds > MAX_TIMEOUT_SECONDS) return error.TooLarge;
+    const ns = std.math.mul(u64, seconds, std.time.ns_per_s) catch return error.TooLarge;
+    if (ns > std.math.maxInt(i64)) return error.TooLarge;
+    _ = std.math.mul(u64, seconds, std.time.ms_per_s) catch return error.TooLarge;
+    return seconds;
+}
+
 /// 共享解析逻辑(parseArgs 生产路径 + parseArgsForTest 测试路径都走它)。
 fn isAllDigits(s: []const u8) bool {
     if (s.len == 0) return false;
@@ -595,6 +617,19 @@ fn parseArgsIntoWithStdin(
                 return;
             };
             config.prompt = allocator.dupe(u8, p) catch p;
+        } else if (std.mem.eql(u8, arg, "--timeout") or std.mem.startsWith(u8, arg, "--timeout=")) {
+            const value = if (arg.len > "--timeout".len) arg["--timeout=".len..] else nextArg(args, &peeked) orelse {
+                setParseError(config, allocator, "missing value for --timeout", .{});
+                return;
+            };
+            config.timeout_seconds = parseTimeoutSeconds(value) catch |err| {
+                switch (err) {
+                    error.Zero => setParseError(config, allocator, "invalid value '{s}' for --timeout: use 1 or more seconds", .{value}),
+                    error.TooLarge => setParseError(config, allocator, "invalid value '{s}' for --timeout: exceeds maximum of {d} seconds", .{ value, MAX_TIMEOUT_SECONDS }),
+                    error.Invalid => setParseError(config, allocator, "invalid value '{s}' for --timeout (expected a positive integer number of seconds)", .{value}),
+                }
+                return;
+            };
         } else if (std.mem.eql(u8, arg, "--json")) {
             config.json_output = true;
         } else if (std.mem.eql(u8, arg, "--stream-json")) {
@@ -798,6 +833,8 @@ fn parseArgsIntoWithStdin(
             "--suspendable"
         else if (config.answers_file != null)
             "--answers-file"
+        else if (config.timeout_seconds != null)
+            "--timeout"
         else
             null;
         if (headless_only) |flag| {
@@ -981,6 +1018,7 @@ test "missing or invalid values fail closed on all validated flags" {
         "--teammate-cwd",
         "-p",
         "--print",
+        "--timeout",
         "--session",
         "--resume-response",
     };
@@ -1093,6 +1131,7 @@ test "headless-only flags are rejected in non-headless modes and accepted in all
         &.{"--stream-json"},
         &.{"--suspendable"},
         &.{ "--answers-file", "answers.txt" },
+        &.{ "--timeout", "60" },
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1204,4 +1243,48 @@ test "--version probes accept valid headless and gate flags while rejecting unkn
     try expectParseErrorContains(&.{ "metacodes", "--version", "--not-a-real-bench-feature" }, "unknown flag '--not-a-real-bench-feature'");
     try expectParseErrorContains(&.{ "metacodes", "--preview=not_a_real_bench_feature", "--version" }, "not_a_real_bench_feature");
     try expectParseErrorContains(&.{ "metacodes", "--max-tokens", "bogus", "--version" }, "invalid value 'bogus' for --max-tokens");
+    {
+        const before = [_][*:0]const u8{ "metacodes", "--timeout", "60", "--version" };
+        const c1 = parseArgsForTest(&before, a, noopHelp);
+        try std.testing.expect(c1.parse_error == null);
+        try std.testing.expect(c1.show_version);
+        const after = [_][*:0]const u8{ "metacodes", "--version", "--timeout", "60" };
+        const c2 = parseArgsForTest(&after, a, noopHelp);
+        try std.testing.expect(c2.parse_error == null);
+        try std.testing.expect(c2.show_version);
+    }
+    try expectParseErrorContains(&.{ "metacodes", "--timeout", "0", "--version" }, "invalid value '0' for --timeout");
+    try expectParseErrorContains(&.{ "metacodes", "--timeout", "bogus", "--version" }, "invalid value 'bogus' for --timeout");
+}
+
+test "-p preserves baseline prompt parsing and standard --timeout orderings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cases = [_]struct { argv: []const [*:0]const u8, prompt: []const u8, timeout: ?u64 }{
+        .{ .argv = &.{ "metacodes", "-p", "hi", "--timeout", "60" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "--timeout", "60", "-p", "hi" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "-p", "hi", "--timeout=60" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "--timeout=60", "-p", "hi" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "--print", "hi", "--timeout", "60" }, .prompt = "hi", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "-p", "- list 3 items", "--timeout", "60" }, .prompt = "- list 3 items", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "--timeout", "60", "-p", "- list 3 items" }, .prompt = "- list 3 items", .timeout = 60 },
+        .{ .argv = &.{ "metacodes", "-p", "- list 3 items" }, .prompt = "- list 3 items", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "-1" }, .prompt = "-1", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "-" }, .prompt = "-", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "---" }, .prompt = "---", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "--no-ff" }, .prompt = "--no-ff", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "--version" }, .prompt = "--version", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "-h" }, .prompt = "-h", .timeout = null },
+        .{ .argv = &.{ "metacodes", "-p", "--help" }, .prompt = "--help", .timeout = null },
+    };
+    for (cases) |c| {
+        const cfg = parseArgsForTest(c.argv, a, noopHelp);
+        try std.testing.expect(cfg.parse_error == null);
+        try std.testing.expect(!cfg.show_version);
+        try std.testing.expectEqualStrings(c.prompt, cfg.prompt orelse "");
+        try std.testing.expectEqual(c.timeout, cfg.timeout_seconds);
+    }
+    try expectParseErrorContains(&.{ "metacodes", "-p", "--timeout", "60", "hi" }, "unexpected positional argument '60'");
 }

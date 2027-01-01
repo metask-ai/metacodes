@@ -38,13 +38,40 @@ Run ids and these two sizes are `bigint`, as they are `uint64_t` in the C ABI.
 JSON.stringify(result, (key, value) => (typeof value === 'bigint' ? String(value) : value));
 ```
 
+`run()`, `stream()`, `runSkill()`, `continueGoal()` and `continueHistory()`
+accept a host-chosen `runId`. Use
+increasing, nonzero ids. Omit it for automatic numbering, which continues
+after a host-chosen id and across checkpoint restore. During a Run,
+`session.submit('one more detail', 42n)` supplies an optional `inputId`,
+nonzero and unique within that Run. The return value is still the acceptance
+sequence, starting at 1.
+
+```js
+await session.run('What is due today?', {
+  runId: 101n, timeContext: 'utc_offset', utcOffsetMinutes: 330,
+});
+```
+
+`timeContext` defaults to `'system'`. Use `'utc_offset'` with minutes east of
+UTC from −840 to 840, or `'off'` to omit the runtime's `currentDate` block.
+The offset must be zero or omitted in the other modes. A host `currentDate`
+block overrides `'system'` and conflicts with `'utc_offset'`.
+
+For ids, time options, `runJournalMode`, `limits` and `durableBudget`, the SDK
+reports a wrong type as `TypeError` and an integer that cannot fit its ABI
+field as `RangeError`. An unknown mode string raises `Error`. Values that fit
+the field still go to the library. For example, `runId: 0n` rejects the Run
+with `AgentCoreError` and code `INVALID_ARGUMENT`.
+
 Events and `result.modelError` are JSON from the library, so the Run id in them
 is a number: `BigInt(result.modelError.run_id) === result.runId`.
 
 The API key comes from `apiKey`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `baseUrl` is the full endpoint; empty means the
-provider's official one. A `baseUrl` ending in another protocol's endpoint
+provider's official one, except that `anthropic` goes to Metask
+(`https://www.metask-ai.com/v1/messages`), so the key is sent there. A
+`baseUrl` ending in another protocol's endpoint
 path than the one `provider` and `openaiProtocol` select, such as
 `openaiProtocol: 'responses'` with `.../v1/chat/completions`, throws an
 `Error` with `code` `INVALID_ARGUMENT` whose message names both protocols.
@@ -116,6 +143,100 @@ await session.run('Shorten this paragraph.', {
 });
 ```
 
+## Skills
+
+Resolve a workspace catalog before creating a session. The scan runs on a
+worker thread. The result pairs an opaque handle with the library's JSON
+descriptor. For example, to let the user invoke a local `review` Skill:
+
+```js
+const workspace = process.cwd();
+const query = { workspaceRoot: workspace, workspaceHome: require('node:os').homedir() };
+const { catalog, descriptor } = await runtime.resolveWorkspaceSkillCatalog(query);
+const review = descriptor.skills.find((skill) => skill.invocation_name === 'review');
+let session;
+try {
+  if (!review) throw new Error('review is missing from the catalog');
+  session = runtime.session('my-model', {
+    workspace, workspaceHome: query.workspaceHome, skillCatalog: catalog,
+    skillPolicy: { grantedSkillIds: [review.skill_id], grantedSkillStates: ['user_invocable_only'] },
+  });
+} finally {
+  runtime.releaseSkillCatalog(catalog);
+}
+await session.runSkill({
+  skillId: review.skill_id, catalogRevision: descriptor.catalog_revision,
+  argumentsJson: JSON.stringify({ values: ['src/main.zig'] }),
+});
+```
+
+AgentCore reads `.agents/skills` under the workspace and home. The query
+also accepts `workspaceEpoch` (a string identifying the host's workspace
+generation) and `additionalSources`. Each source takes `scope` (`user` or
+`workspace`), `root`, `sourceInstanceId` and optional `priority` and
+`skillNamespace`. The two default sources take `defaultUserSourcePriority`
+and `defaultWorkspaceSourcePriority`. Priorities are signed 32-bit integers.
+Check `descriptor.issues` when `descriptor.health` is `degraded`.
+
+Pass `skillCatalog` and `skillPolicy` together to `session()` or
+`restoreSession()`. Grants name concrete Skill ids. An empty list denies
+all Skills. Omit `grantedSkillStates` for `on` or supply one state per id:
+`on`, `name_only`, `user_invocable_only` or `off`. Between Runs,
+`session.bindSkillPolicy({ grantedSkillIds: [review.skill_id] })` replaces
+the policy on the existing snapshot. A Skill edited on disk gets a new id
+and catalog revision. Resolve again and pass the new grants and handle to
+`session.bindSkillPolicy(newPolicy, newCatalog)` before using the new revision.
+The old binding rejects it with `STALE_CATALOG`. A denied Skill raises
+`SKILL_POLICY_VIOLATION` before any model request.
+
+Creation, restore and rebind retain their own reference on success.
+Release each host handle once. Garbage collection or `runtime.close()`
+releases outstanding handles. Wait for scans to settle before closing the
+runtime. A pending scan makes `close()` fail with `BUSY`.
+The Skill and Goal tables are required by this ABI revision. If the
+matching library lacks an operation in either table, loading it throws
+an `Error` with code `UNSUPPORTED`.
+
+`setSkillOverrides()` synchronously writes `.claude/settings.local.json`
+and returns the effective states. The request and result use the ABI's
+JSON spelling, including `name-only` and `user-invocable-only`. To apply
+new grants to a live session, call `bindSkillPolicy()` separately.
+
+```js
+const { settings_path, states } = runtime.setSkillOverrides({
+  workspace_root: process.cwd(), changes: [{ name: 'review', state: 'name-only' }], names: ['deploy'],
+});
+```
+
+## Goals
+
+Set a goal while idle, then ask AgentCore to write the input for one Run.
+Both `continueGoal()` and `runSkill()` accept the usual Run options, including
+`contextBlocks`, and return a Promise for the Run result.
+
+```js
+session.setGoal({ objective: 'Finish the importer', tokenBudget: 200000n });
+await session.continueGoal({ onEvent: (event) => {
+  if (event.goal_updated) console.log(event.goal_updated.tokens_used);
+} });
+const { goal } = session.getGoal();
+session.updateGoal({ action: 'pause' });
+session.updateGoal({ objective: 'Test the importer', tokenBudget: 300000n, action: 'activate' });
+session.clearGoal();
+```
+
+`getGoal()`, `setGoal()`, `updateGoal()` and `clearGoal()` are synchronous and
+require an idle session. Setting a goal replaces it and resets usage.
+Updates apply the supplied objective, budget and action together. Actions are
+`pause`, `activate`, `complete` and `block`. A budget of `0n` clears the limit.
+AgentCore accounts for usage and saves the goal in checkpoints. An absent
+or inactive goal makes `continueGoal()` reject with `GOAL_CONFLICT`.
+
+Budgets go to AgentCore as unsigned 64-bit `bigint` values. `getGoal()`
+returns the JSON document `{ goal: null }` or `{ goal: { ... } }`.
+Its numbers, including `token_budget` and `tokens_used`, are JavaScript
+`number` values and can lose precision above 2^53.
+
 ## The system prompt
 
 `promptProfile` edits the named sections the system prompt is made of, in
@@ -139,6 +260,152 @@ The safety policy and the system rules cannot be changed; a profile the library
 refuses throws with `code` `INVALID_ARGUMENT` or `RESOURCE_LIMIT` and changes
 nothing. The sections, the variables of `interpolate` and the limits are in
 [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md#system-prompt-profiles-and-context-blocks).
+
+## Built-in tools
+
+Choose the runtime's catalog with `new metacodes.Runtime({ tools: ['CodeMap', 'FindSymbol'] })`.
+`metacodes.BUILTIN_TOOLS` lists the accepted names, including `ReadArtifact`,
+`ApplyPatch`, `NotebookEdit`, `Monitor`, `PushNotification`, `TaskOutput`,
+`KgRemember`, `KgRecall`, `KgContext`, `FormalAuditTask`, `CronCreate`,
+`CronDelete`, `CronList` and `ScheduleWakeup`. A session can select a subset
+with its own `tools`. When the shell is disabled, the default selection omits
+`Monitor` along with `Bash`, `BashOutput` and `KillShell`. The cron tools
+schedule prompts. Node has no binding for `jobs->take_due` yet.
+
+## Host MCP servers
+
+Pass `mcpServers` to register servers without opening connections. The host
+supplies all five connector functions, synchronous or async. AgentCore
+negotiates the protocol and builds the catalog. The host implements the
+transport. In this example `dial` opens a fresh stdio connection and
+`streamResponse` yields the raw JSON-RPC reply in byte chunks.
+
+```js
+const connector = {
+  async open({ purpose, requestedEra, timeoutMs }) {
+    const connection = await dial({ purpose, requestedEra, timeoutMs });
+    return { status: 'ok', connection };
+  },
+  async request({ connection, requestJson, timeoutMs, signal }) {
+    const body = await connection.exchange(requestJson, { timeoutMs, signal });
+    return { status: 'response', httpStatus: 0, body };
+  },
+  async requestToolStream({ connection, requestJson, timeoutMs, signal, sink }) {
+    for await (const chunk of connection.streamResponse(requestJson, { timeoutMs, signal })) {
+      const status = sink.write(chunk);
+      if (status !== 'ok') return status === 'aborted' ? 'cancelled' : 'fatal';
+    }
+    return 'response';
+  },
+  async notify({ connection, notificationJson, timeoutMs, signal }) {
+    await connection.send(notificationJson, { timeoutMs, signal });
+    return 'ok';
+  },
+  close(connection) { return connection.close(); },
+};
+
+const server = {
+  namespace: 'weather', transport: 'stdio', negotiationPolicy: 'auto',
+  clientName: 'example', clientVersion: '1', timeoutMs: 5000, connector,
+  serverBindingIdentity: new Uint8Array(32).fill(1),
+  configurationFingerprint: new Uint8Array(32).fill(2),
+};
+const runtime = new metacodes.Runtime({
+  mcpServers: [server],
+  mcpCatalogLimits: { maxServers: 8n, maxNamespaceBytes: 24n, maxIssues: 64n },
+});
+try {
+  const generation = await runtime.refreshMcp();
+  const { tools, issues } = runtime.describeMcp();
+  const tool = tools.find((entry) => entry.canonical_name === 'forecast');
+  if (!tool) throw new Error(JSON.stringify(issues));
+  const selector = {
+    serverBindingIdentity: Uint8Array.from(Buffer.from(tool.server_binding_identity, 'hex')),
+    toolName: tool.canonical_name,
+  };
+  const session = runtime.session('my-model', { mcpSelection: { selectors: [selector] } });
+  await session.run('Check the forecast for Paris');
+  session.updateMcpSelection({ selectors: [] });
+  const report = await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [] });
+  console.log(generation, report.disposition, report.activeRevision, report.catalogGeneration);
+} finally {
+  runtime.close();
+}
+```
+
+Use a stable 32-byte `Uint8Array` for each identity. Give each server its own
+`serverBindingIdentity`. The nonzero `configurationFingerprint` identifies the
+endpoint, transport target and authenticated principal. Change it when any
+of these change. Keep it when rotating credentials for the same principal.
+Keep secrets out of both values. The optional runtime `mcpCatalogLimits` and
+per-server `protocolLimits` take complete sets of `bigint` fields (see
+[`index.d.ts`](index.d.ts)). Omit either object for AgentCore defaults.
+
+- `refreshMcp()` reconnects and returns the catalog generation as a `bigint`.
+  A failed server adds an entry to `issues`. Healthy servers remain available.
+  `describeMcp()` preserves the catalog
+  JSON, including snake_case keys, hex identities and `number` values.
+- `applyMcpConfiguration({ desiredRevision, servers })` replaces the whole
+  set, including removal with `servers: []`. Supply a nonzero `bigint`
+  revision. The report has `desiredRevision`, `activeRevision` and
+  `catalogGeneration` as `bigint`. Its `disposition` is `applied` on
+  publication, `superseded` for an outdated revision or `rejected` if a
+  replacement cannot connect. The latter two leave the active catalog
+  intact. A rejected revision can be retried. AgentCore can reuse a fresh
+  listing for an unchanged server when applying a configuration.
+- Both methods run on worker threads. Await their promises before
+  `runtime.close()` or it throws `BUSY`. Selecting tools before a catalog is
+  published fails with `MCP_NOT_REFRESHED`.
+- Pass `mcpSelection` to `session()` or `restoreSession()`. With no
+  selection a new session offers no host MCP tools. Each selector names
+  a server binding and a canonical tool. The model alias appears in
+  `session.describe().mcp.tools`. An admitted Run keeps its tools and
+  connections. `updateMcpSelection({ selectors })` replaces the selection
+  synchronously between Runs and fails with `BUSY` during a Run.
+- This path is independent of `connectConfigured()` and the
+  `configured_mcp` Run policy for configuration-file servers.
+
+### Connector lifetime and results
+
+`negotiationPolicy` accepts `auto`, `modern_only`, `legacy_only` and
+`legacy_2025_06_only`. Bind each successful open to the requested purpose
+(`disposable_probe` or `actual`) and exact era (`2026-07-28`, `2025-11-25`
+or `2025-06-18`). Keep mutable state separate across connections. For
+`streamable_http`, the host manages credentials and cookies, sends
+`MCP-Protocol-Version` after initialization and retains and resends the
+server's `MCP-Session-Id` on that connection.
+
+`requestJson` and `notificationJson` are JSON-RPC strings. For bounded
+control responses return the complete `Uint8Array` body and `httpStatus`
+(0 for stdio, the final 200–599 status for HTTP, including errors).
+For `tools/call`, start with byte zero of the complete JSON-RPC envelope.
+Write each `Uint8Array` chunk synchronously as it arrives. The borrowed
+sink exposes `maxBytes` (129 MiB, a `bigint`) and returns `ok`, `aborted`,
+`too_large`, `failed` or `closed` from `write`. Stop at the first failure.
+Return `response` only after the last byte. AgentCore validates the frame
+and publishes only its successful `result`. The model can recover large
+results with `ReadArtifact`. Partial failures discard the capture.
+
+| Callback | Success | Explicit failure | Deadline | Run cancelled | Throw, rejection or malformed return |
+| --- | --- | --- | --- | --- | --- |
+| `open` | `{ status: 'ok', connection }` | `{ status }` | `timeout` | no cancellation query | `fatal` |
+| `request` | `{ status: 'response', httpStatus, body }` | `{ status }` | `timeout` | `cancelled` | `fatal` |
+| `requestToolStream` | `'response'` | status string | `timeout` | `cancelled` | `fatal` |
+| `notify` | `'ok'` | `'failed'` | `failed` | `failed` | `failed` |
+
+Open failures are `timeout`, `network_error`, `auth_error`, `server_error`,
+`child_exit` and `fatal`. Exchanges also accept `cancelled` and
+`indeterminate`. Use an explicit status for a transport failure. A fatal
+exchange retires the connection. The addon enforces each `timeoutMs` on
+the native thread and polls the borrowed cancellation query there. The
+`AbortSignal` on requests and notifications fires on expiry or cancellation.
+Let JavaScript yield to the event loop so it can receive that signal.
+Late completions are ignored and late writes return `closed`.
+
+Each successful open gets one `close(connection)`, including a connection
+that arrives after its deadline. Release may follow replacement when the
+last session drops its old view. The addon queues close without waiting
+for its promise and ignores close errors. The host owns transport cleanup.
 
 ## Tools written in JavaScript
 
@@ -166,7 +433,134 @@ text alone, for example a JSON receipt. So is a result
 `onUiRequest` answer that cannot be encoded is not answered: the run's promise
 rejects with that error.
 
+## Streaming Host tools
+
+Register a tool in `hostStreamTools` to write its result in chunks. The
+handler receives the same call context as a regular Host tool, plus a
+write-only `sink`. Here `reportChunks` yields UTF-8 bytes.
+
+```js
+const runtime = new metacodes.Runtime({
+  hostStreamTools: [{
+    name: 'Report',
+    description: 'Produce the workspace report.',
+    async handler(args, { sink, signal }) {
+      for await (const chunk of reportChunks(signal)) {
+        const status = sink.write(chunk);
+        if (status !== 'ok') return { status: 'failed', detail: status };
+      }
+      return { status: 'ok', media: 'text_utf8' };
+    },
+  }],
+});
+```
+
+Each `write(Uint8Array)` waits for the native callback thread to write that
+chunk and returns its actual status, one of `ok`, `aborted`, `too_large`,
+`failed` or `closed`. Stop on the first non-`ok` result. The limit is
+`sink.maxBytes` (134217728n). Use bounded chunks and yield to the event
+loop so it can process cancellation. Finish all writes before returning.
+Late writes return `closed`. A background sub-agent's signal follows the
+job, independently of the parent Run.
+
+Success requires `media` to be `text_utf8`, `json` or `binary`, with no
+`detail`. Every success commits an artifact, even for a few bytes. The
+`tool_result` event carries its receipt. Large results reach the model
+as a preview with an `artifact_id` for `ReadArtifact`, which AgentCore
+adds automatically. The kernel can put the full content back into the
+model request when it fits the result budget.
+
+Return `{ status: 'failed', detail }` or `{ status: 'rejected', detail }`
+with optional text, or throw as in an ordinary Host tool. Use
+`{ status: 'fatal' }` for a fatal callback failure. Failure, rejection,
+cancellation or a failed write discards the whole capture.
+
+## Process plugins
+
+```js
+const runtime = new metacodes.Runtime({
+  processPlugins: [{ root: '/opt/plugins/review', layer: 'project' }],
+});
+const session = runtime.session(model, { tools: ['acme_dreview__Echo'] });
+```
+
+Use the absolute package directory containing `.metacodes-plugin/plugin.json`
+and `.metacodes-plugin/process.json`. The layer is `builtin`, `personal`,
+`project`, `session` or `managed`. On macOS and Linux, `new Runtime()`
+starts each plugin for its handshake and blocks until it finishes. A bad
+package or handshake throws an `AgentCoreError` with the kernel diagnostic.
+On Windows any nonempty list fails at construction.
+
+Select each process tool explicitly in the Session's `tools`. In the plugin
+id replace `.` with `_d` and `-` with `_h`, then append `__` and the local
+tool name. The example selects `Echo` from `acme.review`. See the
+[process protocol](../../doc/PLUGIN_PROCESS_PROTOCOL.md) for package,
+hash and framing requirements.
+
+## Host-scheduled teams
+
+Set `enableTeams: true` on the Runtime and list the desired tools on each
+Session. This boolean defaults to `false`. The four team tools (`TeamCreate`,
+`TeamDelete`, `SpawnTeammate` and `SendMessage`) cannot appear in the Runtime's
+`tools`. The host starts each requested member and drives its Runs.
+
+```js
+const { randomBytes } = require('node:crypto');
+const runtime = new metacodes.Runtime({ enableTeams: true });
+const common = { workspace, workspaceHome, apiKey };
+const lead = runtime.session(model, {
+  ...common, team: { role: 'lead' }, tools: ['TeamCreate', 'SpawnTeammate', 'SendMessage'],
+});
+await lead.run('Create team crew and spawn solver to check the parser.');
+const { team } = lead.describeTeam();
+if (team) {
+  const { spawn } = lead.takeSpawn();
+  if (spawn) {
+    const membership = {
+      role: 'member', teamName: team.name, memberName: spawn.name,
+      leadSessionId: lead.describe().session_id, memberLease: randomBytes(12).toString('hex'),
+    };
+    const member = runtime.session(spawn.model ?? model, {
+      ...common, team: membership, tools: ['SendMessage'],
+    });
+    lead.deliverMessage({ to: spawn.name, text: 'Send your findings to team-lead.' });
+    const { input } = member.pollTeam();
+    await member.run([spawn.prompt, input].filter(Boolean).join('\n'));
+    const { messages } = lead.readInbox();
+    const reply = lead.pollTeam();
+    if (reply.input !== null) await lead.run(reply.input);
+  }
+}
+```
+
+Use the same workspace home for all members. The lead may supply a
+`teamName` or let `TeamCreate` name it. Generate a fresh 24-character
+lowercase hex lease for each spawn.
+
+Checkpoints omit team membership. To rejoin an existing team as a member,
+pass the original `team` (including `memberLease`), `workspaceHome` and
+selected `tools` to `runtime.restoreSession()`.
+
+A restored lead starts without an active team, even if you supply
+`teamName`. Its `describeTeam()` returns `{ team: null }` and `readInbox()`
+fails with `no_team`. The lead must call `TeamCreate` again to create a team.
+Reusing the same name overwrites the team file and clears the member list.
+
+All five methods are synchronous and throw `BUSY` during a Run.
+`describeTeam()` returns `{ team: null }` without an active team.
+`takeSpawn()` removes the oldest pending request or returns `{ spawn: null }`.
+`deliverMessage({ to, text, summary })` accepts a member, `team-lead` or
+`*` and returns `{ to, delivered }`. The summary is optional.
+`readInbox()` leaves messages unread. `pollTeam()` consumes the next input,
+returning `{ input: null }` when empty. JSON keys such as `pending_spawns`
+and `lease_id` retain their ABI spelling.
+
 ## Events and streaming
+
+Set `progressUpdates: true` on the Runtime when displaying commentary. After
+at least three silent tool rounds and ten seconds, AgentCore can add a
+`[progress update]` reminder to the next model request, up to twice per Run.
+It consumes tokens. This boolean defaults to `false`.
 
 ```js
 const stream = session.stream('Fix the failing test');
@@ -265,6 +659,42 @@ const session = runtime.session('…', {
 });
 ```
 
+`session.updatePermissionRules({ deny: ['Write'] })` replaces all three lists
+between Runs and clears session grants. Omitted lists are empty. Pass `{}`
+to clear all rules. A malformed rule leaves the policy intact. An active
+Run or background sub-agent makes the call throw `AgentCoreError` with
+`code === 'BUSY'`. See [Permission rules](../../doc/AGENTCORE_BINARY_ABI.md#permission-rules).
+
+## Manual compaction
+
+```js
+const summary = await session.compact(7n);
+console.log(summary.outcome, summary.beforeContextTokens, summary.afterContextTokens);
+if (summary.diagnostic) console.warn(summary.diagnostic);
+await session.run('Continue where we left off.');
+```
+
+Use `session.compact()` for automatic numbering or give it an increasing
+nonzero `bigint` operation id, separate from Run ids. You can call
+`session.abortCompact()` or `session.abortCompact(7n)` as soon as `compact()`
+returns its Promise. Cancellation returns synchronously. If the library
+has yet to accept the operation id, the SDK retries once per event loop
+turn until the library accepts cancellation or the operation ends.
+Keep the event loop free to run these retries. If the summary is already
+committed when cancellation reaches the library, it is too late.
+Await the pending Promise before closing or starting a Run.
+The operation runs on its own thread. The result includes `windowTokens`,
+`manualCompactThreshold`, `inputTokens`, `outputTokens`, `cacheReadInputTokens`
+and `cacheCreationInputTokens` as `bigint`, plus `transcriptOutcome` and
+`transcriptError`.
+
+Above half the model's input window, a successful compact returns
+`'compacted'` and the next request carries the summary. Below the threshold,
+`'no_change'` costs no request. Cancellation and summary failures both give
+`'aborted'` and leave the conversation intact. Cancellation has an empty
+`diagnostic`, while a failed summary carries the reason. ABI errors such as
+`STALE_COMPACT` reject the Promise with `AgentCoreError`.
+
 ## Checkpoints
 
 A checkpoint is a session as bytes: the conversation, the model, the goal and
@@ -272,10 +702,11 @@ the answers given for the session. Keep it wherever your program keeps its data
 and restore it later, also in another process:
 
 ```js
-const { data, checkpointGeneration, digest } = session.exportState();
+const limits = { hardBytes: 64n * 1024n * 1024n, chunkBytes: 65536 };
+const { data, checkpointGeneration, digest } = session.exportState({ limits });
 session.close();
 
-const restored = runtime.restoreSession({ checkpoint: data, workspace: '.', onUiRequest });
+const restored = runtime.restoreSession({ checkpoint: data, limits, workspace: '.', onUiRequest });
 await restored.run('Where were we?');
 ```
 
@@ -292,9 +723,38 @@ those about saving (`persistTranscript`, `autoTitle` and `syncGate`): a restored
 session does not save its conversation. It keeps its session id, so close the
 original first, or the same runtime answers `LOGICAL_SESSION_CONFLICT`. Tools and
 permissions are those of the new call.
+`restored.restoreReport.skill` reports how many Skills remained enabled
+and how many grants the runtime invalidated.
 `restored.restoreReport` tells what became of the old session's grants: `health`
 is `'degraded'` when some no longer apply. Data that is not a whole checkpoint
 throws with a `CHECKPOINT_*` code.
+
+`exportCheckpoint({ limits })`, `exportState({ limits })` and `restoreSession()`
+accept the same optional limits. Override any of `hardBytes`, `maxSectionBytes`,
+`maxStringBytes`, `maxMessages` and `maxBlocksPerMessage` with a `bigint`.
+`chunkBytes` is a 32-bit number. Omitted fields retain the SDK defaults.
+
+To bound the session's durable state and enable a Run journal, pass these
+host options to `runtime.session()` or `runtime.restoreSession()`.
+
+```js
+const MiB = 1024n * 1024n;
+const host = {
+  durableBudget: {
+    hardBytes: 64n * MiB, softBytes: 48n * MiB, inputCapBytes: 8n * MiB,
+    providerRequestCapBytes: 16n * MiB, providerResultCapBytes: 4n * MiB,
+    toolResultCapBytes: 2n * MiB, mcpResultCapBytes: 2n * MiB,
+    auditReserveBytes: 4096n, terminalReserveBytes: 1024n,
+  },
+  runJournalMode: 'durable_workspace',
+};
+const session = runtime.session('claude-sonnet-4-5', host);
+```
+
+Omit `durableBudget` for the runtime defaults or supply the whole profile.
+`runJournalMode` defaults to `'ephemeral'`. With `'durable_workspace'` the
+runtime writes its journal in the session's state directory, beside the
+transcript for a saved session.
 
 A checkpoint does not contain the large tool results the session moved to files.
 They stay in `agentcore/sessions/<session id>` under `settings.stateDir` (else
@@ -327,6 +787,34 @@ to the first Runtime. A later Runtime may repeat them or leave them all out;
 different ones throw an `Error` with `code` `INVALID_ARGUMENT`, and so does a
 `stateDir` given after an earlier Runtime has already settled on another one.
 
+The same process-wide rule applies to these additional `settings`.
+
+```js
+const settings = {
+  modelPrices: [{
+    model: 'example', inputPerMtok: 2.5, outputPerMtok: 10,
+    cacheReadPerMtok: 0.25, cacheWritePerMtok: 3,
+  }],
+  installLayout: 'release',
+  signalPolicy: 'default',
+  telemetry: 'off',
+  kgServiceExecutable: '/opt/metacodes/bin/metacodes',
+  writerProduct: 'report-host',
+};
+const runtime = new metacodes.Runtime({ settings });
+```
+
+Prices are finite nonnegative JavaScript numbers in USD per million tokens.
+`installLayout` defaults to `development`. With `release` the library looks
+beside the executable for bundled tools first. Set `signalPolicy` to
+`sigpipe_ignored` only on the first create if the host ignores SIGPIPE.
+`telemetry: 'on'` records spans for persisted transcripts and enables the
+configured OTLP exporter. `kgServiceExecutable` is the absolute executable
+path for starting the knowledge graph service. An empty path disables
+startup. `writerProduct` identifies the writer in saved `meta.json` files
+and defaults to `metacodes-agentcore`. A rejected settings change leaves
+the current values intact. See [Runtime settings](../../doc/AGENTCORE_BINARY_ABI.md#runtime-settings).
+
 ## Saved sessions
 
 With `persistTranscript: true` a session saves its conversation as it goes, by
@@ -350,6 +838,48 @@ and one that is open anywhere, in this process or another, with
 `LOGICAL_SESSION_CONFLICT`. `readMessages()` also reads a session that is open.
 The requests and results are those of the `transcript` table in
 [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md#saved-sessions).
+
+### Export and import
+
+```js
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const cwd = path.resolve('.');
+const { session_id } = runtime.listSessions({ cwd }).sessions[0];
+const dest_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conversation-'));
+const { total_bytes, files } = await runtime.exportSession({ cwd, session_id, dest_dir });
+const copy_id = 'copy-1';
+const copying = runtime.importSession({
+  cwd, source: 'metacodes', path: path.join(dest_dir, 'transcript.jsonl'), copy_id,
+});
+const progress = runtime.importProgress({ copy_id });
+const imported = await copying;
+const copy = runtime.session('claude-sonnet-4-5', { workspace: cwd, savedSessionId: imported.session_id });
+```
+
+Like `listSessions()` and `readMessages()`, these three methods pass the
+request through as JSON and return the parsed JSON with its original field
+names. JSON numbers are JavaScript `number` values. Large integers such as
+`last_modified_ns` can lose precision beyond `Number.MAX_SAFE_INTEGER`.
+
+Export writes the last saved transcript and available metadata and spans,
+masking known secret patterns. Use an existing absolute directory. Export
+refuses to replace files. Each file reports `name`, `bytes` and `masked_lines`.
+Import takes an absolute file path and creates a new saved session. For
+`'metacodes'`, an optional `report_id` prefixes the title and `tool_results`
+reports the copy counts. The other sources are `'claude-code'`, `'codex'`,
+`'workbuddy'` and `'dsh'`. To import under another state root, start the
+destination Runtime in another process with its own settings.
+
+Both operations return Promises. Pass an optional `copy_id` of 1–64 visible
+ASCII characters to check progress synchronously on the importing Runtime.
+While copying, `state` is `'running'` with `files_done`, `files_total`,
+`bytes_done` and `bytes_total`. Unknown totals are `null`.
+Before registration and after completion the state is
+`'none'`. A library without the optional progress slot reports `UNSUPPORTED`.
+Wait for the Promises before closing the Runtime. A refused request carries
+the library's JSON in `error.refusal`.
 
 ## Where the native pieces come from
 
@@ -389,8 +919,7 @@ Experimental, like the AgentCore ABI it wraps. The addon builds on macOS,
 Linux and Windows, where an x64 host also builds it for an ARM64 bundle.
 On Windows, Node does not ship its headers, so point
 `NODE_INCLUDE_DIR` at the `include` directory of the `node-api-headers`
-package. Skills,
-MCP, goals and teams exist in the ABI but are not wrapped yet;
-contributions welcome.
+package. MCP configuration-file inspection, edits, login and logout, and
+incremental checkpoint export are still unwrapped.
 
 `session.abortTeamworkInterview(runId)` targets an active interview on the same Session. `session.listJobs().teamwork` reports the pending proposal ID and the liveness of workers started by this Session.

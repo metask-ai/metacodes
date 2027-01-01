@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("util/json_depth.zig");
 const util_json = @import("util/json.zig");
 const ui_request = @import("wire_v1/types.zig");
 pub const frontend_capabilities = @import("wire_v1/capabilities.zig");
@@ -260,7 +261,7 @@ pub const ApproverError = error{
 pub fn answerApprover(allocator: std.mem.Allocator, json: []const u8) ApproverError!?[]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{}) catch |err| switch (err) {
+    const parsed = json_depth.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -288,7 +289,7 @@ pub const Announcement = struct {
 /// restart, #446). Everything is allocated in `arena`, which the caller frees
 /// as a whole. A line that is not a v1 `ui_request` is `error.NotARequest`.
 pub fn parseRequest(arena: std.mem.Allocator, line: []const u8) error{ NotARequest, OutOfMemory }!Announcement {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const parsed = json_depth.parseFromSliceLeaky(std.json.Value, arena, line, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NotARequest,
     };
@@ -421,7 +422,7 @@ pub fn parseCapabilities(gpa: std.mem.Allocator, json: []const u8) DeclareError!
     const a = arena.allocator();
     // alloc_always: every string the Declaration keeps is in the arena, never
     // in the caller's buffer.
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const parsed = json_depth.parseFromSliceLeaky(std.json.Value, a, json, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NotAnObject,
     };
@@ -639,7 +640,7 @@ pub fn parseResponse(
 ) ParseError!void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{}) catch
+    const parsed = json_depth.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{}) catch
         return malformed(request);
     if (parsed != .object) return malformed(request);
     const object = parsed.object;
@@ -674,7 +675,10 @@ pub fn parseResponse(
         },
         .custom => {
             const result = object.get("result") orelse return malformed(request);
-            const raw = try std.json.Stringify.valueAlloc(allocator, result, .{});
+            const raw = json_depth.writeAlloc(allocator, result, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.JsonNestingTooDeep => return malformed(request),
+            };
             defer allocator.free(raw);
             out.* = .{ .custom = try util_json.repairJsonUtf8(allocator, raw) };
             return;
@@ -693,4 +697,19 @@ fn choiceField(object: std.json.ObjectMap, comptime E: type) ?E {
     const value = object.get("choice") orelse return null;
     if (value != .string) return null;
     return std.meta.stringToEnum(E, value.string);
+}
+
+test "parseResponse: a Host answer nested 300 levels deep is unreadable and its custom result is never written back" {
+    const a = std.testing.allocator;
+    const deep = try json_depth.nested(a, "{\"v\":1,\"answers\":[\"yes\"],\"result\":", 300, "}");
+    defer a.free(deep);
+    var out: UiResponse = undefined;
+    const custom: UiRequest = .{ .custom = .{ .kind = "board@1", .payload_json = "{}" } };
+    try std.testing.expectError(error.InputAborted, parseResponse(&custom, deep, a, &out));
+    const permission: UiRequest = .{ .permission = .{ .tool = "Bash", .args = "{}" } };
+    try std.testing.expectError(error.UiAnswerUnreadable, parseResponse(&permission, deep, a, &out));
+    try std.testing.expect(try answerApprover(a, deep) == null);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try std.testing.expectError(error.NotARequest, parseRequest(arena.allocator(), deep));
 }

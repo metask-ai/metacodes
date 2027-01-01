@@ -46,6 +46,12 @@ impl InternalEventReader {
         }
     }
 
+    pub(crate) fn set_lone_esc_wait(&mut self, wait: Duration) {
+        if let Some(source) = self.source.as_mut() {
+            source.set_lone_esc_wait(wait);
+        }
+    }
+
     pub(crate) fn poll<F>(&mut self, timeout: Option<Duration>, filter: &F) -> io::Result<bool>
     where
         F: Filter,

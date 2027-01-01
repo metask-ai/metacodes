@@ -94,6 +94,36 @@ SCRIPT_SUITES_RUN_ELSEWHERE = {
 
 
 class GateManifestTest(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "the pool cache cleanup runs under macOS Bash")
+    def test_warm_pool_cleanup_removes_unreadable_cache_directories(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["gates-macos"]["steps"]
+        step = next(item for item in steps if item.get("name") == "Keep the caches on the pool host")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            (checkout / "tracked.txt").write_text("tracked", encoding="utf-8")
+            for command in (["git", "init", "-q"], ["git", "add", "tracked.txt"],
+                            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                             "commit", "-qm", "fixture"]):
+                subprocess.run(command, cwd=checkout, check=True, capture_output=True)
+            blocked = checkout / ".zig-cache" / "tmp" / "fixture" / "metask"
+            blocked.mkdir(parents=True)
+            (blocked / "artifact").write_text("stale", encoding="utf-8")
+            blocked.chmod(0)
+            env = dict(os.environ, WARM_CACHE="true", HOME=str(root / "home"),
+                       METACODES_HOME=str(root / "metacodes-home"))
+            try:
+                result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+                                        cwd=checkout, env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((checkout / ".zig-cache").exists())
+                self.assertEqual((checkout / "tracked.txt").read_text(encoding="utf-8"), "tracked")
+            finally:
+                if blocked.exists():
+                    blocked.chmod(0o700)
+
     @unittest.skipIf(which("zig") is None, "zig is not installed")
     def test_artifact_consumer_runs_preserve_the_source_tree(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -426,6 +456,14 @@ class GateManifestTest(unittest.TestCase):
         self.assertEqual(re.findall(r"\btest_step\.dependOn\((\w+)\)", build),
                          ["units_test_step", "integration_test_step", "product_test_step"])
         self.assertEqual(len(re.findall(r"\btest_step\.dependOn\(", build)), 3)
+
+    def test_agentcore_test_is_exactly_package_unit_and_abi_contract(self):
+        agentcore = (ROOT / "build" / "agentcore.zig").read_text(encoding="utf-8")
+        self.assertIn('const agentcore_package_test_step = b.step("test:agentcore",', agentcore)
+        self.assertIn('const agentcore_contract_step = b.step("agentcore:abi-contract",', agentcore)
+        self.assertEqual(re.findall(r"\bagentcore_test_step\.dependOn\((\w+)\)", agentcore),
+                         ["agentcore_package_test_step", "agentcore_contract_step"])
+        self.assertEqual(len(re.findall(r"\bagentcore_test_step\.dependOn\(", agentcore)), 2)
 
 
 if __name__ == "__main__":

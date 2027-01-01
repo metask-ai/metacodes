@@ -23,7 +23,10 @@ Scopes, narrowest first:
   or another file of the `tests` package in layers.zon, which may be a
   fixture several suites read (`units` and `product` run, and the CLI PTY
   jobs with `product`). The Rust TUI (`apps/cli/tui-rs/**`) counts as such a
-  path that no Zig suite belongs to: the TUI kernel job tests it on this
+  path that no Zig suite belongs to, except `TTY_SCREEN_MODEL` (`suite-test`)
+  and files read directly by CLI Zig tests (`TUI_CLI_TEST_INPUT_DIRS`,
+  `TUI_CLI_TEST_INPUT_FILES`), which select the `cli` package while still
+  running the Rust TUI jobs: the TUI kernel job tests it on this
   tree's AgentCore (`tui_kernel`), and so does the CLI PTY (Linux) job, whose
   first-start cases run the TUI built on that AgentCore; the TUI (Rust) jobs
   test it on the released one (`tui_rs`). The gate
@@ -64,7 +67,10 @@ and launcher smoke on this tree's AgentCore: a Rust TUI file or a fixture
 its tests read, a package AgentCore or the launcher's startup is built
 from, or the hand-over call site changed), tui_rs (the Rust TUI's format,
 Clippy, tests and first frame on its released AgentCore: the same files,
-not the packages), units, product, packages,
+not the packages), tui_macos (whether the non-required macOS rows of
+tui-kernel and tui-rs run on macos-latest: direct Rust TUI, hand-over,
+TUI script or TUI workflow edits, scheduled/dispatched runs, and fail-open
+fallbacks), units, product, packages,
 package_tests, test_selection, script_tests, skip_tests (the component and integration
 test files the change cannot reach, doc/CI_DESIGN.md §2 "Tests by
 dependency"), complete, replay, doc_references,
@@ -111,7 +117,7 @@ CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
 RUST_TUI_PREFIX = "apps/cli/tui-rs/"
 CI_SCOPE_SCRIPT = "scripts/ci_scope.py"
 CI_SCOPE_TESTS = "scripts.tests.test_ci_scope"
-GATE_LEGS = ("checks", "units", "integration", "product", "release")
+GATE_LEGS = ("checks", "core", "units", "integration", "product", "release")
 BUILD_DOMAINS = {
     "build/agentcore.zig": ("checks", "units", "product", "release", "sdk", "tui_kernel"),
     "build/agentcore_bundle_sources.zig": ("checks", "units", "product", "release", "sdk", "tui_kernel"),
@@ -126,7 +132,7 @@ BUILD_DOMAINS = {
 }
 GATE_JOBS = ("gates-linux", "gates-macos", "gates-macos-vm", "windows-gates", "windows-gates-vm")
 TEST_ID_JOB = "gates-linux"
-TEST_ID_LEGS = ("units", "product", "checks")
+TEST_ID_LEGS = ("units", "product", "checks", "core")
 TEST_ID_RECORD = "METACODES_TEST_IDS_DIR="
 TEST_ID_WRITERS = ("zig build", "zig test", "unittest", "scripts.tests", "scripts/tests", TEST_ID_RECORD)
 TEST_ID_SOURCES = "tests/test_ids/linux-sources.tsv"
@@ -139,12 +145,15 @@ JOB_LEGS = {
     "cli-pty": ("product", "tui_kernel"),
     "cli-pty-windows": ("product",),
     "sdk-bindings": ("sdk",),
+    "sdk-bindings-linux": ("sdk",),
+    "sdk-bindings-linux-result": ("sdk",),
     "sdk-bindings-macos": ("sdk",),
     "sdk-bindings-macos-result": ("sdk",),
-    "tui-kernel": ("tui_kernel",),
-    "tui-rs-linux": ("tui_rs",),
-    "tui-rs": ("tui_rs",),
+    "tui-kernel": ("tui_kernel", "tui_macos"),
+    "tui-rs-linux": ("tui_rs", "tui_macos"),
+    "tui-rs": ("tui_rs", "tui_macos"),
     "merged-scopes": (),
+    "prune-warm-caches": (),
 }
 WORKFLOW_JOB = re.compile(r"^  ([A-Za-z0-9_-]+):$")
 JOB_STEPS = re.compile(r"^    steps:(?: &[A-Za-z0-9_-]+)?$")
@@ -176,9 +185,19 @@ TUI_KERNEL_FILES = (
     LAUNCHER_BINARY,
     "apps/cli/src/tui_handoff.zig",
 )
+TUI_MACOS_SCRIPTS = (
+    "scripts/ci_tui_kernel.sh",
+    "scripts/ci_tui_rs.sh",
+)
 TTY_SCREEN_MODEL = (
     "apps/cli/tui-rs/tests/support/screen.py",
     "apps/cli/tui-rs/tests/support/terminal_width.py",
+)
+TUI_CLI_TEST_INPUT_FILES = (
+    "apps/cli/tui-rs/l10n/en.json",
+)
+TUI_CLI_TEST_INPUT_DIRS = (
+    ("apps/cli/tui-rs/src/commands/", ".rs"),
 )
 MIGRATION_LABEL = "migration"
 SUITE_ROOTS = ("tests/integration_suite.zig", "apps/cli/tests/suite.zig")
@@ -259,8 +278,19 @@ def is_rust_tui(path: str) -> bool:
     return path.startswith(RUST_TUI_PREFIX)
 
 
+def is_tui_cli_test_input(path: str) -> bool:
+    if path in TUI_CLI_TEST_INPUT_FILES:
+        return True
+    return any(path.startswith(prefix) and path.endswith(suffix)
+               for prefix, suffix in TUI_CLI_TEST_INPUT_DIRS)
+
+
 def reaches_tui_kernel(path: str) -> bool:
     return is_rust_tui(path) or path in TUI_KERNEL_FILES
+
+
+def reaches_tui_macos(path: str) -> bool:
+    return reaches_tui_kernel(path) or path in TUI_MACOS_SCRIPTS
 
 
 def _significant_lines(text: str) -> List[str]:
@@ -706,7 +736,7 @@ def path_kind(path: str, layout: Optional[Layout], release_sources: Sequence[str
         return "ci"
     if path in TTY_SCREEN_MODEL:
         return "suite-test"
-    if is_rust_tui(path):
+    if is_rust_tui(path) and not is_tui_cli_test_input(path):
         return "rust-tui"
     if layout is None:
         return "full"
@@ -941,6 +971,7 @@ class Selection:
     sdk: bool = True
     tui_kernel: bool = True
     tui_rs: bool = True
+    tui_macos: bool = True
     integration: bool = True
     release: bool = True
     packages: Tuple[str, ...] = ()
@@ -982,6 +1013,7 @@ def with_requirement(chosen: Selection, requirement: FrozenSet[str]) -> Selectio
         sdk=chosen.sdk or "sdk" in requirement,
         tui_kernel=chosen.tui_kernel or "tui_kernel" in requirement,
         tui_rs=chosen.tui_rs or "tui_rs" in requirement,
+        tui_macos=chosen.tui_macos or "tui_macos" in requirement,
         replay="replay" in requirement,
     )
     return replace(merged, script_tests=()) if merged.complete else merged
@@ -999,13 +1031,17 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
                                  release_sources=release_sources, layout=layout)
         return with_requirement(select(rest_scope, rest, layout, release_sources, graph=graph), requirement.legs)
     if scope == "docs":
-        return Selection(suites=False, sdk=False, tui_kernel=False, tui_rs=False, units=False,
+        return Selection(suites=False, sdk=False, tui_kernel=False, tui_rs=False, tui_macos=False, units=False,
                          integration=False, product=False, release=False, offline_eval=False)
     if scope == "eval":
-        return Selection(suites=True, sdk=False, tui_kernel=False, tui_rs=False, units=True,
+        return Selection(suites=True, sdk=False, tui_kernel=False, tui_rs=False, tui_macos=False, units=True,
                          integration=True, product=True, release=True)
     if scope not in ("tests", "packages") or layout is None:
-        return Selection(suites=True, sdk=True, units=True,
+        fail_open = scope in ("ci", "tests", "packages") or not changes
+        tui_macos = True if fail_open else any(
+            reaches_tui_macos(path) or path == CI_WORKFLOW_PATH for _, path in changes
+        )
+        return Selection(suites=True, sdk=True, tui_macos=tui_macos, units=True,
                          integration=True, product=True, release=True,
                          packages=layout.products if layout else ())
     kinds = {path: path_kind(path, layout, release_sources) for _, path in changes}
@@ -1017,10 +1053,11 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
     suites = any(kind in ("suite-test", "eval") for kind in kinds.values())
     units = suites or bool(modules & layout.build_suites)
     tui_rs = any(reaches_tui_kernel(path) for _, path in changes)
+    tui_macos = any(reaches_tui_macos(path) for _, path in changes)
     tui_kernel = tui_rs
     if scope == "tests":
-        chosen = Selection(suites=True, sdk=suites, tui_kernel=tui_kernel, tui_rs=tui_rs, units=units,
-                           integration=units, product=suites, release=suites)
+        chosen = Selection(suites=True, sdk=suites, tui_kernel=tui_kernel, tui_rs=tui_rs, tui_macos=tui_macos,
+                           units=units, integration=units, product=suites, release=suites)
     else:
         affected = layout.affected(sorted({layout.package(path) for path, kind in kinds.items() if kind == "package"}))
         package_tests = () if units else tuple(f"test:{package}" for package in affected)
@@ -1029,11 +1066,13 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
         tui_kernel = (tui_kernel or bool(set(affected) & set(TUI_KERNEL_PACKAGES))
                       or not set(TUI_KERNEL_PACKAGES) <= set(layout.products))
         inline, note = inline_tests(changes, layout, affected, graph) if package_tests and graph else ((), "")
-        chosen = Selection(suites=True, sdk=sdk_affected, tui_kernel=tui_kernel, tui_rs=tui_rs, units=True,
-                           integration=cli_affected, product=cli_affected, release=cli_affected,
+        chosen = Selection(suites=True, sdk=sdk_affected, tui_kernel=tui_kernel, tui_rs=tui_rs, tui_macos=tui_macos,
+                           units=True, integration=cli_affected, product=cli_affected, release=cli_affected,
                            packages=affected, package_tests=package_tests, inline_tests=inline, inline_note=note)
     offline_eval = chosen.product and any(
-        kind not in ("docs", "script-test", "rust-tui") and not path.startswith("apps/cli/tests/")
+        kind not in ("docs", "script-test", "rust-tui")
+        and not path.startswith("apps/cli/tests/")
+        and not is_tui_cli_test_input(path)
         for path, kind in kinds.items()
     )
     chosen = replace(chosen, offline_eval=offline_eval,
@@ -1054,6 +1093,7 @@ def scope_outputs(scope: str, selection: Selection, doc_references: bool = True,
     return {
         "scope": scope, "suites": flag(selection.suites),
         "sdk": flag(selection.sdk), "tui_kernel": flag(selection.tui_kernel), "tui_rs": flag(selection.tui_rs),
+        "tui_macos": flag(selection.tui_macos),
         "units": flag(selection.units), "integration": flag(selection.integration),
         "product": flag(selection.product), "release": flag(selection.release),
         "offline_eval": flag(selection.offline_eval),
@@ -1237,6 +1277,7 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
              f"| SDK bindings | {run(chosen.sdk)} |",
              f"| Rust TUI on this tree's kernel | {run(chosen.tui_kernel)} |",
              f"| Rust TUI on its released kernel | {run(chosen.tui_rs)} |",
+             f"| Rust TUI on macOS | {run(chosen.tui_macos and (chosen.tui_kernel or chosen.tui_rs))} |",
              f"| Change scope replay | {run(chosen.replay)} |"]
     lines.extend(["", "| Status | Changed path | Path scope |", "|---|---|---|"])
     for status, path in changes[:200]:
@@ -1408,7 +1449,7 @@ def tests_run(root: Path, commit: str, scope: str, observed: Sequence[Change], l
     found = layout() if narrowed else None
     graph = suite_graph(files, read, found, parsed, optional_reader(root, f"{commit}^1")) if narrowed else None
     if scope == "bench":
-        chosen = Selection(suites=False, sdk=False, tui_kernel=False, tui_rs=False, units=False,
+        chosen = Selection(suites=False, sdk=False, tui_kernel=False, tui_rs=False, tui_macos=False, units=False,
                            integration=False, product=False, release=False, offline_eval=False)
     else:
         chosen = select(scope, observed, found, release_sources, requirement, graph if closures else None)
@@ -1670,8 +1711,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except Exception as exc:
             print(f"test closures unavailable, every suite test runs: {exc}", file=sys.stderr)
     try:
-        selection = select(scope, observed, layouts[-1] if layouts else None, inputs.release_sources,
-                           needed[-1] if needed else None, graph)
+        if reason.startswith(SCOPE_CHECK_FAILED) or any(status not in ("A", "M", "D") for status, _ in observed):
+            selection = select("full")
+        else:
+            selection = select(scope, observed, layouts[-1] if layouts else None, inputs.release_sources,
+                               needed[-1] if needed else None, graph)
     except Exception as exc:
         scope, reason = "full", f"full scope: the test selection failed: {exc}"
         selection = select(scope)

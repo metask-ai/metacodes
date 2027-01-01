@@ -176,6 +176,8 @@ pub enum FailedStart {
 
 const QUERY_REFUSED: &str = "error: --resume: ";
 const PICK_IN_A_TERMINAL: &str = " Run --resume in a terminal to pick one.";
+const OTHER_FOLDER_PREFIX: &str = "Found in another folder: ";
+const OTHER_FOLDER_SUFFIX: &str = ". Run `metacodes --resume` to pick and switch folders.";
 
 impl FailedStart {
     pub fn refusal(&self) -> String {
@@ -220,6 +222,22 @@ impl From<&FailedStart> for Failure {
                 let detail = detail.strip_prefix(QUERY_REFUSED).unwrap_or(detail);
                 let told = detail.lines().next().unwrap_or_default();
                 let told = told.strip_suffix(PICK_IN_A_TERMINAL).unwrap_or(told);
+                if let Some(after) = told
+                    .find(OTHER_FOLDER_PREFIX)
+                    .map(|pos| &told[pos + OTHER_FOLDER_PREFIX.len()..])
+                    && let Some(raw_folders) = after.strip_suffix(OTHER_FOLDER_SUFFIX)
+                {
+                    let localized = raw_folders
+                        .replace(
+                            "MetaWork (no folder)",
+                            crate::l10n::resume_folder_metawork_auto(),
+                        )
+                        .replace("unknown folder", crate::l10n::resume_folder_unknown());
+                    return Self {
+                        session_id: None,
+                        text: crate::l10n::resume_other_folder_hint(&clean(&localized)),
+                    };
+                }
                 Self {
                     session_id: None,
                     text: not_opened(query, clean(told.trim_end_matches(':'))),

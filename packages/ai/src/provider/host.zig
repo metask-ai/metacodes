@@ -50,6 +50,7 @@ pub const Host = struct {
     /// Owns every string the configured profiles point at. It must outlive the
     /// registry, which borrows them.
     custom: ?custom_provider.Definitions = null,
+    retired_custom: std.ArrayList(custom_provider.Definitions) = .empty,
     /// Own the strings of every provider catalog ingested at runtime, one
     /// arena per ingest, released only when the host ends.
     ///
@@ -121,6 +122,8 @@ pub const Host = struct {
         // first.
         self.registry.deinit();
         if (self.custom) |*definitions| definitions.deinit();
+        for (self.retired_custom.items) |*definitions| definitions.deinit();
+        self.retired_custom.deinit(allocator);
         for (self.catalog_arenas.items) |*arena| arena.deinit();
         self.catalog_arenas.deinit(allocator);
         self.config_bindings.deinit(allocator);
@@ -138,48 +141,93 @@ pub const Host = struct {
     pub fn adoptCustomProviders(self: *Host, text: []const u8) custom_provider.DefinitionError!void {
         var definitions = try custom_provider.parse(self.allocator, text);
         errdefer definitions.deinit();
+        try self.applyCustomDefinitions(&definitions, false);
+    }
 
-        // Everything is validated and capacity reserved *before* anything is
-        // mutated. A failure halfway through would otherwise leave the registry
-        // holding profiles that borrow this arena while the errdefer releases
-        // it — and re-adopting the same configuration would fail outright,
-        // which is what a second `/providers refresh` does.
+    pub fn adoptCustomProvidersLenient(self: *Host, text: []const u8) custom_provider.DefinitionError!void {
+        var definitions = try custom_provider.parseLenient(self.allocator, text);
+        errdefer definitions.deinit();
+        try self.applyCustomDefinitions(&definitions, true);
+        if (self.skippedCustomProviders().len > 0) self.noteStartupWarning(self.skippedCustomProviders()[0].err);
+    }
+
+    pub fn skippedCustomProviders(self: *const Host) []const custom_provider.SkippedEntry {
+        const definitions = if (self.custom) |*defs| defs else return &.{};
+        return definitions.skippedEntries();
+    }
+
+    fn applyCustomDefinitions(self: *Host, definitions: *custom_provider.Definitions, lenient: bool) custom_provider.DefinitionError!void {
+        var staged: std.ArrayList(profile_mod.ProviderProfile) = .empty;
+        defer staged.deinit(self.allocator);
+        try staged.ensureTotalCapacity(self.allocator, self.registry.profiles.items.len + definitions.profiles().len);
+        for (self.registry.profiles.items) |existing| {
+            const is_old_custom = if (self.custom) |*previous| blk: {
+                for (previous.profiles()) |old| {
+                    if (old.id.eql(existing.id)) break :blk true;
+                }
+                break :blk false;
+            } else false;
+            if (!is_old_custom) staged.appendAssumeCapacity(existing);
+        }
+
+        var accepted: std.ArrayList(profile_mod.ProviderProfile) = .empty;
+        defer accepted.deinit(self.allocator);
+        const def_arena = definitions.arena.allocator();
+
         for (definitions.profiles()) |built| {
-            // A definition named like a built-in provider (OpenRouter became
-            // one) is passed over alone, and said so: failing the whole
-            // section would take every other provider of the user's with it.
             if (self.isBuiltinId(built.id)) {
                 self.noteConfigShadowed(.custom_providers, built.id);
                 continue;
             }
-            self.registry.checkUpsert(built) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.DuplicateProviderId => error.DuplicateProviderId,
-                else => error.InvalidDocument,
+            const reg_err: ?custom_provider.DefinitionError = blk: {
+                profile_mod.validateProfile(built) catch break :blk error.InvalidDocument;
+                for (staged.items) |existing| {
+                    if (existing.id.eql(built.id)) break :blk error.DuplicateProviderId;
+                    if (existing.matchesName(built.id.slice())) break :blk error.InvalidDocument;
+                    for (built.aliases) |alias| {
+                        if (existing.matchesName(alias)) break :blk error.InvalidDocument;
+                    }
+                }
+                for (built.aliases, 0..) |alias, index| {
+                    if (built.id.eqlText(alias)) break :blk error.InvalidDocument;
+                    for (built.aliases[index + 1 ..]) |other| {
+                        if (std.mem.eql(u8, alias, other)) break :blk error.InvalidDocument;
+                    }
+                }
+                break :blk null;
             };
-        }
-        self.registry.reserve(definitions.profiles().len) catch return error.OutOfMemory;
-
-        // From here nothing fails, so the swap is atomic.
-        for (definitions.profiles()) |built| {
-            if (self.isBuiltinId(built.id)) continue;
-            self.registry.upsertAssumeCapacity(built);
-        }
-        if (self.custom) |*previous| {
-            // A provider the configuration no longer declares must be dropped
-            // before its arena is released, or the registry keeps a profile
-            // pointing into freed memory.
-            for (previous.profiles()) |old| {
-                if (definitions.find(old.id.slice()) == null) _ = self.registry.removeRuntime(old.id);
+            if (reg_err) |err| {
+                if (!lenient) return err;
+                const name = def_arena.dupe(u8, built.id.slice()) catch return error.OutOfMemory;
+                try definitions.skipped.append(self.allocator, .{ .name = name, .err = err });
+                continue;
             }
-            previous.deinit();
+            try accepted.append(self.allocator, built);
+            staged.appendAssumeCapacity(built);
         }
-        self.custom = definitions;
-        try self.refreshCatalog();
-    }
 
-    fn refreshCatalog(self: *Host) custom_provider.DefinitionError!void {
-        self.refresh() catch return error.OutOfMemory;
+        if (self.custom != null) try self.retired_custom.ensureUnusedCapacity(self.allocator, 1);
+        self.registry.reserve(accepted.items.len) catch return error.OutOfMemory;
+
+        const effective = registry_mod.CatalogOptions{
+            .revision = self.catalog.revision.next(),
+            .credential_bindings = self.config_bindings.items,
+            .excluded_providers = self.config_exclusions.items,
+        };
+        const rebuilt = registry_mod.OfferCatalog.build(self.allocator, staged.items, effective) catch return error.OutOfMemory;
+
+        self.registry.profiles.clearRetainingCapacity();
+        self.registry.profiles.appendSliceAssumeCapacity(staged.items);
+        if (self.custom) |previous| self.retired_custom.appendAssumeCapacity(previous);
+        definitions.list.deinit(self.allocator);
+        definitions.list = accepted;
+        accepted = .empty;
+        self.custom = definitions.*;
+        definitions.* = .{ .arena = std.heap.ArenaAllocator.init(self.allocator) };
+        if (self.retired) |*old| old.deinit();
+        self.retired = self.catalog;
+        self.catalog = rebuilt;
+        self.kernel.adoptCatalog(&self.catalog);
     }
 
     pub const IngestError = openrouter.AdapterError || bedrock_catalog.AdapterError || registry_mod.RegisterError;
@@ -310,14 +358,8 @@ pub const Host = struct {
         return entries.len;
     }
 
-    /// Which wire protocols an ingested Metask inventory offers.
     pub const MetaskWires = enum {
-        /// The historical Messages route only: the API-key path, whose
-        /// session transport is Messages and whose key was never shown to
-        /// serve Chat Completions. One route per model also keeps
-        /// `/model use <id>` unambiguous there.
         messages,
-        /// Messages and Chat Completions: the authenticated session gateway.
         messages_and_chat,
     };
 
@@ -434,9 +476,6 @@ pub const Host = struct {
         const channel = try scratch.create(profile_mod.ChannelDescriptor);
         channel.* = metask_profile.PROFILE.channels[0];
         channel.base_url = try scratch.dupe(u8, std.mem.trimEnd(u8, gateway_origin, "/"));
-        // The compiled profile intentionally retains only the historical
-        // Messages route so model-only legacy selections stay unambiguous.
-        // An authenticated session gateway opts into both wire protocols.
         const routes = try scratch.alloc(profile_mod.ProtocolRoute, switch (wires) {
             .messages => 1,
             .messages_and_chat => 2,
@@ -853,7 +892,7 @@ pub const Host = struct {
     pub fn adoptDurableState(self: *Host, store: *const config_store.Store) void {
         if (store.readText()) |text| {
             defer self.allocator.free(text);
-            self.adoptCustomProviders(text) catch |err| self.noteStartupWarning(err);
+            self.adoptCustomProvidersLenient(text) catch |err| self.noteStartupWarning(err);
             self.ingestConfiguredCatalogs(text) catch |err| self.noteStartupWarning(err);
         } else |err| self.noteStartupWarning(err);
 
@@ -955,7 +994,7 @@ test "the www gateway's catalog leaves out a model it serves on neither route, a
     try std.testing.expectEqual(@as(usize, 2), seen);
 }
 
-test "the www gateway offers a model it serves only on Chat Completions on the Chat route alone; the API-key route leaves it out" {
+test "the www gateway offers a model it serves only on Chat Completions on the Chat route alone; .messages leaves it out" {
     const a = std.testing.allocator;
     const document =
         \\{"object":"list","data":[
@@ -1644,6 +1683,243 @@ test "a startup stage that does not apply records why" {
 
     // And the built-in providers still work.
     try std.testing.expect(host.kernel.catalogSnapshot().items().len > 0);
+}
+
+test "adoptDurableState isolates invalid custom provider entries" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const config_text =
+        \\{"custom_providers": {
+        \\  "broken-relay": {"channels": [{"id":"c","base_url":"https://bad.example.com/v1","protocol":"openai_chat"}]},
+        \\  "good-a": {"channels": [{"id":"c","base_url":"https://a.example.com/v1","protocol":"openai_chat"}],
+        \\             "models": [{"request_model_id":"m-a"}]},
+        \\  "good-b": {"channels": [{"id":"c","base_url":"https://b.example.com/v1","protocol":"openai_chat"}],
+        \\             "models": [{"request_model_id":"m-b"}]}}}
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = config_text });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var store = try config_store.Store.initHome(a, root);
+    defer store.deinit();
+
+    const host = try Host.create(a);
+    defer host.destroy();
+    host.adoptDurableState(&store);
+
+    try std.testing.expect(host.registry.find("good-a") != null);
+    try std.testing.expect(host.registry.find("good-b") != null);
+    try std.testing.expect(host.registry.find("broken-relay") == null);
+    try std.testing.expect(host.startup_warning != null);
+    try std.testing.expectEqual(@as(usize, 1), host.skippedCustomProviders().len);
+    try std.testing.expectEqualStrings("broken-relay", host.skippedCustomProviders()[0].name);
+    try std.testing.expectEqual(error.NoModels, host.skippedCustomProviders()[0].err);
+}
+
+test "adoptDurableState isolates alias-colliding custom providers in both orders" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        \\{"custom_providers": {
+        \\  "colliding": {"aliases": ["metask"],
+        \\                "channels": [{"id":"c","base_url":"https://bad.example.com/v1","protocol":"openai_chat"}],
+        \\                "models": [{"request_model_id":"m-bad"}]},
+        \\  "good-relay": {"channels": [{"id":"c","base_url":"https://good.example.com/v1","protocol":"openai_chat"}],
+        \\                 "models": [{"request_model_id":"m-good"}]}}}
+        ,
+        \\{"custom_providers": {
+        \\  "good-relay": {"channels": [{"id":"c","base_url":"https://good.example.com/v1","protocol":"openai_chat"}],
+        \\                 "models": [{"request_model_id":"m-good"}]},
+        \\  "colliding": {"aliases": ["metask"],
+        \\                "channels": [{"id":"c","base_url":"https://bad.example.com/v1","protocol":"openai_chat"}],
+        \\                "models": [{"request_model_id":"m-bad"}]}}}
+    };
+    for (cases) |config_text| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = config_text });
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+        var store = try config_store.Store.initHome(a, root);
+        defer store.deinit();
+
+        const host = try Host.create(a);
+        defer host.destroy();
+        host.adoptDurableState(&store);
+
+        try std.testing.expect(host.registry.find("good-relay") != null);
+        try std.testing.expect(host.registry.find("colliding") == null);
+        try std.testing.expectEqual(@as(usize, 1), host.skippedCustomProviders().len);
+        try std.testing.expectEqualStrings("colliding", host.skippedCustomProviders()[0].name);
+        try std.testing.expect(host.startup_warning != null);
+    }
+}
+
+test "strict adoptCustomProviders rejects cross-candidate alias and id collisions in both orders" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        \\{"custom_providers": {
+        \\  "alpha": {"aliases": ["shared"],
+        \\            "channels": [{"id":"c","base_url":"https://a.example.com/v1","protocol":"openai_chat"}],
+        \\            "models": [{"request_model_id":"m-a"}]},
+        \\  "beta": {"aliases": ["shared"],
+        \\           "channels": [{"id":"c","base_url":"https://b.example.com/v1","protocol":"openai_chat"}],
+        \\           "models": [{"request_model_id":"m-b"}]}}}
+        ,
+        \\{"custom_providers": {
+        \\  "beta": {"aliases": ["shared"],
+        \\           "channels": [{"id":"c","base_url":"https://b.example.com/v1","protocol":"openai_chat"}],
+        \\           "models": [{"request_model_id":"m-b"}]},
+        \\  "alpha": {"aliases": ["shared"],
+        \\            "channels": [{"id":"c","base_url":"https://a.example.com/v1","protocol":"openai_chat"}],
+        \\            "models": [{"request_model_id":"m-a"}]}}}
+        ,
+        \\{"custom_providers": {
+        \\  "alpha": {"channels": [{"id":"c","base_url":"https://a.example.com/v1","protocol":"openai_chat"}],
+        \\            "models": [{"request_model_id":"m-a"}]},
+        \\  "beta": {"aliases": ["alpha"],
+        \\           "channels": [{"id":"c","base_url":"https://b.example.com/v1","protocol":"openai_chat"}],
+        \\           "models": [{"request_model_id":"m-b"}]}}}
+        ,
+        \\{"custom_providers": {
+        \\  "beta": {"aliases": ["alpha"],
+        \\           "channels": [{"id":"c","base_url":"https://b.example.com/v1","protocol":"openai_chat"}],
+        \\           "models": [{"request_model_id":"m-b"}]},
+        \\  "alpha": {"channels": [{"id":"c","base_url":"https://a.example.com/v1","protocol":"openai_chat"}],
+        \\            "models": [{"request_model_id":"m-a"}]}}}
+    };
+    for (cases) |config_text| {
+        const host = try Host.create(a);
+        defer host.destroy();
+        const before = host.kernel.catalogSnapshot().items().len;
+        try std.testing.expectError(error.InvalidDocument, host.adoptCustomProviders(config_text));
+        try std.testing.expect(host.registry.find("alpha") == null);
+        try std.testing.expect(host.registry.find("beta") == null);
+        try std.testing.expectEqual(before, host.kernel.catalogSnapshot().items().len);
+    }
+}
+
+test "adoptCustomProvidersLenient keeps first entry and skips colliding custom sibling" {
+    const a = std.testing.allocator;
+    const config_text =
+        \\{"custom_providers": {
+        \\  "alpha": {"aliases": ["shared"],
+        \\            "channels": [{"id":"c","base_url":"https://a.example.com/v1","protocol":"openai_chat"}],
+        \\            "models": [{"request_model_id":"m-a"}]},
+        \\  "beta": {"aliases": ["shared"],
+        \\           "channels": [{"id":"c","base_url":"https://b.example.com/v1","protocol":"openai_chat"}],
+        \\           "models": [{"request_model_id":"m-b"}]}}}
+    ;
+    const host = try Host.create(a);
+    defer host.destroy();
+    try host.adoptCustomProvidersLenient(config_text);
+    try std.testing.expect(host.registry.find("alpha") != null);
+    try std.testing.expect(host.registry.find("beta") == null);
+    try std.testing.expectEqual(@as(usize, 1), host.skippedCustomProviders().len);
+    try std.testing.expectEqualStrings("beta", host.skippedCustomProviders()[0].name);
+    try std.testing.expectEqual(error.InvalidDocument, host.skippedCustomProviders()[0].err);
+    try std.testing.expect(host.startup_warning != null);
+}
+
+test "adoptCustomProviders and adoptCustomProvidersLenient remain atomic on OutOfMemory" {
+    const a = std.testing.allocator;
+    const initial_text =
+        \\{"custom_providers": {
+        \\  "old-relay": {"channels": [{"id":"c","base_url":"https://old.example.com/v1","protocol":"openai_chat"}],
+        \\                "models": [{"request_model_id":"m-old"}]}}}
+    ;
+    const replacement_text =
+        \\{"custom_providers": {
+        \\  "new-relay": {"channels": [{"id":"c","base_url":"https://new.example.com/v1","protocol":"openai_chat"}],
+        \\                "models": [{"request_model_id":"m-new"}]}}}
+    ;
+    for ([_]bool{ false, true }) |lenient| {
+        var fail_index: usize = 0;
+        var saw_success = false;
+        while (fail_index < 256) : (fail_index += 1) {
+            var backing = std.testing.FailingAllocator.init(a, .{ .fail_index = std.math.maxInt(usize) });
+            const host = try Host.create(backing.allocator());
+            defer host.destroy();
+            try host.adoptCustomProviders(initial_text);
+            const before_rev = host.catalog.revision.value();
+            const before_count = host.registry.profiles.items.len;
+            const before_catalog_count = host.kernel.catalogSnapshot().items().len;
+
+            backing.fail_index = backing.alloc_index + fail_index;
+            const result = if (lenient)
+                host.adoptCustomProvidersLenient(replacement_text)
+            else
+                host.adoptCustomProviders(replacement_text);
+            if (result) |_| {
+                try std.testing.expect(host.registry.find("new-relay") != null);
+                try std.testing.expect(host.registry.find("old-relay") == null);
+                try std.testing.expectEqual(before_rev + 1, host.catalog.revision.value());
+                saw_success = true;
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expect(host.registry.find("old-relay") != null);
+                try std.testing.expect(host.registry.find("new-relay") == null);
+                try std.testing.expectEqual(before_rev, host.catalog.revision.value());
+                try std.testing.expectEqual(before_count, host.registry.profiles.items.len);
+                try std.testing.expectEqual(before_catalog_count, host.kernel.catalogSnapshot().items().len);
+            }
+            backing.fail_index = std.math.maxInt(usize);
+        }
+        try std.testing.expect(saw_success);
+    }
+}
+
+test "retired catalog custom offer strings remain valid after replacement" {
+    const a = std.testing.allocator;
+    const host = try Host.create(a);
+    defer host.destroy();
+
+    try host.adoptCustomProviders(
+        \\{"custom_providers": {
+        \\  "alpha": {"channels": [{"id":"c","base_url":"https://a.example.com/v1","protocol":"openai_chat"}],
+        \\            "models": [{"request_model_id":"m-old","display_name":"Old Model"}]}}}
+    );
+    const old_offer = for (host.catalog.items()) |item| {
+        if (item.provider_id.eqlText("alpha")) break item;
+    } else return error.MissingOldOffer;
+
+    try host.adoptCustomProviders(
+        \\{"custom_providers": {
+        \\  "beta": {"channels": [{"id":"c","base_url":"https://b.example.com/v1","protocol":"openai_chat"}],
+        \\           "models": [{"request_model_id":"m-new","display_name":"New Model"}]}}}
+    );
+
+    try std.testing.expectEqualStrings("m-old", old_offer.request_model_id);
+    try std.testing.expectEqualStrings("Old Model", old_offer.display_name);
+    try std.testing.expect(host.registry.find("beta") != null);
+    try std.testing.expect(host.registry.find("alpha") == null);
+}
+
+test "replacement transfers an alias from a removed custom provider in strict and lenient modes" {
+    const a = std.testing.allocator;
+    const v1 =
+        \\{"custom_providers": {
+        \\  "alpha": {"aliases": ["shared"],
+        \\            "channels": [{"id":"c","base_url":"https://a.example.com/v1","protocol":"openai_chat"}],
+        \\            "models": [{"request_model_id":"m-a"}]}}}
+    ;
+    const v2 =
+        \\{"custom_providers": {
+        \\  "beta": {"aliases": ["shared"],
+        \\           "channels": [{"id":"c","base_url":"https://b.example.com/v1","protocol":"openai_chat"}],
+        \\           "models": [{"request_model_id":"m-b"}]}}}
+    ;
+    for ([_]bool{ false, true }) |lenient| {
+        const host = try Host.create(a);
+        defer host.destroy();
+        if (lenient) try host.adoptCustomProvidersLenient(v1) else try host.adoptCustomProviders(v1);
+        try std.testing.expect(host.registry.find("shared").?.id.eqlText("alpha"));
+        if (lenient) try host.adoptCustomProvidersLenient(v2) else try host.adoptCustomProviders(v2);
+        try std.testing.expect(host.registry.find("alpha") == null);
+        try std.testing.expect(host.registry.find("beta") != null);
+        try std.testing.expect(host.registry.find("shared").?.id.eqlText("beta"));
+        try std.testing.expectEqual(@as(usize, 0), host.skippedCustomProviders().len);
+    }
 }
 
 /// Forwards to `child` but overwrites every freed block first, so a read of

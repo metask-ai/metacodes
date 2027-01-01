@@ -93,7 +93,13 @@ fn quit(s: &mut Session) {
         s.footer().contains("Press Ctrl-C again to exit")
     });
     s.send(CTRL_C);
-    assert_eq!(s.wait_exit(), 0);
+    let (code, signal) = s.wait_end();
+    assert_eq!(
+        (code, signal.as_deref()),
+        (0, None),
+        "unexpected exit\n{}",
+        s.dump()
+    );
     assert!(
         !s.screen().alternate_screen(),
         "still on the alternate screen"
@@ -138,6 +144,7 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
         "{}",
         s.dump()
     );
+    assert!(!boxed_text(&s.lines()).contains("Actual"), "{}", s.dump());
     assert!(!target.exists());
     std::thread::sleep(std::time::Duration::from_millis(450));
     s.send(b"y");
@@ -184,6 +191,90 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
         "resume hint must not expose 24-hex session id: {hint_line}"
     );
     assert_eq!(provider.bodies().len(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_permission_box_names_the_file_a_write_through_a_link_really_reaches() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let outside_dir = tempfile::tempdir().expect("outside");
+    let workspace = dir.path().canonicalize().expect("canonical");
+    let outside = outside_dir.path().canonicalize().expect("canonical");
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, "outside the workspace\n").expect("victim");
+    let real_in = workspace.join("real-in.txt");
+    std::fs::write(&real_in, "inside\n").expect("real-in");
+    let link_out = workspace.join("link-out.txt");
+    let link_in = workspace.join("link-in.txt");
+    std::os::unix::fs::symlink(&victim, &link_out).expect("link out");
+    std::os::unix::fs::symlink(&real_in, &link_in).expect("link in");
+    let plain = workspace.join("plain.txt");
+    let write = |path: &std::path::Path| {
+        Step::Tool(
+            "Write".into(),
+            json!({"file_path": path.display().to_string(), "content": "new\n"}),
+        )
+    };
+    let provider = MockProvider::start(vec![
+        write(&link_out),
+        write(&link_in),
+        write(&plain),
+        Step::Text("三次都问过了。".into()),
+    ]);
+    let squeeze = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    s.send_slowly(&[b"g", b"o"]);
+    s.wait_for("draft", |s| s.draft_lines().concat() == "go");
+    s.send(ENTER);
+
+    let mut boxes = Vec::new();
+    for (i, name) in ["link-out.txt", "link-in.txt", "plain.txt"]
+        .into_iter()
+        .enumerate()
+    {
+        s.wait_for(name, |s| {
+            s.status().contains("dialog") && squeeze(&boxed_text(&s.lines())).contains(name)
+        });
+        boxes.push(squeeze(&boxed_text(&s.lines())));
+        s.send(b"\x1b");
+        let declined = i + 1;
+        s.wait_to_show("declined write", declined, |s| {
+            s.lines()
+                .iter()
+                .filter(|line| line.contains("user declined 'Write' via prompt"))
+                .count()
+        });
+    }
+    s.wait_for("final answer", |s| screen_has(s, "⏺ 三次都问过了。"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+
+    let outside_line = squeeze(&format!(
+        "Actual file (outside the workspace): {}",
+        victim.display()
+    ));
+    assert!(boxes[0].contains(&outside_line), "{}", boxes[0]);
+    assert!(
+        boxes[1].contains(&squeeze(&format!("Actual file: {}", real_in.display()))),
+        "{}",
+        boxes[1]
+    );
+    assert!(!boxes[1].contains("outsidetheworkspace"), "{}", boxes[1]);
+    assert!(!boxes[2].contains("Actualfile"), "{}", boxes[2]);
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("victim"),
+        "outside the workspace\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&real_in).expect("real-in"),
+        "inside\n"
+    );
+    assert!(!plain.exists());
+    quit(&mut s);
 }
 
 #[test]
@@ -362,7 +453,6 @@ fn a_line_feed_between_two_letters_is_a_line_break_and_enter_sends_one_message()
 
 #[test]
 fn a_piped_line_ending_in_a_line_feed_is_sent_as_one_message() {
-    use std::io::Write;
     let state = tempfile::tempdir().expect("state");
     let home = tempfile::tempdir().expect("home");
     let work = tempfile::tempdir().expect("workspace");
@@ -390,12 +480,7 @@ fn a_piped_line_ending_in_a_line_feed_is_sent_as_one_message() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(b"hi\n")
-        .expect("write");
+    write_stdin(&mut child, b"hi\n");
     let out = child.wait_with_output().expect("run");
     let shown = format!(
         "{}{}",
@@ -706,7 +791,6 @@ fn a_stored_password_never_reaches_the_output_transcript_hooks_file_changes_or_a
     if kernel_support::skip_below_abi_revision(36) {
         return;
     }
-    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let state = tempfile::tempdir().expect("state");
     let home = tempfile::tempdir().expect("home");
@@ -779,12 +863,7 @@ fn a_stored_password_never_reaches_the_output_transcript_hooks_file_changes_or_a
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(b"read the password\n")
-        .expect("write");
+    write_stdin(&mut child, b"read the password\n");
     let out = child.wait_with_output().expect("run");
     let shown = format!(
         "{}{}",
@@ -998,6 +1077,9 @@ fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
     assert!(provider.bodies().is_empty(), "{:?}", provider.bodies());
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    s.wait_for("exit hint cleared", |s| {
+        !s.footer().contains("Press Ctrl-C again to exit")
+    });
     quit(&mut s);
 
     let (mut s, _state) = slow_mcp_session(&provider);
@@ -1008,6 +1090,9 @@ fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
     );
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    s.wait_for("exit hint cleared", |s| {
+        !s.footer().contains("Press Ctrl-C again to exit")
+    });
     let sent = std::time::Instant::now();
     quit(&mut s);
     assert!(
@@ -1185,6 +1270,9 @@ fn a_held_run_lease_refuses_the_turn_with_the_holder_pid_and_the_tui_stays_up() 
         s.wait_for("typing still works", |s| s.draft_lines().concat() == "x");
         s.send(CTRL_C);
         s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+        s.wait_for("exit hint cleared", |s| {
+            !s.footer().contains("Press Ctrl-C again to exit")
+        });
     });
     assert!(provider.bodies().is_empty());
     drop(lease);
@@ -1428,6 +1516,22 @@ fn has_session_id(text: &str) -> bool {
     })
 }
 
+fn write_stdin(child: &mut std::process::Child, stdin: &[u8]) {
+    use std::io::Write;
+    let mut input = child.stdin.take().expect("stdin");
+    match input.write_all(stdin) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(err) => panic!("write: {err}"),
+    }
+    match input.flush() {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(err) => panic!("flush: {err}"),
+    }
+    drop(input);
+}
+
 fn piped_run(
     provider: &MockProvider,
     state: &std::path::Path,
@@ -1436,7 +1540,6 @@ fn piped_run(
     extra: &[&str],
     stdin: &[u8],
 ) -> std::process::Output {
-    use std::io::Write;
     let mut args = vec![
         "--provider".to_string(),
         "anthropic".to_string(),
@@ -1462,12 +1565,7 @@ fn piped_run(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(stdin)
-        .expect("write");
+    write_stdin(&mut child, stdin);
     child.wait_with_output().expect("run")
 }
 
@@ -1696,16 +1794,17 @@ fn a_bare_resume_in_a_terminal_lists_the_real_saved_sessions_and_enter_resumes_t
         Step::Text("resumed reply".into()),
     ]);
     let mut dir = tempfile::tempdir().expect("workspace");
-    for prompt in ["older notes", "fix the build"] {
+    for (prompt, answer) in [
+        ("older notes", "⏺ older reply"),
+        ("fix the build", "⏺ latest reply"),
+    ] {
         let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
         s.wait_for("first frame", |s| s.status().contains("input"));
+        let asked = provider.bodies().len();
         type_line(&mut s, prompt);
-        s.wait_for("run ended", |s| {
-            s.status().contains("input") && !provider.bodies().is_empty()
-        });
-        s.wait_for("answer", |s| {
-            screen_has(s, "⏺ older reply") || screen_has(s, "⏺ latest reply")
-        });
+        s.wait_for("request", |_| provider.bodies().len() > asked);
+        s.wait_for("answer", |s| screen_has(s, answer));
+        s.wait_for("run ended", |s| s.status().contains("input"));
         dir = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
         quit(&mut s);
     }
@@ -2083,4 +2182,46 @@ fn a_resumed_session_stuck_on_an_oversized_unanswered_message_is_freed_by_rewind
         "{texts:#?}"
     );
     assert!(saved_transcripts_with_mark(state.path()).is_empty());
+}
+
+#[test]
+#[cfg(unix)]
+fn enter_while_waiting_for_background_job_ends_wait_and_sends_message() {
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![
+        Step::Tool(
+            "Bash".into(),
+            json!({"command": "sleep 30", "run_in_background": true}),
+        ),
+        Step::Text("started bg".into()),
+        Step::Text("got follow up".into()),
+    ]);
+    let mut spec = kernel_spawn(&provider, state.path(), None);
+    for arg in &mut spec.args {
+        if arg == "default" {
+            *arg = "bypass".to_string();
+        }
+    }
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "start bg");
+    s.wait_for("waiting for background job", |s| {
+        screen_has(s, "waiting for background job")
+    });
+    type_line(&mut s, "next prompt");
+    let replied = s.try_wait_for(std::time::Duration::from_secs(5), |s| {
+        screen_has(s, "⏺ got follow up")
+    });
+    assert!(
+        replied,
+        "pressing Enter while waiting for background job did not end the wait\n{}",
+        s.dump()
+    );
+    s.wait_for("waiting for background job again", |s| {
+        s.status().contains("generating") && screen_has(s, "waiting for background job")
+    });
+    s.send(CTRL_C);
+    s.wait_for("idle after interrupt", |s| s.status().contains("input"));
+    quit(&mut s);
 }

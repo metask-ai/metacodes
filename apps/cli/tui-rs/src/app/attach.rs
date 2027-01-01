@@ -405,6 +405,12 @@ pub struct ListWatch {
     checked_at: Option<Instant>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingModel {
+    pub session_id: Option<String>,
+    pub effect: Effect,
+}
+
 #[derive(Debug)]
 pub struct Share {
     pub on: bool,
@@ -413,6 +419,8 @@ pub struct Share {
     pub list: ListWatch,
     pub gate: gate::Gate,
     pub notice: Option<String>,
+    pub pending_model: Option<PendingModel>,
+    wait_notice_cell: Option<usize>,
     pub saving: bool,
     pub turn_at_risk: bool,
     kept_notices: Vec<Cell>,
@@ -441,6 +449,8 @@ impl Default for Share {
             list: ListWatch::default(),
             gate: gate::Gate::new(gate::Timing::INTERACTIVE),
             notice: None,
+            pending_model: None,
+            wait_notice_cell: None,
             saving: false,
             turn_at_risk: false,
             kept_notices: Vec::new(),
@@ -1044,7 +1054,7 @@ fn restore_draft(state: &mut UiState) {
     settle_typing(state);
     let restored = kept.before(boxed_draft(state));
     clear_box(state);
-    state.set_draft(&restored.text);
+    state.set_draft_restored(&restored.text);
     let cursor = restored
         .cursor
         .saturating_sub(usize::from(state.shell_mode));
@@ -1095,6 +1105,7 @@ pub fn open(state: &mut UiState, target: OpenTarget) -> Vec<Effect> {
     {
         return Vec::new();
     }
+    discard_pending_model_unless(&mut state.share, &target.id);
     let mut fx = withdraw(state, None);
     fx.push(act(Act::Look(target)));
     fx.push(Effect::Redraw);
@@ -1205,6 +1216,8 @@ fn not_opened(state: &mut UiState, target: &OpenTarget, why: &str) -> Vec<Effect
             return vec![Effect::Redraw];
         }
     }
+    discard_pending_model(&mut state.share);
+    clear_wait_notice(&mut state.share);
     sessions::not_opened(state, &target.id, &target.line, why)
 }
 
@@ -1216,6 +1229,8 @@ fn back_to_the_list(state: &mut UiState, target: &OpenTarget, why: &str) -> Vec<
     if viewed || state.start != Start::Settled {
         return not_opened(state, target, why);
     }
+    discard_pending_model(&mut state.share);
+    clear_wait_notice(&mut state.share);
     super::give_back_queued(state);
     state.share.list_notice = Some(sessions::shown(why));
     vec![
@@ -1227,6 +1242,7 @@ fn back_to_the_list(state: &mut UiState, target: &OpenTarget, why: &str) -> Vec<
 }
 
 const NOT_FOUND: &str = "session_not_found";
+const DELETED: &str = "this session was deleted in another app";
 
 fn looked(
     state: &mut UiState,
@@ -1236,7 +1252,7 @@ fn looked(
 ) -> Vec<Effect> {
     let seen = match seen {
         Ok(Some(seen)) => seen,
-        Ok(None) => return not_opened(state, &target, NOT_FOUND),
+        Ok(None) => return not_opened(state, &target, DELETED),
         Err(why) => return not_opened(state, &target, &why),
     };
     let handing = seen.request.as_ref().is_some_and(|r| !r.mine);
@@ -1274,7 +1290,7 @@ pub fn answered(state: &mut UiState, answer: Answer) -> Vec<Effect> {
             seen,
         } => match seen {
             Ok(Some(seen)) => view(state, target, seen, handing),
-            Ok(None) => not_opened(state, &target, NOT_FOUND),
+            Ok(None) => not_opened(state, &target, DELETED),
             Err(why) => not_opened(state, &target, &why),
         },
         Answer::Probed { session_id, seen } => {
@@ -1501,7 +1517,7 @@ fn probed(state: &mut UiState, seen: Result<Option<Probed>, String>) -> Vec<Effe
     if released.is_some() {
         state.share.notice = released;
         fx.push(Effect::Redraw);
-    } else if state.share.read_only() {
+    } else if state.share.read_only() && state.share.pending_model.is_none() {
         state.share.notice = None;
     }
     if changed || retitled || state.share.shows_card() {
@@ -1584,6 +1600,7 @@ fn rebuild(state: &mut UiState, mut messages: Vec<SavedMessage>) {
     state.transcript.clear();
     state.tool_cells.clear();
     state.segment_cell = None;
+    state.share.wait_notice_cell = None;
     state.push_banner();
     super::replay(state, &messages);
 }
@@ -1853,7 +1870,10 @@ fn read_finished(
         }) if waited == job => {
             return match result {
                 Ok(content) => viewing(state, target, seen, handing, content),
-                Err(why) => not_opened(state, &target, &why),
+                Err(why) => {
+                    discard_pending_model(&mut state.share);
+                    not_opened(state, &target, &why)
+                }
             };
         }
         Some(Opening::Rereading {
@@ -1868,14 +1888,19 @@ fn read_finished(
                     let wakeups = state.share.wakeups;
                     let mut fx =
                         sessions::resumed(state, &target.line, &content.messages, target.untitled);
+                    clear_wait_notice(&mut state.share);
                     state.share.on_screen = Some(target.id.clone());
                     state.pending_cron = waiting;
                     state.wakeup_stop_owed = stop_owed;
                     state.share.wakeups = wakeups;
+                    fx.extend(take_pending_model(state, &target.id));
                     fx.extend(title_after(state, &target));
                     fx
                 }
-                Err(why) => not_opened(state, &target, &why),
+                Err(why) => {
+                    discard_pending_model(&mut state.share);
+                    not_opened(state, &target, &why)
+                }
             };
         }
         other => state.share.opening = other,
@@ -1931,8 +1956,13 @@ fn viewing(
     viewer.shown = shown;
     super::give_back(state, dropped);
     repeat_notices_after_opening(state);
+    let shown_id = viewer.target.id.clone();
     state.share.become_viewer(viewer);
-    state.share.notice = None;
+    discard_pending_model_unless(&mut state.share, &shown_id);
+    clear_wait_notice(&mut state.share);
+    if state.share.pending_model.is_none() {
+        state.share.notice = None;
+    }
     fx.extend(super::feedback::new_session(state));
     fx.push(Effect::ClearAndRedraw);
     fx
@@ -2028,8 +2058,13 @@ fn cancel_opening(state: &mut UiState) -> Vec<Effect> {
             state.share.opening = Some(adopting);
             return Vec::new();
         }
-        Some(Opening::Viewing { .. } | Opening::Rereading { .. }) => {}
+        Some(Opening::Viewing { .. } | Opening::Rereading { .. }) => {
+            discard_pending_model(&mut state.share);
+            clear_wait_notice(&mut state.share);
+        }
         Some(Opening::Locking { job, target, how }) => {
+            discard_pending_model(&mut state.share);
+            clear_wait_notice(&mut state.share);
             let reported = state
                 .share
                 .viewer()
@@ -2096,8 +2131,14 @@ fn refused(state: &mut UiState, target: OpenTarget, how: How, refusal: OpenRefus
             OpenRefusal::InUse | OpenRefusal::HandingOver => {
                 vec![act(Act::LookToView { target, handing })]
             }
-            OpenRefusal::Busy(why) => back_to_the_list(state, &target, &why),
-            OpenRefusal::Failed(why) => not_opened(state, &target, &why),
+            OpenRefusal::Busy(why) => {
+                discard_pending_model(&mut state.share);
+                back_to_the_list(state, &target, &why)
+            }
+            OpenRefusal::Failed(why) => {
+                discard_pending_model(&mut state.share);
+                not_opened(state, &target, &why)
+            }
         };
     }
     let mut fx = take_back(state, &target, how);
@@ -2129,7 +2170,15 @@ fn adopted(state: &mut UiState, result: Result<(), String>) -> Vec<Effect> {
     if let Err(why) = result {
         return refused(state, target, how, OpenRefusal::Failed(why));
     }
-    state.share.notice = None;
+    let same_pending = state
+        .share
+        .pending_model
+        .as_ref()
+        .is_some_and(|pending| pending.session_id.as_deref() == Some(target.id.as_str()));
+    clear_wait_notice(&mut state.share);
+    if !same_pending {
+        state.share.notice = None;
+    }
     state.share.unreleased = None;
     let on_screen = Some(target.id.clone());
     let same = state
@@ -2147,6 +2196,7 @@ fn adopted(state: &mut UiState, result: Result<(), String>) -> Vec<Effect> {
         state.share.become_syncing(syncing);
         return fx;
     }
+    discard_pending_model_unless(&mut state.share, &target.id);
     let mut syncing = match std::mem::take(&mut state.share.attachment) {
         Attachment::Viewer(viewer) => viewer.switched(target, how, Stage::Settling),
         Attachment::Writer(Writer::Ready(ready)) => ready.switched(target, how, Stage::Settling),
@@ -2288,6 +2338,9 @@ fn confirm_finished(
 
 fn sync_failed(state: &mut UiState, mut syncing: Syncing, why: String) -> Vec<Effect> {
     let now = state.clock;
+    if matches!(syncing.how, How::Switch | How::Fork(_)) {
+        discard_pending_model(&mut state.share);
+    }
     if let How::Send(held) = &syncing.how {
         give_back(state, held.clone());
     }
@@ -2323,6 +2376,7 @@ fn synced(state: &mut UiState, settled: goal::Settled) -> Vec<Effect> {
     let (how, app, target) = (how.clone(), app.clone(), target.clone());
     let ready = syncing.confirmed();
     state.share.become_ready(ready);
+    clear_wait_notice(&mut state.share);
     state.goal_status = settled.status;
     let mut fx = vec![super::reports::ask(
         super::reports::Purpose::RefreshContext,
@@ -2361,6 +2415,7 @@ fn synced(state: &mut UiState, settled: goal::Settled) -> Vec<Effect> {
         How::Send(Held::Mode(mode)) => fx.push(Effect::SetPermissionMode(mode)),
         How::Switch | How::Fork(_) | How::Takeover { .. } | How::Retry => {}
     }
+    fx.extend(take_pending_model(state, &target.id));
     fx.push(Effect::RedrawNow);
     fx
 }
@@ -2502,7 +2557,9 @@ fn prepared(state: &mut UiState, job: JobId, result: Result<Prepared, String>) -
                 wakeups,
             })];
         }
-        Ok(Prepared::NotReady(refusal)) => Unprepared::Refused(Some(refusal)),
+        Ok(Prepared::NotReady(refusal) | Prepared::NotReadyUnsaved(refusal)) => {
+            Unprepared::Refused(Some(refusal))
+        }
         Ok(Prepared::RetryLater | Prepared::RequestCancelled) => Unprepared::Refused(None),
         Ok(Prepared::GoalUnsaved(why)) => {
             crate::term::console_log::record(|| format!("the goal could not be saved: {why}"));
@@ -2565,7 +2622,7 @@ fn handed_over(state: &mut UiState, outcome: HandedOver) -> Vec<Effect> {
                 HandedOver::Failed(why) if asked_here => say(
                     state,
                     CellKind::ResultDanger,
-                    &format!("Not released: {}.", sessions::shown(&why)),
+                    &super::share_text::release_failed(&why),
                 ),
                 _ => {}
             }
@@ -2626,10 +2683,34 @@ pub fn left_for_new_session(state: &mut UiState) {
         state.share.become_ready(ready);
     }
     state.share.opening = None;
+    discard_pending_model(&mut state.share);
+    clear_wait_notice(&mut state.share);
     state.share.notice = None;
     state.share.unreleased = None;
     repeat_kept_notices(state);
     settle_box(state);
+}
+
+pub fn reset_for_folder_switch(state: &mut UiState, on_screen: Option<String>) {
+    state.share.attachment = Attachment::default();
+    state.share.list = ListWatch::default();
+    state.share.opening = None;
+    state.share.kept_notices.clear();
+    state.share.notice = None;
+    state.share.list_notice = None;
+    state.share.unreleased = None;
+    state.share.pending_model = None;
+    state.share.wait_notice_cell = None;
+    state.share.draft = None;
+    state.share.card_up = false;
+    state.share.card_fresh = false;
+    state.share.transcript = None;
+    state.share.renaming = None;
+    state.share.cancelled.clear();
+    state.share.cancelled_forks.clear();
+    state.share.saving = false;
+    state.share.turn_at_risk = false;
+    state.share.on_screen = on_screen;
 }
 
 fn list_ids(state: &UiState) -> Vec<String> {
@@ -2642,6 +2723,7 @@ fn list_ids(state: &UiState) -> Vec<String> {
         .iter()
         .skip(picker.top)
         .take(visible)
+        .filter(|entry| entry.in_current_folder)
         .map(|entry| entry.session_id.clone())
         .collect()
 }
@@ -2945,6 +3027,9 @@ fn card_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
     }
     match (&viewer.takeover, key.code) {
         (Takeover::Requesting { .. }, KeyCode::Esc) => return withdraw(state, None),
+        (Takeover::Requesting { .. }, KeyCode::Char(_) | KeyCode::Enter) if plain => {
+            return flash(state);
+        }
         (Takeover::Requesting { .. }, _) => return Vec::new(),
         (Takeover::Confirming, KeyCode::Esc) => {
             viewer.takeover = Takeover::None;
@@ -3021,19 +3106,6 @@ fn refresh(state: &mut UiState) -> Vec<Effect> {
     vec![probe(viewer, now), Effect::Redraw]
 }
 
-pub fn refuses_commit(state: &mut UiState) -> bool {
-    if state.share.accepts_work() {
-        return false;
-    }
-    state.picker = None;
-    let app = state.share.viewer().map(|v| v.app.clone());
-    if let Some(app) = app {
-        say(state, CellKind::ResultWarn, &text::read_only(&app));
-        state.transcript.scroll_to_bottom();
-    }
-    true
-}
-
 pub fn takes_paste(state: &UiState) -> bool {
     state.share.shows_card()
 }
@@ -3065,7 +3137,9 @@ fn hold(state: &mut UiState, held: Held) -> Vec<Effect> {
             .is_some_and(|v| !v.locked() && v.sendable());
     if !ready {
         give_back(state, held);
-        if state.share.viewer().is_some() && !state.share.opening() {
+        if state.share.opening() {
+            show_wait_notice(state, crate::l10n::share_opening_wait_notice());
+        } else if state.share.viewer().is_some() {
             state.share.notice = Some(text::SYNCING_TITLE.to_string());
         }
         settle_box(state);
@@ -3170,6 +3244,7 @@ pub fn needs_session(effect: &Effect) -> bool {
         | Effect::StopWakeup
         | Effect::RunFinished
         | Effect::CompactFinished
+        | Effect::ShellFinished
         | Effect::UpdatePermissionRules { .. }
         | Effect::SelectOffer(_)
         | Effect::Abort
@@ -3185,6 +3260,7 @@ pub fn needs_session(effect: &Effect) -> bool {
             | Ask::GoalRun(_)
             | Ask::GoalContinue
             | Ask::GoalRefresh { .. }
+            | Ask::RouteRefresh { .. }
             | Ask::Skill { .. }
             | Ask::TeamworkInterview(_)
             | Ask::Mode(_)
@@ -3222,6 +3298,8 @@ pub fn needs_session(effect: &Effect) -> bool {
         | Effect::LoadOffers
         | Effect::Answer(_)
         | Effect::NewSession
+        | Effect::ListAllSessions { .. }
+        | Effect::SwitchFolder { .. }
         | Effect::KernelAdvance
         | Effect::WriteStderr(_)
         | Effect::Panic
@@ -3286,9 +3364,141 @@ pub fn admit<K: Kernel + ?Sized>(
     Err(fx)
 }
 
+fn current_target_id(share: &Share) -> Option<String> {
+    if let Some(opening) = &share.opening {
+        match opening {
+            Opening::Viewing { target, .. }
+            | Opening::Rereading { target, .. }
+            | Opening::Locking { target, .. }
+            | Opening::Adopting { target, .. } => return Some(target.id.clone()),
+            Opening::Forking { .. } => return None,
+        }
+    }
+    match &share.attachment {
+        Attachment::Viewer(viewer) => Some(viewer.target.id.clone()),
+        Attachment::Writer(Writer::Syncing(syncing)) => Some(syncing.target.id.clone()),
+        Attachment::Writer(_) => share.on_screen.clone(),
+    }
+}
+
+fn pending_model_label(effect: &Effect) -> Option<String> {
+    match effect {
+        Effect::SelectOffer(commit) => Some(commit.display_name.clone()),
+        Effect::Kernel(super::calls::Ask::UseModel { selector, .. }) => Some(selector.text.clone()),
+        Effect::Kernel(super::calls::Ask::Rebind {
+            model: Some(model), ..
+        }) => Some(model.clone()),
+        _ => None,
+    }
+}
+
+fn is_wait_notice(text: &str) -> bool {
+    text == text::OPENING_WAIT_NOTICE
+        || text == text::TAKEOVER_WAIT_NOTICE
+        || text == crate::l10n::share_opening_wait_notice()
+        || text == crate::l10n::share_takeover_wait_notice()
+}
+
+fn clear_wait_notice(share: &mut Share) {
+    share.wait_notice_cell = None;
+    share.notice.take_if(|n| is_wait_notice(n));
+}
+
+fn is_pending_model_notice(text: &str) -> bool {
+    text.starts_with(text::PENDING_MODEL_PREFIX)
+        || text.starts_with(crate::l10n::share_pending_model_prefix())
+}
+
+fn show_wait_notice(state: &mut UiState, msg: &str) {
+    if !state
+        .share
+        .notice
+        .as_deref()
+        .is_some_and(is_pending_model_notice)
+    {
+        state.share.notice = Some(msg.to_string());
+    }
+    if let Some(idx) = state.share.wait_notice_cell
+        && state
+            .transcript
+            .cells()
+            .get(idx)
+            .is_some_and(|c| c.kind == CellKind::Notice && is_wait_notice(&c.text))
+    {
+        state.transcript.update(idx, |c| {
+            c.text.clear();
+            c.text.push_str(msg);
+        });
+    } else {
+        let idx = state.transcript.push(CellKind::Notice, msg);
+        state.share.wait_notice_cell = Some(idx);
+    }
+    state.transcript.scroll_to_bottom();
+}
+
+pub fn refuse_action(state: &mut UiState) -> Vec<Effect> {
+    let msg = if state.share.opening() {
+        crate::l10n::share_opening_wait_notice()
+    } else {
+        crate::l10n::share_takeover_wait_notice()
+    };
+    show_wait_notice(state, msg);
+    vec![Effect::Redraw]
+}
+
+fn clear_pending_model_notice(share: &mut Share) {
+    share.notice.take_if(|n| is_pending_model_notice(n));
+}
+
+fn discard_pending_model(share: &mut Share) {
+    share.pending_model = None;
+    clear_pending_model_notice(share);
+}
+
+fn discard_pending_model_unless(share: &mut Share, session_id: &str) {
+    if share
+        .pending_model
+        .as_ref()
+        .is_some_and(|pending| pending.session_id.as_deref() != Some(session_id))
+    {
+        discard_pending_model(share);
+    }
+}
+
+fn take_pending_model(state: &mut UiState, session_id: &str) -> Vec<Effect> {
+    let Some(pending) = state.share.pending_model.take() else {
+        return Vec::new();
+    };
+    clear_pending_model_notice(&mut state.share);
+    if pending.session_id.as_deref() == Some(session_id) {
+        vec![pending.effect]
+    } else {
+        Vec::new()
+    }
+}
+
+fn queue_pending_model(state: &mut UiState, effect: Effect) -> Vec<Effect> {
+    let label = pending_model_label(&effect)
+        .unwrap_or_else(|| crate::l10n::share_selected_model().to_string());
+    let session_id = current_target_id(&state.share);
+    let waiting_takeover = state.share.viewer().is_some();
+    let msg = if waiting_takeover {
+        crate::l10n::share_model_after_takeover(&label)
+    } else {
+        crate::l10n::share_model_after_open(&label)
+    };
+    state.share.pending_model = Some(PendingModel { session_id, effect });
+    state.share.notice = Some(msg.clone());
+    say(state, CellKind::Notice, &msg);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::RedrawNow]
+}
+
 fn never_started(state: &mut UiState, effect: Effect) -> Vec<Effect> {
+    use super::calls::Ask;
     match effect {
         Effect::RunInput(line) => give_back(state, Held::Line(line)),
+        Effect::RunShell(command) => give_back(state, Held::Line(format!("!{command}"))),
         Effect::RunMacro(prompt) => match crate::commands::macros::command_for(&prompt) {
             Some(command) => give_back(state, Held::Line(command.to_string())),
             None => {
@@ -3296,6 +3506,9 @@ fn never_started(state: &mut UiState, effect: Effect) -> Vec<Effect> {
                 state.share.wakeup_put_back();
             }
         },
+        Effect::SelectOffer(_) | Effect::Kernel(Ask::UseModel { .. } | Ask::Rebind { .. }) => {
+            return queue_pending_model(state, effect);
+        }
         _ => return Vec::new(),
     }
     state.phase = super::Phase::Input;
@@ -3490,7 +3703,11 @@ pub fn leave_timed<K: Kernel + ?Sized>(
             stop(state, wait)
         });
         if !ended {
-            given_up(state);
+            let save_unsaved = kernel.save_unsaved();
+            given_up(state, save_unsaved);
+            if save_unsaved {
+                return Some(unsaved_exit_warning());
+            }
         }
         return None;
     }
@@ -3499,17 +3716,13 @@ pub fn leave_timed<K: Kernel + ?Sized>(
         stop(state, wait)
     });
     let Exit::Settled(settlement) = exit else {
-        given_up(state);
-        return None;
+        let save_unsaved = kernel.save_unsaved();
+        given_up(state, save_unsaved);
+        return save_unsaved.then(unsaved_exit_warning);
     };
     let mut warnings = Vec::new();
     if settlement.turn_unsaved {
-        let category = "share_copy_unsaved";
-        crate::term::console_log::record(|| {
-            format!("the last turn was not saved to the shared session folder: {category}")
-        });
-        warnings.push(text::UNSAVED_WARNING.to_string());
-        warnings.push(text::unsaved_detail(category));
+        warnings.push(unsaved_exit_warning());
     }
     if let Some(why) = settlement.goal_unsaved {
         warnings.push(text::goal_unsaved(&why));
@@ -3517,9 +3730,21 @@ pub fn leave_timed<K: Kernel + ?Sized>(
     (!warnings.is_empty()).then(|| warnings.join("\n"))
 }
 
-fn given_up(state: &mut UiState) {
+fn unsaved_exit_warning() -> String {
+    let category = "share_copy_unsaved";
+    crate::term::console_log::record(|| {
+        format!("the last turn was not saved to the shared session folder: {category}")
+    });
+    format!(
+        "{}\n{}",
+        crate::l10n::share_unsaved_warning(),
+        crate::l10n::share_unsaved_detail(&super::sessions::shown(category))
+    )
+}
+
+fn given_up(state: &mut UiState, save_unsaved: bool) {
     crate::term::console_log::record(|| "left before the session was settled".to_string());
-    state.share.turn_at_risk = state.is_generating();
+    state.share.turn_at_risk = state.is_generating() || save_unsaved;
     if state.share.turn_at_risk {
         crate::term::console_log::record(|| text::TURN_AT_RISK.to_string());
     }

@@ -384,3 +384,73 @@ test "runner /models: with the startup probe off a stored browser sign-in has no
     try testing.expect(app.onMetaskKeyRoute());
     try testing.expect(!app.hasAccountKeyList());
 }
+
+test "runner /model #1560: the Metask key route offers chat-only models on /v1/chat/completions and prefers /v1/messages for both-wire models" {
+    const models =
+        \\{"object":"list","data":[
+        \\{"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}},
+        \\{"id":"GLM-5.3-Flash-Nice","capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":true}}}},
+        \\{"id":"wan3.0-video","capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":false},"videos":{"supported":true}}}}
+        \\]}
+    ;
+    const chat_sse =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var server = try harness.MockServer.startCassette(&.{ models, END_TURN_SSE, chat_sse }, 0);
+    defer server.stop();
+    const messages_url = try a.dupeZ(u8, try server.urlOwned(a));
+    const origin = runner.app_module.MetaskKeyRoute.gatewayOriginOf(messages_url) orelse return error.NoGatewayOrigin;
+    const chat_url = try std.fmt.allocPrint(a, "{s}/v1/chat/completions", .{origin});
+    var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(testing.allocator, io_runtime.io(), try case.config(messages_url), SESSION_KEY);
+    defer app.deinit();
+
+    var listing = try app.listModelOffers();
+    defer listing.deinit(app.allocator);
+    var both_count: usize = 0;
+    var chat_only_count: usize = 0;
+    for (listing.page.items) |offer| {
+        if (!offer.provider_id.eqlText("metask")) continue;
+        try testing.expect(!std.mem.eql(u8, offer.request_model_id, "wan3.0-video"));
+        if (std.mem.eql(u8, offer.request_model_id, "glm-5.3-flash")) {
+            both_count += 1;
+        } else if (std.mem.eql(u8, offer.request_model_id, "GLM-5.3-Flash-Nice")) {
+            chat_only_count += 1;
+            try testing.expectEqualStrings("openai_chat", offer.protocol);
+            try testing.expectEqualStrings(chat_url, offer.endpoint_ref);
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), both_count);
+    try testing.expectEqual(@as(usize, 1), chat_only_count);
+
+    var candidates: [8][core.provider_ids.OFFER_ID_TEXT_LEN]u8 = undefined;
+    const both_outcome = try app.useModelSelector("glm-5.3-flash", &candidates);
+    try testing.expect(both_outcome == .result and both_outcome.result == .committed);
+    const messages_turn = try sendOneTurn(app, server);
+    try testing.expect(std.mem.startsWith(u8, requestLine(messages_turn), "POST /v1/messages "));
+    try testing.expectEqualStrings("Bearer " ++ SESSION_KEY, headerValue(messages_turn, "authorization") orelse "");
+
+    const chat_outcome = try app.useModelSelector("GLM-5.3-Flash-Nice", &candidates);
+    try testing.expect(chat_outcome == .result and chat_outcome.result == .committed);
+    const chat_turn = try sendOneTurn(app, server);
+    try testing.expect(std.mem.startsWith(u8, requestLine(chat_turn), "POST /v1/chat/completions "));
+    try testing.expectEqualStrings("Bearer " ++ SESSION_KEY, headerValue(chat_turn, "authorization") orelse "");
+    try testing.expectEqualStrings("\"GLM-5.3-Flash-Nice\"", chat_turn.jsonField("model") orelse "");
+
+    var messages_posts: usize = 0;
+    var chat_posts: usize = 0;
+    for (0..server.requestCount()) |index| {
+        const req = server.requestAt(index) orelse continue;
+        const line = requestLine(req);
+        if (std.mem.startsWith(u8, line, "POST /v1/messages ")) messages_posts += 1;
+        if (std.mem.startsWith(u8, line, "POST /v1/chat/completions ")) chat_posts += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), messages_posts);
+    try testing.expectEqual(@as(usize, 1), chat_posts);
+}

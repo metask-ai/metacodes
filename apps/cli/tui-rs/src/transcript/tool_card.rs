@@ -5,6 +5,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::cell::Logical;
 use super::cell::Wrap;
+use crate::l10n;
 use crate::path_style::PathStyle;
 use crate::text::markdown::HlState;
 use crate::text::markdown::Spans;
@@ -132,47 +133,44 @@ pub fn uses_dynamic_card(name: &str) -> bool {
 
 pub fn running_title(name: &str) -> String {
     match name {
-        "Bash" => "Running 1 shell command…".into(),
-        "Read" => "Reading 1 file…".into(),
-        "Grep" => "Searching for 1 pattern…".into(),
-        "Glob" => "Finding files…".into(),
-        _ => display_name(name).into(),
+        "Bash" => l10n::tool_bash_running(),
+        "Read" => l10n::tool_read_running(),
+        "Grep" => l10n::tool_grep_running(),
+        "Glob" => l10n::tool_glob_running(),
+        _ => display_name(name),
     }
+    .into()
 }
 
 pub fn done_title(name: &str, content: &str) -> String {
     match name {
-        "Bash" => "Ran 1 shell command".into(),
-        "Read" => "Read 1 file".into(),
-        "Grep" => "Searched for 1 pattern".into(),
-        "Glob" => {
-            let n = content.matches("\\n").count();
-            if n > 0 {
-                format!("Found {n} file{}", if n == 1 { "" } else { "s" })
-            } else {
-                "Found files".into()
-            }
-        }
+        "Bash" => l10n::tool_bash_done().into(),
+        "Read" => l10n::tool_read_done().into(),
+        "Grep" => l10n::tool_grep_done().into(),
+        "Glob" => match content.matches("\\n").count() {
+            0 => l10n::tool_glob_done().into(),
+            n => l10n::tool_glob_found(n as u64),
+        },
         _ => display_name(name).into(),
     }
 }
 
 fn not_run_title(name: &str) -> Option<&'static str> {
     match name {
-        "Bash" => Some("Did not run 1 shell command"),
-        "Read" => Some("Did not read 1 file"),
-        "Grep" => Some("Did not search for 1 pattern"),
-        "Glob" => Some("Did not look for files"),
+        "Bash" => Some(l10n::tool_bash_not_run()),
+        "Read" => Some(l10n::tool_read_not_run()),
+        "Grep" => Some(l10n::tool_grep_not_run()),
+        "Glob" => Some(l10n::tool_glob_not_run()),
         _ => None,
     }
 }
 
 fn not_finished_title(name: &str) -> Option<&'static str> {
     match name {
-        "Bash" => Some("Did not finish 1 shell command"),
-        "Read" => Some("Did not finish reading 1 file"),
-        "Grep" => Some("Did not finish searching for 1 pattern"),
-        "Glob" => Some("Did not finish looking for files"),
+        "Bash" => Some(l10n::tool_bash_not_finished()),
+        "Read" => Some(l10n::tool_read_not_finished()),
+        "Grep" => Some(l10n::tool_grep_not_finished()),
+        "Glob" => Some(l10n::tool_glob_not_finished()),
         _ => None,
     }
 }
@@ -180,8 +178,6 @@ fn not_finished_title(name: &str) -> Option<&'static str> {
 pub fn is_aborted(content: &str) -> bool {
     extract_field(content, "code").is_some_and(|code| code.eq_ignore_ascii_case("aborted"))
 }
-
-pub const TOOL_INTERRUPTED: &str = "Interrupted · What should metacodes do instead?";
 
 fn pattern(key: &str) -> String {
     format!("\"{key}\":")
@@ -494,8 +490,8 @@ pub fn preview(name: &str, args: &str) -> String {
         Policy::StartOnly | Policy::Agent => {
             let st = extract_field(args, "subagent_type").unwrap_or("general-purpose");
             return match extract_field(args, "description") {
-                Some(d) => format!("◆ {st} subagent: {d}"),
-                None => format!("◆ {st} subagent"),
+                Some(d) => l10n::agent_named(&st, &d),
+                None => l10n::agent_unnamed(&st),
             };
         }
         _ => {}
@@ -598,9 +594,9 @@ fn bg_job_line(name: &str, content: &str) -> Option<String> {
         return None;
     }
     Some(if auto {
-        format!("▶ moved to background job {jid} (exceeded 15s)")
+        l10n::tool_moved_to_background(&jid)
     } else {
-        format!("▶ background job {jid}")
+        l10n::tool_in_background(&jid)
     })
 }
 
@@ -669,7 +665,7 @@ pub fn live_card_lines(name: &str, input: &str, progress: Option<&str>, width: u
     } else {
         progress
             .filter(|p| !p.is_empty())
-            .unwrap_or("Searching…")
+            .unwrap_or(l10n::tool_web_searching())
             .to_string()
     };
     vec![
@@ -716,11 +712,7 @@ fn result_body(
             if n > 0 && !path.is_empty() {
                 line(
                     out,
-                    &format!(
-                        "Wrote {n} line{} to {}",
-                        if n == 1 { "" } else { "s" },
-                        basename(path)
-                    ),
+                    &l10n::tool_lines_written(n as u64, &basename(path)),
                     Style::default(),
                 );
             }
@@ -731,11 +723,7 @@ fn result_body(
             let a = extract_unsigned(content, "added").unwrap_or(0);
             let m = extract_unsigned(content, "modified").unwrap_or(0);
             let d = extract_unsigned(content, "deleted").unwrap_or(0);
-            line(
-                out,
-                &format!("Applied patch: {a} added, {m} modified, {d} deleted"),
-                Style::default(),
-            );
+            line(out, &l10n::tool_patched(&a, &m, &d), Style::default());
             edit_diff(content, opts, false, out)
         }
         Policy::JsonSummary if name == "NotebookEdit" => {
@@ -744,25 +732,21 @@ fn result_body(
                 let path = extract_field(content, "path")
                     .or_else(|| extract_field(content, "file_path"))
                     .unwrap_or("notebook");
-                line(
-                    out,
-                    &format!("{mode} cell in {}", basename(path)),
-                    Style::default(),
-                );
+                let file = basename(path);
+                let text = match mode {
+                    "replace" => l10n::tool_cell_replaced(&file),
+                    "insert" => l10n::tool_cell_inserted(&file),
+                    "delete" => l10n::tool_cell_deleted(&file),
+                    _ => format!("{mode} cell in {file}"),
+                };
+                line(out, &text, Style::default());
                 return edit_diff(content, opts, false, out);
             }
             json_tool_summary(name, content, opts, out)
         }
         Policy::LiveSearch => {
             let count = content.split('\n').filter(|l| !l.trim().is_empty()).count();
-            line(
-                out,
-                &format!(
-                    "Found {count} {}",
-                    if count == 1 { "result" } else { "results" }
-                ),
-                theme::success(),
-            );
+            line(out, &l10n::tool_results(count as u64), theme::success());
             if opts.verbose || opts.transcript {
                 generic_fold(content, opts, out);
             }
@@ -776,7 +760,7 @@ fn result_body(
                 if !content.is_empty() && !content.ends_with('\n') {
                     lines += 1;
                 }
-                format!("Read {lines} {}", if lines == 1 { "line" } else { "lines" })
+                l10n::tool_lines_read(lines as u64)
             };
             line(out, &summary, theme::dim());
             if opts.verbose || opts.transcript {
@@ -788,11 +772,7 @@ fn result_body(
                 .matches("Web search results for query")
                 .count()
                 .max(1);
-            line(
-                out,
-                &format!("Did {n} search{}", if n == 1 { "" } else { "es" }),
-                theme::success(),
-            );
+            line(out, &l10n::tool_web_searched(n as u64), theme::success());
             if opts.verbose || opts.transcript {
                 generic_fold(content, opts, out);
             }
@@ -803,11 +783,9 @@ fn result_body(
             let recoverable = content.contains("\"projection\":\"artifact\"")
                 && content.contains("\"tool\":\"ReadArtifact\"");
             let text = match bytes {
-                Some(b) if recoverable => {
-                    format!("Received {b} bytes (full result available via ReadArtifact)")
-                }
-                Some(b) => format!("Received {b} bytes"),
-                None => "Fetched".to_string(),
+                Some(b) if recoverable => l10n::tool_page_received_long(&b),
+                Some(b) => l10n::tool_page_received(&b),
+                None => l10n::tool_page_fetched().to_string(),
             };
             line(out, &text, theme::success());
             if (opts.verbose || opts.transcript)
@@ -826,7 +804,7 @@ fn result_body(
 
 fn error_body(content: &str, opts: Opts, out: &mut Body) {
     if is_aborted(content) {
-        line(out, TOOL_INTERRUPTED, theme::dim());
+        line(out, l10n::tool_interrupted(), theme::dim());
         return;
     }
     let human = extract_field(content, "detail")
@@ -840,7 +818,7 @@ fn error_body(content: &str, opts: Opts, out: &mut Body) {
     }
     let trimmed = content.trim();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        line(out, "[tool error]", theme::danger());
+        line(out, l10n::tool_failed(), theme::danger());
         return;
     }
     generic_fold(&json_unescape(content), opts, out);
@@ -862,7 +840,7 @@ fn generic_fold(text: &str, opts: Opts, out: &mut Body) {
         line(out, l, Style::default());
     }
     if total > limit {
-        line(out, &format!("… +{} lines", total - limit), theme::dim());
+        line(out, &l10n::tool_more_lines(&(total - limit)), theme::dim());
     }
 }
 
@@ -875,13 +853,13 @@ pub fn hidden_output_line(content: &str) -> Option<String> {
         .and_then(|tail| tail.split('.').next())
         .and_then(|digits| digits.parse::<i64>().ok())
     {
-        format!("exit {code}")
+        l10n::tool_exit_code(&code)
     } else if rest.contains("It was stopped") {
-        "stopped".to_string()
+        l10n::tool_stopped().to_string()
     } else {
-        "running".to_string()
+        l10n::tool_running().to_string()
     };
-    Some(format!("Output hidden: read a stored password ({state})"))
+    Some(l10n::tool_output_hidden(&state))
 }
 
 fn bash_result(content: &str, opts: Opts, out: &mut Body) {
@@ -914,29 +892,38 @@ fn bash_result(content: &str, opts: Opts, out: &mut Body) {
         }
     }
     if let Some(code) = exit.filter(|c| *c != 0) {
-        line(out, &format!("exit {code}"), theme::danger());
+        line(out, &l10n::tool_exit_code(&code), theme::danger());
         printed = true;
     }
     if !printed {
-        line(out, "(no output)", theme::dim());
+        line(out, l10n::tool_no_output(), theme::dim());
     }
 }
 
 fn bash_output_summary(content: &str) -> Option<String> {
     let job = extract_field(content, "job_id")?;
     let status = extract_field(content, "status")?;
-    let mut s = format!("job {job} · {status}");
+    let shown = match status {
+        "running" => l10n::tool_running(),
+        "exited" => l10n::tool_job_exited(),
+        "killed" => l10n::tool_job_killed(),
+        other => other,
+    };
+    let mut s = l10n::tool_job(&job, &shown);
     if let Some(code) = extract_number(content, "exit_code") {
-        s.push_str(&format!(" {code}"));
+        s.push_str(&l10n::tool_job_exit_code(&code));
     }
     if let Some(raw) = extract_field(content, "stdout") {
-        s.push_str(&format!(" · +{} B stdout", json_unescape(raw).len()));
+        s.push_str(&l10n::tool_job_new_output(&json_unescape(raw).len()));
     }
     if let Some(raw) = extract_field(content, "stderr") {
-        s.push_str(&format!(" · +{} B stderr", json_unescape(raw).len()));
+        s.push_str(&l10n::tool_job_new_errors(&json_unescape(raw).len()));
     }
     if let Some(waited) = extract_number(content, "waited_ms").filter(|w| *w > 0) {
-        s.push_str(&format!(" · waited {:.1}s", waited as f64 / 1000.0));
+        s.push_str(&l10n::tool_job_waited(&format!(
+            "{:.1}",
+            waited as f64 / 1000.0
+        )));
     }
     Some(s)
 }
@@ -965,7 +952,7 @@ fn bash_output_result(content: &str, opts: Opts, out: &mut Body) {
         }
     }
     if printed && let Some(code) = extract_number(content, "exit_code").filter(|c| *c != 0) {
-        line(out, &format!("exit {code}"), theme::danger());
+        line(out, &l10n::tool_exit_code(&code), theme::danger());
     }
 }
 
@@ -981,21 +968,13 @@ fn task_result(name: &str, content: &str, elapsed_ms: u64, out: &mut Body) {
     if name == "TaskCreate" {
         let id = extract_field(content, "id").unwrap_or("?");
         let subject = extract_field(content, "subject").unwrap_or("");
-        line(
-            out,
-            &format!("✓ created task #{id}: {subject}"),
-            theme::dim(),
-        );
+        line(out, &l10n::tool_task_created(&id, &subject), theme::dim());
         return;
     }
     if name == "Task" || name == "Agent" {
         let st = extract_field(content, "subagent_type").unwrap_or("subagent");
         if let Some(jid) = extract_field(content, "agent_job_id") {
-            line(
-                out,
-                &format!("◆ {st} subagent started ({jid})"),
-                theme::dim(),
-            );
+            line(out, &l10n::agent_started(&st, &jid), theme::dim());
             return;
         }
         if extract_field(content, "final_text").is_some()
@@ -1003,27 +982,27 @@ fn task_result(name: &str, content: &str, elapsed_ms: u64, out: &mut Body) {
         {
             let tc = extract_number(content, "tool_calls").unwrap_or(0);
             let tokens = extract_number(content, "tokens").unwrap_or(0);
-            let mut s = format!("Done ({tc} tool use{}", if tc == 1 { "" } else { "s" });
+            let mut rest = String::new();
             if tc > 0 && tokens > 0 {
-                s.push_str(&format!(" · {} tokens", fmt_tokens_k(tokens)));
+                rest.push_str(&l10n::agent_tokens(&fmt_tokens_k(tokens)));
             }
             if elapsed_ms > 0 {
-                s.push_str(&format!(" · {}s", (elapsed_ms + 500) / 1000));
+                rest.push_str(&l10n::agent_seconds(&((elapsed_ms + 500) / 1000)));
             }
-            s.push(')');
+            let s = l10n::agent_finished_after(tc.unsigned_abs(), &rest);
             line(out, &s, theme::dim());
             return;
         }
     }
     if content.contains("\"ok\":true") {
         let msg = if content.contains("\"deleted\":true") {
-            "task deleted"
+            l10n::tool_task_deleted()
         } else if content.contains("\"closed\":true")
             || content.contains("\"status\":\"completed\"")
         {
-            "task completed"
+            l10n::tool_task_completed()
         } else {
-            "task updated"
+            l10n::tool_task_updated()
         };
         line(out, &format!("✓ {msg}"), theme::dim());
         return;
@@ -1172,7 +1151,7 @@ fn edit_diff(content: &str, opts: Opts, plain: bool, out: &mut Body) {
         shown += 1;
     }
     if total > limit {
-        line(out, &format!("… +{} lines", total - limit), theme::dim());
+        line(out, &l10n::tool_more_lines(&(total - limit)), theme::dim());
     }
 }
 

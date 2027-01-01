@@ -32,6 +32,7 @@ the list get 200.
 import http.server
 import json
 import os
+import socketserver
 import sys
 import threading
 import time
@@ -267,7 +268,14 @@ class MetaskMock:
                     return self._send(200, _sse_chat(outer.reply), "text/event-stream")
                 self._send(404, b'{"error":"not found"}')
 
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = str(host)
+                self.server_port = int(port)
+
+        self._server = _LoopbackHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self._server.server_address[1]
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
         return self

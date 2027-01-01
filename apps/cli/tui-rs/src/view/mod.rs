@@ -9,6 +9,7 @@ pub mod model_picker;
 pub mod pane;
 pub mod panel;
 pub mod readonly;
+pub mod search_bar;
 pub mod sessions;
 pub mod skills;
 pub mod splash;
@@ -25,9 +26,7 @@ use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
-use std::ops::Range;
 
-use ratatui::buffer::CellWidth;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -38,6 +37,8 @@ use crate::composer::complete;
 use crate::term::newline::Fallback;
 use crate::term::newline::Newline;
 use crate::term::newline::Reason;
+use crate::text::rows::cells;
+use crate::text::rows::wrap_words;
 use crate::text::truncate_to_width;
 use crate::transcript::tool_card;
 
@@ -66,73 +67,89 @@ pub struct Areas {
 }
 
 pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> {
-    if state.dialog.is_some() {
-        return Some(dialog::lines(state, width));
-    }
-    if let Some(help) = &state.help_dialog {
-        return Some(help::lines(
-            help,
-            state.newline.current(),
-            width,
-            state.height,
-        ));
-    }
-    if let Some(dialog) = &state.login_dialog {
-        return Some(login::lines(dialog, width));
-    }
-    if let Some(kept) = &state.metask_kept {
-        return Some(metask::kept_lines(kept, width));
-    }
-    if let Some(dialog) = &state.metask_dialog {
-        return Some(metask::lines_for(dialog, width, state.theme.unicode()));
-    }
-    if let Some(dialog) = &state.skills_dialog {
-        return Some(skills::lines(dialog, width, state.height));
-    }
-    if let Some(picker) = &state.resume_picker {
-        return Some(sessions::lines_for(
-            picker,
-            &state.share.list.seen,
-            &state.start,
-            width,
-            state.height,
-        ));
-    }
-    if let Some(p) = state.teamwork.as_ref().filter(|p| p.shows_dialog()) {
-        return Some(teamwork::dialog_lines(p, width));
-    }
-    if let Some(picker) = &state.picker {
-        return Some(model_picker::lines_for(
-            picker,
-            width,
-            state.is_generating(),
-            state.theme.unicode(),
-        ));
-    }
-    readonly::lines(state, width)
+    overlay_frame(state, width).map(|(lines, _)| lines)
 }
 
 pub fn overlay_cursor(state: &UiState, width: u16) -> Option<(u16, u16)> {
-    if state.dialog.is_some()
-        || state.help_dialog.is_some()
-        || state.login_dialog.is_some()
-        || state.metask_kept.is_some()
-    {
-        return None;
+    overlay_frame(state, width).and_then(|(_, cursor)| cursor)
+}
+
+type OverlayFrame = (Vec<Line<'static>>, Option<(u16, u16)>);
+
+fn overlay_frame(state: &UiState, width: u16) -> Option<OverlayFrame> {
+    if state.dialog.is_some() {
+        return Some(dialog::lines_and_cursor(state, width));
+    }
+    if let Some(help) = &state.help_dialog {
+        return Some((
+            help::lines(help, state.newline.current(), width, state.height),
+            None,
+        ));
+    }
+    if let Some(dialog) = &state.login_dialog {
+        let lines = if width < 80 {
+            login::lines_within(dialog, width, state.height)
+        } else {
+            login::lines(dialog, width)
+        };
+        return Some((lines, None));
+    }
+    if let Some(kept) = &state.metask_kept {
+        let lines = if width < 80 {
+            metask::kept_lines_within(kept, width, state.height)
+        } else {
+            metask::kept_lines(kept, width)
+        };
+        return Some((lines, None));
     }
     if let Some(dialog) = &state.metask_dialog {
-        return metask::cursor_pos_for(dialog, width, state.theme.unicode());
+        let unicode = state.theme.unicode();
+        let lines = if width < 80 {
+            metask::lines_for_within(dialog, width, state.height, unicode)
+        } else {
+            metask::lines_for(dialog, width, unicode)
+        };
+        return Some((lines, metask::cursor_pos_for(dialog, width, unicode)));
     }
-    if state.skills_dialog.is_some()
-        || state.resume_picker.is_some()
-        || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
-    {
-        return None;
+    if let Some(dialog) = &state.skills_dialog {
+        let unicode = state.theme.unicode();
+        return Some((
+            skills::lines_for(dialog, width, state.height, unicode),
+            skills::cursor_pos_for(dialog, width, state.height, unicode),
+        ));
     }
-    state
-        .picker
-        .as_ref()
-        .and_then(|picker| model_picker::cursor_pos_for(picker, width, state.theme.unicode()))
+    if let Some(picker) = &state.resume_picker {
+        let unicode = state.theme.unicode();
+        return Some((
+            sessions::lines_for_mode(
+                picker,
+                &state.share.list.seen,
+                &state.start,
+                width,
+                state.height,
+                unicode,
+            ),
+            sessions::cursor_pos_for(
+                picker,
+                &state.share.list.seen,
+                &state.start,
+                width,
+                state.height,
+                unicode,
+            ),
+        ));
+    }
+    if let Some(p) = state.teamwork.as_ref().filter(|p| p.shows_dialog()) {
+        return Some(teamwork::dialog_lines_and_cursor(p, width));
+    }
+    if let Some(picker) = &state.picker {
+        let unicode = state.theme.unicode();
+        return Some((
+            model_picker::lines_for(picker, width, state.is_generating(), unicode),
+            model_picker::cursor_pos_for(picker, width, unicode),
+        ));
+    }
+    readonly::lines(state, width).map(|lines| (lines, None))
 }
 
 pub fn layout(state: &UiState) -> Areas {
@@ -413,10 +430,10 @@ fn render_body(state: &UiState, frame: &mut Frame) {
         return;
     }
     render_transcript(state, areas.transcript.intersection(area), buf);
-    if let Some(lines) = overlay_lines(state, state.width) {
+    if let Some((lines, cursor)) = overlay_frame(state, state.width) {
         let dialog = areas.dialog.intersection(area);
         draw_lines(buf, dialog, &lines);
-        if let Some((cx, cy)) = overlay_cursor(state, state.width)
+        if let Some((cx, cy)) = cursor
             && cx < dialog.width
             && cy < dialog.height
         {
@@ -464,11 +481,11 @@ fn render_body(state: &UiState, frame: &mut Frame) {
                 input.x,
                 input.y,
                 if state.shell_mode {
-                    SHELL_PLACEHOLDER
+                    crate::l10n::hint_shell_placeholder()
                 } else if state.share.entering_command() {
                     crate::app::share_text::COMMAND_PLACEHOLDER
                 } else {
-                    PLACEHOLDER
+                    crate::l10n::hint_placeholder()
                 },
                 input.width as usize,
                 theme::dim(),
@@ -500,6 +517,11 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     if let Some(search) = &state.search {
         let text = truncate_to_width(&search.line(), status.width as usize).to_string();
         draw_lines(frame.buffer_mut(), status, &[Line::raw(text)]);
+        if status.height > 0 && status.width > 0 {
+            let prefix_w = "(reverse-search)`".width() + search.query.width();
+            let cx = prefix_w.min(status.width.saturating_sub(1) as usize) as u16;
+            frame.set_cursor_position(Position::new(status.x + cx, status.y));
+        }
         return;
     }
     let mut lines = vec![footer_line(state)];
@@ -509,31 +531,49 @@ fn render_body(state: &UiState, frame: &mut Frame) {
 
 pub type Shortcuts = [&'static str; 13];
 
-const fn shortcut_list(newline: &'static str) -> Shortcuts {
+pub const SHORTCUTS: Shortcuts = [
+    "! for shell mode",
+    "/ for commands",
+    "@ for file paths",
+    "double tap esc to clear input",
+    "shift + tab to cycle modes",
+    "ctrl + o to choose a model",
+    "ctrl + t to toggle tasks",
+    "\\ + return for newline",
+    "ctrl + _ to undo",
+    "ctrl + r to search history",
+    "ctrl + g to edit in $EDITOR",
+    "/transcript for full transcript",
+    "pgup / pgdn to scroll conversation",
+];
+
+fn shortcut_list(newline: &'static str) -> Shortcuts {
     [
-        "! for shell mode",
-        "/ for commands",
-        "@ for file paths",
-        "double tap esc to clear input",
-        "shift + tab to cycle modes",
-        "ctrl + o to choose a model",
-        "ctrl + t to toggle tasks",
+        crate::l10n::shortcut_shell(),
+        crate::l10n::shortcut_commands(),
+        crate::l10n::shortcut_files(),
+        crate::l10n::shortcut_clear(),
+        crate::l10n::shortcut_cycle_modes(),
+        crate::l10n::shortcut_model(),
+        crate::l10n::shortcut_tasks(),
         newline,
-        "ctrl + _ to undo",
-        "ctrl + r to search history",
-        "ctrl + g to edit in $EDITOR",
-        "/transcript for full transcript",
-        "pgup / pgdn to scroll conversation",
+        crate::l10n::shortcut_undo(),
+        crate::l10n::shortcut_search(),
+        crate::l10n::shortcut_editor(),
+        crate::l10n::shortcut_transcript(),
+        crate::l10n::shortcut_scroll(),
     ]
 }
 
-pub const SHORTCUTS: Shortcuts = shortcut_list("\\ + return for newline");
-
 pub fn shortcuts(newline: Newline) -> Shortcuts {
     match newline {
-        Newline::ShiftEnter => shortcut_list("shift + ⏎ or \\ + ⏎ for newline"),
-        Newline::Fallback(Fallback::CtrlJ, _) => shortcut_list("ctrl + j or \\ + ⏎ for newline"),
-        Newline::Fallback(Fallback::Backslash, _) => SHORTCUTS,
+        Newline::ShiftEnter => shortcut_list(crate::l10n::shortcut_newline_shift_enter()),
+        Newline::Fallback(Fallback::CtrlJ, _) => {
+            shortcut_list(crate::l10n::shortcut_newline_ctrl_j())
+        }
+        Newline::Fallback(Fallback::Backslash, _) => {
+            shortcut_list(crate::l10n::shortcut_newline_backslash())
+        }
     }
 }
 
@@ -686,7 +726,10 @@ fn slash_menu_lines(
             used = desc_col;
         }
         if cols > used + 4 {
-            spans.push(Span::styled(clip(cmd.desc, cols - used - 2), theme::dim()));
+            spans.push(Span::styled(
+                clip(cmd.desc.shown(), cols - used - 2),
+                theme::dim(),
+            ));
         }
         out.push(Line::from(spans));
     }
@@ -740,7 +783,9 @@ fn render_transcript(state: &UiState, area: Rect, buf: &mut Buffer) {
         buf.set_stringn(
             area.x,
             y,
-            unseen.as_deref().unwrap_or(NEW_CONTENT_HINT),
+            unseen
+                .as_deref()
+                .unwrap_or_else(|| crate::l10n::hint_new_content()),
             area.width as usize,
             Style::default()
                 .fg(Color::Black)
@@ -771,7 +816,13 @@ pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
     } else {
         SPINNER_FRAMES_ASCII[tick % SPINNER_FRAMES_ASCII.len()]
     };
-    let verb = g.waiting.unwrap_or(g.verb);
+    let verb = match g.waiting {
+        Some(wait) => crate::l10n::here(wait),
+        None if crate::l10n::current() == crate::l10n::Lang::ZhCn => {
+            crate::l10n::spinner_thinking()
+        }
+        None => g.verb,
+    };
     let label = match &g.current_tool {
         Some(tool) => format!("{verb} · {tool}"),
         None => verb.to_string(),
@@ -785,9 +836,9 @@ pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
         let out = state.usage.output_tokens;
         let meta = if out > 0 {
             let arrow = if state.theme.unicode() { "↓" } else { "v" };
-            format!(" ({secs}s · {arrow} {} tokens)", format_tokens(out))
+            crate::l10n::spinner_meta_tokens(&secs, &arrow, &format_tokens(out))
         } else {
-            format!(" ({secs}s)")
+            crate::l10n::spinner_meta(&secs)
         };
         spans.push(Span::styled(meta, theme::dim()));
     }
@@ -855,16 +906,16 @@ fn generating_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
             Span::raw(truncate_to_width(first, room).to_string()),
         ]));
         let status = if q.sent {
-            "   └ Sending next turn…"
+            crate::l10n::queue_sending()
         } else if !blocked && !send_hint_shown {
             send_hint_shown = true;
             if state.ctrl_enter_works {
-                "   └ Queued · ctrl+enter to send now"
+                crate::l10n::queue_queued_ctrl_enter()
             } else {
-                "   └ Queued · tab to send now"
+                crate::l10n::queue_queued_tab()
             }
         } else {
-            "   └ Queued"
+            crate::l10n::queue_queued()
         };
         out.push(Line::styled(
             truncate_to_width(status, width as usize).to_string(),
@@ -873,7 +924,7 @@ fn generating_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     }
     if state.queued.len() > QUEUE_PREVIEW_ROWS {
         out.push(Line::styled(
-            format!("    +{} more", state.queued.len() - QUEUE_PREVIEW_ROWS),
+            crate::l10n::queue_more(&(state.queued.len() - QUEUE_PREVIEW_ROWS)),
             theme::dim(),
         ));
     }
@@ -915,12 +966,6 @@ pub fn thinking_rows(text: &str, width: usize) -> Vec<String> {
 
 const CUT_MARK: &str = "…";
 
-fn cells(text: &str) -> usize {
-    text.graphemes(true)
-        .map(|g| usize::from(g.cell_width()))
-        .sum()
-}
-
 fn cut_rows(line: &str, mut start: usize, width: usize, room: usize) -> Vec<String> {
     let mark = cells(CUT_MARK);
     let first = width.saturating_sub(mark);
@@ -941,83 +986,9 @@ fn cut_rows(line: &str, mut start: usize, width: usize, room: usize) -> Vec<Stri
     }
 }
 
-struct Word {
-    span: Range<usize>,
-    width: usize,
-    gap: usize,
-}
-
-fn split_words(line: &str) -> Vec<Word> {
-    let mut words: Vec<Word> = Vec::new();
-    let mut open = false;
-    let mut gap = 0;
-    for (at, cluster) in line.grapheme_indices(true) {
-        let end = at + cluster.len();
-        let w = cells(cluster);
-        if cluster == " " {
-            open = false;
-            gap += w;
-            continue;
-        }
-        match words.last_mut() {
-            Some(word) if open && w < 2 => {
-                word.span.end = end;
-                word.width += w;
-            }
-            _ => {
-                words.push(Word {
-                    span: at..end,
-                    width: w,
-                    gap,
-                });
-                gap = 0;
-                open = w < 2;
-            }
-        }
-    }
-    words
-}
-
-fn wrap_words(line: &str, first: usize, rest: usize) -> Vec<Range<usize>> {
-    let mut rows: Vec<Range<usize>> = Vec::new();
-    let mut row: Option<(Range<usize>, usize)> = None;
-    for word in split_words(line) {
-        let limit = if rows.is_empty() { first } else { rest };
-        if let Some((span, used)) = row.as_mut()
-            && *used + word.gap + word.width <= limit
-        {
-            span.end = word.span.end;
-            *used += word.gap + word.width;
-            continue;
-        }
-        rows.extend(row.take().map(|(span, _)| span));
-        let limit = if rows.is_empty() { first } else { rest };
-        if word.width <= limit {
-            row = Some((word.span, word.width));
-            continue;
-        }
-        let mut start = word.span.start;
-        let mut used = 0;
-        for (at, cluster) in line[word.span.clone()].grapheme_indices(true) {
-            let at = word.span.start + at;
-            let w = cells(cluster);
-            let limit = if rows.is_empty() { first } else { rest };
-            if used > 0 && used + w > limit {
-                rows.push(start..at);
-                start = at;
-                used = 0;
-            }
-            used += w;
-        }
-        row = Some((start..word.span.end, used));
-    }
-    rows.extend(row.map(|(span, _)| span));
-    rows
-}
-
 fn mode_title(mode: &str) -> &str {
     match crate::permission_mode::find(mode) {
-        Some(found) if found.canonical != "default" => found.title(),
+        Some(found) if found.canonical != "default" => found.shown_title(),
         _ => "",
     }
 }
@@ -1038,29 +1009,27 @@ pub fn newline_keys(newline: Newline) -> &'static str {
 
 fn newline_reason(reason: Reason) -> &'static str {
     match reason {
-        Reason::SetupAvailable => "/terminal-setup makes shift + ⏎ work here",
-        Reason::RestartTerminal => "shift + ⏎ works after you quit Terminal (⌘Q) and reopen it",
-        Reason::VscodeRemote => {
-            "shift + ⏎ needs a key binding on your local machine: /terminal-setup"
-        }
-        Reason::Tmux => "shift + ⏎ needs \"set -s extended-keys on\" in tmux",
+        Reason::SetupAvailable => crate::l10n::newline_setup_available(),
+        Reason::RestartTerminal => crate::l10n::newline_restart_terminal(),
+        Reason::VscodeRemote => crate::l10n::newline_vscode_remote(),
+        Reason::Tmux => crate::l10n::newline_tmux(),
     }
 }
 
 fn newline_reason_within_80_columns(reason: Reason) -> Option<&'static str> {
     match reason {
-        Reason::RestartTerminal => Some("quit Terminal (⌘Q) and reopen it for shift + ⏎"),
-        Reason::VscodeRemote => Some("shift + ⏎ needs a local key binding: /terminal-setup"),
+        Reason::RestartTerminal => Some(crate::l10n::newline_restart_terminal_short()),
+        Reason::VscodeRemote => Some(crate::l10n::newline_vscode_remote_short()),
         Reason::SetupAvailable | Reason::Tmux => None,
     }
 }
 
 pub fn newline_hint(state: &UiState) -> String {
-    format!("{} for newline", newline_keys(state.newline.current()))
+    crate::l10n::footer_newline_hint(&newline_keys(state.newline.current()))
 }
 
 pub fn newline_notice(key: Fallback, reason: Option<Reason>) -> Vec<String> {
-    let plain = format!("{} for newline", fallback_keys(key));
+    let plain = crate::l10n::footer_newline_hint(&fallback_keys(key));
     let mut forms = Vec::new();
     if let Some(reason) = reason {
         forms.push(format!("{plain} · {}", newline_reason(reason)));
@@ -1188,7 +1157,7 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
         return Line::styled(format!(" {shown}"), theme::dim());
     }
     if state.ctrl_x {
-        return Line::styled(" ctrl+k to stop all background tasks", theme::dim());
+        return Line::styled(crate::l10n::footer_stop_background(), theme::dim());
     }
     let mode = state.info.permission_mode.as_str();
     let title = mode_title(mode);
@@ -1200,12 +1169,12 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     let running_agents = state.agents.iter().any(|a| a.running());
     let hint = if state.is_generating() {
         let base = if show_mode {
-            " · esc to interrupt"
+            crate::l10n::footer_esc_interrupt()
         } else {
-            " esc to interrupt"
+            crate::l10n::footer_esc_interrupt_bare()
         };
         if running_agents {
-            format!("{base} · ↓ to manage")
+            crate::l10n::footer_manage_agents(&base)
         } else {
             base.to_string()
         }
@@ -1214,9 +1183,13 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     } else if !draft.is_empty() {
         String::new()
     } else {
-        let base = if show_mode { "" } else { " ? for shortcuts" };
+        let base = if show_mode {
+            ""
+        } else {
+            crate::l10n::footer_shortcuts_hint()
+        };
         if any_agents {
-            format!("{base} · ← for agents")
+            crate::l10n::footer_agents_hint(&base)
         } else {
             base.to_string()
         }
@@ -1225,16 +1198,16 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
         _ if !show_mode => String::new(),
         Some(next) => {
             let symbol = if title.is_empty() { "" } else { "⏵⏵ " };
-            format!(
-                " {symbol}{} → {} once this turn ends",
-                crate::permission_mode::title(mode),
-                crate::permission_mode::title(next)
+            crate::l10n::footer_mode_pending(
+                &symbol,
+                &crate::permission_mode::shown_title(mode),
+                &crate::permission_mode::shown_title(next),
             )
         }
         None => {
-            let full = format!(" ⏵⏵ {title} on (shift+tab to cycle)");
+            let full = crate::l10n::footer_mode_on(&title);
             if full.width() + hint.width() > room {
-                format!(" ⏵⏵ {title} on")
+                crate::l10n::footer_mode_on_short(&title)
             } else {
                 full
             }

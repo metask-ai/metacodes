@@ -32,6 +32,7 @@ const ppaths = @import("platform").paths;
 const shell_mod = @import("metacodes-guard").core.shell;
 const SessionId = @import("metacodes-kernel").session_id.SessionId;
 const monitor_stream = @import("monitor_stream.zig");
+const hidden_output = @import("hidden_output.zig");
 
 pub const JobStatus = enum { running, exited, killed, failed };
 
@@ -64,6 +65,14 @@ pub const JobKind = union(enum) {
 
 pub const INPUT_STALL_QUIET_MS: u64 = 45_000;
 const SWEEP_MAX_WAIT_MS: u64 = 250;
+const MAX_BACKGROUND_SPOOL_BYTES: u64 = 256 * 1024 * 1024;
+const SPOOL_CAP_NOTICE = "\n[metacodes: background job stopped — output exceeded spool cap]\n";
+var test_max_background_spool_bytes: ?u64 = null;
+
+fn maxBackgroundSpoolBytes() u64 {
+    if (@import("builtin").is_test) if (test_max_background_spool_bytes) |limit| return limit;
+    return MAX_BACKGROUND_SPOOL_BYTES;
+}
 const STOP_WAIT_SLICE_MS: u64 = 10;
 
 pub const Supervision = enum {
@@ -126,6 +135,7 @@ pub const JobEntry = struct {
     ended_ms: ?util_time.Millis = null,
     status: JobStatus = .running,
     exit_code: ?i32 = null,
+    signal: ?u8 = null,
     retention: Retention = .background,
     /// BashOutput's implicit read positions. These are registry state rather
     /// than fields on a caller snapshot so repeated polls resume where the
@@ -141,6 +151,8 @@ pub const JobEntry = struct {
     kind: JobKind = .plain,
     watchdog: ?Watchdog = null,
     stop_in_progress: bool = false,
+    spool_kill_at_ms: ?util_time.Millis = null,
+    spool_overflow_target: ?enum { stdout, stderr } = null,
     supervision: Supervision = .unwatched,
     spool_dir: pfs.DirRef,
 
@@ -163,6 +175,7 @@ pub const JobExitEvent = struct {
     id: [12]u8,
     status: JobStatus,
     exit_code: ?i32,
+    signal: ?u8 = null,
     started_ms: util_time.Millis,
     ended_ms: ?util_time.Millis,
     command_preview: []u8,
@@ -289,11 +302,16 @@ pub const JobRegistry = struct {
     /// Promote an auto-backgrounded job: its id has just been handed to the
     /// model, so its spool must survive until teardown.
     pub fn promoteToBackground(self: *JobRegistry, id: []const u8) void {
+        self.ensureSweeper() catch {
+            self.kill(id) catch {};
+            return;
+        };
         self.lock();
         defer self.unlock();
         const entry = self.getPtrLocked(id) orelse return;
         entry.retention = .background;
         entry.notify_on_exit = true;
+        self.sweeper_wake.signal();
     }
 
     pub fn armWatchdog(self: *JobRegistry, id: []const u8, limit_ms: u64) error{ JobNotFound, JobUnwatched }!void {
@@ -351,17 +369,82 @@ pub const JobRegistry = struct {
     fn sweepDue(self: *JobRegistry, steps: *std.ArrayList(ExpiryStep), clock: anytype) void {
         steps.clearRetainingCapacity();
         self.claimExpired(null, clock.nowMs(), steps);
+        self.stopSpoolOverflow(steps);
         self.sendTerm(steps.items, clock);
         self.killDue(clock.nowMs());
     }
 
+    const SpoolProbe = struct {
+        id: [12]u8,
+        proc: process.ProcHandle,
+        stdout: pfs.FileRef,
+        stderr: pfs.FileRef,
+    };
+
+    fn stopSpoolOverflow(self: *JobRegistry, steps: *std.ArrayList(ExpiryStep)) void {
+        const limit = maxBackgroundSpoolBytes();
+        var probes: std.ArrayList(SpoolProbe) = .empty;
+        defer probes.deinit(self.allocator);
+        {
+            self.lock();
+            defer self.unlock();
+            for (self.jobs.items) |*entry| {
+                if (entry.status != .running or entry.stop_in_progress or entry.spool_released) continue;
+                if (entry.retention != .background or entry.kind != .plain) continue;
+                probes.append(self.allocator, .{
+                    .id = entry.id,
+                    .proc = entry.proc,
+                    .stdout = entry.stdoutSpool(),
+                    .stderr = entry.stderrSpool(),
+                }) catch break;
+            }
+        }
+        if (probes.items.len == 0) return;
+
+        for (probes.items) |probe| {
+            const out_size = spoolFileSize(.{ .ref = probe.stdout }) catch 0;
+            const err_size = spoolFileSize(.{ .ref = probe.stderr }) catch 0;
+            if (out_size +| err_size <= limit) continue;
+            self.lock();
+            const claimed = blk: {
+                const entry = self.getPtrLocked(probe.id[0..]) orelse break :blk false;
+                if (entry.status != .running or entry.stop_in_progress or entry.spool_released) break :blk false;
+                entry.stop_in_progress = true;
+                entry.spool_overflow_target = if (err_size > out_size) .stderr else .stdout;
+                break :blk true;
+            };
+            self.unlock();
+            if (!claimed) continue;
+            log.warn("job", "bg spool cap reached id={s} stdout={d} stderr={d} limit={d}", .{ probe.id[0..], out_size, err_size, limit });
+            steps.append(self.allocator, .{ .id = probe.id, .proc = probe.proc }) catch {
+                self.lock();
+                if (self.getPtrLocked(probe.id[0..])) |entry| {
+                    entry.stop_in_progress = false;
+                    entry.spool_overflow_target = null;
+                }
+                self.unlock();
+            };
+        }
+    }
+
+    fn appendSpoolNotice(target: pfs.FileRef) void {
+        const fd = target.openAt(.{ .ACCMODE = .WRONLY, .APPEND = true }, 0);
+        if (fd < 0) return;
+        defer _ = pfs.close(fd);
+        _ = pfs.writeAll(fd, SPOOL_CAP_NOTICE);
+    }
+
     fn nextExpiryWaitLocked(self: *JobRegistry, now_ms: util_time.Millis) ?u64 {
         var next: ?util_time.Millis = null;
+        var has_background_plain = false;
         for (self.jobs.items) |*entry| {
+            if (entry.status == .running and entry.retention == .background and entry.kind == .plain and !entry.spool_released) {
+                has_background_plain = true;
+            }
             const due = expiryStepDue(entry) orelse continue;
             next = if (next) |n| @min(n, due) else due;
         }
-        const due = next orelse return null;
+        const due = next orelse return if (has_background_plain) SWEEP_MAX_WAIT_MS else null;
         if (due <= now_ms) return 0;
         return @min(@as(u64, @intCast(due - now_ms)), SWEEP_MAX_WAIT_MS);
     }
@@ -397,7 +480,7 @@ pub const JobRegistry = struct {
     fn scheduledKill(entry: *const JobEntry) ?util_time.Millis {
         if (entry.watchdog) |watchdog| return watchdog.kill_at_ms;
         return switch (entry.kind) {
-            .plain => null,
+            .plain => entry.spool_kill_at_ms,
             .monitor => |*state| state.kill_at_ms,
         };
     }
@@ -405,7 +488,7 @@ pub const JobRegistry = struct {
     fn killAtSlot(entry: *JobEntry) ?*?util_time.Millis {
         if (entry.watchdog) |*watchdog| return &watchdog.kill_at_ms;
         return switch (entry.kind) {
-            .plain => null,
+            .plain => &entry.spool_kill_at_ms,
             .monitor => |*state| &state.kill_at_ms,
         };
     }
@@ -495,7 +578,7 @@ pub const JobRegistry = struct {
         kind: JobKind,
         supervision: Supervision,
     ) !JobEntry {
-        if (supervision == .watchdog) try self.ensureSweeper();
+        if (supervision == .watchdog or (retention == .background and kind == .plain)) try self.ensureSweeper();
         const id = try genId();
 
         const stdout_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}.out", .{ self.base_dir, id[0..] });
@@ -518,6 +601,20 @@ pub const JobRegistry = struct {
         errdefer stderr_spool.unlinkAt() catch {};
         defer _ = pfs.close(err_fd);
 
+        const hide = hidden_output.isNullStdio();
+        const null_out_fd = if (hide) pfs.open(ppaths.null_device, .{ .ACCMODE = .WRONLY }, 0) else pfs.invalid_fd;
+        if (hide and null_out_fd < 0) return error.OpenFailed;
+        defer if (null_out_fd >= 0) {
+            _ = pfs.close(null_out_fd);
+        };
+        const null_err_fd = if (hide) pfs.open(ppaths.null_device, .{ .ACCMODE = .WRONLY }, 0) else pfs.invalid_fd;
+        if (hide and null_err_fd < 0) return error.OpenFailed;
+        defer if (null_err_fd >= 0) {
+            _ = pfs.close(null_err_fd);
+        };
+        const child_out_fd = if (hide) null_out_fd else out_fd;
+        const child_err_fd = if (hide) null_err_fd else err_fd;
+
         // 走可移植 platform/process.spawnToFiles(POSIX fork+dup2 / Windows CreateProcessW NO_WINDOW
         // + _get_osfhandle 把落盘 fd 转 HANDLE)。可移植 shell(复刻 codex):POSIX /bin/sh -c;
         // Windows Git Bash 优先,其次附带的 busybox,再次原生 PowerShell/cmd。wrapCommand:PowerShell 前置 UTF-8 输出编码。
@@ -529,7 +626,7 @@ pub const JobRegistry = struct {
         var env_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer env_arena.deinit();
         const env = try shell_mod.bashToolEnvironment(env_arena.allocator());
-        const proc = process.spawnToFilesStopping(argv[0..], out_fd, err_fd, cwd, true, env, supervision.treeStop()) catch |e| return switch (e) {
+        const proc = process.spawnToFilesStopping(argv[0..], child_out_fd, child_err_fd, cwd, true, env, supervision.treeStop()) catch |e| return switch (e) {
             // 子进程自己交代的失败原样上抛:Bash 据此告诉模型是 cwd 没了还是 shell 起不来,
             // 而不是登记一个 exit 127、双空流的 job 让模型去猜。
             error.ChildChdirFailed, error.ChildExecFailed => e,
@@ -565,8 +662,10 @@ pub const JobRegistry = struct {
             .kind = kind,
             .supervision = supervision,
             .spool_dir = self.spool_dir.ref(),
+            .output_hidden = hide,
         };
         try self.registerEntry(entry);
+        if (retention == .background and kind == .plain) self.wakeSweeper();
         log.info("job", "bg spawn id={s} cmd={s}", .{ id[0..], preview });
         return entry; // 值拷贝(非指针),caller 用快照安全
     }
@@ -680,7 +779,8 @@ pub const JobRegistry = struct {
                 .exited => |code| {
                     process.releaseExited(j.proc);
                     j.exit_code = code;
-                    j.status = if (code < 0) .killed else .exited; // 负=被信号杀(posixExitCode)
+                    j.signal = if (@import("builtin").os.tag != .windows and code < 0) @intCast(-code) else null;
+                    j.status = if (j.signal != null) .killed else .exited;
                     j.ended_ms = util_time.nowMs();
                     log.info("job", "bg exit id={s} code={d} status={s}", .{ j.id[0..], code, @tagName(j.status) });
                 },
@@ -881,7 +981,8 @@ pub const JobRegistry = struct {
             try events.append(allocator, .{
                 .id = entry.id,
                 .status = entry.status,
-                .exit_code = if (entry.status == .exited) entry.exit_code else null,
+                .exit_code = if (entry.status == .exited or entry.signal != null) entry.exit_code else null,
+                .signal = entry.signal,
                 .started_ms = entry.started_ms,
                 .ended_ms = entry.ended_ms,
                 .command_preview = command_preview,
@@ -982,7 +1083,7 @@ pub const JobRegistry = struct {
             if (batch.event.len > 0 or end != null) {
                 const description = try allocator.dupe(u8, next.description);
                 errdefer allocator.free(description);
-                try notices.append(allocator, .{ .id = entry.id, .description = description, .event = batch.event, .end = end });
+                try notices.append(allocator, .{ .id = entry.id, .description = description, .event = batch.event, .end = end, .signal = if (end != null) entry.signal else null });
                 event_owned = false;
             }
             try commits.append(allocator, .{ .index = index, .state = next, .announce = end != null, .flooding = floods });
@@ -1070,6 +1171,20 @@ pub const JobRegistry = struct {
         if (steps.len == 0) return;
         for (steps) |step| process.forceKill(step.proc);
         for (steps) |step| process.reapBlocking(step.proc);
+        var notices: std.ArrayList(pfs.FileRef) = .empty;
+        defer notices.deinit(self.allocator);
+        {
+            self.lock();
+            defer self.unlock();
+            for (steps) |step| {
+                const entry = self.getPtrLocked(step.id[0..]) orelse continue;
+                const target = entry.spool_overflow_target orelse continue;
+                entry.spool_overflow_target = null;
+                const ref = if (target == .stderr) entry.stderrSpool() else entry.stdoutSpool();
+                notices.append(self.allocator, ref) catch {};
+            }
+        }
+        for (notices.items) |ref| appendSpoolNotice(ref);
         self.lock();
         defer self.unlock();
         for (steps) |step| self.commitStoppedLocked(step.id[0..]);
@@ -1394,7 +1509,7 @@ fn monitorEnd(entry: *const JobEntry, state: monitor_stream.State) monitor_strea
         .expired => .{ .expired = .{ .after_ms = state.timeout_ms orelse 0, .events_delivered = state.events_delivered } },
         .too_much_output => .too_much_output,
     };
-    if (entry.output_hidden) return .{ .output_hidden = if (entry.exit_code) |code| .{ .exited = code } else .stopped };
+    if (entry.output_hidden) return .{ .output_hidden = if (entry.signal) |signal| .{ .signaled = signal } else if (entry.status == .killed) .stopped else if (entry.exit_code) |code| .{ .exited = code } else .stopped };
     if (entry.status == .exited) {
         const code = entry.exit_code orelse 0;
         return if (code == 0) .stream_ended else .{ .script_failed = code };
@@ -1528,6 +1643,48 @@ test "spawn and reap echo" {
     var buf: [64]u8 = undefined;
     const n = try pfs.readZ(fd, &buf);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "hello") != null);
+}
+
+test "Windows negative exit from a registered background job keeps its code" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    shell_mod.test_bash_tool_override = .{ .kind = .powershell, .path = shell_mod.WINPS };
+    defer shell_mod.test_bash_tool_override = null;
+    const a = std.testing.allocator;
+    var registry = try JobRegistry.init(a);
+    defer registry.deinit();
+    const job = try registry.spawnBackground("exit -1", null);
+    const deadline = util_time.nowMs() + 60_000;
+    while (true) {
+        registry.reapExited();
+        if ((registry.get(job.idSlice()) orelse return error.JobNotFound).status != .running) break;
+        if (util_time.nowMs() >= deadline) break;
+        util_time.sleepMs(10);
+    }
+    const ended = registry.get(job.idSlice()) orelse return error.JobNotFound;
+    try std.testing.expectEqual(JobStatus.exited, ended.status);
+    try std.testing.expectEqual(@as(?i32, -1), ended.exit_code);
+}
+
+test "POSIX external TERM and KILL retain their negative signal exit codes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var registry = try JobRegistry.init(a);
+    defer registry.deinit();
+    for ([_]struct { command: []const u8, signal: i32 }{
+        .{ .command = "kill -TERM $$", .signal = 15 },
+        .{ .command = "kill -KILL $$", .signal = 9 },
+    }) |case| {
+        const job = try registry.spawnBackground(case.command, null);
+        var attempts: usize = 0;
+        while (attempts < 500) : (attempts += 1) {
+            registry.reapExited();
+            if ((registry.get(job.idSlice()) orelse return error.JobNotFound).status != .running) break;
+            util_time.sleepMs(10);
+        }
+        const ended = registry.get(job.idSlice()) orelse return error.JobNotFound;
+        try std.testing.expectEqual(JobStatus.killed, ended.status);
+        try std.testing.expectEqual(@as(?i32, -case.signal), ended.exit_code);
+    }
 }
 
 test "a Bash job finds a command in the bundled tools directory after PATH" {
@@ -2107,8 +2264,9 @@ test "no time-limited job starts when the deadline sweeper cannot" {
     try std.testing.expectError(error.SystemResources, r.spawnBackgroundWatched(command, null, owner, 60_000));
     try std.testing.expectError(error.SystemResources, r.spawnBackgroundSupervised(command, null, owner, .watchdog));
     try std.testing.expectError(error.SystemResources, r.spawnSynchronousSupervised(command, null, owner, .watchdog));
+    try std.testing.expectError(error.SystemResources, r.spawnBackgroundOwned(command, null, owner));
     try std.testing.expectEqual(@as(usize, 0), r.jobs.items.len);
-    const unwatched = try r.spawnBackgroundOwned("sleep 30", null, owner);
+    const unwatched = try r.spawnSynchronousOwned("sleep 30", null, owner);
     try std.testing.expectError(error.JobUnwatched, r.armWatchdog(unwatched.idSlice(), 60_000));
     try std.testing.expectEqual(@as(?Watchdog, null), r.get(unwatched.idSlice()).?.watchdog);
     try std.testing.expect(r.sweeper == null);
@@ -3174,4 +3332,64 @@ test "no parent that keeps a private spool directory still fails with SpoolDirUn
     const expected_line = try std.fmt.allocPrint(a, "no private spool directory could be created under {s}\n", .{temp});
     defer a.free(expected_line);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], expected_line) != null);
+}
+
+test "JobRegistry null stdio redirects hidden command stdout and stderr to the null device without wrapping syntax" {
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    const prev = hidden_output.beginNullStdio();
+    defer hidden_output.endNullStdio(prev);
+    const cmd = "echo hidden-out\necho hidden-err >&2";
+    const entry = try r.spawnSynchronousOwned(cmd, null, SessionId.single);
+    try std.testing.expect(entry.output_hidden);
+    var waited: usize = 0;
+    while (waited < 500) : (waited += 1) {
+        r.reapExited();
+        const cur = r.get(entry.id[0..]) orelse return error.JobNotFound;
+        if (cur.status != .running) {
+            try std.testing.expectEqual(@as(?i32, 0), cur.exit_code);
+            const out_fd = pfs.openForReading(cur.stdout_path) catch return error.OpenFailed;
+            const out_file = switch (out_fd) {
+                .file => |fd| fd,
+                .special => return error.OpenFailed,
+            };
+            defer _ = pfs.close(out_file);
+            try std.testing.expectEqual(@as(u64, 0), (try pfs.fileInfo(out_file)).size);
+            const err_fd = pfs.openForReading(cur.stderr_path) catch return error.OpenFailed;
+            const err_file = switch (err_fd) {
+                .file => |fd| fd,
+                .special => return error.OpenFailed,
+            };
+            defer _ = pfs.close(err_file);
+            try std.testing.expectEqual(@as(u64, 0), (try pfs.fileInfo(err_file)).size);
+            return;
+        }
+        util_time.sleepMs(10);
+    }
+    return error.JobStillRunning;
+}
+
+test "a background plain job exceeding the spool cap is stopped with a truncation notice (#1795)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const previous_limit = test_max_background_spool_bytes;
+    test_max_background_spool_bytes = 256;
+    defer test_max_background_spool_bytes = previous_limit;
+
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+
+    const j = try r.spawnBackground("while :; do printf '0123456789abcdef0123456789abcdef\\n'; sleep 0.01; done", null);
+    var attempts: usize = 0;
+    while (attempts < 400) : (attempts += 1) {
+        if (r.get(j.idSlice()).?.status != .running) break;
+        util_time.sleepMs(20);
+    }
+    const ended = r.get(j.idSlice()).?;
+    try std.testing.expectEqual(JobStatus.killed, ended.status);
+
+    const tail = try readTail(a, .{ .ref = ended.stdoutSpool() }, 4096);
+    defer a.free(tail.bytes);
+    try std.testing.expect(std.mem.indexOf(u8, tail.bytes, SPOOL_CAP_NOTICE) != null);
 }

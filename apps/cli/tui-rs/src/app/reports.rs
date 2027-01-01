@@ -57,6 +57,8 @@ pub enum Purpose {
     MetaskChatBound(String),
     MetaskChatDefault(String),
     Rebound(String),
+    RetiredModelRebound(super::retired_model::PendingSwitch),
+    RetiredDefaultSaved,
     LoggedOut(String),
     MetaskSignedOut,
     LogoutVariables(String),
@@ -908,34 +910,40 @@ pub fn short_tokens(tokens: u64) -> String {
     super::calls::approx_tokens(tokens)
 }
 
+fn credential_shown(label: &str) -> &str {
+    match label {
+        "from .env" => crate::l10n::cred_dotenv(),
+        "from shell" => crate::l10n::cred_shell(),
+        "saved key" => crate::l10n::cred_saved_key(),
+        "signed in" => crate::l10n::cred_signed_in(),
+        "unknown" => crate::l10n::cred_unknown(),
+        other => other,
+    }
+}
+
 fn route_status(out: &mut Styled, state: &UiState, model: &str, describe: &Value) {
-    out.plain(&format!("  Model:       {model}"));
+    out.plain(&crate::l10n::status_model(&model));
     if let Some(preset) = &state.info.preset {
-        out.plain(&format!("  Preset:      {preset}"));
+        out.plain(&crate::l10n::status_preset(&preset));
     }
     if let Some(offer) = state.current_offer.as_ref() {
-        out.plain(&format!(
-            "  Provider:    {}",
-            state.route_provider.as_deref().unwrap_or(&offer.provider)
+        out.plain(&crate::l10n::status_provider(
+            &state.route_provider.as_deref().unwrap_or(&offer.provider),
         ));
-        out.plain(&format!(
-            "  Route:       {} · {}",
-            offer.channel, offer.protocol
-        ));
+        out.plain(&crate::l10n::status_route(&offer.channel, &offer.protocol));
         if let Some(endpoint) = &state.route_endpoint {
-            out.plain(&format!("  Endpoint:    {endpoint}"));
+            out.plain(&crate::l10n::status_endpoint(&endpoint));
         }
     }
-    out.plain(&format!(
-        "  Credential:  {}",
-        state.credential_label.as_deref().unwrap_or("unknown")
-    ));
+    out.plain(&crate::l10n::status_credential(&credential_shown(
+        state.credential_label.as_deref().unwrap_or("unknown"),
+    )));
     if let Some(effort) = state
         .effort
         .as_deref()
         .filter(|e| super::metask::effort_active(e))
     {
-        out.plain(&format!("  Reasoning:   {}", effort_label(state, effort)));
+        out.plain(&crate::l10n::status_reasoning(&effort_label(state, effort)));
     }
     if let Some(offered) = state.current_offer.as_ref().and_then(|o| o.context_window) {
         let reading = &describe["context"];
@@ -946,11 +954,10 @@ fn route_status(out: &mut Styled, state: &UiState, model: &str, describe: &Value
             (Some(used), Some(window)) => (used, window),
             _ => (state.context_tokens, offered),
         };
-        out.plain(&format!(
-            "  Context:     about {} of {} tokens ({}%)",
-            short_tokens(used),
-            short_tokens(window),
-            (used * 100).checked_div(window).unwrap_or(0).min(100)
+        out.plain(&crate::l10n::status_context(
+            &short_tokens(used),
+            &short_tokens(window),
+            &(used * 100).checked_div(window).unwrap_or(0).min(100),
         ));
     }
 }
@@ -974,7 +981,7 @@ pub fn status_report(state: &UiState, describe: &str) -> Styled {
 }
 
 pub fn status_while_replying(state: &UiState) -> Styled {
-    status_lines(state, &Value::Null, MCP_COUNT_WHILE_REPLYING)
+    status_lines(state, &Value::Null, crate::l10n::status_mcp_replying())
 }
 
 fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
@@ -987,14 +994,14 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
             m.to_string()
         }
     };
-    out.plain("Status");
+    out.plain(crate::l10n::status_title());
     if state.info.unbound.is_some() {
         let line = if state.info.model_choice_pending {
-            super::startup::MODEL_UNCHOSEN_LINE
+            super::startup::shown_model_unchosen_line()
         } else {
-            super::startup::NOT_SET_LINE
+            super::startup::shown_not_set_line()
         };
-        out.plain(&format!("  Model:       {line}"));
+        out.plain(&crate::l10n::status_model(&line));
     } else {
         route_status(&mut out, state, &model, value);
     }
@@ -1006,9 +1013,8 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
             m.to_string()
         }
     };
-    out.plain(&format!(
-        "  Permissions: {}",
-        crate::permission_mode::title(&mode)
+    out.plain(&crate::l10n::status_permissions(
+        &crate::permission_mode::shown_title(&mode),
     ));
     if state
         .info
@@ -1016,27 +1022,21 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
         .iter()
         .any(|notice| notice == super::startup::SANDBOX_UNUSED)
     {
-        out.plain("  Sandbox:     on in your settings, not used here; only metacodes -p uses it, on macOS and Linux");
+        out.plain(crate::l10n::status_sandbox_unused());
     }
-    out.plain(&format!(
-        "  Skills:      {}",
-        state.skill_count.unwrap_or(0)
-    ));
-    out.plain(&format!("  MCP servers: {mcp}"));
+    out.plain(&crate::l10n::status_skills(&state.skill_count.unwrap_or(0)));
+    out.plain(&crate::l10n::status_mcp_servers(&mcp));
     match &state.state_root {
         Some(root) => {
             let path = root.join("config.json");
-            out.plain(&format!(
-                "  Config file: {}{}",
-                path.display(),
-                if path.exists() {
-                    ""
-                } else {
-                    " (not created yet)"
-                }
-            ));
+            let note = if path.exists() {
+                ""
+            } else {
+                crate::l10n::status_config_missing()
+            };
+            out.plain(&crate::l10n::status_config_file(&path.display(), &note));
         }
-        None => out.plain("  Config file: none, HOME is not set"),
+        None => out.plain(crate::l10n::status_config_no_home()),
     }
     out
 }
@@ -1343,7 +1343,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             Err(err) => say(
                 state,
                 CellKind::ResultDanger,
-                &format!("The provider registry is unavailable: {err}"),
+                &crate::l10n::logout_registry_unavailable(&err),
             ),
         },
         Purpose::Logout => match json {
@@ -1367,9 +1367,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 if provider == "metask"
                     && let Some(path) = local_variable_path(state, &["METASK_API_KEY".to_string()])
                 {
-                    out.line(vec![warn(format!(
-                        "METASK_API_KEY is still set in {path}; remove it there to stay signed out."
-                    ))]);
+                    out.line(vec![warn(crate::l10n::logout_metask_local_warn(&path))]);
                 }
                 let mut fx = if out.text().is_empty() {
                     vec![Effect::Redraw]
@@ -1377,6 +1375,8 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                     out.push(state)
                 };
                 if provider == "metask" {
+                    super::retired_model::cancel_pending(state);
+                    state.retired_notices_shown.clear();
                     fx.push(Effect::Kernel(super::calls::Ask::Rebind {
                         purpose: Purpose::MetaskSignedOut,
                         provider: provider.clone(),
@@ -1403,7 +1403,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             Err(err) => say(
                 state,
                 CellKind::ResultDanger,
-                &format!("Logout failed: {err}"),
+                &crate::l10n::logout_failed(&err),
             ),
         },
         Purpose::LoginProviders(args) => match json {
@@ -1411,7 +1411,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             Err(err) => say(
                 state,
                 CellKind::ResultDanger,
-                &format!("The provider registry is unavailable: {err}"),
+                &crate::l10n::logout_registry_unavailable(&err),
             ),
         },
         Purpose::LoginBegun(then_submit) => super::login_flow::begun(state, then_submit, json),
@@ -1424,18 +1424,52 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::MetaskSubmitted => super::metask::submitted(state, json),
         Purpose::MetaskPolled => super::metask::polled(state, json),
         Purpose::MetaskCancelled => Vec::new(),
-        Purpose::MetaskStored => super::metask::stored(state, json),
-        Purpose::MetaskChosen => super::metask::chosen(state, json),
-        Purpose::MetaskChosenBound(model) => super::metask::chosen_bound(state, model, json),
-        Purpose::MetaskBound => super::metask::bound(state, json),
+        Purpose::MetaskStored => {
+            super::retired_model::cancel_pending(state);
+            super::metask::stored(state, json)
+        }
+        Purpose::MetaskChosen => {
+            super::retired_model::cancel_pending(state);
+            super::metask::chosen(state, json)
+        }
+        Purpose::MetaskChosenBound(model) => {
+            super::retired_model::cancel_pending(state);
+            super::metask::chosen_bound(state, model, json)
+        }
+        Purpose::MetaskBound => {
+            super::retired_model::cancel_pending(state);
+            super::metask::bound(state, json)
+        }
         Purpose::MetaskRolledBack(why) => super::metask::rolled_back(state, &why, json),
         Purpose::MetaskCompleted => super::metask::completed(state, json),
-        Purpose::MetaskStoredChat => super::metask::stored_chat(state, json),
-        Purpose::MetaskChatBound(answer) => super::metask::chat_bound(state, answer, json),
+        Purpose::MetaskStoredChat => {
+            super::retired_model::cancel_pending(state);
+            super::metask::stored_chat(state, json)
+        }
+        Purpose::MetaskChatBound(answer) => {
+            super::retired_model::cancel_pending(state);
+            super::metask::chat_bound(state, answer, json)
+        }
         Purpose::MetaskChatDefault(answer) => super::metask::chat_default(state, answer, json),
-        Purpose::Rebound(provider) => super::login_flow::rebound(state, &provider, json),
+        Purpose::Rebound(provider) => {
+            super::retired_model::cancel_pending(state);
+            let mut fx = super::login_flow::rebound(state, &provider, json);
+            if provider == crate::route::start::METASK
+                && super::retired_model::rearm_for_metask_account(state)
+            {
+                fx.push(Effect::RefreshOffers);
+            }
+            fx
+        }
+        Purpose::RetiredModelRebound(pending) => {
+            super::retired_model::on_rebound(state, pending, json)
+        }
+        Purpose::RetiredDefaultSaved => Vec::new(),
         Purpose::LoggedOut(provider) => logged_out(state, &provider, json),
-        Purpose::MetaskSignedOut => metask_signed_out(state, json),
+        Purpose::MetaskSignedOut => {
+            super::retired_model::cancel_pending(state);
+            metask_signed_out(state, json)
+        }
         Purpose::LogoutVariables(provider) => {
             let Ok(json) = json else {
                 return Vec::new();
@@ -1444,14 +1478,10 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             let (local, shell) = logout_variables(state, &names);
             let mut out = Styled::default();
             if let Some((name, path)) = local {
-                out.line(vec![dim(format!(
-                    "{name} is set in {path}; remove it there to stop using that key."
-                ))]);
+                out.line(vec![dim(crate::l10n::logout_local_still_set(&name, &path))]);
             }
             if let Some(name) = shell {
-                out.line(vec![dim(format!(
-                    "{name} is set in your shell; unset it to stop using that key."
-                ))]);
+                out.line(vec![dim(crate::l10n::logout_env_still_set(&name))]);
             }
             if out.text().is_empty() {
                 return Vec::new();
@@ -1578,6 +1608,7 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
 fn logged_out(state: &mut UiState, provider: &str, outcome: Result<String, String>) -> Vec<Effect> {
     match outcome {
         Ok(json) if !json.is_empty() => {
+            super::retired_model::cancel_pending(state);
             let reload = adopt_route(state, &json);
             adopt_fallback_remembered_effort(state);
             vec![reload, Effect::Redraw]
@@ -1617,13 +1648,9 @@ pub fn find_provider(status: &Value, name: &str) -> Option<String> {
 
 fn revocation_lines(out: &mut Styled, who: &str, revocation: &str) {
     match revocation {
-        "revoked" => out.line(vec![dim(format!("{who} revoked it too."))]),
-        "failed" => out.line(vec![warn(format!(
-            "{who} could not revoke it; it stays valid there until it expires."
-        ))]),
-        "timed_out" => out.line(vec![warn(format!(
-            "{who} did not answer the revocation in time; it may stay valid there until it expires."
-        ))]),
+        "revoked" => out.line(vec![dim(crate::l10n::logout_revoked(&who))]),
+        "failed" => out.line(vec![warn(crate::l10n::logout_revoke_failed(&who))]),
+        "timed_out" => out.line(vec![warn(crate::l10n::logout_revoke_timed_out(&who))]),
         _ => {}
     }
 }
@@ -1639,59 +1666,54 @@ pub fn logout_report(v: &Value) -> Styled {
     let flag = |key: &str| removed[key].as_bool().unwrap_or(false);
     if v["provider"].as_str() == Some("metask") {
         if flag("session") {
-            out.plain("Signed out of Metask: removed the sign-in.");
+            out.plain(crate::l10n::logout_metask_session());
         } else if flag("auth_file") {
-            out.plain("Signed out of Metask: removed the browser sign-in.");
+            out.plain(crate::l10n::logout_metask_browser());
         } else if !flag("key") {
-            out.plain("No Metask sign-in was stored.");
+            out.plain(crate::l10n::logout_metask_none());
         }
         revocation_lines(&mut out, "Metask", str_of(v, "revocation"));
         if flag("key") {
-            out.plain("Removed the stored key for Metask.");
+            out.plain(crate::l10n::logout_metask_key_removed());
         }
         if v["default_cleared"].as_bool().unwrap_or(false) {
-            out.plain("Forgot the default model, which was a Metask one.");
+            out.plain(crate::l10n::logout_default_cleared());
         }
         if v["api_key_env"].as_bool().unwrap_or(false) {
-            out.line(vec![warn(
-                "METASK_API_KEY is still set in your shell: the next start signs in with it.",
-            )]);
+            out.line(vec![warn(crate::l10n::logout_metask_env_warn())]);
         }
         return out;
     }
     if v["known"].as_bool() == Some(false) {
         out.line(vec![(
-            format!("Unknown provider '{}'", str_of(v, "provider")),
+            crate::l10n::logout_unknown_provider(&str_of(v, "provider")),
             theme::danger(),
         )]);
         return out;
     }
     let label = str_of(v, "label");
     if flag("sign_in") {
-        out.plain(&format!("Signed out of {label}: removed the sign-in."));
+        out.plain(&crate::l10n::logout_provider_signed_out(&label));
         revocation_lines(&mut out, label, str_of(v, "revocation"));
     }
     if flag("key") && v["key_grant"].as_bool().unwrap_or(false) {
-        out.plain(&format!("Removed the {label} key stored on this machine."));
+        out.plain(&crate::l10n::logout_provider_key_grant_removed(&label));
         if let Some(url) = v["key_manage_url"].as_str() {
-            out.plain(&format!(
-                "It still works on {label} until you delete it there: {url}"
-            ));
+            out.plain(&crate::l10n::logout_provider_key_grant_url(&label, &url));
         }
     } else if flag("key") {
-        out.plain(&format!("Removed the stored key for {label}."));
+        out.plain(&crate::l10n::logout_provider_key_removed(&label));
     } else if !flag("sign_in") {
         let accepts = &v["accepts"];
         let key = accepts["key"].as_bool().unwrap_or(false);
         let sign_in = accepts["sign_in"].as_bool().unwrap_or(false);
-        let what = if sign_in && !key {
-            "No sign-in"
+        if sign_in && !key {
+            out.plain(&crate::l10n::logout_none_sign_in(&label));
         } else if sign_in && key {
-            "No key or sign-in"
+            out.plain(&crate::l10n::logout_none_key_or_sign_in(&label));
         } else {
-            "No key"
-        };
-        out.plain(&format!("{what} is stored for {label}."));
+            out.plain(&crate::l10n::logout_none_key(&label));
+        }
     }
     out
 }

@@ -27,6 +27,7 @@ pub const Reason = enum {
     no_server_for_language,
     /// 注册表里有,但它的可执行文件此刻解析不到(不在 PATH)。**issue #17 的原始病例**。
     server_not_installed,
+    unsupported_windows_wrapper,
     /// 二进制在,但 server 起不来:spawn/initialize 失败、已在 broken-set、client 满员,
     /// 或 didOpen/documentSymbol 请求失败。
     server_unavailable,
@@ -51,13 +52,18 @@ pub const Unavailable = struct {
     /// `buf` 建议 `WHY_BUF` 字节;不够时退回不含 detail 的静态串(绝不截断出半截单词)。
     pub fn why(self: Unavailable, buf: []u8) []const u8 {
         return switch (self.reason) {
-            .lsp_disabled => "language server integration is not available in this context (it is on by default in the main session; --no-lsp turns it off)",
+            .lsp_disabled => "language server integration is not available in this context (on by default; only headless -p mode accepts --no-lsp to turn it off)",
             .no_server_for_language => "no language server is registered for this file type",
             .server_not_installed => std.fmt.bufPrint(
                 buf,
                 "the '{s}' language server is not installed (not found in PATH)",
                 .{self.detail},
             ) catch "the language server for this file type is not installed (not found in PATH)",
+            .unsupported_windows_wrapper => std.fmt.bufPrint(
+                buf,
+                "the '{s}' language server was found on PATH as a Windows .cmd/script wrapper, which is not yet supported on Windows; install a native .exe build instead",
+                .{self.detail},
+            ) catch "the language server for this file type was found on PATH as a Windows .cmd/script wrapper, which is not yet supported on Windows; install a native .exe build instead",
             .server_unavailable => std.fmt.bufPrint(
                 buf,
                 "the '{s}' language server could not be started",
@@ -76,7 +82,7 @@ pub const Unavailable = struct {
 /// server"——把真正要说的"pyright 没装"盖掉。恰恰是本 issue 要修的那种"说了等于没说"。
 pub fn actionability(r: Reason) u8 {
     return switch (r) {
-        .server_not_installed => 4, // 最可操作:装上就有
+        .server_not_installed, .unsupported_windows_wrapper => 4, // 最可操作:装上就有
         .server_unavailable => 3, // 装了但起不来:去查 server
         .outside_workspace => 2, // 换个位置打开就有
         .lsp_disabled => 1, // 去掉 --no-lsp 就有(全局性,不会与别的原因混)
@@ -128,6 +134,8 @@ test "why: lsp_disabled 说清'默认是开的' + 关它的开关名" {
     // 默认翻转后措辞必须跟着翻:引导用户去掉 --no-lsp,而不是再加一个已经默认开的 --lsp。
     try testing.expect(std.mem.indexOf(u8, s, "--no-lsp") != null);
     try testing.expect(std.mem.indexOf(u8, s, "on by default") != null);
+    try testing.expect(std.mem.indexOf(u8, s, "-p") != null);
+    try testing.expect(std.mem.indexOf(u8, s, "only headless -p mode accepts --no-lsp") != null);
 }
 
 test "actionability: 能装的排在没得治的前面(混合候选文件时的取舍)" {
@@ -151,4 +159,15 @@ test "moreActionable: 先到的没得治的原因会被后到的可操作原因�
     // 同级不抖动(保持先到的,detail 稳定)。
     const py2 = Unavailable{ .reason = .server_not_installed, .detail = "gopls" };
     try testing.expectEqualStrings("pyright-langserver", moreActionable(py, py2).detail);
+}
+
+test "why: unsupported_windows_wrapper names binary and explains wrapper is found on PATH" {
+    var buf: [WHY_BUF]u8 = undefined;
+    const u = Unavailable{ .reason = .unsupported_windows_wrapper, .detail = "typescript-language-server" };
+    const s = u.why(&buf);
+    try testing.expect(std.mem.indexOf(u8, s, "typescript-language-server") != null);
+    try testing.expect(std.mem.indexOf(u8, s, "found on PATH") != null);
+    try testing.expect(std.mem.indexOf(u8, s, ".cmd") != null);
+    try testing.expect(std.mem.indexOf(u8, s, ".exe") != null);
+    try testing.expect(std.mem.indexOf(u8, s, "not installed") == null);
 }

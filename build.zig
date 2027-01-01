@@ -53,7 +53,7 @@ fn codeModule(b: *std.Build) *std.Build.Module {
         code.addAfterIncludePath(b.path("packages/base/src/code/compat"));
         // The embedded engine and bridge are private implementation details;
         // AgentCore shared libraries export only their declared public ABI.
-        const code_flags: []const []const u8 = &.{ "-std=gnu11", "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2025-09-13\"", "-DMETACODES_NO_ATOMICS", "-fwrapv", "-fvisibility=hidden", "-fno-sanitize=function", "-include", b.pathFromRoot("packages/base/src/code/quickjs_port.h") };
+        const code_flags: []const []const u8 = &.{ "-std=gnu11", "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2025-09-13\"", "-DMETACODES_NO_ATOMICS", "-fwrapv", "-fvisibility=hidden", "-fno-sanitize=function", "-include", agentcore.portableSourcePath(b, "packages/base/src/code/quickjs_port.h") };
         code.addCSourceFiles(.{
             .root = quickjs,
             .files = &.{ "quickjs.c", "cutils.c", "dtoa.c", "libregexp.c", "libunicode.c" },
@@ -397,6 +397,13 @@ pub fn addRecordedTest(b: *std.Build, options: std.Build.TestOptions) *std.Build
     return b.addTest(recorded);
 }
 
+fn compileInTurn(b: *std.Build, optimize: std.builtin.OptimizeMode, compiles: []const *std.Build.Step.Compile) void {
+    const host = b.graph.host.result;
+    if (host.os.tag != .linux or host.cpu.arch != .aarch64) return;
+    if (optimize == .Debug or compiles.len < 2) return;
+    for (compiles[0 .. compiles.len - 1], compiles[1..]) |earlier, later| later.step.dependOn(&earlier.step);
+}
+
 /// A nested `zig build` is part of the caller's build graph, so it must honor
 /// the caller-selected local and global caches instead of creating an implicit
 /// second cache under the consumer fixture.
@@ -463,8 +470,8 @@ const tinykg_bundle_table = [_]BundleTableEntry{
     .{ .key = "linux-x86_64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-linux-x86_64", .sha256 = "5d8f11e3bfe96a3845aa6d1166ac9341a59b622f355dc5de1c27675f0c5e5614", .targets = &.{"x86_64-linux"} },
     .{ .key = "linux-aarch64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-linux-aarch64", .sha256 = "2f601a8d27eba6956f61e87da84f83ad3a247db111233de0d74031bbff87fca0", .targets = &.{"aarch64-linux"} },
     .{ .key = "linux-aarch64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-linux-aarch64", .sha256 = "a5132e77776c607328b5dd7b59b7af643fd406b0ae031dff062d144ac774a3eb", .targets = &.{"aarch64-linux"} },
-    .{ .key = "windows-x86_64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-windows-x86_64.exe", .sha256 = "61b9281880dda0eaadadf051e16191ee46b8c454771e4639171dd90aed5e8044", .targets = &.{"x86_64-windows"} },
-    .{ .key = "windows-x86_64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-windows-x86_64.exe", .sha256 = "aca73b00590df898c65d0a2741dafd6e7805a78ff3fd4ec6ce7a7495a6481281", .targets = &.{"x86_64-windows"} },
+    .{ .key = "windows-x86_64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-windows-x86_64.exe", .sha256 = "2130dbf74be571eedb2f3a99d975a690e4b41cced5a55321e01662163f11a71b", .targets = &.{"x86_64-windows"} },
+    .{ .key = "windows-x86_64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-windows-x86_64.exe", .sha256 = "276372433d64c2961efc52f7679722fafdeba52e05bb20a572fff047538689cf", .targets = &.{"x86_64-windows"} },
     .{ .key = "windows-aarch64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-windows-aarch64.exe", .sha256 = "55811e7caf1b8e1220589ac2e192a7c88e7b6a4b8eb8b7da571ebd398ad43d31", .targets = &.{"aarch64-windows"} },
     .{ .key = "windows-aarch64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-windows-aarch64.exe", .sha256 = "4f5caca07dd3bbf9a0b8165916d40886e309460e9fd726d016e37df458b12a9b", .targets = &.{"aarch64-windows"} },
 };
@@ -712,11 +719,11 @@ fn tinyKgContractInfo(b: *std.Build) TinyKgContractInfo {
 fn stageQuickJsSources(b: *std.Build) std.Build.LazyPath {
     const Pinned = struct { path: []const u8 };
     const pinned = parseJsonFile(b, struct { files: []const Pinned, patches: []const Pinned }, "vendor/quickjs/manifest.json");
-    const stage = b.addSystemCommand(&.{ if (@import("builtin").os.tag == .windows) "python" else "python3", "scripts/stage_quickjs_sources.py", "--out" });
-    stage.setCwd(b.path("."));
+    const stage = b.addSystemCommand(&.{if (@import("builtin").os.tag == .windows) "python" else "python3"});
+    stage.addFileArg(b.path("scripts/stage_quickjs_sources.py"));
+    stage.addArg("--out");
     const out = stage.addOutputDirectoryArg("quickjs");
-    agentcore.isolateStagingHome(stage, "quickjs-stage");
-    stage.addFileInput(b.path("scripts/stage_quickjs_sources.py"));
+    agentcore.isolatePortableStagingHome(stage, "quickjs-stage");
     stage.addFileInput(b.path("vendor/quickjs/manifest.json"));
     for (pinned.files) |item| stage.addFileInput(b.path(b.fmt("vendor/quickjs/{s}", .{item.path})));
     for (pinned.patches) |item| stage.addFileInput(b.path(b.fmt("vendor/quickjs/{s}", .{item.path})));
@@ -1280,7 +1287,12 @@ fn packageTestModule(
 const CoreSuite = struct {
     compile: *std.Build.Step.Compile,
     shards: u8,
+    isolated_home: bool = false,
 };
+
+fn resolvesStateRoot(package: []const u8) bool {
+    return std.mem.eql(u8, package, "session");
+}
 
 /// The core suite is one test executable per lower package, rooted at the
 /// package's own module, plus `src/lib.zig`: a test only runs in the module
@@ -1298,10 +1310,21 @@ fn addCoreSuites(
         suites[index] = .{
             .compile = addCoreSuite(b, b.fmt("metacodes-{s}-test", .{name}), packageTestModule(b, index, target, optimize), tfilter),
             .shards = if (std.mem.eql(u8, name, "coding")) shards else 1,
+            .isolated_home = resolvesStateRoot(name),
         };
     }
     suites[lower_packages.len] = .{ .compile = addCoreSuite(b, "metacodes-core-test", facade, tfilter), .shards = 1 };
     return suites;
+}
+
+const StagedMockLsp = struct {
+    install_step: *std.Build.Step,
+    installed_path: []const u8,
+};
+
+fn wireMockLspTestInput(run: *std.Build.Step.Run, staged: StagedMockLsp) void {
+    run.step.dependOn(staged.install_step);
+    run.setEnvironmentVariable("METACODES_TEST_MOCK_LSP_BIN", staged.installed_path);
 }
 
 fn addCoreSuitesRun(
@@ -1310,10 +1333,11 @@ fn addCoreSuitesRun(
     suites: []const CoreSuite,
     reporter: *std.Build.Step.Compile,
     lean_kernels: StagedLeanKernels,
+    mock_lsp: StagedMockLsp,
 ) *std.Build.Step {
     const step = b.allocator.create(std.Build.Step) catch @panic("OOM");
     step.* = .init(.{ .id = .custom, .name = name, .owner = b });
-    for (suites) |suite| step.dependOn(addCoreSuiteRun(b, suite.compile, suite.shards, reporter, lean_kernels));
+    for (suites) |suite| step.dependOn(addCoreSuiteRun(b, suite, reporter, lean_kernels, mock_lsp));
     return step;
 }
 
@@ -1322,14 +1346,17 @@ fn addCoreSuitesRun(
 /// reports only when together they cover exactly the compiled test inventory.
 fn addCoreSuiteRun(
     b: *std.Build,
-    suite: *std.Build.Step.Compile,
-    shards: u8,
+    core_suite: CoreSuite,
     reporter: *std.Build.Step.Compile,
     lean_kernels: StagedLeanKernels,
+    mock_lsp: StagedMockLsp,
 ) *std.Build.Step {
+    const suite = core_suite.compile;
+    const shards = core_suite.shards;
     const reports = b.allocator.alloc(std.Build.LazyPath, shards) catch @panic("OOM");
     for (reports, 0..) |*report, shard_index| {
         const run_shard = addTestRunArtifact(b, suite);
+        if (core_suite.isolated_home) agentcore.isolateHome(run_shard, b.fmt("{s}-{t}-shard-{}", .{ suite.name, suite.root_module.optimize.?, shard_index }));
         // captureStdOut would otherwise make the Run step cacheable. A test
         // gate must execute on every invocation; cached reports are evidence
         // from an earlier repository/environment state, not current feedback.
@@ -1338,6 +1365,7 @@ fn addCoreSuiteRun(
         run_shard.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", b.fmt("{}", .{shard_index}));
         run_shard.expectExitCode(0);
         wireLeanKernelTestInputs(run_shard, lean_kernels);
+        if (std.mem.eql(u8, suite.name, "metacodes-lsp-test")) wireMockLspTestInput(run_shard, mock_lsp);
         report.* = run_shard.captureStdOut(.{
             .basename = b.fmt("{s}-shard-{}.txt", .{ suite.name, shard_index }),
         });
@@ -1404,6 +1432,7 @@ fn addAggregateSuiteRun(
     const reports = b.allocator.alloc(std.Build.LazyPath, shards) catch @panic("OOM");
     for (reports, 0..) |*report, shard_index| {
         const run_shard = addTestRunArtifact(b, suite);
+        agentcore.isolateHome(run_shard, b.fmt("{s}-shard-{}", .{ suite.name, shard_index }));
         run_shard.has_side_effects = true;
         run_shard.setEnvironmentVariable("METACODES_TEST_SHARD_COUNT", b.fmt("{}", .{shards}));
         run_shard.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", b.fmt("{}", .{shard_index}));
@@ -1584,7 +1613,9 @@ pub fn build(b: *std.Build) void {
         ).step),
         .bundled => |input| {
             const python = if (@import("builtin").os.tag == .windows) "python" else "python3";
-            const stage = b.addSystemCommand(&.{ python, "scripts/stage_tinykg_binary.py", "bundled", "--binary" });
+            const stage = b.addSystemCommand(&.{python});
+            stage.addFileArg(b.path("scripts/stage_tinykg_binary.py"));
+            stage.addArgs(&.{ "bundled", "--binary" });
             stage.addFileArg(b.path(input.path));
             stage.addArgs(&.{"--manifest"});
             stage.addFileArg(b.path("vendor/tinykg/manifest.json"));
@@ -1611,7 +1642,7 @@ pub fn build(b: *std.Build) void {
             const staged_binary = stage.addOutputFileArg(bin_name);
             stage.addArg("--receipt");
             const staged_receipt = stage.addOutputFileArg("tinykg.provenance.json");
-            agentcore.isolateStagingHome(stage, "tinykg-stage");
+            agentcore.isolatePortableStagingHome(stage, "tinykg-stage");
             const install_binary = b.addInstallFileWithDir(
                 staged_binary,
                 .{ .custom = "vendor/tinykg" },
@@ -1634,7 +1665,9 @@ pub fn build(b: *std.Build) void {
                 .source_sha256 = input.sha256,
             };
             if (bundledTinyKgForTarget(b, target.result, "daemon")) |daemon| {
-                const daemon_stage = b.addSystemCommand(&.{ python, "scripts/stage_tinykg_binary.py", "bundled", "--binary" });
+                const daemon_stage = b.addSystemCommand(&.{python});
+                daemon_stage.addFileArg(b.path("scripts/stage_tinykg_binary.py"));
+                daemon_stage.addArgs(&.{ "bundled", "--binary" });
                 const daemon_path = b.path(daemon.path);
                 daemon_stage.addFileArg(daemon_path);
                 daemon_stage.addArgs(&.{"--manifest"});
@@ -1648,7 +1681,7 @@ pub fn build(b: *std.Build) void {
                 const staged_daemon = daemon_stage.addOutputFileArg(daemon_name);
                 daemon_stage.addArg("--receipt");
                 const staged_daemon_receipt = daemon_stage.addOutputFileArg("tinykgd.provenance.json");
-                agentcore.isolateStagingHome(daemon_stage, "tinykgd-stage");
+                agentcore.isolatePortableStagingHome(daemon_stage, "tinykgd-stage");
                 const install_daemon = b.addInstallFileWithDir(staged_daemon, .{ .custom = "vendor/tinykg" }, daemon_name);
                 const install_daemon_receipt = b.addInstallFileWithDir(staged_daemon_receipt, .{ .custom = "vendor/tinykg" }, "tinykgd.provenance.json");
                 // Not part of the default (development) install step; the
@@ -1667,7 +1700,9 @@ pub fn build(b: *std.Build) void {
                 @panic("a TinyKG binary can only be staged on its native target runner");
             }
             const python = if (@import("builtin").os.tag == .windows) "python" else "python3";
-            const stage = b.addSystemCommand(&.{ python, "scripts/stage_tinykg_binary.py", "explicit", "--binary" });
+            const stage = b.addSystemCommand(&.{python});
+            stage.addFileArg(b.path("scripts/stage_tinykg_binary.py"));
+            stage.addArgs(&.{ "explicit", "--binary" });
             stage.addFileArg(.{ .cwd_relative = input.path });
             stage.addArgs(&.{ "--expected-sha256", input.sha256, "--contract" });
             stage.addFileArg(b.path("deps/tinykg.json"));
@@ -1680,7 +1715,7 @@ pub fn build(b: *std.Build) void {
             const staged_binary = stage.addOutputFileArg(bin_name);
             stage.addArg("--receipt");
             const staged_receipt = stage.addOutputFileArg("tinykg.provenance.json");
-            agentcore.isolateStagingHome(stage, "tinykg-stage");
+            agentcore.isolatePortableStagingHome(stage, "tinykg-stage");
             const install_binary = b.addInstallFileWithDir(
                 staged_binary,
                 .{ .custom = "vendor/tinykg" },
@@ -1927,6 +1962,23 @@ pub fn build(b: *std.Build) void {
     const mock_mcp_abi_exe = b.addExecutable(.{ .name = "mock_mcp_abi_server", .root_module = mock_mcp_abi_mod });
     const install_mock_mcp_abi = b.addInstallArtifact(mock_mcp_abi_exe, .{});
 
+    const mock_lsp_mod = b.createModule(.{
+        .root_source_file = b.path("tests/_harness/mock_lsp_server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, mock_lsp_mod);
+    const mock_lsp_exe = b.addExecutable(.{
+        .name = "mock_lsp_server",
+        .root_module = mock_lsp_mod,
+    });
+    const install_mock_lsp = b.addInstallArtifact(mock_lsp_exe, .{});
+    const staged_mock_lsp: StagedMockLsp = .{
+        .install_step = &install_mock_lsp.step,
+        .installed_path = b.getInstallPath(.bin, mock_lsp_exe.out_filename),
+    };
+
     // selfexe_probe 二进制:相邻产物解析的进程级探针(adjacent_symlink_test 把它复制成
     // <prefix>/bin/metacodes 后经 symlink 启动)。只链 platform + toolchain,不拖整个 app 图。
     const toolchain_probe_mod = b.createModule(.{
@@ -2058,6 +2110,7 @@ pub fn build(b: *std.Build) void {
     const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe, handover_probe, update_unit_probe and tui_stub");
     test_harness_step.dependOn(&install_mock_mcp.step);
     test_harness_step.dependOn(&install_mock_mcp_abi.step);
+    test_harness_step.dependOn(&install_mock_lsp.step);
     test_harness_step.dependOn(&install_replay.step);
     test_harness_step.dependOn(&install_selfexe_probe.step);
     test_harness_step.dependOn(&install_handover_probe.step);
@@ -2155,6 +2208,18 @@ pub fn build(b: *std.Build) void {
     );
     project_rule_mac_pilot_step.dependOn(&project_rule_mac_pilot_run.step);
 
+    const agentcore_runner_exe = if (release_layout) runner_exe else addRunnerExecutable(
+        b,
+        target,
+        buildInfoOptions(b, target.result, .ReleaseSmall, true, tinykg_input, build_identity, "external"),
+        .bundled,
+    );
+    const separate_runner_exe = addRunnerExecutable(
+        b,
+        target,
+        buildInfoOptions(b, target.result, .ReleaseSafe, true, tinykg_input, build_identity, "external"),
+        .separate,
+    );
     const agentcore_outputs = agentcore.add(b, .{
         .target = target,
         .target_was_explicit = target_was_explicit,
@@ -2164,18 +2229,8 @@ pub fn build(b: *std.Build) void {
         .core_mod = core_mod,
         .test_harness_mod = test_harness_mod,
         .sandbox_helper_exe = sandbox_helper_exe,
-        .runner_exe = if (release_layout) runner_exe else addRunnerExecutable(
-            b,
-            target,
-            buildInfoOptions(b, target.result, .ReleaseSmall, true, tinykg_input, build_identity, "external"),
-            .bundled,
-        ),
-        .separate_runner_exe = addRunnerExecutable(
-            b,
-            target,
-            buildInfoOptions(b, target.result, .ReleaseSafe, true, tinykg_input, build_identity, "external"),
-            .separate,
-        ),
+        .runner_exe = agentcore_runner_exe,
+        .separate_runner_exe = separate_runner_exe,
         .http_status_gate_step = http_status_gate_step,
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
@@ -2364,14 +2419,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const core_test_step = b.step("test:lib", "Run the complete metacodes-core suite in checked deterministic shards");
-    core_test_step.dependOn(addCoreSuitesRun(b, "core suites", &core_suites, core_shard_reporter, staged_lean_kernels));
+    core_test_step.dependOn(addCoreSuitesRun(b, "core suites", &core_suites, core_shard_reporter, staged_lean_kernels, staged_mock_lsp));
 
     const core_test_monolithic_step = b.step("test:lib-monolithic", "Run the complete metacodes-core suite with one diagnostic process per package");
     for (core_suites) |suite| {
         const core_monolithic_run = addTestRunArtifact(b, suite.compile);
+        if (suite.isolated_home) agentcore.isolateHome(core_monolithic_run, b.fmt("{s}-monolithic", .{suite.compile.name}));
         core_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_COUNT", "1");
         core_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", "0");
         wireLeanKernelTestInputs(core_monolithic_run, staged_lean_kernels);
+        if (std.mem.eql(u8, suite.compile.name, "metacodes-lsp-test")) wireMockLspTestInput(core_monolithic_run, staged_mock_lsp);
         core_test_monolithic_step.dependOn(&core_monolithic_run.step);
     }
 
@@ -2410,7 +2467,9 @@ pub fn build(b: *std.Build) void {
             },
         });
         const core_timed_run = addTestRunArtifact(b, core_timed_test);
+        if (suite.isolated_home) agentcore.isolateHome(core_timed_run, core_timed_test.name);
         wireLeanKernelTestInputs(core_timed_run, staged_lean_kernels);
+        if (std.mem.eql(u8, suite.compile.name, "metacodes-lsp-test")) wireMockLspTestInput(core_timed_run, staged_mock_lsp);
         core_test_times_step.dependOn(&core_timed_run.step);
     }
     core_test_step.dependOn(http_status_gate_step);
@@ -2508,6 +2567,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     example_mod.addImport("metacodes-core", core_mod);
+    addPlatform(b, example_mod);
     // 注:不在 example_mod 上 addHl —— hl module 随 core_mod 传入,无需重复接。
     const example_exe = b.addExecutable(.{ .name = "example", .root_module = example_mod });
     const example_step = b.step("example", "Build & run the metacodes-core example");
@@ -2727,6 +2787,7 @@ pub fn build(b: *std.Build) void {
     const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
     const exit_console_restore_test_cmd = checks_outputs.exit_console_restore_test_cmd;
     const windows_path_env_test_cmd = checks_outputs.windows_path_env_test_cmd;
+    const tui_l10n_test_cmd = checks_outputs.tui_l10n_test_cmd;
     const gate_fmt = b.addFmt(.{ .paths = &.{ "build.zig", "build", "src", "apps", "packages", "tests" }, .check = true });
     const gate_coverage = if (@import("builtin").os.tag == .windows)
         b.addSystemCommand(&.{ "cmd", "/C", "echo scripts/test_coverage_audit.sh is bash-only; skipped on Windows" })
@@ -2747,6 +2808,7 @@ pub fn build(b: *std.Build) void {
         &addCoreSuites(b, target, .ReleaseSafe, createCoreModule(b, target, .ReleaseSafe), tfilter, lib_test_shards),
         core_shard_reporter,
         staged_lean_kernels,
+        staged_mock_lsp,
     );
     // gate:static —— the guards that only read the source (#587). Inside
     // gate:pr they ran beside every compile and test step, and the build
@@ -2774,6 +2836,7 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&test_ids_check_cmd.step);
     gate_static_step.dependOn(&exit_console_restore_test_cmd.step);
     gate_static_step.dependOn(&windows_path_env_test_cmd.step);
+    gate_static_step.dependOn(&tui_l10n_test_cmd.step);
     const path_fold_table_check = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "scripts/gen_path_fold_table.py",
@@ -2877,6 +2940,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     const contract_run = addTestRunArtifact(b, contract_test);
+    agentcore.isolateHome(contract_run, "contract");
     contract_run.setCwd(b.path("."));
     contract_run.setEnvironmentVariable("TZ", "UTC");
     contract_run.setEnvironmentVariable("SHELL", "/bin/sh");
@@ -2948,6 +3012,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     const runner_test_run = addTestRunArtifact(b, runner_test);
+    agentcore.isolateHome(runner_test_run, runner_test.name);
     selectInlineTests(b, runner_test_run, "runner");
     wireTinyKgTestInput(runner_test_run, staged_tinykg);
     wireTinyKgdTestInput(runner_test_run, staged_tinykgd);
@@ -2960,17 +3025,21 @@ pub fn build(b: *std.Build) void {
     });
     facade_test_step.dependOn(&core_suites[lower_packages.len].compile.step);
     facade_test_step.dependOn(&addTestRunArtifact(b, internal_test).step);
+    var package_tests: [lower_packages.len]*std.Build.Step.Compile = undefined;
     for (lower_packages, package_test_steps, 0..) |name, package_test_step, index| {
         const package_test = addRecordedTest(b, .{
             .name = b.fmt("{s}-test", .{name}),
             .root_module = packageTestModule(b, index, target, optimize),
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
+        package_tests[index] = package_test;
         const package_test_run = addTestRunArtifact(b, package_test);
+        if (resolvesStateRoot(name)) agentcore.isolateHome(package_test_run, package_test.name);
         selectInlineTests(b, package_test_run, name);
         wireTinyKgTestInput(package_test_run, staged_tinykg);
         wireTinyKgdTestInput(package_test_run, staged_tinykgd);
         wireLeanKernelTestInputs(package_test_run, staged_lean_kernels);
+        if (std.mem.eql(u8, name, "lsp")) wireMockLspTestInput(package_test_run, staged_mock_lsp);
         package_test_step.dependOn(&package_test_run.step);
     }
 
@@ -3077,7 +3146,7 @@ pub fn build(b: *std.Build) void {
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
         .cli_bin = b.getInstallPath(.bin, exe.out_filename),
         .runner_bin = b.getInstallPath(.bin, runner_exe.out_filename),
-        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_handover_probe.step, &install_threaded_io_sigio_probe.step, &install_update_unit_probe.step, &install_tui_stub.step },
+        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_mock_lsp.step, &install_selfexe_probe.step, &install_handover_probe.step, &install_threaded_io_sigio_probe.step, &install_update_unit_probe.step, &install_tui_stub.step },
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
         .lean_kernels = staged_lean_kernels,
@@ -3107,6 +3176,7 @@ pub fn build(b: *std.Build) void {
     cli_test_step.dependOn(addAggregateSuiteRun(b, cli_suite_test, "apps/cli/tests/", integration_test_shards, core_shard_reporter, cli_suite_inputs));
 
     const integration_monolithic_run = addTestRunArtifact(b, integration_suite_test);
+    agentcore.isolateHome(integration_monolithic_run, "integration-suite-monolithic");
     integration_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_COUNT", "1");
     integration_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", "0");
     integration_monolithic_run.setEnvironmentVariable("METACODES_TEST_SOURCE_ROOT", "tests/");
@@ -3124,6 +3194,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const integration_timed_run = addTestRunArtifact(b, integration_timed_test);
+    agentcore.isolateHome(integration_timed_run, integration_timed_test.name);
     wireAggregateSuiteInputs(b, integration_timed_run, aggregate_suite_inputs);
     const integration_times_step = b.step("test:integration-times", "Run aggregate component/integration tests with per-test timings");
     integration_times_step.dependOn(&integration_timed_run.step);
@@ -3170,6 +3241,23 @@ pub fn build(b: *std.Build) void {
         .name = "agentcore-dns-abort",
         .root_module = agentcore_dns_abort_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
+    });
+    compileInTurn(b, optimize, &.{
+        agentcore_dns_abort_test,
+        dispatcher_metadata_test,
+        agentcore_outputs.agentcore_abi_test,
+        agentcore_outputs.agentcore_contract_test,
+    });
+    if (release_layout) {
+        compileInTurn(b, optimize, &.{ agentcore_shared_lib, agentcore_outputs.agentcore_lib, separate_runner_exe });
+    } else {
+        compileInTurn(b, optimize, &.{ agentcore_shared_lib, agentcore_outputs.agentcore_lib, agentcore_runner_exe, separate_runner_exe });
+    }
+    compileInTurn(b, optimize, &.{
+        package_tests[packageIndex("coding")],
+        integration_suite_test,
+        cli_suite_test,
+        test_obj,
     });
     const agentcore_dns_abort_run = addTestRunArtifact(b, agentcore_dns_abort_test);
     agentcore.isolateHome(agentcore_dns_abort_run, "agentcore-dns-abort");
@@ -3241,7 +3329,9 @@ pub fn build(b: *std.Build) void {
             .root_module = m,
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
-        session_autotitle_step.dependOn(&addTestRunArtifact(b, t).step);
+        const run_t = addTestRunArtifact(b, t);
+        agentcore.isolateHome(run_t, t.name);
+        session_autotitle_step.dependOn(&run_t.step);
     }
 
     const session_migrate_step = b.step("test:session-migrate", "Run session_migrate_test L2 component suite");
@@ -3261,7 +3351,9 @@ pub fn build(b: *std.Build) void {
             .root_module = m,
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
-        session_migrate_step.dependOn(&addTestRunArtifact(b, t).step);
+        const run_t = addTestRunArtifact(b, t);
+        agentcore.isolateHome(run_t, t.name);
+        session_migrate_step.dependOn(&run_t.step);
     }
     const new_step = b.step("test:new", "Run only the new e2e-framework L2 component tests");
     const new_files = [_][]const u8{
@@ -3359,7 +3451,9 @@ pub fn build(b: *std.Build) void {
             .root_module = m,
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
-        new_step.dependOn(&addTestRunArtifact(b, t).step);
+        const run_t = addTestRunArtifact(b, t);
+        agentcore.isolateHome(run_t, b.pathJoin(&.{ t.name, f }));
+        new_step.dependOn(&run_t.step);
     }
 
     // 五个 AgentDef 运行字段的聚焦门；开发时无需编译整套 component artifacts。
@@ -3547,6 +3641,7 @@ pub fn build(b: *std.Build) void {
 
     agentcore.requireIsolatedHomes(b, agentcore_outputs.agentcore_gate_step);
     addLayerCheck(b, gate_static_step, units_test_step);
+    agentcore.relativizeCCompilePaths(b);
     addScriptSuiteInventoryCheck(b, gate_static_step);
 }
 

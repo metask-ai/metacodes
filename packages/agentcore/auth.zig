@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const wire = @import("metask_agentcore_types");
 const platform = @import("platform");
 const state_root = @import("metacodes-base").util.state_root;
@@ -164,7 +165,7 @@ pub fn sessionsRootRefusal(err: state_root.Error) []const u8 {
 
 pub fn parseRequest(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, failure: *Failure) Error!T {
     if (bytes.len == 0) return .{};
-    return std.json.parseFromSliceLeaky(T, arena, bytes, .{}) catch |err| switch (err) {
+    return json_depth.parseFromSliceLeaky(T, arena, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(failure),
         else => refuse(failure, wire.STATUS_INVALID_ARGUMENT, "request_json is not a valid request object for this call"),
     };
@@ -271,8 +272,7 @@ fn addressOnly(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]
 }
 
 fn nonEmptyEnv(name: [*:0]const u8) bool {
-    const value = std.c.getenv(name) orelse return false;
-    return std.mem.span(value).len > 0;
+    return platform.paths.envIsSet(std.mem.span(name));
 }
 
 fn writeSession(out: *Writer, arena: std.mem.Allocator, root: []const u8, id: Slug, with_gateway: bool) !void {
@@ -584,7 +584,9 @@ const StoredFetchCtx = struct {
                     allocator.free(listed.body);
                     return worker.settleCancelled();
                 }
-                offer_catalog.keepAndRememberSession(self.root, listed.gateway, listed.body);
+                if (listed.complete) {
+                    offer_catalog.keepAndRememberSession(self.root, listed.gateway, listed.body);
+                }
                 worker.finishStoredLocked(listed.gateway, listed.body);
             },
             .cancelled => worker.settleCancelled(),
@@ -1324,4 +1326,48 @@ test "addressOnly drops user info, query and fragment and keeps scheme, host, po
     try std.testing.expectEqualStrings("http://127.0.0.1:41011", (try addressOnly(arena, "http://user:secret@127.0.0.1:41011/?token=abc#frag")).?);
     try std.testing.expectEqualStrings("https://www.metask-ai.com", (try addressOnly(arena, core_auth.METASK_SITE_URL)).?);
     try std.testing.expect((try addressOnly(arena, "not a url")) == null);
+}
+
+test "auth status sees a runtime wide-char METASK_API_KEY" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const saved_home = try platform.paths.envUtf8(a, state_root.env_variable);
+    defer {
+        defer if (saved_home) |v| a.free(v);
+        platform.paths.setEnvUtf8(state_root.env_variable, saved_home) catch {};
+        if (saved_home == null) platform.paths.unsetEnv(state_root.env_variable);
+    }
+    const saved_key = try platform.paths.envUtf8(a, core_auth.METASK_API_KEY_ENV);
+    defer {
+        defer if (saved_key) |v| {
+            std.crypto.secureZero(u8, v[0..v.len]);
+            a.free(v);
+        };
+        platform.paths.setEnvUtf8(core_auth.METASK_API_KEY_ENV, saved_key) catch {};
+        if (saved_key == null) platform.paths.unsetEnv(core_auth.METASK_API_KEY_ENV);
+    }
+
+    state_root.resetForTest();
+    defer state_root.resetForTest();
+    try platform.paths.setEnvUtf8(state_root.env_variable, root);
+    platform.paths.unsetEnv(core_auth.METASK_API_KEY_ENV);
+    try platform.paths.setEnvUtf8(core_auth.METASK_API_KEY_ENV, "sk-test-runtime-metask-key");
+
+    var failure: Failure = .{ .status = 0, .message = "" };
+    const json_bytes = try status(&failure);
+    defer allocator.free(json_bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.TestUnexpectedResult;
+    const metask_val = parsed.value.object.get("metask") orelse return error.TestUnexpectedResult;
+    if (metask_val != .object) return error.TestUnexpectedResult;
+    const api_key_env_val = metask_val.object.get("api_key_env") orelse return error.TestUnexpectedResult;
+    if (api_key_env_val != .bool) return error.TestUnexpectedResult;
+    try std.testing.expect(api_key_env_val.bool);
 }

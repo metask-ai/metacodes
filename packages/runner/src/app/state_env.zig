@@ -58,6 +58,7 @@
 //!   base64 line of a pasted key can end in `=` and look like `NAME=`.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const startup_view = @import("metacodes-base").app.startup_view;
 const builtin = @import("builtin");
 const is_windows = builtin.os.tag == .windows;
@@ -295,7 +296,7 @@ pub fn allowlistFrom(
         }
     };
     if (config_text) |text| catalogs: {
-        const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch break :catalogs;
+        const root = json_depth.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch break :catalogs;
         if (root != .object) break :catalogs;
         const section = root.object.get("provider_catalogs") orelse break :catalogs;
         if (section != .object) break :catalogs;
@@ -1022,4 +1023,13 @@ test "the template lists every built-in provider's canonical variable, without a
     const line = "DEEPSEEK_API_KEY=                # DeepSeek (--provider deepseek)";
     const uncommented = try parse(arena_state.allocator(), line);
     try testing.expectEqualStrings("", uncommented.assignments[0].value);
+}
+
+test "allowlistFrom ignores a config.json nested 300 levels deep" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "{\"provider_catalogs\":{\"custom\":{\"credential_env\":\"DEEP_CATALOG_TOKEN\"}},\"x\":", 300, "}");
+    const allowlist = try allowlistFrom(arena, &registry_mod.BUILTIN_PROFILES, null, deep);
+    try testing.expect(!allowlist.accepts("DEEP_CATALOG_TOKEN"));
 }

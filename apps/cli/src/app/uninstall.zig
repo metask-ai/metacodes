@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("platform");
 const install = @import("install.zig");
+const metacode_alias = @import("metacode_alias.zig");
 const update = @import("update.zig");
 const state_root = @import("metacodes-base").util.state_root;
 const product_executable = @import("metacodes-base").util.product_executable;
@@ -15,6 +16,8 @@ pub const Options = struct {
     prefix: []const u8,
     executable: []const u8,
     launcher: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+    metacode_data_dir: ?[]const u8 = null,
     self_pid: ?process_scan.Pid = null,
     stop_wait_ms: u64 = 10_000,
 };
@@ -171,6 +174,14 @@ fn runWithSharedHomes(
             try std.Io.Dir.cwd().deleteFile(io, path);
             log.note("removed the launcher {s}", .{path});
         }
+        metacode_alias.removeAndRestorePosix(arena, io, .{
+            .prefix = options.prefix,
+            .executable = options.executable,
+            .launcher = launcher orelse options.launcher,
+            .home = options.home,
+            .metacode_data_dir = options.metacode_data_dir,
+            .log_prefix = "uninstall",
+        }, out);
     }
     if (try removeOwned(arena, io, options.prefix, owned, log) or owned.kept_unchecked) return error.RemovalIncomplete;
     const foreign = try foreignEntries(arena, io, options.prefix, held_until_exit);
@@ -191,7 +202,7 @@ fn runWithSharedHomes(
         }
         break :blk .removed;
     };
-    logKeptStateRoot(log, kept_state_root, kept_shared_metask);
+    logKeptStateRoot(log, kept_state_root, kept_shared_metask, owned.kept_rules);
     if (kept_state_root) |root| logSharedLean(arena, io, root, log);
     return .{
         .prefix = options.prefix,
@@ -228,6 +239,7 @@ const Owned = struct {
     trees: []const []const u8,
     dirs: []const []const u8,
     kept_unchecked: bool = false,
+    kept_rules: bool = false,
 };
 
 fn ownedPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, inside_state_root: ?[]const u8, log: update.Log) !Owned {
@@ -253,14 +265,18 @@ fn ownedPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, inside_s
     } else |_| {}
     try trees.append(arena, try joinRel(arena, prefix, &.{".update"}));
     try appendLeanPaths(arena, io, prefix, &files, &trees);
+    if (is_windows) {
+        try files.appendSlice(arena, try metacode_alias.ownedWindowsAliases(arena, io, prefix));
+    }
     var kept_unchecked = false;
+    var kept_rules = false;
     if (inside_state_root) |root| {
-        if (!samePath(root, prefix)) kept_unchecked = try appendStateRoot(arena, io, root, &files, &trees, log);
+        if (!samePath(root, prefix)) kept_unchecked = try appendStateRoot(arena, io, root, &files, &trees, &kept_rules, log);
     }
     try anchors.append(arena, try joinRel(arena, prefix, &.{ "state", "x" }));
     try anchors.appendSlice(arena, files.items);
     try anchors.appendSlice(arena, trees.items);
-    return .{ .files = files.items, .trees = trees.items, .dirs = try ancestorsOf(arena, prefix, anchors.items), .kept_unchecked = kept_unchecked };
+    return .{ .files = files.items, .trees = trees.items, .dirs = try ancestorsOf(arena, prefix, anchors.items), .kept_unchecked = kept_unchecked, .kept_rules = kept_rules };
 }
 
 const lean_kernel_name = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
@@ -299,7 +315,7 @@ fn keepUnchecked(log: update.Log, path: []const u8, err: anyerror) void {
     log.note("kept {s}: it could not be checked for project rules ({s}); remove it yourself once you have checked it", .{ path, @errorName(err) });
 }
 
-fn appendStateRoot(arena: std.mem.Allocator, io: std.Io, root: []const u8, files: *std.ArrayList([]const u8), trees: *std.ArrayList([]const u8), log: update.Log) !bool {
+fn appendStateRoot(arena: std.mem.Allocator, io: std.Io, root: []const u8, files: *std.ArrayList([]const u8), trees: *std.ArrayList([]const u8), kept_rules: *bool, log: update.Log) !bool {
     const projects = try std.fs.path.join(arena, &.{ root, rules_layout.projects_dir });
     var kept: std.ArrayList([]const u8) = .empty;
     var unchecked = false;
@@ -387,6 +403,7 @@ fn appendStateRoot(arena: std.mem.Allocator, io: std.Io, root: []const u8, files
     try files.appendSlice(arena, removable.items);
     try trees.appendSlice(arena, removable_dirs.items);
     for (kept.items) |rules| log.note("kept {s}: your project rules and their evidence", .{rules});
+    kept_rules.* = kept.items.len > 0;
     return unchecked;
 }
 
@@ -605,7 +622,7 @@ fn cleanupHeader(arena: std.mem.Allocator, self_pid: process_scan.Pid, prefix: [
     try text.writer.print("metacodes uninstall (pid {d}) removed {s} except these, which a cleanup process removes after it exits:\r\n", .{ self_pid, prefix });
     for (cleanup.files) |path| try text.writer.print("  {s}\r\n", .{path});
     for (cleanup.dirs) |path| try text.writer.print("  {s}\r\n", .{path});
-    try text.writer.writeAll("The cleanup adds a line starting with \"removed\" or \"FAILED\". If neither follows, it did not finish: delete what is left by hand.\r\n");
+    try text.writer.writeAll("The cleanup may add \"started\", then a line starting with \"removed \" or \"FAILED\". If no result follows, inspect what remains; cleanup may have finished without being able to write its result.\r\n");
     return text.written();
 }
 
@@ -617,7 +634,23 @@ fn cleanupScript(arena: std.mem.Allocator, self_pid: process_scan.Pid, cleanup: 
     try w.print("$files = {s}\n", .{try powershellArray(arena, cleanup.files)});
     try w.print("$dirs = {s}\n", .{try powershellArray(arena, cleanup.dirs)});
     try w.print("$required = {s}\n", .{try powershellArray(arena, cleanup.required)});
-    try w.print("try {{ Wait-Process -Id {d} -Timeout 60 -ErrorAction SilentlyContinue }} catch {{}}\n", .{self_pid});
+    try w.writeAll(
+        \\function Write-Log($line, $tries) {
+        \\  for ($writeAttempt = 0; $writeAttempt -lt $tries; $writeAttempt++) {
+        \\    try {
+        \\      Add-Content -LiteralPath $log -Encoding UTF8 -Value $line -ErrorAction Stop
+        \\      return
+        \\    } catch {
+        \\      if ($writeAttempt -eq ($tries - 1)) { throw }
+        \\      Start-Sleep -Milliseconds 250
+        \\    }
+        \\  }
+        \\}
+        \\try { Write-Log 'started' 8 } catch {}
+        \\try {
+    );
+    try w.writeAll("\n");
+    try w.print("  try {{ Wait-Process -Id {d} -Timeout 60 -ErrorAction SilentlyContinue }} catch {{}}\n", .{self_pid});
     try w.writeAll(
         \\$failure = 'none'
         \\$left = @()
@@ -635,12 +668,16 @@ fn cleanupScript(arena: std.mem.Allocator, self_pid: process_scan.Pid, cleanup: 
         \\  Start-Sleep -Milliseconds 500
         \\}
         \\if ($left.Count -eq 0) {
-        \\  Add-Content -LiteralPath $log -Encoding UTF8 -Value ('removed ' + ($required -join '; '))
+        \\  $result = 'removed ' + ($required -join '; ')
         \\} else {
-        \\  Add-Content -LiteralPath $log -Encoding UTF8 -Value ('FAILED: still there: ' + ($left -join '; ') + '. Last error: ' + $failure)
+        \\  $result = 'FAILED: still there: ' + ($left -join '; ') + '. Last error: ' + $failure
         \\}
-        \\
+        \\} catch {
+        \\  $result = 'FAILED: ' + $_
+        \\}
+        \\try { Write-Log $result 40 } catch {}
     );
+    try w.writeAll("\n");
     return text.written();
 }
 
@@ -739,13 +776,15 @@ fn logSharedLean(arena: std.mem.Allocator, io: std.Io, root: []const u8, log: up
     log.note("kept the Lean component in {s}, which other installs may share; run metacodes lean remove to remove shared Lean cache", .{lean_dir});
 }
 
-fn logKeptStateRoot(log: update.Log, kept_state_root: ?[]const u8, kept_shared_metask: bool) void {
+fn logKeptStateRoot(log: update.Log, kept_state_root: ?[]const u8, kept_shared_metask: bool, kept_rules: bool) void {
     if (kept_state_root) |path| {
         if (kept_shared_metask) {
             log.note("kept shared metask directory {s}", .{path});
         } else {
             log.note("kept the outside state root {s}", .{path});
         }
+    } else if (kept_rules) {
+        log.note("kept the install's state root for its project rules", .{});
     } else {
         log.note("removed the install's state root with it", .{});
     }
@@ -782,6 +821,24 @@ fn normalizeForOverlapStrict(arena: std.mem.Allocator, path: []const u8, windows
     return copy[0..end];
 }
 
+fn isVolumeRootedSpelling(path: []const u8) bool {
+    return (path.len >= 11 and std.ascii.eqlIgnoreCase(path[0..11], "\\\\?\\Volume{")) or
+        (path.len >= 15 and std.ascii.eqlIgnoreCase(path[0..15], "\\\\?\\GLOBALROOT\\"));
+}
+
+fn normalizeResolvedPathStrict(arena: std.mem.Allocator, path: []const u8, windows_style: bool) error{ OutOfMemory, ContainsSharedSessions }![]const u8 {
+    if (windows_style and isVolumeRootedSpelling(path)) {
+        const copy = try arena.dupe(u8, path);
+        for (copy) |*ch| {
+            if (ch.* == '/') ch.* = '\\';
+        }
+        var end = copy.len;
+        while (end > 1 and copy[end - 1] == '\\') : (end -= 1) {}
+        return copy[0..end];
+    }
+    return normalizeForOverlapStrict(arena, path, windows_style);
+}
+
 fn resolvePhysicalStrict(arena: std.mem.Allocator, path: []const u8) error{ OutOfMemory, ContainsSharedSessions }![]const u8 {
     if (platform.fs.win32VerbatimForm(path) == .unsupported) return error.ContainsSharedSessions;
     const plain = try normalizeForOverlapStrict(arena, path, is_windows);
@@ -791,14 +848,18 @@ fn resolvePhysicalStrict(arena: std.mem.Allocator, path: []const u8) error{ OutO
         if (current.len >= std.fs.max_path_bytes) return error.ContainsSharedSessions;
         const cur_z = try arena.dupeZ(u8, current);
         var out: [std.fs.max_path_bytes + 1]u8 = undefined;
-        if (platform.fs.finalPath(cur_z.ptr, &out)) |resolved_ptr| {
-            var result = try normalizeForOverlapStrict(arena, std.mem.span(resolved_ptr), is_windows);
+        const resolved_opt: ?[]const u8 = if (platform.fs.finalPath(cur_z.ptr, &out)) |resolved_ptr|
+            std.mem.span(resolved_ptr)
+        else
+            platform.fs.finalPathAnyVolume(cur_z.ptr, &out);
+        if (resolved_opt) |resolved| {
+            var result = try normalizeResolvedPathStrict(arena, resolved, is_windows);
             var i = tail.items.len;
             while (i > 0) {
                 i -= 1;
                 result = try std.fs.path.join(arena, &.{ result, tail.items[i] });
             }
-            return try normalizeForOverlapStrict(arena, result, is_windows);
+            return try normalizeResolvedPathStrict(arena, result, is_windows);
         }
         if (platform.fs.pathKindNoFollow(cur_z.ptr) != .missing) return error.ContainsSharedSessions;
         const parent = std.fs.path.dirname(current) orelse return error.ContainsSharedSessions;
@@ -832,17 +893,36 @@ fn overlapsNormalizedPaths(arena: std.mem.Allocator, a: []const u8, b: []const u
         insideCanonicalIn(canon_a, canon_b, windows_style);
 }
 
+const PathNamespace = enum { posix, dos, unc, volume_guid, nt_globalroot };
+
+fn pathNamespace(path: []const u8, windows_style: bool) PathNamespace {
+    if (!windows_style) return .posix;
+    if (path.len >= 11 and std.ascii.eqlIgnoreCase(path[0..11], "\\\\?\\Volume{")) return .volume_guid;
+    if (path.len >= 15 and std.ascii.eqlIgnoreCase(path[0..15], "\\\\?\\GLOBALROOT\\")) return .nt_globalroot;
+    if (path.len >= 2 and path[0] == '\\' and path[1] == '\\') return .unc;
+    return .dos;
+}
+
+fn comparableNamespaces(a: []const u8, b: []const u8, windows_style: bool) bool {
+    const space_a = pathNamespace(a, windows_style);
+    const space_b = pathNamespace(b, windows_style);
+    if (space_a == space_b) return true;
+    return (space_a == .dos or space_a == .unc) and (space_b == .dos or space_b == .unc);
+}
+
+fn sameNamespaceOverlap(a: []const u8, b: []const u8, windows_style: bool) error{ContainsSharedSessions}!bool {
+    if (!comparableNamespaces(a, b, windows_style)) return error.ContainsSharedSessions;
+    return sameNameIn(a, b, windows_style) or
+        insideCanonicalIn(b, a, windows_style) or
+        insideCanonicalIn(a, b, windows_style);
+}
+
 fn overlapsSharedMetask(arena: std.mem.Allocator, path: []const u8, shared_homes: []const []const u8) error{ OutOfMemory, ContainsSharedSessions }!bool {
     const canon_path = try resolvePhysicalStrict(arena, path);
     for (shared_homes) |home| {
         if (home.len == 0) continue;
         const canon_home = try resolvePhysicalStrict(arena, home);
-        if (sameNameIn(canon_path, canon_home, is_windows) or
-            insideCanonicalIn(canon_home, canon_path, is_windows) or
-            insideCanonicalIn(canon_path, canon_home, is_windows))
-        {
-            return true;
-        }
+        if (try sameNamespaceOverlap(canon_path, canon_home, is_windows)) return true;
     }
     return false;
 }
@@ -869,6 +949,10 @@ fn guardInsideStateRoot(
             },
             else => return err,
         };
+        if (!comparableNamespaces(canon_root, canon_home, is_windows)) {
+            log.note("refused to remove {s}: could not compare volume namespaces with shared metask directory {s}", .{ recorded_root, home });
+            return error.ContainsSharedSessions;
+        }
         if (insideCanonicalIn(canon_root, canon_home, is_windows) and !sameNameIn(canon_root, canon_home, is_windows)) {
             log.note("refused to remove {s}: it contains the shared metask directory {s}", .{ recorded_root, home });
             return error.ContainsSharedSessions;
@@ -931,10 +1015,23 @@ test "the cleanup removes what this process holds, their folders deepest first, 
     try std.testing.expect(std.mem.indexOf(u8, script, "Remove-Item -LiteralPath $file -Force") != null);
     try std.testing.expect(std.mem.indexOf(u8, script, "-Recurse") == null);
     try std.testing.expect(std.mem.indexOf(u8, script, "'FAILED: still there: '") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "function Write-Log($line, $tries) {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "Add-Content -LiteralPath $log -Encoding UTF8 -Value $line -ErrorAction Stop") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, script, "Add-Content"));
+    try std.testing.expect(std.mem.indexOf(u8, script, "Start-Sleep -Milliseconds 250") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "try { Write-Log 'started' 8 } catch {}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "$result = 'removed ' + ($required -join '; ')") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "$result = 'FAILED: still there: ' + ($left -join '; ') + '. Last error: ' + $failure") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "$result = 'FAILED: ' + $_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "}\ntry { Write-Log $result 40 } catch {}\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "try {\n  try { Wait-Process -Id 42") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "$left = @($required | Where-Object { Test-Path -LiteralPath $_ })") != null);
 
     const header = try cleanupHeader(arena, 42, prefix, cleanup);
     for (cleanup.files) |path| try std.testing.expect(std.mem.indexOf(u8, header, path) != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "\"FAILED\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "\"started\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "cleanup may have finished without being able to write its result") != null);
     try std.testing.expectEqual(@as(usize, 4), cleanup.required.len);
     try std.testing.expectEqualStrings(prefix, cleanup.required[3]);
 
@@ -1197,6 +1294,24 @@ test "uninstall shared metask overlap handles Windows case, verbatim prefixes, a
     try std.testing.expect(try overlapsNormalizedPaths(arena, "\\\\?\\UNC\\srv\\share\\METASK\\sub", "\\\\srv\\share\\metask", true));
     try std.testing.expect(!try overlapsNormalizedPaths(arena, "C:\\Users\\Dev\\.metask-other", "C:\\Users\\Dev\\.metask", true));
 
+    const ram_root = try normalizeResolvedPathStrict(arena, "\\\\?\\GLOBALROOT\\Device\\ImDisk0\\", true);
+    const ram_sub = try normalizeResolvedPathStrict(arena, "\\\\?\\GLOBALROOT\\Device\\ImDisk0/mc/", true);
+    const ram_sibling = try normalizeResolvedPathStrict(arena, "\\\\?\\GLOBALROOT\\Device\\ImDisk0-other", true);
+    try std.testing.expectEqualStrings("\\\\?\\GLOBALROOT\\Device\\ImDisk0", ram_root);
+    try std.testing.expectEqualStrings("\\\\?\\GLOBALROOT\\Device\\ImDisk0\\mc", ram_sub);
+    try std.testing.expect(insideCanonicalIn(ram_root, ram_sub, true));
+    try std.testing.expect(!insideCanonicalIn(ram_root, ram_sibling, true));
+    const vol_path = try normalizeResolvedPathStrict(arena, "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}/sub/", true);
+    try std.testing.expectEqualStrings("\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\sub", vol_path);
+    try std.testing.expect(try sameNamespaceOverlap(ram_root, ram_sub, true));
+    try std.testing.expect(!try sameNamespaceOverlap(ram_root, ram_sibling, true));
+    try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap("C:\\Users\\Dev\\.metask", vol_path, true));
+    try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap("C:\\Users\\Dev\\.metask", ram_sub, true));
+    try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap(vol_path, ram_sub, true));
+    try std.testing.expect(!try sameNamespaceOverlap("C:\\Users\\Dev\\.metask", "\\\\srv\\share\\metask", true));
+    try std.testing.expect(!try sameNamespaceOverlap("\\\\srv\\share\\metacodes", "C:\\Users\\Dev\\.metask", true));
+    try std.testing.expectError(error.ContainsSharedSessions, sameNamespaceOverlap("\\\\srv\\share\\metacodes", vol_path, true));
+
     if (is_windows) {
         try std.testing.expect(try overlapsSharedMetask(arena, "\\\\?\\C:\\Users\\Dev\\.METASK", &.{"c:/users/dev/.metask"}));
         try std.testing.expectError(
@@ -1312,14 +1427,19 @@ test "uninstall logs a single clear kept message when preserving a shared metask
 
     {
         var shared_buf: std.Io.Writer.Allocating = .init(arena);
-        logKeptStateRoot(.{ .w = &shared_buf.writer, .label = "uninstall" }, "/shared/.metask", true);
+        logKeptStateRoot(.{ .w = &shared_buf.writer, .label = "uninstall" }, "/shared/.metask", true, false);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shared_buf.written(), "kept shared metask directory /shared/.metask"));
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, shared_buf.written(), "kept the outside state root"));
 
         var outside_buf: std.Io.Writer.Allocating = .init(arena);
-        logKeptStateRoot(.{ .w = &outside_buf.writer, .label = "uninstall" }, "/opt/outside", false);
+        logKeptStateRoot(.{ .w = &outside_buf.writer, .label = "uninstall" }, "/opt/outside", false, false);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, outside_buf.written(), "kept the outside state root /opt/outside"));
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, outside_buf.written(), "kept shared metask directory"));
+
+        var rules_buf: std.Io.Writer.Allocating = .init(arena);
+        logKeptStateRoot(.{ .w = &rules_buf.writer, .label = "uninstall" }, null, false, true);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rules_buf.written(), "kept the install's state root for its project rules"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rules_buf.written(), "removed the install's state root with it"));
     }
 
     if (is_windows) return;
@@ -1375,7 +1495,9 @@ test "uninstall keeps a project it cannot check for project rules and reports th
     var out: std.Io.Writer.Allocating = .init(arena);
     var files: std.ArrayList([]const u8) = .empty;
     var trees: std.ArrayList([]const u8) = .empty;
-    try std.testing.expect(try appendStateRoot(arena, std.testing.io, root, &files, &trees, .{ .w = &out.writer, .label = "uninstall" }));
+    var kept_rules = false;
+    try std.testing.expect(try appendStateRoot(arena, std.testing.io, root, &files, &trees, &kept_rules, .{ .w = &out.writer, .label = "uninstall" }));
+    try std.testing.expect(!kept_rules);
     try std.testing.expect(!containsPath(trees.items, root));
     try std.testing.expect(!containsPath(trees.items, sealed));
     try std.testing.expect(containsPath(trees.items, plain));
@@ -1402,8 +1524,75 @@ test "uninstall never deletes a state root it cannot list once project rules wer
     var out: std.Io.Writer.Allocating = .init(arena);
     var files: std.ArrayList([]const u8) = .empty;
     var trees: std.ArrayList([]const u8) = .empty;
-    try std.testing.expect(try appendStateRoot(arena, std.testing.io, root, &files, &trees, .{ .w = &out.writer, .label = "uninstall" }));
+    var kept_rules = false;
+    try std.testing.expect(try appendStateRoot(arena, std.testing.io, root, &files, &trees, &kept_rules, .{ .w = &out.writer, .label = "uninstall" }));
+    try std.testing.expect(!kept_rules);
     try std.testing.expect(!containsPath(trees.items, root));
     try std.testing.expectEqual(@as(usize, 0), files.items.len);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "could not be checked for project rules") != null);
+}
+
+test "uninstall removes metacode alias and restores proven legacy, and owns Windows alias shims" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    if (is_windows) {
+        const prefix = try std.fs.path.join(arena, &.{ root, "opt", "mc" });
+        _ = try writeTestInstallForSharedGuard(arena, io, prefix, "state");
+        const launcher_mod = @import("metacodes-base").app.launcher;
+        const alias_cmd = try std.fs.path.join(arena, &.{ prefix, "bin", "metacode.cmd" });
+        const legacy_cmd = try std.fs.path.join(arena, &.{ prefix, "bin", "metacode-legacy.cmd" });
+        try cwd.writeFile(io, .{ .sub_path = alias_cmd, .data = try launcher_mod.windowsAliasBody(arena) });
+        try cwd.writeFile(io, .{ .sub_path = legacy_cmd, .data = try launcher_mod.windowsLegacyAliasBody(arena, "C:\\old\\metacode.exe") });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const owned = try ownedPaths(arena, io, prefix, null, .{ .w = &out.writer, .label = "uninstall" });
+        try std.testing.expect(containsPath(owned.files, alias_cmd));
+        try std.testing.expect(containsPath(owned.files, legacy_cmd));
+        return;
+    }
+
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    const prefix = try std.fs.path.join(arena, &.{ home, ".local", "opt", "metacodes" });
+    const link_dir = try std.fs.path.join(arena, &.{ home, ".local", "bin" });
+    const data_dir = try std.fs.path.join(arena, &.{ home, ".metacode" });
+    try cwd.createDirPath(io, link_dir);
+    try cwd.createDirPath(io, data_dir);
+    const exe = try writeTestInstallForSharedGuard(arena, io, prefix, "state");
+
+    const launcher_mod = @import("metacodes-base").app.launcher;
+    const launcher_path = try std.fs.path.join(arena, &.{ link_dir, "metacodes" });
+    const alias_path = try std.fs.path.join(arena, &.{ link_dir, "metacode" });
+    const legacy_path = try std.fs.path.join(arena, &.{ link_dir, "metacode-legacy" });
+    try cwd.writeFile(io, .{ .sub_path = launcher_path, .data = try launcher_mod.launcherBody(arena, exe) });
+    try cwd.writeFile(io, .{ .sub_path = alias_path, .data = try launcher_mod.posixAliasBody(arena, exe, launcher_path, legacy_path) });
+    const old_bytes = "ELF...\"format\":\"metacode-distribution-identity-v1\",\"product_version\":\"0.2.33\"...";
+    try cwd.writeFile(io, .{ .sub_path = legacy_path, .data = old_bytes });
+    try cwd.writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ data_dir, "install.json" }),
+        .data = try std.json.Stringify.valueAlloc(arena, .{
+            .source = "website-install-script",
+            .install_dir = link_dir,
+            .installed_version = "0.2.33",
+        }, .{}),
+    });
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    _ = try runWithSharedHomes(arena, io, .{
+        .prefix = prefix,
+        .executable = exe,
+        .launcher = launcher_path,
+        .home = home,
+        .metacode_data_dir = data_dir,
+        .self_pid = 1,
+        .stop_wait_ms = 0,
+    }, &.{}, &out.writer);
+    try std.testing.expectEqualStrings(old_bytes, try cwd.readFileAlloc(io, alias_path, arena, .limited(64 << 10)));
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, legacy_path, .{}));
 }

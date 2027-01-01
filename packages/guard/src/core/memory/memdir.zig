@@ -24,11 +24,12 @@ pub const MAX_ENTRYPOINT_BYTES = 25_000;
 /// memdir 启用?默认 ON。关:CLAUDE_CODE_DISABLE_AUTO_MEMORY(存在且非 "0"/空)。
 /// (--bare / CLAUDE_CODE_SIMPLE 等更高层开关由调用方在更上层处理。)
 pub fn isEnabled() bool {
-    if (std.c.getenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY")) |v| {
-        const s = std.mem.span(v);
-        return std.mem.eql(u8, s, "0") or s.len == 0;
-    }
-    return true;
+    var buf: [32]u8 = undefined;
+    return switch (ppaths.envRaw("CLAUDE_CODE_DISABLE_AUTO_MEMORY", &buf)) {
+        .unset, .empty => true,
+        .value => |s| std.mem.eql(u8, s, "0"),
+        .too_long => false,
+    };
 }
 
 /// memdir 目录全路径:`{state_root}/projects/<cwd_hash>/memory`。写进 buf,返回 slice。

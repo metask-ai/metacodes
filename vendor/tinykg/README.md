@@ -7,6 +7,9 @@ normal Metacodes build. It contains no TinyKG source code and no runtime store.
 architectures, SHA-256, upstream commit, Zig version, and ReleaseSafe/strip build
 profile. `deps/tinykg.json` independently pins the CLI and store contract.
 
+The Windows x86_64 CLI and daemon carry [Authenticode signatures](../windows-signing.md).
+Both `manifest.json` and the TinyKG table in `build.zig` pin the signed files.
+
 Supported assets (each target family has a CLI and daemon artifact in a v2
 manifest):
 

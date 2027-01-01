@@ -64,6 +64,7 @@ pub struct RunOptions {
 enum Incoming {
     Term(crossterm::event::Event, Instant),
     Kernel(KernelMsg),
+    Clipboard(crate::term::clipboard::CopyUpdate),
     Advance(Arc<AtomicUsize>),
     InputClosed,
     Ending,
@@ -141,9 +142,15 @@ where
             return run_line_mode(kernel, &options, rx, variant, cap, &mut suggestion);
         }
     };
+    if crate::term::ended_by().is_some() {
+        super::startup::stop_running_git();
+        return guard.leave();
+    }
     if term_env.inside_tmux() {
         crate::term::clipboard::ask_tmux_in_background();
     }
+    let language = crate::l10n::chosen(options.state_root.as_deref());
+    crate::l10n::set(language.lang);
     let backend = Backend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
     let mut terminal = Terminal::new(backend)?;
     let settled = settle_variant(variant, guard.background());
@@ -164,28 +171,48 @@ where
             match wait_for_start(&startup.done, typed, &mut next_term_event) {
                 Waited::Ready(held) => (wordmark, held),
                 Waited::Interrupted => interrupt(),
+                Waited::Ending => {
+                    super::startup::stop_running_git();
+                    let _ = terminal.backend_mut().flush();
+                    crate::term::restore();
+                    (wordmark, Vec::new())
+                }
             }
         },
         || {
             let mut kernel = make_kernel(sink)?;
-            let mut state = prepare_state(
-                &mut kernel,
-                &options,
-                size.width,
-                size.height,
-                &mut suggestion,
-            );
-            super::settings::show_unenforced_rules_warning(&mut state);
+            let mut state = if crate::term::ended_by().is_some() {
+                UiState::new(kernel.session_info(), size.width, size.height)
+            } else {
+                prepare_state(
+                    &mut kernel,
+                    &options,
+                    size.width,
+                    size.height,
+                    &mut suggestion,
+                )
+            };
+            if crate::term::ended_by().is_none() {
+                super::settings::show_unenforced_rules_warning(&mut state);
+            }
             Ok::<_, String>((kernel, state))
         },
     );
     let (wordmark, held) = shown;
     let (mut kernel, mut state) = started.map_err(io::Error::other)?;
+    if crate::term::ended_by().is_some() {
+        return leave_after_startup_signal(kernel, state, terminal, guard, &rx);
+    }
     let wordmark = wordmark?;
     let settled_size = terminal.size()?;
     state.width = settled_size.width;
     state.height = settled_size.height;
     state.theme = crate::view::theme::Theme::new(settled, cap);
+    if let Some(refused) = &language.refused {
+        state
+            .transcript
+            .push(crate::transcript::CellKind::ResultWarn, refused);
+    }
     if let Some(lines) = wordmark {
         state
             .transcript
@@ -200,6 +227,7 @@ where
     state.ctrl_enter_works = term_env.ctrl_enter_distinct(guard.kitty_enabled());
     state.mouse = guard.mouse_enabled();
     state.right_click_pastes = guard.mouse_enabled() && term_env.pastes_natively();
+    state.local_windows_clipboard = term_env.pastes_natively();
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
     state.in_tmux = term_env.inside_tmux();
@@ -237,6 +265,9 @@ where
         apply_all(&mut state, fx, &mut kernel, &mut ignored);
     }
     let mut pending = Pending::default();
+    if let Some(picker) = &state.resume_picker {
+        kernel.start_all_sessions_list(picker.list_seq, &picker.request());
+    }
     if state.share.on
         && let Some(target) = kernel.startup_target()
     {
@@ -249,6 +280,12 @@ where
         let _ = ending.send(Incoming::Ending);
     });
     spawn_input_thread(tx.clone(), held);
+    let clipboard_tx = tx.clone();
+    let mut clipboard = (!term_env.windows).then(|| {
+        crate::term::clipboard::CopyWorker::new(move |update| {
+            let _ = clipboard_tx.send(Incoming::Clipboard(update));
+        })
+    });
     let _ticker = match options.auto_interval {
         Some(interval) => Some(spawn_ticker(tx, interval)),
         None => {
@@ -256,6 +293,10 @@ where
             None
         }
     };
+
+    if crate::term::ended_by().is_some() {
+        return leave_after_startup_signal(kernel, state, terminal, guard, &rx);
+    }
 
     let home = crate::kernel::home_dir();
     let mut titles = Titles {
@@ -267,7 +308,7 @@ where
     titles.update(&mut terminal, &state)?;
     draw(&mut terminal, &state, false, &mut marks, &kernel)?;
     let mut last_frame = Instant::now();
-    let mut saved_history_gen = state.history_gen;
+    let mut history_sync = HistorySync::new(state.history_gen, &state.history);
 
     crate::term::defer_panic_message(true);
     let mut tick_at: Option<Instant> = None;
@@ -319,13 +360,17 @@ where
             };
             match pump_round(&mut pump, &mut queued, due) {
                 Round::Closed => {
-                    persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
+                    persist_history(history_path.as_deref(), &state, &mut history_sync, false);
                     break;
                 }
                 Round::Ticked => tick_at = None,
                 Round::Open => {}
             }
-            persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
+            for bytes in std::mem::take(&mut pending.clipboard_output) {
+                terminal.backend_mut().write_all(&bytes)?;
+                terminal.backend_mut().flush()?;
+            }
+            persist_history(history_path.as_deref(), &state, &mut history_sync, false);
             if crate::term::take_continued() {
                 if guard.reconcile()? {
                     titles.write(&mut terminal, title::SAVE)?;
@@ -340,7 +385,14 @@ where
                 if suspends {
                     titles.write(&mut terminal, title::RESTORE)?;
                 }
-                let event = run_terminal_job(&job, &mut terminal, &guard, &marks, &term_env)?;
+                let event = run_terminal_job(
+                    &job,
+                    &mut terminal,
+                    &guard,
+                    &marks,
+                    &term_env,
+                    clipboard.as_ref(),
+                )?;
                 if suspends {
                     titles.write(&mut terminal, title::SAVE)?;
                     titles.forget();
@@ -351,9 +403,14 @@ where
                 finish_terminal_job(&mut state, &job, event, &mut kernel, &mut pending);
                 follow_size(&mut state, &mut kernel, &mut pending);
             }
-            persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
+            persist_history(history_path.as_deref(), &state, &mut history_sync, false);
             follow_size(&mut state, &mut kernel, &mut pending);
             if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
+                let next_dir = dir_label_for_run(&state.info.cwd, home.as_deref());
+                if titles.dir != next_dir {
+                    titles.dir = next_dir;
+                    titles.forget();
+                }
                 titles.update(&mut terminal, &state)?;
                 state.hold_activity();
                 draw(&mut terminal, &state, pending.clear, &mut marks, &kernel)?;
@@ -365,11 +422,14 @@ where
             if !pending.quit && !pending.after_frame.is_empty() {
                 let fx = std::mem::take(&mut pending.after_frame);
                 apply_all(&mut state, fx, &mut kernel, &mut pending);
-                persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
+                persist_history(history_path.as_deref(), &state, &mut history_sync, false);
             }
         }
         Ok(())
     }));
+    if let Some(clipboard) = clipboard.as_mut() {
+        clipboard.shutdown();
+    }
     crate::term::defer_panic_message(false);
     match looped {
         Ok(result) => result?,
@@ -398,9 +458,7 @@ where
             }
             patience.ran_out(&rx, &clock, wait, cfg!(windows))
         });
-    if let Some(path) = &history_path {
-        let _ = crate::composer::history::save(path, &state.history);
-    }
+    persist_history(history_path.as_deref(), &state, &mut history_sync, true);
     let width = state.width;
     let hung_up = crate::term::ended_by() == Some(HANGUP);
     let restored = titles.write(&mut terminal, title::RESTORE);
@@ -442,6 +500,24 @@ where
     Ok(())
 }
 
+fn leave_after_startup_signal<K: Kernel>(
+    mut kernel: K,
+    mut state: UiState,
+    terminal: Terminal<Backend>,
+    guard: TermGuard,
+    rx: &mpsc::Receiver<Incoming>,
+) -> io::Result<()> {
+    super::startup::stop_running_git();
+    kernel.abort();
+    let clock = super::attach::exit_clock(true, cfg!(windows));
+    let mut patience = Patience::default();
+    let _ = super::attach::leave_timed(&mut state, &mut kernel, &clock, &mut |_state, wait| {
+        patience.ran_out(rx, &clock, wait, cfg!(windows))
+    });
+    drop(terminal);
+    guard.leave()
+}
+
 #[derive(Default)]
 struct Patience {
     closed_at: Option<Instant>,
@@ -474,7 +550,10 @@ impl Patience {
                 self.closed_at.get_or_insert_with(Instant::now);
             }
             Ok(Incoming::Kernel(
-                KernelMsg::Event(_) | KernelMsg::RunEnded(_) | KernelMsg::Compacted(_),
+                KernelMsg::Event(_)
+                | KernelMsg::RunEnded(_)
+                | KernelMsg::Compacted(_)
+                | KernelMsg::ShellDone(_),
             )) => clock.progressed(),
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
@@ -486,17 +565,81 @@ impl Patience {
     }
 }
 
-fn persist_history(path: Option<&std::path::Path>, state: &UiState, saved_gen: &mut u64) {
-    if state.history_gen == *saved_gen {
+struct HistorySync {
+    saved_gen: u64,
+    attempted_gen: Option<u64>,
+    synced: Vec<String>,
+    disabled: bool,
+}
+
+impl HistorySync {
+    fn new(saved_gen: u64, synced: &[String]) -> Self {
+        Self {
+            saved_gen,
+            attempted_gen: None,
+            synced: synced.to_vec(),
+            disabled: false,
+        }
+    }
+}
+
+fn persist_history(
+    path: Option<&std::path::Path>,
+    state: &UiState,
+    sync: &mut HistorySync,
+    force: bool,
+) {
+    persist_history_with(
+        path,
+        state.history_gen,
+        &state.history,
+        sync,
+        force,
+        crate::composer::history::merge_and_save,
+    );
+}
+
+fn persist_history_with<F>(
+    path: Option<&std::path::Path>,
+    history_gen: u64,
+    history: &[String],
+    sync: &mut HistorySync,
+    force: bool,
+    save: F,
+) where
+    F: FnOnce(&std::path::Path, &[String]) -> io::Result<()>,
+{
+    if sync.disabled || history_gen == sync.saved_gen {
         return;
     }
+    if !force && sync.attempted_gen == Some(history_gen) {
+        return;
+    }
+    sync.attempted_gen = Some(history_gen);
     match path {
         Some(path) => {
-            if crate::composer::history::save(path, &state.history).is_ok() {
-                *saved_gen = state.history_gen;
+            let added = crate::composer::history::added_since(&sync.synced, history);
+            if added.is_empty() {
+                sync.saved_gen = history_gen;
+                sync.synced = history.to_vec();
+                return;
+            }
+            match save(path, added) {
+                Ok(()) => {
+                    sync.saved_gen = history_gen;
+                    sync.synced = history.to_vec();
+                }
+                Err(err) => {
+                    if crate::composer::history::should_stop_retrying(&err) {
+                        sync.disabled = true;
+                    }
+                }
             }
         }
-        None => *saved_gen = state.history_gen,
+        None => {
+            sync.saved_gen = history_gen;
+            sync.synced = history.to_vec();
+        }
     }
 }
 
@@ -530,6 +673,7 @@ pub fn prepare_state<K: Kernel>(
     )
     .with_cli(options.cli_permissions.clone());
     state.additional_dirs = options.add_dirs.clone();
+    state.cli_additional_dirs = options.add_dirs.clone();
     state.offer_in_use = kernel.current_offer();
     state.failure_route = kernel.failure_route();
     if let Some(route) = kernel.route_summary() {
@@ -544,6 +688,8 @@ pub fn prepare_state<K: Kernel>(
         }
         state.route_model = Some(key);
     }
+    state.start_model_source = kernel.start_model_source();
+    state.has_endpoint_override = kernel.has_endpoint_override();
     if let Ok(json) = kernel.model_offers() {
         super::reports::adopt_offers(&mut state, &json);
         let reconcile = super::reports::reconcile_current_offer(&mut state);
@@ -772,6 +918,7 @@ pub struct Startup {
 pub enum Waited {
     Ready(Vec<crossterm::event::Event>),
     Interrupted,
+    Ending,
 }
 
 pub fn wait_for_start(
@@ -781,7 +928,13 @@ pub fn wait_for_start(
 ) -> Waited {
     let mut typed = typed.into_iter();
     let mut held = Vec::new();
+    if crate::term::ended_by().is_some() {
+        return Waited::Ending;
+    }
     while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        if crate::term::ended_by().is_some() {
+            return Waited::Ending;
+        }
         match typed
             .next()
             .or_else(|| next(std::time::Duration::from_millis(50)))
@@ -798,6 +951,9 @@ pub fn wait_for_start(
             Some(event) => held.push(event),
             None => {}
         }
+    }
+    if crate::term::ended_by().is_some() {
+        return Waited::Ending;
     }
     held.extend(typed);
     Waited::Ready(held)
@@ -1011,7 +1167,8 @@ pub fn resume_hint_for(
         ("", "")
     };
     let mut out = format!(
-        "\n{on}Resume this session with:{off}\n{on}{}{off}\n",
+        "\n{on}{}{off}\n{on}{}{off}\n",
+        crate::l10n::exit_resume_with(),
         resume.command
     );
     if resume.fallback {
@@ -1224,6 +1381,7 @@ pub struct Pending {
     pub quit: bool,
     pub jobs: Vec<Effect>,
     pub after_frame: Vec<Effect>,
+    pub clipboard_output: Vec<Vec<u8>>,
 }
 
 pub fn job_needs_clear(job: &Effect) -> bool {
@@ -1283,6 +1441,7 @@ pub fn apply_all<K: Kernel>(
         }
         queue = next;
     }
+    kernel.set_pending_input(state.queued.iter().any(|q| !q.sent));
 }
 
 fn run_failed(started: Result<(), String>) -> Option<Event> {
@@ -1305,6 +1464,7 @@ fn apply<K: Kernel>(
         quit,
         jobs,
         after_frame,
+        clipboard_output: _,
     } = pending;
     match effect {
         Effect::Redraw => *dirty = true,
@@ -1376,7 +1536,11 @@ fn apply<K: Kernel>(
                 kernel.update_permission_rules(&rules),
             ));
         }
-        Effect::RunShell(command) => return Some(Event::ShellDone(kernel.run_shell(&command))),
+        Effect::RunShell(command) => {
+            if let Err(err) = kernel.start_shell(&command) {
+                return Some(Event::ShellDone(Err(err)));
+            }
+        }
         Effect::Feedback(job) => return super::feedback::perform(kernel, job),
         Effect::TerminalSetup(args) => {
             let mut full = vec!["terminal-setup".to_string()];
@@ -1394,6 +1558,22 @@ fn apply<K: Kernel>(
         Effect::Abort => kernel.abort(),
         Effect::Answer(response) => kernel.answer(response),
         Effect::NewSession => return Some(Event::SessionCleared(kernel.new_session())),
+        Effect::ListAllSessions { seq, query } => {
+            kernel.start_all_sessions_list(seq, &query);
+        }
+        Effect::SwitchFolder {
+            folder,
+            folder_label,
+            target,
+        } => {
+            return Some(super::calls::perform_switch_folder(
+                state,
+                kernel,
+                &folder,
+                folder_label,
+                target,
+            ));
+        }
         Effect::PollEvents => {
             let _ = kernel.poll_events();
         }
@@ -1406,6 +1586,7 @@ fn apply<K: Kernel>(
         Effect::RunFinished => return super::calls::finish_run(kernel),
         Effect::InterviewFinished => kernel.interview_finished(),
         Effect::CompactFinished => kernel.compact_finished(),
+        Effect::ShellFinished => kernel.shell_finished(),
         Effect::RefreshOpenRouter(trigger) => {
             let started = kernel.refresh_openrouter(trigger.when());
             return Some(Event::OpenRouterStarted(started));
@@ -1564,6 +1745,7 @@ fn run_terminal_job(
     guard: &TermGuard,
     marks: &Marks,
     env: &crate::term::env::TerminalEnv,
+    clipboard: Option<&crate::term::clipboard::CopyWorker>,
 ) -> io::Result<Option<Event>> {
     match job {
         Effect::Suspend => {
@@ -1594,8 +1776,14 @@ fn run_terminal_job(
             }))
         }
         Effect::CopyText(text) => {
-            let notice = crate::term::clipboard::copy(text, env, terminal.backend_mut());
-            Ok(Some(Event::Copied(notice)))
+            if env.windows {
+                let notice = crate::term::clipboard::copy(text, env, terminal.backend_mut());
+                return Ok(Some(Event::Copied(notice)));
+            }
+            clipboard
+                .expect("clipboard worker is running")
+                .copy(text.clone(), env.clone());
+            Ok(None)
         }
         Effect::CopySelection(sel) => {
             let Some(buffer) = &marks.snapshot else {
@@ -1605,8 +1793,14 @@ fn run_terminal_job(
             if text.is_empty() {
                 return Ok(None);
             }
-            let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
-            Ok(Some(Event::Copied(notice)))
+            if env.windows {
+                let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
+                return Ok(Some(Event::Copied(notice)));
+            }
+            clipboard
+                .expect("clipboard worker is running")
+                .copy(text, env.clone());
+            Ok(None)
         }
         Effect::PasteClipboard => Ok(crate::term::clipboard::read_text()
             .filter(|text| !text.is_empty())
@@ -1706,6 +1900,13 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
                 (None, None)
             }
             Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
+            Incoming::Clipboard(crate::term::clipboard::CopyUpdate::Output(bytes)) => {
+                self.pending.clipboard_output.push(bytes);
+                (None, None)
+            }
+            Incoming::Clipboard(crate::term::clipboard::CopyUpdate::Done(notice)) => {
+                (Some(Event::Copied(notice)), None)
+            }
             Incoming::Advance(due) => {
                 advance_due(self.kernel, &due);
                 if self.kernel.debug_steps() != steps {
@@ -2382,6 +2583,47 @@ mod ticker_tests {
     }
 
     #[test]
+    fn clipboard_worker_output_and_notice_reach_the_ui_loop() {
+        use crate::term::clipboard::CopyNotice;
+        use crate::term::clipboard::CopyUpdate;
+        use std::num::NonZeroUsize;
+
+        let (tx, rx) = mpsc::channel::<Incoming>();
+        let sink: KernelSink = Arc::new(move |msg| {
+            let _ = tx.send(Incoming::Kernel(msg));
+        });
+        let mut kernel = FakeKernel::new(Script::parse("").unwrap(), Pace::Manual, sink);
+        let mut state = super::UiState::new(kernel.session_info(), 80, 24);
+        let mut pending = super::Pending::default();
+        let notice = Some(CopyNotice::SystemClipboard {
+            chars: NonZeroUsize::new(2).unwrap(),
+        });
+        let mut pump = super::LoopPump {
+            rx: &rx,
+            state: &mut state,
+            kernel: &mut kernel,
+            pending: &mut pending,
+            last_frame: Instant::now(),
+            focus_reported: false,
+            keys: None,
+        };
+        assert_eq!(
+            super::Pump::handle(
+                &mut pump,
+                Incoming::Clipboard(CopyUpdate::Output(b"osc52".to_vec()))
+            ),
+            super::Handled::Done
+        );
+        assert_eq!(pump.pending.clipboard_output, vec![b"osc52".to_vec()]);
+        assert_eq!(
+            super::Pump::handle(&mut pump, Incoming::Clipboard(CopyUpdate::Done(notice))),
+            super::Handled::Done
+        );
+        assert_eq!(pump.state.copied, notice);
+        assert!(pump.pending.dirty);
+    }
+
+    #[test]
     fn a_focus_event_counts_only_when_the_terminal_was_asked_for_it() {
         use crossterm::event::Event as Terminal;
         let (tx, rx) = mpsc::channel::<Incoming>();
@@ -2407,5 +2649,48 @@ mod ticker_tests {
             );
             assert_eq!(state.share.focused, !asked);
         }
+    }
+
+    #[test]
+    fn persist_history_retries_once_per_generation_and_forces_on_exit() {
+        let dir =
+            std::env::temp_dir().join(format!("metacodes-history-sync-{}", std::process::id()));
+        let path = dir.join("history");
+        let mut sync = super::HistorySync::new(0, &[]);
+        let attempts = std::cell::Cell::new(0usize);
+        let mut saved: Vec<String> = Vec::new();
+        let mut record_call = |fail: bool, pending: &[String]| -> std::io::Result<()> {
+            attempts.set(attempts.get() + 1);
+            if fail {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            } else {
+                saved.extend(pending.iter().cloned());
+                Ok(())
+            }
+        };
+
+        let first = vec!["one".to_string()];
+        for _ in 0..3 {
+            super::persist_history_with(Some(&path), 1, &first, &mut sync, false, |_, pending| {
+                record_call(true, pending)
+            });
+        }
+        assert_eq!(attempts.get(), 1);
+        assert!(!sync.disabled);
+        assert_eq!(sync.saved_gen, 0);
+
+        let second = vec!["one".to_string(), "two".to_string()];
+        super::persist_history_with(Some(&path), 2, &second, &mut sync, false, |_, pending| {
+            record_call(true, pending)
+        });
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(sync.saved_gen, 0);
+
+        super::persist_history_with(Some(&path), 2, &second, &mut sync, true, |_, pending| {
+            record_call(false, pending)
+        });
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(sync.saved_gen, 2);
+        assert_eq!(saved, vec!["one".to_string(), "two".to_string()]);
     }
 }

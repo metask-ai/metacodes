@@ -240,3 +240,81 @@ test "L2 MCP config: env, env_vars, the allowlist, cwd and enabled_tools reach t
     try std.testing.expect(registry.find("mcp__probe__env") != null);
     try std.testing.expect(registry.find("mcp__probe__echo") == null);
 }
+
+fn connectDeep(a: std.mem.Allocator, flags: []const [*:0]const u8) !cc.mcp_client.McpClient {
+    var argv: [6]?[*:0]const u8 = .{null} ** 6;
+    argv[0] = "tests/_harness/mock_mcp_deep_server.py";
+    for (flags, 1..) |flag, index| argv[index] = flag;
+    return cc.mcp_client.McpClient.connectWith(a, .{
+        .spawn = .{ .argv = argv[0 .. flags.len + 2] },
+        .startup_timeout_ms = 10_000,
+    });
+}
+
+test "MCP stdio: a tool list or a tool result nested 300 levels deep is an error, and the client keeps answering" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    if (std.c.access("tests/_harness/mock_mcp_deep_server.py", 1) != 0) return error.SkipZigTest;
+    {
+        var client = try connectDeep(a, &.{ "--list-depth", "300" });
+        defer client.close();
+        if (client.listTools()) |tools| {
+            a.free(tools);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+    var client = try connectDeep(a, &.{ "--call-depth", "300" });
+    defer client.close();
+    const tools = try client.listTools();
+    defer a.free(tools);
+    try expectTool(tools, "deep");
+    if (client.callTool("deep", "{}")) |out| {
+        a.free(out);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    const echoed = try client.callTool("echo", "{\"message\":\"still here\"}");
+    defer a.free(echoed);
+    try std.testing.expect(std.mem.indexOf(u8, echoed, "still here") != null);
+}
+
+test "MCP stdio: a tool list and a tool result 200 levels deep fit the product limit and are written back whole" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    if (std.c.access("tests/_harness/mock_mcp_deep_server.py", 1) != 0) return error.SkipZigTest;
+    var client = try connectDeep(a, &.{ "--list-depth", "200", "--call-depth", "200" });
+    defer client.close();
+    const tools = try client.listTools();
+    defer a.free(tools);
+    try expectTool(tools, "echo");
+    try std.testing.expect(std.mem.indexOf(u8, tools, "[" ** 200 ++ "]" ** 200) != null);
+    const out = try client.callTool("deep", "{}");
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[" ** 200 ++ "]" ** 200) != null);
+}
+
+test "MCP stdio: an elicitation request nested 300 levels deep is answered with invalid params, not handed on" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    if (std.c.access("tests/_harness/mock_mcp_deep_server.py", 1) != 0) return error.SkipZigTest;
+    const Asked = struct {
+        count: usize = 0,
+        fn handle(ctx: *anyopaque, _: []const u8, alloc: std.mem.Allocator) ?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            return alloc.dupe(u8, "{}") catch null;
+        }
+    };
+    var asked: Asked = .{};
+    const argv = [_]?[*:0]const u8{ "tests/_harness/mock_mcp_deep_server.py", "--elicit-depth", "300", null };
+    var client = try cc.mcp_client.McpClient.connectWith(a, .{
+        .spawn = .{ .argv = &argv },
+        .startup_timeout_ms = 10_000,
+        .elicit = .{ .ctx = &asked, .handleFn = Asked.handle },
+    });
+    defer client.close();
+    const out = try client.callTool("elicit", "{}");
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "-32602") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "too deeply") != null);
+    try std.testing.expectEqual(@as(usize, 0), asked.count);
+}

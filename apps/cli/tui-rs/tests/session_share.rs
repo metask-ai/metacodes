@@ -16,6 +16,7 @@ use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::CoreEvent;
 use metacodes_tui::kernel::GoalAction;
 use metacodes_tui::kernel::GoalCall;
+use metacodes_tui::kernel::Kernel;
 use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::OpenTarget;
 use metacodes_tui::kernel::RunEnd;
@@ -1011,7 +1012,7 @@ fn a_message_comes_back_when_the_latest_content_cannot_be_loaded() {
     shows(&d, "Could not load the latest content");
     shows(
         &d,
-        "The session was released. Press r to try again. (CHECKPOINT_IO: disk full)",
+        "Could not load the session. Press r to try again. (CHECKPOINT_IO: disk full)",
     );
     shows(&d, "Draft kept: \"typed first\"");
     assert_eq!(count(&d, &Logged::Release(OTHER.into())), 1);
@@ -1293,7 +1294,7 @@ fn a_session_the_engine_cannot_find_is_not_called_deleted() {
     hides(&d, "no saved session");
     assert_eq!(
         share_text::load_failed(NOT_FOUND),
-        "The session was released. Press r to try again. (session not found, or it cannot be read; check permissions)"
+        "Could not load the session. Press r to try again. (session not found, or it cannot be read; check permissions)"
     );
     unharmed(&d);
 }
@@ -1445,7 +1446,7 @@ fn a_session_that_may_not_be_read_any_more_says_which_directory_and_comes_back()
     );
     assert_eq!(
         share_text::load_failed(&refused),
-        "The session was released. Press r to try again. (no permission to read /work/sessions/0001: CoreError: this process may not read them)"
+        "Could not load the session. Press r to try again. (no permission to read /work/sessions/0001: CoreError: this process may not read them)"
     );
     unharmed(&d);
 }
@@ -1759,6 +1760,16 @@ fn leaving_warns_when_the_last_turn_was_not_shared() {
     let mut d = shared("");
     let unsaved = Prepared::NotReady(Refusal::ShareCopyUnsaved);
     d.kernel.share.prepared.push_back(unsaved.clone());
+    assert_eq!(
+        leave(&mut d).expect("warning"),
+        "Warning: the last turn could not be saved to the shared session folder.\nOther apps will not see it. (share_copy_unsaved)"
+    );
+    d.kernel
+        .share
+        .prepared
+        .push_back(Prepared::NotReadyUnsaved(Refusal::Busy(
+            BusyReason::BackgroundJob,
+        )));
     assert_eq!(
         leave(&mut d).expect("warning"),
         "Warning: the last turn could not be saved to the shared session folder.\nOther apps will not see it. (share_copy_unsaved)"
@@ -3474,6 +3485,35 @@ fn a_turn_still_unsaved_when_the_exit_gives_up_is_known_to_be_at_risk() {
         assert_eq!(warning, None);
         assert_eq!(d.state.share.turn_at_risk, replying);
     }
+    let mut d = shared("await-input\nassistant working\nend");
+    d.kernel.share.exit_hangs = true;
+    d.kernel.share.save_unsaved = true;
+    let warning = attach::leave(
+        &mut d.state,
+        &mut d.kernel,
+        attach::EXIT_WAIT,
+        &mut |_, _| true,
+    );
+    assert_eq!(
+        warning.as_deref(),
+        Some(
+            "Warning: the last turn could not be saved to the shared session folder.\nOther apps will not see it. (share_copy_unsaved)"
+        )
+    );
+    assert!(d.state.share.turn_at_risk);
+    d.kernel.new_session().unwrap();
+    assert!(!d.kernel.save_unsaved());
+    let warning = attach::leave(
+        &mut d.state,
+        &mut d.kernel,
+        attach::EXIT_WAIT,
+        &mut |_, _| true,
+    );
+    assert_eq!(warning, None);
+    assert!(!d.state.share.turn_at_risk);
+    d.kernel.share.save_unsaved = true;
+    d.kernel.release_session("other").unwrap();
+    assert!(!d.kernel.save_unsaved());
 }
 
 const RUN: &str = "await-input\nassistant done\nend\n";
@@ -4079,4 +4119,46 @@ fn choosing_the_session_that_is_already_open_keeps_its_wakeup() {
     assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
     assert!(d.state.wakeup_stop_owed);
     unharmed(&d);
+}
+
+#[test]
+fn release_failed_hides_raw_engine_error_names_while_preserving_readable_words() {
+    assert_eq!(
+        share_text::release_failed("disk full: ENOSPC"),
+        "Not released: disk full."
+    );
+    assert!(!share_text::release_failed("\u{202E}disk is full").contains('\u{202E}'));
+    assert!(!share_text::release_failed("\u{202E}CoreError: ReleaseFailed").contains("CoreError"));
+    assert_eq!(
+        share_text::release_failed("CoreError: ReleaseFailed"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("CoreError: core error: ReleaseFailed"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("InvalidState: SessionOpen"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("InvalidState: invalid state: SessionOpen"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("InternalError: FooBar"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("CoreError: core error: OutOfMemory"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("disk is full"),
+        "Not released: disk is full."
+    );
+    assert_eq!(
+        share_text::release_failed("CoreError: OpenFailed"),
+        "Not released: its saved files could not be opened; check that you may read and write them."
+    );
 }

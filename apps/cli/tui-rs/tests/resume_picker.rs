@@ -379,6 +379,54 @@ fn a_long_list_scrolls_to_keep_the_selection_on_screen() {
 }
 
 #[test]
+fn the_wheel_over_the_picker_moves_the_selection_and_leaves_the_transcript_alone() {
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+    let mouse = |kind, row| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let mut d = driver("");
+    d.state.mouse = true;
+    for i in 0..120 {
+        d.state
+            .transcript
+            .push(CellKind::CommandResult, &format!("line {i}"));
+    }
+    d.state.transcript.scroll_to_bottom();
+    let sessions: Vec<serde_json::Value> = (0..40)
+        .map(|i| {
+            serde_json::json!({
+                "session_id": format!("cccc{i:020}"),
+                "title": format!("session number {i:02}"),
+                "model": "m",
+                "last_modified_ns": ns_ago(60 * (i + 1)),
+                "message_count": 2,
+            })
+        })
+        .collect();
+    d.kernel.sessions_json =
+        Some(serde_json::json!({"project_dir": "/p", "sessions": sessions}).to_string());
+    send(&mut d, "/resume");
+    let sel = |d: &Driver| d.state.resume_picker.as_ref().expect("picker").sel;
+    let areas = metacodes_tui::view::layout(&d.state);
+    let row = areas.dialog.y + 1;
+    for _ in 0..3 {
+        d.event(mouse(MouseEventKind::ScrollDown, row));
+    }
+    assert_eq!(sel(&d), 3);
+    d.event(mouse(MouseEventKind::ScrollUp, row));
+    assert_eq!(sel(&d), 2);
+    assert!(d.state.transcript.is_following());
+    d.event(key(KeyCode::Enter));
+    assert_eq!(resumed(&d), vec![format!("cccc{:020}", 2)]);
+}
+
+#[test]
 fn enter_during_a_reply_holds_the_resume_until_the_reply_ends() {
     let mut d = with_two_sessions("assistant working\nend\n");
     send(&mut d, "go");
@@ -943,7 +991,7 @@ fn a_bare_resume_at_startup_opens_the_picker_on_the_latest_session_without_numbe
     assert!(d.state.resume_picker.is_none());
     assert_eq!(d.state.session_title.as_deref(), Some("fix the build"));
     let rows = d.rows();
-    let echo = row_with(&rows, "/resume");
+    let echo = row_with(&rows, "❯ /resume");
     assert_eq!(echo.trim(), "❯ /resume fix the build", "{rows:#?}");
 }
 
@@ -1508,6 +1556,39 @@ fn a_bare_resume_at_startup_whose_listing_fails_says_why_and_waits_for_a_choice(
 }
 
 #[test]
+fn a_slash_resume_whose_listing_fails_says_why_without_the_engine_call_name() {
+    let mut d = driver("");
+    send(&mut d, "/resume");
+    assert!(d.state.resume_picker.is_none());
+    let mut unreadable = driver("");
+    unreadable.kernel.sessions_json = Some("not a listing".into());
+    send(&mut unreadable, "/resume");
+    assert!(unreadable.state.resume_picker.is_none());
+    for d in [&d, &unreadable] {
+        let cells = d.state.transcript.cells();
+        let failure = cells
+            .iter()
+            .find(|c| c.text.starts_with("Could not list saved sessions: "))
+            .unwrap_or_else(|| panic!("{}", screen(d)));
+        assert_eq!(failure.kind, CellKind::ResultDanger, "{}", screen(d));
+        assert!(
+            !cells.iter().any(|c| c.text.contains("listSessions")),
+            "{}",
+            screen(d)
+        );
+    }
+    assert!(
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.text == "Could not list saved sessions: Unsupported."),
+        "{}",
+        screen(&d)
+    );
+}
+
+#[test]
 fn an_untitled_session_uses_the_engine_placeholder_in_the_picker_but_never_in_the_tab() {
     use metacodes_tui::app::sessions;
     assert_eq!(sessions::NO_TITLE, "(untitled session)");
@@ -1568,4 +1649,638 @@ fn a_foreign_source_name_is_cleaned_before_it_reaches_the_terminal() {
         !report.contains('\u{1b}') && !report.contains("pwn"),
         "{report:?}"
     );
+}
+
+#[test]
+fn startup_picker_ctrl_c_quits_instead_of_starting_a_new_session() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::load_failure::Start;
+    use metacodes_tui::app::sessions;
+
+    let mut d = driver("");
+    d.state.start = Start::Choosing(None);
+    d.state.resume_picker = Some(sessions::Picker::new(Vec::new(), sessions::now_ns()));
+    let fx = sessions::key(
+        &mut d.state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    );
+    assert!(d.state.resume_picker.is_none());
+    assert!(fx.iter().any(|e| matches!(e, Effect::Quit)), "{fx:?}");
+
+    let mut d_esc = driver("");
+    d_esc.state.start = Start::Choosing(None);
+    d_esc.state.resume_picker = Some(sessions::Picker::new(Vec::new(), sessions::now_ns()));
+    let fx_esc = sessions::key(
+        &mut d_esc.state,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    );
+    assert!(
+        !fx_esc.iter().any(|e| matches!(e, Effect::Quit)),
+        "{fx_esc:?}"
+    );
+    assert_eq!(d_esc.state.start, Start::Settled);
+
+    let mut d_open = driver("");
+    d_open.state.start = Start::Settled;
+    d_open.state.resume_picker = Some(sessions::Picker::new(Vec::new(), sessions::now_ns()));
+    let fx_open = sessions::key(
+        &mut d_open.state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    );
+    assert!(
+        !fx_open.iter().any(|e| matches!(e, Effect::Quit)),
+        "{fx_open:?}"
+    );
+    assert!(d_open.state.resume_picker.is_none());
+}
+
+#[test]
+fn checkpoint_resource_limit_shows_readable_guidance() {
+    use metacodes_tui::kernel::KernelMsg;
+    use metacodes_tui::kernel::RunEnd;
+    use metacodes_tui::kernel::RunOutcome;
+    use metacodes_tui::kernel::StopReason;
+
+    let mut d = driver("");
+    d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd {
+        outcome: RunOutcome::Completed,
+        error: None,
+        stop: Some(StopReason::CheckpointResourceLimit),
+        turns: 1,
+        tool_calls: 0,
+    })));
+    let shown = screen(&d);
+    assert!(
+        shown.contains("checkpoint size limit"),
+        "expected readable message, got: {shown}"
+    );
+    assert!(
+        !shown.contains("CheckpointResourceLimit"),
+        "should not leak raw stop name: {shown}"
+    );
+}
+
+#[test]
+fn all_folders_picker_shows_current_first_other_folders_and_metawork_auto_labels() {
+    use metacodes_tui::l10n::Lang;
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_path = other_dir.path().display().to_string();
+    let mw_backfilled =
+        "/Users/tester/Library/Application Support/MetaWork/Data/workspaces/ws-random-9876";
+
+    let mut d = Driver::new("", 120, 24, Path::new("/work/project"));
+    d.kernel.sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p/current",
+            "sessions": [
+                {
+                    "session_id": FIRST,
+                    "title": "current task",
+                    "model": "m1",
+                    "last_modified_ns": ns_ago(3600),
+                    "message_count": 2,
+                    "in_current_folder": true
+                }
+            ]
+        })
+        .to_string(),
+    );
+    d.kernel.all_sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p/current",
+            "sessions": [
+                {
+                    "session_id": "cccc00000000000000000003",
+                    "title": "other folder task",
+                    "model": "m2",
+                    "last_modified_ns": ns_ago(60),
+                    "message_count": 5,
+                    "folder": other_path,
+                    "folder_source": "recorded",
+                    "in_current_folder": false
+                },
+                {
+                    "session_id": FIRST,
+                    "title": "current task",
+                    "model": "m1",
+                    "last_modified_ns": ns_ago(3600),
+                    "message_count": 2,
+                    "in_current_folder": true
+                },
+                {
+                    "session_id": "dddd00000000000000000004",
+                    "title": "metawork auto fresh",
+                    "creator_product": "metawork",
+                    "model": "m3",
+                    "last_modified_ns": ns_ago(120),
+                    "message_count": 3,
+                    "folder": "/tmp/mw/ws-fresh-1234",
+                    "folder_source": "metawork_automatic",
+                    "in_current_folder": false
+                },
+                {
+                    "session_id": "eeee00000000000000000005",
+                    "title": "metawork auto backfilled",
+                    "creator_product": "metawork",
+                    "model": "m3",
+                    "last_modified_ns": ns_ago(180),
+                    "message_count": 4,
+                    "folder": mw_backfilled,
+                    "folder_source": "recorded",
+                    "in_current_folder": false
+                }
+            ]
+        })
+        .to_string(),
+    );
+
+    send(&mut d, "/resume");
+    let picker = d.state.resume_picker.as_ref().unwrap();
+    assert_eq!(picker.sessions.len(), 4);
+    assert_eq!(picker.sessions[0].session_id, FIRST);
+    assert!(picker.sessions[0].in_current_folder);
+    assert!(!picker.sessions[1].in_current_folder);
+
+    let rows_en = metacodes_tui::l10n::with(Lang::En, || d.rows());
+    let current_idx = rows_en
+        .iter()
+        .position(|r| r.contains("current task"))
+        .unwrap();
+    let other_idx = rows_en
+        .iter()
+        .position(|r| r.contains("other folder task"))
+        .unwrap();
+    assert!(current_idx < other_idx, "{rows_en:#?}");
+    let mw_fresh_row = row_with(&rows_en, "metawork auto fresh");
+    assert!(
+        mw_fresh_row.contains("MetaWork (no folder)"),
+        "{mw_fresh_row:?}"
+    );
+    assert!(!mw_fresh_row.contains("ws-fresh-1234"), "{mw_fresh_row:?}");
+    let mw_back_row = row_with(&rows_en, "metawork auto backfilled");
+    assert!(
+        mw_back_row.contains("MetaWork (no folder)"),
+        "{mw_back_row:?}"
+    );
+    assert!(!mw_back_row.contains("ws-random-9876"), "{mw_back_row:?}");
+
+    let rows_zh = metacodes_tui::l10n::with(Lang::ZhCn, || d.rows());
+    let mw_zh_row = row_with(&rows_zh, "metawork auto fresh");
+    assert!(
+        mw_zh_row.contains("MetaWork（未选文件夹）"),
+        "{mw_zh_row:?}"
+    );
+    assert!(!mw_zh_row.contains("ws-fresh-1234"), "{mw_zh_row:?}");
+}
+
+#[test]
+fn background_all_sessions_arrival_preserves_selection_without_jumping() {
+    let other_dir = tempfile::tempdir().unwrap();
+    let mut d = with_two_sessions("");
+    d.kernel.defer_all_sessions = true;
+    d.kernel.all_sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [
+                {"session_id": FIRST, "title": "fix the build", "model": "m1", "last_modified_ns": ns_ago(300), "message_count": 4, "in_current_folder": true},
+                {"session_id": SECOND, "title": "", "model": "model-two", "last_modified_ns": ns_ago(3600), "message_count": 2, "in_current_folder": true},
+                {"session_id": "cccc00000000000000000003", "title": "other task", "model": "m3", "last_modified_ns": ns_ago(60), "message_count": 1, "folder": other_dir.path().display().to_string(), "folder_source": "recorded", "in_current_folder": false},
+            ]
+        })
+        .to_string(),
+    );
+
+    send(&mut d, "/resume");
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.resume_picker.as_ref().unwrap().sel, 1);
+
+    d.kernel.deliver_all_sessions();
+    d.drain();
+
+    let picker = d.state.resume_picker.as_ref().unwrap();
+    assert_eq!(picker.sessions.len(), 3);
+    assert_eq!(picker.sel, 1);
+    assert_eq!(picker.sessions[picker.sel].session_id, SECOND);
+}
+
+#[test]
+fn other_folder_selection_confirms_cancels_switches_and_clears_session_rules() {
+    use metacodes_tui::l10n::Lang;
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_path = other_dir.path().display().to_string();
+    let other_id = "cccc00000000000000000003";
+
+    let mut d = Driver::new("", 120, 24, Path::new("/work/project"));
+    d.state
+        .session_rules
+        .allow
+        .push("Bash(echo from-folder-a)".into());
+    d.kernel.sessions_json =
+        Some(serde_json::json!({ "project_dir": "/p", "sessions": [] }).to_string());
+    d.kernel.all_sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [
+                {
+                    "session_id": other_id,
+                    "title": "remote task",
+                    "model": "m2",
+                    "last_modified_ns": ns_ago(60),
+                    "message_count": 2,
+                    "folder": other_path,
+                    "folder_source": "recorded",
+                    "in_current_folder": false
+                }
+            ]
+        })
+        .to_string(),
+    );
+    d.kernel.saved_sessions.insert(
+        other_id.into(),
+        vec![
+            saved("user", "hello from folder b"),
+            saved("assistant", "hi b"),
+        ],
+    );
+
+    send(&mut d, "/resume");
+    d.event(key(KeyCode::Enter));
+    assert!(d.kernel.switched_folders.is_empty());
+    assert!(
+        d.state
+            .resume_picker
+            .as_ref()
+            .unwrap()
+            .confirm_folder
+            .is_some()
+    );
+
+    let confirm_en = metacodes_tui::l10n::with(Lang::En, || screen(&d));
+    assert!(confirm_en.contains("Continue in "), "{confirm_en}");
+    let confirm_zh = metacodes_tui::l10n::with(Lang::ZhCn, || screen(&d));
+    assert!(confirm_zh.contains("里继续？"), "{confirm_zh}");
+
+    d.event(key(KeyCode::Char('n')));
+    assert!(
+        d.state
+            .resume_picker
+            .as_ref()
+            .unwrap()
+            .confirm_folder
+            .is_none()
+    );
+    assert!(d.kernel.switched_folders.is_empty());
+
+    d.event(key(KeyCode::Enter));
+    d.event(key(KeyCode::Char('y')));
+    assert!(d.state.resume_picker.is_none());
+    assert_eq!(d.kernel.switched_folders.len(), 1);
+    assert_eq!(d.kernel.switched_folders[0].0, other_dir.path());
+    assert_eq!(d.kernel.switched_folders[0].1.id, other_id);
+    assert_eq!(d.state.info.cwd, other_path);
+    assert!(d.state.session_rules.allow.is_empty());
+    assert!(
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.text.contains("hello from folder b"))
+    );
+}
+
+#[test]
+fn deleted_and_unknown_other_folders_are_refused_and_failed_switch_keeps_origin() {
+    let missing_dir = tempfile::tempdir().unwrap();
+    let missing_path = missing_dir.path().display().to_string();
+    drop(missing_dir);
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let live_path = live_dir.path().display().to_string();
+
+    let mut d = Driver::new("", 120, 24, Path::new("/work/origin"));
+    let origin_cwd = d.state.info.cwd.clone();
+    d.kernel.sessions_json =
+        Some(serde_json::json!({ "project_dir": "/p", "sessions": [] }).to_string());
+    d.kernel.all_sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [
+                {
+                    "session_id": "aaaa00000000000000000011",
+                    "title": "deleted folder session",
+                    "model": "m1",
+                    "last_modified_ns": ns_ago(60),
+                    "message_count": 1,
+                    "folder": missing_path,
+                    "folder_source": "recorded",
+                    "in_current_folder": false
+                },
+                {
+                    "session_id": "bbbb00000000000000000022",
+                    "title": "unknown folder session",
+                    "model": "m1",
+                    "last_modified_ns": ns_ago(120),
+                    "message_count": 1,
+                    "folder": null,
+                    "folder_source": "unknown",
+                    "in_current_folder": false
+                },
+                {
+                    "session_id": "cccc00000000000000000033",
+                    "title": "broken target session",
+                    "model": "m1",
+                    "last_modified_ns": ns_ago(180),
+                    "message_count": 1,
+                    "folder": live_path,
+                    "folder_source": "recorded",
+                    "in_current_folder": false
+                }
+            ]
+        })
+        .to_string(),
+    );
+
+    send(&mut d, "/resume");
+    d.event(key(KeyCode::Enter));
+    assert!(
+        d.state
+            .resume_picker
+            .as_ref()
+            .unwrap()
+            .confirm_folder
+            .is_none()
+    );
+    assert!(
+        d.state
+            .resume_picker
+            .as_ref()
+            .unwrap()
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("no longer exists")),
+        "{:?}",
+        d.state.resume_picker.as_ref().unwrap().notice
+    );
+
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Enter));
+    assert!(
+        d.state
+            .resume_picker
+            .as_ref()
+            .unwrap()
+            .confirm_folder
+            .is_none()
+    );
+    assert!(
+        d.state
+            .resume_picker
+            .as_ref()
+            .unwrap()
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("folder path is unknown")),
+        "{:?}",
+        d.state.resume_picker.as_ref().unwrap().notice
+    );
+
+    d.kernel.switch_folder_error = Some("invalid settings.json".into());
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Enter));
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.resume_picker.is_none());
+    assert_eq!(d.state.info.cwd, origin_cwd);
+    assert!(
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.kind == CellKind::ResultDanger && c.text.contains("invalid settings.json"))
+    );
+}
+
+#[test]
+fn search_query_filters_across_all_folders() {
+    let other_dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 120, 24, Path::new("/work/project"));
+    d.kernel.sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [
+                {"session_id": FIRST, "title": "local alpha", "model": "m1", "last_modified_ns": ns_ago(60), "message_count": 2, "in_current_folder": true}
+            ]
+        })
+        .to_string(),
+    );
+    d.kernel.all_sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [
+                {"session_id": FIRST, "title": "local alpha", "model": "m1", "last_modified_ns": ns_ago(60), "message_count": 2, "in_current_folder": true},
+                {"session_id": SECOND, "title": "needle remote beta", "model": "m2", "last_modified_ns": ns_ago(120), "message_count": 3, "folder": other_dir.path().display().to_string(), "folder_source": "recorded", "in_current_folder": false}
+            ]
+        })
+        .to_string(),
+    );
+
+    send(&mut d, "/resume");
+    d.event(Event::Paste("needle".into()));
+    let picker = d.state.resume_picker.as_ref().unwrap();
+    assert_eq!(picker.sessions.len(), 1);
+    assert_eq!(picker.sessions[0].session_id, SECOND);
+}
+
+#[test]
+fn unlisted_line_hides_list_sessions_and_internal_engine_error_names() {
+    use metacodes_tui::app::sessions::unlisted_line;
+
+    assert_eq!(
+        unlisted_line("listSessions failed: CoreError: core error: ReadFailed"),
+        "Could not list saved sessions: its saved files could not be opened; check that you may read and write them."
+    );
+    assert_eq!(
+        unlisted_line("listSessions failed: AccessDenied"),
+        "Could not list saved sessions: no permission to read or write its saved files."
+    );
+    assert_eq!(
+        unlisted_line("list_sessions slot missing"),
+        "Could not list saved sessions: please try again."
+    );
+    assert_eq!(
+        unlisted_line("CoreError: core error: OutOfMemory"),
+        "Could not list saved sessions: please try again."
+    );
+    assert_eq!(
+        unlisted_line("Unsupported"),
+        "Could not list saved sessions: Unsupported."
+    );
+    assert_eq!(
+        unlisted_line("no session list"),
+        "Could not list saved sessions: no session list."
+    );
+    let bidi = unlisted_line("listSessions failed: bad \u{202E}error");
+    assert!(!bidi.contains('\u{202E}'), "{bidi:?}");
+    assert!(!bidi.contains("listSessions"), "{bidi:?}");
+    assert_eq!(bidi, "Could not list saved sessions: bad error.");
+    assert_eq!(
+        unlisted_line("listSessions failed: \u{202E}CoreError: core error: OutOfMemory"),
+        "Could not list saved sessions: please try again."
+    );
+}
+
+#[test]
+fn resume_clears_queued_messages_and_pending_skill_changes() {
+    use metacodes_tui::app::Queued;
+    use metacodes_tui::app::skills::SkillState;
+
+    let mut d = with_two_sessions("");
+    d.state.queued.push(Queued {
+        local: 1,
+        text: "stale queued message".into(),
+        sent: false,
+        input_id: None,
+    });
+    d.state
+        .pending_skill_changes
+        .push(("old-skill".into(), SkillState::Off));
+    send(&mut d, "/resume");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(resumed(&d), vec![FIRST.to_string()]);
+    assert!(d.state.queued.is_empty());
+    assert!(d.state.pending_skill_changes.is_empty());
+    assert!(
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.text.contains("stale queued message")),
+        "{}",
+        screen(&d)
+    );
+}
+
+#[test]
+fn picker_supports_paging_home_end_ctrl_np_and_keeps_jk_for_filtering() {
+    let mut d = driver("");
+    let sessions: Vec<serde_json::Value> = (0..25)
+        .map(|i| {
+            serde_json::json!({
+                "session_id": format!("cccc{i:020}"),
+                "title": if i == 5 { "jira ticket".to_string() } else { format!("session number {i:02}") },
+                "model": "m",
+                "last_modified_ns": ns_ago(60 * (i + 1)),
+                "message_count": 2,
+            })
+        })
+        .collect();
+    d.kernel.sessions_json =
+        Some(serde_json::json!({"project_dir": "/p", "sessions": sessions}).to_string());
+    send(&mut d, "/resume");
+    let sel = |d: &Driver| d.state.resume_picker.as_ref().expect("picker").sel;
+    assert_eq!(sel(&d), 0);
+    d.event(key(KeyCode::PageDown));
+    assert_eq!(sel(&d), 10);
+    d.event(key(KeyCode::PageUp));
+    assert_eq!(sel(&d), 0);
+    d.event(key(KeyCode::End));
+    assert_eq!(sel(&d), 24);
+    d.event(key(KeyCode::Home));
+    assert_eq!(sel(&d), 0);
+    d.event(ctrl('n'));
+    assert_eq!(sel(&d), 1);
+    d.event(ctrl('p'));
+    assert_eq!(sel(&d), 0);
+    d.event(key(KeyCode::Char('j')));
+    d.event(key(KeyCode::Char('k')));
+    assert_eq!(
+        d.state.resume_picker.as_ref().map(|p| p.query.as_str()),
+        Some("jk")
+    );
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.resume_picker.is_some());
+    assert_eq!(
+        d.state.resume_picker.as_ref().map(|p| p.query.as_str()),
+        Some("")
+    );
+}
+
+#[test]
+fn route_refresh_updates_footer_model_on_resume_and_respects_epoch_and_unbound() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::calls;
+    use metacodes_tui::app::sessions;
+    use metacodes_tui::kernel::Reply;
+
+    let mut d = with_two_sessions("");
+    let fx = sessions::resumed(&mut d.state, "/resume fix the build", &[], false);
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::Kernel(calls::Ask::RouteRefresh { epoch }) if *epoch == d.state.session_epoch)),
+        "{fx:?}"
+    );
+    let epoch = d.state.session_epoch;
+    let route_json = serde_json::json!({
+        "model": "gpt-5",
+        "model_line": "gpt-5 · openai",
+        "offer": "offer-gpt-5",
+        "provider": "OpenAI",
+        "provider_id": "openai",
+        "model_id": "gpt-5",
+        "endpoint": "https://api.openai.com/v1/responses",
+        "credential": "api key",
+        "metask_sign_in": false,
+        "effort": "high",
+        "preset": null,
+        "failure_route": null,
+    })
+    .to_string();
+    let stale_fx = calls::reply(
+        &mut d.state,
+        calls::Ask::RouteRefresh {
+            epoch: epoch.wrapping_sub(1),
+        },
+        Ok(Reply::Json(route_json.clone())),
+    );
+    assert!(stale_fx.is_empty());
+    assert_ne!(d.state.info.model, "gpt-5");
+
+    let live_fx = calls::reply(
+        &mut d.state,
+        calls::Ask::RouteRefresh { epoch },
+        Ok(Reply::Json(route_json)),
+    );
+    assert!(
+        live_fx.iter().any(|e| matches!(e, Effect::Redraw)),
+        "{live_fx:?}"
+    );
+    assert_eq!(d.state.info.model, "gpt-5");
+    assert_eq!(d.state.info.model_line, "gpt-5 · openai");
+    assert_eq!(d.state.route_provider.as_deref(), Some("OpenAI"));
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("offer-gpt-5"));
+
+    d.state.set_unbound(Some("no model".into()));
+    let empty_route = serde_json::json!({
+        "model": "",
+        "model_line": "no model set",
+        "offer": null,
+        "provider": null,
+        "provider_id": null,
+        "model_id": null,
+        "endpoint": null,
+        "credential": null,
+        "metask_sign_in": false,
+        "effort": null,
+        "preset": null,
+        "failure_route": null,
+    })
+    .to_string();
+    let unbound_fx = calls::reply(
+        &mut d.state,
+        calls::Ask::RouteRefresh { epoch },
+        Ok(Reply::Json(empty_route)),
+    );
+    assert!(unbound_fx.is_empty());
+    assert_eq!(d.state.info.unbound.as_deref(), Some("no model"));
 }

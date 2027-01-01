@@ -191,6 +191,46 @@ fn ctrl_g_edits_the_draft_in_the_editor_with_a_private_buffer_file() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
+#[test]
+fn dirty_external_editor_exit_still_restores_terminal_on_tui_exit() {
+    let mut s = launch(Setup {
+        editor: Some("stty raw -echo\nprintf '\\033[?1049h\\033[?1000h'\nexit 1"),
+        ..Setup::default()
+    });
+    ready(&mut s);
+    s.send(CTRL_G);
+    s.wait_for("screen taken back after dirty editor", |s| {
+        s.count(ALT_ON) >= 3 && s.lines().iter().any(|l| l.contains("metacodes v"))
+    });
+    type_draft(&mut s, "/exit");
+    s.send(ENTER);
+    let (code, signal) = s.wait_end();
+    assert_eq!(
+        (code, signal.as_deref()),
+        (0, None),
+        "unexpected exit\n{}",
+        s.dump()
+    );
+    assert!(!s.screen().alternate_screen(), "{}", s.dump());
+    let after_mouse_1000 = tail_after(&s.raw, b"\x1b[?1000h");
+    assert!(
+        find(&after_mouse_1000, b"\x1b[?1000l").is_some(),
+        "mouse mode 1000 was not disabled on exit"
+    );
+    let lflag = s.termios_lflag().unwrap();
+    assert_ne!(
+        lflag & libc::ICANON,
+        0,
+        "cooked mode not restored after dirty editor"
+    );
+    assert_ne!(
+        lflag & libc::ECHO,
+        0,
+        "echo not restored after dirty editor"
+    );
+}
+
 #[test]
 fn ctrl_g_without_an_editor_leaves_the_draft_alone() {
     let mut s = launch(Setup::default());
@@ -1373,6 +1413,34 @@ fn an_arrow_key_split_without_a_resize_does_not_end_search_or_close_the_viewer()
 #[test]
 fn an_ss3_arrow_key_split_after_its_esc_does_not_end_search_or_close_the_viewer() {
     retry_stalled(3, || arrow_split_in_search_and_viewer(false, b"OA"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_ssh_split_left_arrow_keeps_the_viewer_and_moves_the_cursor() {
+    let mut s = launch(Setup {
+        env: vec![("SSH_TTY", "/dev/pts/9".to_string())],
+        ..Setup::default()
+    });
+    ready(&mut s);
+    open_viewer(&mut s);
+    s.send(ESC);
+    std::thread::sleep(Duration::from_millis(250));
+    s.send(b"[D");
+    s.settle(Duration::from_millis(200));
+    assert!(viewer_open(&s), "{}", s.dump());
+    s.send(b"q");
+    s.wait_for("viewer closed by q", |s| !viewer_open(s));
+    s.send(b"ab");
+    s.wait_for("draft has ab", |s| s.draft_lines() == ["ab"]);
+    s.send(ESC);
+    std::thread::sleep(Duration::from_millis(250));
+    s.send(b"[D");
+    s.send(b"X");
+    s.wait_for("cursor moved left before inserting X", |s| {
+        s.draft_lines() == ["aXb"]
+    });
+    quit(&mut s);
 }
 
 #[test]

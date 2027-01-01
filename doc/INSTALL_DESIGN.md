@@ -110,7 +110,8 @@ run from an extracted release unit or one staged from source (`release:verify`):
    implementations), and pass `--allow-downgrade` only to a unit that knows it;
    refuses a bad `--sdk` bundle and a taken launcher name (step 5) before it
    writes anything; writes only under `<prefix>`, the state root and the
-   `--link` directory;
+   `--link` directory, with the companion `metacode` exception for a standard
+   install ([Companion `metacode` command](#companion-metacode-command));
 2. writes the chosen state root into `etc/metacodes/install.json` and creates
    the state root (0700), first, so a copy that fails half way can be
    retried without `--force`. A reinstall or upgrade keeps the existing root
@@ -122,7 +123,9 @@ run from an extracted release unit or one staged from source (`release:verify`):
 3. copies every file the unit's `manifest.json` lists and re-hashes it at the
    destination (a damaged unit fails on the first mismatch); when it replaces
    another version, removes the files the old manifest listed and the new one
-   does not. The state root is never touched;
+   does not (summarizing the removed count in one line by default, and listing
+   each removed path under `--verbose` or a development checkout install). The
+   state root is never touched;
 4. with `--sdk`, replaces `<prefix>/sdk/agentcore/` with the AgentCore bundle,
    each file verified against that bundle's manifest. With `--no-sdk` it
    removes the `<prefix>/sdk/agentcore/` an earlier install left, but only
@@ -178,7 +181,10 @@ run from an extracted release unit or one staged from source (`release:verify`):
    is a launcher that execs it (`packages/base/src/app/invocation.zig`);
 6. runs the installed `bin/metacodes doctor --strict` in an empty environment
    (POSIX) and requires every runtime asset adjacent and the state root to come
-   from the install record.
+   from the install record. For a standard install, the installer then writes
+   or updates the companion `metacode` command
+   ([Companion `metacode` command](#companion-metacode-command)); errors there
+   only warn and never fail the install.
 
 Before it writes anything the installer stops this install's TinyKG service
 (`update.stopServices`, as `metacodes update` does): on Windows `tinykgd.exe`
@@ -496,17 +502,24 @@ install up to date from CloudBase, whatever it was installed from
 
 `metacodes uninstall` removes the install the running executable belongs to.
 `install.sh --uninstall` (with the same `--dev`/`--prefix`/`--link-name`
-selection) remains available when selecting another install from the checkout.
-Both remove only a prefix holding this product's install record, never while a
-session runs from it, together with the launcher only when it is this install's
-own. Both stop this install's TinyKG service first, as `metacodes update`
-does: `install.sh --uninstall` sends TERM to the `kgd` the prefix's executable
-runs (and to a `tinykgd` from the prefix whose `kgd` is gone) and waits up to
-10 s for them to exit. `metacodes uninstall` removes only what the installer put there: the
+selection) remains available when selecting another install from the checkout:
+when `<prefix>/bin/metacodes` is a runnable non-symlink binary whose
+`uninstall --help` confirms project-rules protection (`keeps its project-rules
+folder`), `install.sh --uninstall` delegates directly to it (passing
+`METACODES_LAUNCHER` when the selected launcher file or symlink exists,
+unsetting it otherwise) and preserves its output and exit code verbatim. Only
+when `<prefix>/bin/metacodes` is missing, broken, symlinked, or predates those
+`metacodes uninstall` protections does `install.sh --uninstall` fall back to shell removal:
+it identifies the TinyKG service by parentage (`vendor/tinykg/tinykgd` and any
+prefix `bin/metacodes` or `bin/metacodes-runner` that is its direct parent),
+refuses if the prefix or its inside state root overlaps `~/.metask` /
+`$METASK_HOME` or if the prefix contains `project-rules` or session data (or
+uninspectable directories), and removes the prefix only when none of those
+exist. `metacodes uninstall` removes only what the installer put there: the
 files `manifest.json` and an installed SDK manifest list, the install record,
-`.update/`, a state root inside the prefix and the folders that end up empty.
-Anything else is named and kept, and so is the prefix folder that holds it. A state root inside the prefix goes with it when it is still the active
-state root. An outside root such as `~/.metacodes` is kept. With an outside
+`.update/`, a state root inside the prefix (except `projects/<hash>/project-rules/`)
+and the folders that end up empty. Anything else is named and kept, and so is
+the prefix folder that holds it. An outside root such as `~/.metacodes` is kept. With an outside
 root, uninstall refuses to remove the prefix while its old `state` directory
 still has files. Move the old state outside the prefix before uninstalling. On
 Windows a running executable cannot be deleted, so `metacodes uninstall`
@@ -515,10 +528,133 @@ except its own executable and the install record itself, and only then starts
 a windowless PowerShell cleanup outside its Job Object where the job allows
 breakaway. The cleanup waits for the CLI to exit, removes those two files,
 their now empty folders, the prefix and the launcher, retrying for about 30
-seconds, and appends `removed <prefix>` or `FAILED: still there: ...` to
-`%TEMP%\metacodes-uninstall-<pid>.log`, whose path the CLI prints. A file the
+seconds. It first tries for about 2 seconds to append `started` to
+`%TEMP%\metacodes-uninstall-<pid>.log`, whose path the CLI prints, and continues
+removal even if that write fails. It retries a final `removed ...` or
+`FAILED: ...` log line for about 10 seconds when the log is temporarily in use;
+unexpected cleanup errors also become `FAILED: ...`. A missing final line does
+not prove that files remain, so inspect the install and launcher. A file the
 CLI cannot remove fails the command before the cleanup is scheduled, with the
-install record and executable still in place, so uninstall can run again.
+install record and executable still in place, so uninstall can run again. Both
+`metacodes uninstall` and `install.sh --uninstall` also clean up the companion
+`metacode` launcher and restore a renamed legacy binary as described below.
+
+### Companion `metacode` command
+
+For a standard install, the installer also provides a `metacode` command so
+typing `metacode` starts MetaCodes:
+
+- **macOS and Linux:** a POSIX `sh` launcher script at `~/.local/bin/metacode`
+  that `exec`s `<prefix>/bin/metacodes`.
+- **Windows:** `<prefix>\bin\metacode.cmd`, because a standard Windows install
+  has no separate launcher script and relies on `<prefix>\bin` on the user
+  `PATH`. It follows the npm `.cmd` pattern (ending the batch file and starting
+  `metacodes.exe` on the same line) to avoid the `Terminate batch job (Y/N)?`
+  prompt after Ctrl+C.
+
+The `metacode` launcher fixes the command name to `metacodes`, so the system
+prompt, `mcp`, `doctor` and uninstall hints all name `metacodes`, and
+provider-visible prompt bytes stay identical whichever name started the
+session.
+
+On Windows, `metacode` is for opening the program by hand: inside a `.cmd`, an
+argument with quotes nested in quotes plus `&` or `|` may be split and run by
+`cmd` as a command (and unquoted `^` or `&` is parsed an extra time). Scripts,
+hooks, MCP entries and other programs must call `metacodes` rather than
+`metacode`.
+
+**When it is written.** Only for a standard install: the default prefix
+(`~/.local/opt/metacodes` on macOS/Linux, `%LOCALAPPDATA%\Programs\metacodes`
+on Windows) and the standard launcher name `metacodes` (skipped for `--dev`, a
+custom `--prefix`, or another `--link-name`). It runs at the end of install,
+after step 6 (`doctor --strict`) passes; any error only warns and never fails
+the install. Because `metacodes update` calls `install --upgrade` without
+`--link`, the installer detects a standard install itself (default prefix and,
+on macOS/Linux, `~/.local/bin/metacodes` owned by this install) and adds or
+updates `metacode`. `install.sh --no-link` passes an explicit opt-out so
+neither `metacodes` nor `metacode` is written. `install.ps1 -NoPath` skips
+modifying the user `PATH` (neither adding `<prefix>\bin` nor reordering it
+ahead of a legacy install's directory).
+
+**When `metacode` is already taken.** To prove that an existing file is the
+legacy MetaCode CLI without running it, all four checks must pass:
+
+1. `~/.metacode/install.json` (or under `METACODE_DATA_DIR`) has `source` equal
+   to `website-install-script`;
+2. its `install_dir` matches the directory containing the file;
+3. the target is a regular file, not a symlink;
+4. the binary embeds the legacy `metacode` product marker matching the recorded
+   version (present in 0.2.28, 0.2.29, 0.2.31 and 0.2.33; earlier versions
+   cannot be verified and are treated as something else).
+
+Behavior by what occupies the name:
+
+- **Nothing there:** write `metacode` directly.
+- **Already written by this install:** update in place if the content differs,
+  with no backup.
+- **Proven legacy program (macOS and Linux):** rename it atomically without
+  overwriting an existing file to `metacode-legacy` (if `metacode-legacy`
+  already exists with identical content, keep it without duplicating; if
+  different, rename to `metacode-legacy-<version>`), then write our `metacode`
+  launcher. If interrupted between the rename and writing the launcher, the
+  legacy binary stays at `metacode-legacy` and the next install writes
+  `metacode`. If the legacy program is installed in another directory that
+  precedes `~/.local/bin` on `PATH`, leave it untouched and print a message
+  that `metacode` still starts the legacy program.
+- **Proven legacy program (Windows):** do not rename or modify any legacy file
+  (its small `metacode.exe` launcher sits beside `metacode-windows-app.exe` in
+  `%LOCALAPPDATA%\metacode`, and renaming risks breaking it). Instead, when
+  `-NoPath` is not set, move `<prefix>\bin` ahead of the legacy directory on
+  the user `PATH` (leaving other entries untouched and preserving variable
+  spellings such as `%USERPROFILE%`), write `<prefix>\bin\metacode.cmd`, and
+  write `<prefix>\bin\metacode-legacy.cmd` invoking the legacy executable by
+  full path; a new terminal is needed for the `PATH` change to take effect. If
+  the legacy directory is in the system `PATH`, the user `PATH` cannot override
+  it: leave `PATH` unchanged and print a message explaining why.
+- **Anything else, a symlink, or cannot be proven:** leave it untouched and
+  print a message.
+
+Takeover notices — that the legacy program is now `metacode-legacy` and, when
+the user is not yet signed in to MetaCodes, a reminder to sign in again because
+the legacy account cannot be used directly (omitted when already signed in) —
+begin with `warning: ` so upgrades driven by 0.19.2 forward them. Re-running
+the legacy website install script replaces `metacode` with the legacy program
+again; the next `metacodes update` takes it back over.
+
+**`metacode uninstall` always refuses.** The `metacode` launcher inspects its
+first argument and refuses `uninstall` every time: it deletes nothing, exits
+non-zero, tells the user to remove MetaCodes with `metacodes uninstall`, and
+explains how to remove the legacy program (delete `metacode-legacy` directly,
+because `metacode-legacy uninstall` removes `<dir>/metacode` — our launcher —
+and its own install record while leaving `metacode-legacy` behind).
+`metacodes uninstall` is unaffected.
+
+**Uninstall and downgrade.**
+
+- **Uninstall** (`metacodes uninstall` and `install.sh --uninstall`, including
+  the shell fallback when the installed binary is broken): remove `metacode`
+  only when it can be proven to have been written by this install. On macOS and
+  Linux, if the legacy install record is still present, rename
+  `metacode-legacy` back to `metacode`; if the record is gone (the user already
+  removed the legacy program), do not put it back and tell the user where the
+  file is. On Windows, remove `metacode.cmd` and `metacode-legacy.cmd`, which
+  restores the untouched legacy program; the user `PATH` order does not need to
+  be reverted.
+- **Downgrade via `metacodes update --version … --allow-downgrade`:** run by
+  the newer binary; after delegating the downgrade to a release without this
+  feature, it removes our `metacode` launcher (and `metacode-legacy.cmd` on
+  Windows) and restores `metacode-legacy` on macOS and Linux under the same
+  rule as uninstall, leaving the install as if this feature had not been
+  installed.
+- **Downgrade via an older install script:** `metacode` stays and continues
+  launching the downgraded MetaCodes. Because a later uninstall by that older
+  version does not recognize `metacode` and leaves the script behind, both the
+  POSIX `metacode` launcher and Windows `metacode.cmd` check whether the
+  MetaCodes executable is missing and fall back to running `metacode-legacy`
+  (or `metacode-legacy.cmd` on Windows) if present, or otherwise print that
+  MetaCodes has been removed and exit 127 (on Windows, an older uninstaller
+  also reports the unrecognized `.cmd` files as not placed by the installer and
+  keeps the directory).
 
 ## 5. Kernels in release builds
 

@@ -27,8 +27,14 @@ Linux, AVX2 on Windows, and AVX-512 in the 0.4.0, 0.6.0 and 0.8.0 Windows
 builds, which many desktop and laptop CPUs lack.
 
 This installs into `~/.local/opt/metacodes` with a `metacodes` launcher in
-`~/.local/bin`, the AgentCore SDK included; rerunning it upgrades in place and
-keeps the state. `| sh -s -- --version X.Y.Z` picks a release, `--help` lists
+`~/.local/bin`; rerunning it upgrades in place and keeps the state. For a
+published release, `install.sh` downloads the matching AgentCore SDK when the
+release carries one (unless `--no-sdk` is passed); `--dev` builds the SDK only
+with `--with-sdk`, and `install.ps1` installs one only with `-Sdk`. Whenever no
+SDK is supplied to the installer, an earlier SDK under
+`<prefix>/sdk/agentcore/` is removed unless a link or running process still
+uses it (see below). `| sh -s -- --version X.Y.Z` picks a release,
+`--help` lists
 the rest. Nothing needs starting by hand: the first session of an install sets
 up and starts its TinyKG service in the background.
 
@@ -74,8 +80,10 @@ CloudBase `latest.txt` layout) and records nothing. There is no fallback to
 GitHub when CloudBase is unreachable or behind; a checkout is rebuilt by its
 own `install.sh --dev`.
 
-- **What it keeps.** The prefix, the state root, the launcher and the SDK all
-  stay as they are.
+- **What it keeps.** The prefix, the state root and the launcher stay as they
+  are. An AgentCore SDK installed under `<prefix>/sdk/agentcore/` is removed
+  when the release carries none, unless a link or running process still uses it
+  or you pass `--no-sdk` (see below).
 - **Never backwards.** It never moves an install to an older version without
   `--allow-downgrade`.
 - **Repairs.** It repairs an install whose files no longer match its
@@ -338,10 +346,11 @@ The ledger uses server-reported token usage only and includes both local and
 Records are schema version 1 NDJSON with unix-millisecond `ts`; failed or
 interrupted responses use zero token counts rather than estimates.
 
-For compatibility, `--api-key` or an explicitly set `METASK_API_KEY` can still
-select the historical `napi.metask-ai.com` API-key route. A stored device-flow
-session supplies its authenticated gateway by default; use `--base-url` or
-`METASK_GATEWAY_URL` when deliberately testing a different gateway.
+`--api-key` or an explicitly set `METASK_API_KEY` selects the API-key route
+instead, at `https://www.metask-ai.com` unless an address is given. A stored
+device-flow session supplies its authenticated gateway by default; use
+`--base-url` or `METASK_GATEWAY_URL` when deliberately testing a different
+gateway.
 
 ## Run it
 
@@ -350,6 +359,7 @@ metacodes                                   # interactive TUI
 metacodes --resume [<title>]                # resume a session of this directory (latest or picker if omitted)
 metacodes import codex <rollout.jsonl>      # bring a Codex session here (also claude-code, workbuddy, dsh)
 metacodes -p "explain src/main.zig" --json  # headless: one prompt, one NDJSON result
+metacodes -p "run checks" --timeout 60      # headless: stop after 60 wall-clock seconds
 metacodes - --stream-json < task.txt        # headless, prompt from stdin, streaming every event as NDJSON
 metacodes serve --sessions 4                # HTTP daemon with create/destroy session routes
 metacodes doctor                            # where every runtime asset resolves from
@@ -511,7 +521,7 @@ scripts/release_archive.py --kind lean-kernel <lean> <dist> ...`, and then runs
 `zig build release:verify -Drelease-layout=true --prefix <u> $(python3
 scripts/kernel_pins.py <lean> --archive <lean-archive>)`; `<u>/bin/metacodes
 install --prefix <dir>` then installs it, without the kernel (`metacodes lean
-install --from <lean>` adds it). `scripts/install.sh --dev` does all of that, plus the AgentCore SDK
+install --from <lean>` adds it). `scripts/install.sh --dev` does all of that (plus the AgentCore SDK with `--with-sdk`)
 and, with `cargo` on `PATH` and a Rust build that works, the statically
 linked Rust terminal interface (`release-build.sh --staticlib`, passed as
 `-Dtui-lib` and `-Dtui-notices` on `release:verify`).

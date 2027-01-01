@@ -16,6 +16,7 @@ const ToolResultReduction = Conversation.ToolResultReduction;
 const result_budget = @import("metacodes-kernel").result_budget;
 const json_mod = @import("metacodes-ai").json;
 const util_json = @import("metacodes-base").util.json;
+const repairInvalidUtf8 = @import("metacodes-base").util.utf8.repairInvalidUtf8;
 
 pub const SCHEMA = tool_result.PROJECTION_SCHEMA;
 pub const ENVELOPE_PREFIX = tool_result.ENVELOPE_PREFIX;
@@ -246,6 +247,16 @@ pub fn project(allocator: std.mem.Allocator, items: []Item, config: Config) !Sta
     const lengths = try allocator.alloc(usize, items.len);
     defer allocator.free(lengths);
 
+    var repair_growth: usize = 0;
+    for (items) |item| {
+        const original = item.content.*;
+        if (std.unicode.utf8ValidateSlice(original)) continue;
+        const repaired = try repairInvalidUtf8(allocator, original);
+        repair_growth += repaired.len - original.len;
+        allocator.free(original);
+        item.content.* = repaired;
+    }
+
     // Correct capture-time previews before anything is planned: an envelope
     // may be re-inlined outright here, which changes both what it costs and
     // whether it is exempt at all.
@@ -265,18 +276,17 @@ pub fn project(allocator: std.mem.Allocator, items: []Item, config: Config) !Sta
     // whatever it already is, so nothing downstream can restrain how far this
     // pass grows it. Restraining it here is the whole point.
     const regrow_allowance = uncapped.at(regrowCeiling(items, plan, lengths, config, uncapped));
-    for (items) |item| {
-        if (item.is_error) continue;
-        if (std.mem.eql(u8, item.tool_name, "ReadArtifact")) continue;
-        if (!isRecoverableEnvelope(item.content.*)) continue;
-        if (try regrowCommittedEnvelope(allocator, item, config, regrow_allowance)) {
+    var fixed_cost: usize = 0;
+    for (items, 0..) |item, index| {
+        const recovery = std.mem.eql(u8, item.tool_name, "ReadArtifact");
+        const regrow = if (!item.is_error and !recovery and isRecoverableEnvelope(item.content.*))
+            try regrowCommittedEnvelope(allocator, item, config, regrow_allowance)
+        else
+            Regrow.unchanged;
+        if (regrow == .rewritten) {
             stats.envelope_regrown_count += 1;
             if (!isProjectionEnvelope(item.content.*)) stats.envelope_reinlined_count += 1;
         }
-    }
-
-    var fixed_cost: usize = 0;
-    for (items, 0..) |item, index| {
         const content = item.content.*;
         if (recoverableEnvelopeOriginalBytes(content)) |original_bytes| {
             stats.raw_bytes +|= original_bytes;
@@ -295,13 +305,12 @@ pub fn project(allocator: std.mem.Allocator, items: []Item, config: Config) !Sta
         const structured = toolEmittedStructured(content);
         if (structured) stats.structured_result_count += 1;
         const image = isImageResult(content);
-        const exempt = image or
-            item.is_error or
-            isProjectionEnvelope(content) or
-            std.mem.eql(u8, item.tool_name, "ReadArtifact");
+        const exempt = image or item.is_error or recovery or
+            (isProjectionEnvelope(content) and regrow != .invalid_utf8);
         if (exempt) fixed_cost +|= accountedBytes(content);
         plan[index] = .{ .exempt = exempt, .structured = structured };
     }
+    stats.raw_bytes -|= repair_growth;
 
     // Wire-size cap for the turn's native images (the agent loop passes what
     // `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` leaves after the request's
@@ -344,6 +353,17 @@ pub fn project(allocator: std.mem.Allocator, items: []Item, config: Config) !Sta
     // item in a loop, which could render the same result twice and could not
     // shrink anything it had already turned into an envelope.
     for (items, 0..) |item, index| lengths[index] = item.content.*.len;
+    const over_budget = turnCost(lengths, plan, fixed_cost, uncapped) > config.budget.per_turn_bytes;
+    for (items, plan, lengths) |item, *entry, len| {
+        if (!entry.exempt or len <= ENVELOPE_OVERHEAD_BYTES.raw()) continue;
+        if (!over_budget and len <= uncapped.per_result_bytes) continue;
+        const content = item.content.*;
+        if (!isRecoverableEnvelope(content) or item.is_error or std.mem.eql(u8, item.tool_name, "ReadArtifact")) continue;
+        const valid = artifactIsUtf8(allocator, config.session_root, content) catch continue;
+        if (valid) continue;
+        entry.exempt = false;
+        fixed_cost -= len;
+    }
     const allowance = uncapped.at(
         resolveTurnCeiling(lengths, plan, fixed_cost, config.budget.per_turn_bytes, uncapped),
     );
@@ -352,6 +372,13 @@ pub fn project(allocator: std.mem.Allocator, items: []Item, config: Config) !Sta
         if (entry.exempt) continue;
         const len = item.content.*.len;
         if (allowance.cost(len) >= len) continue;
+        if (isRecoverableEnvelope(item.content.*)) {
+            if (shrinkRecoverableEnvelope(allocator, item.content.*, allowance.ceiling)) |shrunk| {
+                allocator.free(item.content.*);
+                item.content.* = shrunk;
+            }
+            continue;
+        }
         try spillOne(
             allocator,
             item,
@@ -504,6 +531,45 @@ fn validArtifactId(id: []const u8) bool {
     return true;
 }
 
+const Regrow = enum { unchanged, rewritten, invalid_utf8 };
+
+fn artifactIsUtf8(allocator: std.mem.Allocator, root: []const u8, content: []const u8) !bool {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidEnvelope;
+    const identity = parseEnvelopeIdentity(parsed.value.object) orelse return error.InvalidEnvelope;
+    if (identity.original_bytes <= artifact.MAX_READ_BYTES) {
+        var chunk = try artifact.readChunk(allocator, root, identity.artifact_id, 0, artifact.MAX_READ_BYTES);
+        defer chunk.deinit();
+        if (chunk.total_bytes != identity.original_bytes) return error.ArtifactChangedDuringRead;
+        return std.unicode.utf8ValidateSlice(chunk.bytes);
+    }
+
+    const pfs = @import("platform").fs;
+    const path = try artifact.resolveSearchPath(allocator, root, identity.artifact_id);
+    defer allocator.free(path);
+    const fd = try pfs.openZ(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    defer _ = pfs.close(fd);
+    const info = try pfs.fileInfo(fd);
+    if (!info.is_regular or info.size != identity.original_bytes or info.size > artifact.MAX_ARTIFACT_BYTES)
+        return error.ArtifactChangedDuringRead;
+    var buffer: [artifact.MAX_READ_BYTES]u8 = undefined;
+    var pending: usize = 0;
+    var remaining = info.size;
+    while (remaining > 0) {
+        const want = @min(remaining, buffer.len - pending);
+        const count = try pfs.readZ(fd, buffer[pending..][0..want]);
+        if (count == 0) return error.ArtifactChangedDuringRead;
+        remaining -= count;
+        const bytes = buffer[0 .. pending + count];
+        const end = @import("metacodes-base").util.utf8.incompleteTailStart(bytes) orelse bytes.len;
+        if (!std.unicode.utf8ValidateSlice(bytes[0..end])) return false;
+        pending = bytes.len - end;
+        std.mem.copyForwards(u8, buffer[0..pending], bytes[end..]);
+    }
+    return pending == 0;
+}
+
 /// Re-render a committed artifact envelope against the current allowance.
 ///
 /// The capture path fills `artifact.Preview` from a **compile-time** array
@@ -516,38 +582,38 @@ fn validArtifactId(id: []const u8) bool {
 /// This layer holds the budget *and* `session_root`, so it is the one place
 /// that can correct it: re-read the artifact and re-render at the allowance
 /// the model can actually afford, or drop the envelope entirely when the
-/// original now fits inline. Returns true when the item was rewritten.
+/// original now fits inline.
 fn regrowCommittedEnvelope(
     allocator: std.mem.Allocator,
     item: Item,
     config: Config,
     allowance: Allowance,
-) !bool {
-    if (config.session_root.len == 0) return false;
+) !Regrow {
+    if (config.session_root.len == 0) return .unchanged;
     const current = item.content.*;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, current, .{}) catch return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, current, .{}) catch return .unchanged;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
+    if (parsed.value != .object) return .unchanged;
     const object = parsed.value.object;
 
-    const identity = parseEnvelopeIdentity(object) orelse return false;
+    const identity = parseEnvelopeIdentity(object) orelse return .unchanged;
     const original_bytes = identity.original_bytes;
     const capture_complete = identity.capture_complete;
     const shown = previewShownBytes(object);
 
-    // Re-inline whenever the whole original now fits. This is the case the
-    // constant got most wrong: a result a few kilobytes long, spilled at
-    // capture time, then kept as a 1.5KB preview under a budget with room for
-    // all of it.
     // `original_bytes` is a Source count and `ceiling` an Encoded budget; the
     // crossing is sound because an encoded byte never costs less than the
     // source byte it came from, and re-inlining makes the content its own
     // envelope so the two are directly comparable there.
     if (capture_complete and original_bytes <= allowance.ceiling) {
         if (readWholeArtifact(allocator, config.session_root, identity.artifact_id, original_bytes)) |whole| {
+            if (!std.unicode.utf8ValidateSlice(whole)) {
+                allocator.free(whole);
+                return .invalid_utf8;
+            }
             allocator.free(@constCast(current));
             item.content.* = whole;
-            return true;
+            return .rewritten;
         } else |_| {}
     }
 
@@ -558,7 +624,7 @@ fn regrowCommittedEnvelope(
     // pre-filter, and is precisely the reasoning that used to be implicit here
     // while `target` was silently reused as a source length below.
     const target_as_source_bound = result_budget.Source.of(target.raw());
-    if (result_budget.Source.of(shown).lte(target_as_source_bound) == false) return false;
+    if (result_budget.Source.of(shown).lte(target_as_source_bound) == false) return .unchanged;
 
     // Read a *superset* of what can fit, for the same reason, then cut it to
     // the encoded budget in `renderEnvelopeWithPreview`. Handing the raw chunks
@@ -574,12 +640,12 @@ fn regrowCommittedEnvelope(
     const source_bound = @min(target_as_source_bound.raw(), artifact.MAX_READ_BYTES * 2);
     const head_read: usize = @min(source_bound / 4 * 3, artifact.MAX_READ_BYTES);
     const tail_read: usize = @min(source_bound -| head_read, artifact.MAX_READ_BYTES);
-    if (head_read == 0) return false;
-    var head = artifact.readChunk(allocator, config.session_root, identity.artifact_id, 0, head_read) catch return false;
+    if (head_read == 0) return .unchanged;
+    var head = artifact.readChunk(allocator, config.session_root, identity.artifact_id, 0, head_read) catch return .unchanged;
     defer head.deinit();
     const tail_offset = original_bytes -| tail_read;
     var tail = if (tail_read > 0 and tail_offset >= head.bytes.len)
-        artifact.readChunk(allocator, config.session_root, identity.artifact_id, tail_offset, tail_read) catch return false
+        artifact.readChunk(allocator, config.session_root, identity.artifact_id, tail_offset, tail_read) catch return .unchanged
     else
         null;
     defer if (tail) |*chunk| chunk.deinit();
@@ -591,11 +657,11 @@ fn regrowCommittedEnvelope(
     // burns the prompt-cache tail of this result for nothing.
     if (rendered.shown_source_bytes <= shown) {
         allocator.free(rendered.bytes);
-        return false;
+        return .unchanged;
     }
     allocator.free(@constCast(current));
     item.content.* = rendered.bytes;
-    return true;
+    return .rewritten;
 }
 
 /// Everything a committed artifact envelope's recovery contract depends on,
@@ -1420,6 +1486,208 @@ pub fn trimDeliveredImageBytes(conversation: *Conversation, cap: usize) Conversa
     return out;
 }
 
+const MAX_PLACEHOLDER_MEDIA_TYPE_BYTES: usize = 48;
+const MAX_PLACEHOLDER_TOOL_USE_ID_BYTES: usize = 64;
+const MAX_DESCRIPTIVE_PLACEHOLDERS: usize = 16;
+const IMAGE_ESTIMATION_STUB_BYTES: usize = 7;
+const TOOL_IMAGE_ESTIMATION_STUB_BYTES: usize = 19;
+const COMPACT_USER_IMAGE_PLACEHOLDER = "[image]";
+const COMPACT_TOOL_IMAGE_PLACEHOLDER = "[image omitted]";
+const FALLBACK_STATIC_PLACEHOLDER = "[image omitted: exceeds request cap]";
+
+fn truncateUtf8ScalarBoundary(s: []const u8, max_bytes: usize) []const u8 {
+    var i: usize = 0;
+    while (i < s.len and i < max_bytes) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch break;
+        if (seq_len > s.len - i or seq_len > max_bytes - i) break;
+        if (!std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) break;
+        i += seq_len;
+    }
+    return s[0..i];
+}
+
+fn jsonEscapedLen(s: []const u8) usize {
+    var total: usize = 0;
+    for (s) |b| switch (b) {
+        '"', '\\', '\n', '\r', '\t', 0x08, 0x0c => total += 2,
+        else => total += if (b < 0x20) 6 else 1,
+    };
+    return total;
+}
+
+pub const UndeliveredImageOptions = struct {
+    image_cap: usize,
+    request_cap: usize,
+    max_extra_placeholder_bytes: usize = std.math.maxInt(usize),
+    max_descriptive_placeholders: usize = MAX_DESCRIPTIVE_PLACEHOLDERS,
+};
+
+pub const UndeliveredImageFallback = struct {
+    total_undelivered: usize = 0,
+    degraded: usize = 0,
+    compact_degraded: usize = 0,
+    bytes_before: usize = 0,
+    bytes_after: usize = 0,
+    remaining_over_cap: usize = 0,
+    first_ordinal: usize = 0,
+    first_bytes: usize = 0,
+    first_media_type_buf: [MAX_PLACEHOLDER_MEDIA_TYPE_BYTES]u8 = undefined,
+    first_media_type_len: usize = 0,
+    first_tool_use_id_buf: [MAX_PLACEHOLDER_TOOL_USE_ID_BYTES]u8 = undefined,
+    first_tool_use_id_len: usize = 0,
+
+    pub fn firstMediaType(self: *const UndeliveredImageFallback) []const u8 {
+        return self.first_media_type_buf[0..self.first_media_type_len];
+    }
+
+    pub fn firstToolUseId(self: *const UndeliveredImageFallback) ?[]const u8 {
+        if (self.first_tool_use_id_len == 0) return null;
+        return self.first_tool_use_id_buf[0..self.first_tool_use_id_len];
+    }
+
+    fn recordFirst(self: *UndeliveredImageFallback, ordinal: usize, media_type: []const u8, tool_use_id: ?[]const u8, bytes: usize) void {
+        if (self.degraded != 0) return;
+        self.first_ordinal = ordinal;
+        self.first_bytes = bytes;
+        const safe_media = truncateUtf8ScalarBoundary(media_type, MAX_PLACEHOLDER_MEDIA_TYPE_BYTES);
+        @memcpy(self.first_media_type_buf[0..safe_media.len], safe_media);
+        self.first_media_type_len = safe_media.len;
+        if (tool_use_id) |tid| {
+            const safe_tid = truncateUtf8ScalarBoundary(tid, MAX_PLACEHOLDER_TOOL_USE_ID_BYTES);
+            @memcpy(self.first_tool_use_id_buf[0..safe_tid.len], safe_tid);
+            self.first_tool_use_id_len = safe_tid.len;
+        }
+    }
+};
+
+pub fn activeImageBytes(conversation: *Conversation) usize {
+    conversation.lockSnapshot();
+    defer conversation.unlockSnapshot();
+    return conversation.activeImageBytesLocked(conversation.activeStart(), false);
+}
+
+pub fn trimUndeliveredImageBytes(
+    conversation: *Conversation,
+    options: UndeliveredImageOptions,
+) error{OutOfMemory}!UndeliveredImageFallback {
+    conversation.lockSnapshot();
+    defer conversation.unlockSnapshot();
+    var out = UndeliveredImageFallback{};
+    const active_start = conversation.activeStart();
+    var visible_image_bytes: usize = 0;
+    var delivered_bytes: usize = 0;
+    var total_undelivered: usize = 0;
+    for (conversation.messages.items[active_start..], active_start..) |m, mi| {
+        if (conversation.isRefused(mi)) continue;
+        if (m.role != .user) continue;
+        for (m.blocks) |b| switch (b) {
+            .tool_result => |tr| if (isImageResult(tr.content)) {
+                visible_image_bytes +|= tr.content.len;
+                if (tr.delivered) {
+                    delivered_bytes +|= tr.content.len;
+                } else {
+                    total_undelivered += 1;
+                }
+            },
+            .image => |img| {
+                visible_image_bytes +|= img.data.len;
+                if (m.delivered) {
+                    delivered_bytes +|= img.data.len;
+                } else {
+                    total_undelivered += 1;
+                }
+            },
+            else => {},
+        };
+    }
+    if (visible_image_bytes <= options.image_cap) return out;
+    out.total_undelivered = total_undelivered;
+    var kept_bytes: usize = delivered_bytes;
+    var extra_placeholder_bytes: usize = 0;
+    var ordinal: usize = 0;
+    for (conversation.messages.items[active_start..], active_start..) |m, mi| {
+        if (conversation.isRefused(mi)) continue;
+        if (m.role != .user) continue;
+        for (m.blocks, 0..) |b, bi| switch (b) {
+            .tool_result => |tr| {
+                if (tr.delivered or !isImageResult(tr.content)) continue;
+                ordinal += 1;
+                const img_bytes = tr.content.len;
+                if (kept_bytes +| img_bytes <= options.image_cap) {
+                    kept_bytes +|= img_bytes;
+                    continue;
+                }
+                const remaining = options.image_cap -| kept_bytes;
+                const extracted = json_mod.extractImageResult(tr.content);
+                const raw_media_type = if (extracted) |img| img.media_type else "image";
+                const safe_media = truncateUtf8ScalarBoundary(raw_media_type, MAX_PLACEHOLDER_MEDIA_TYPE_BYTES);
+                const safe_tid = truncateUtf8ScalarBoundary(tr.tool_use_id, MAX_PLACEHOLDER_TOOL_USE_ID_BYTES);
+                var placeholder_buf: [384]u8 = undefined;
+                const descriptive = out.degraded < options.max_descriptive_placeholders;
+                const candidate = if (descriptive)
+                    std.fmt.bufPrint(
+                        &placeholder_buf,
+                        "[image {d} of {d} (tool_use_id={s}, {s}, {d} bytes) omitted: exceeds remaining image budget of {d} bytes (request cap {d} bytes)]",
+                        .{ ordinal, total_undelivered, safe_tid, safe_media, img_bytes, remaining, options.request_cap },
+                    ) catch FALLBACK_STATIC_PLACEHOLDER
+                else
+                    COMPACT_TOOL_IMAGE_PLACEHOLDER;
+                const extra = jsonEscapedLen(candidate) -| TOOL_IMAGE_ESTIMATION_STUB_BYTES;
+                const chosen = if (descriptive and extra_placeholder_bytes +| extra <= options.max_extra_placeholder_bytes) blk: {
+                    extra_placeholder_bytes +|= extra;
+                    break :blk candidate;
+                } else blk: {
+                    out.compact_degraded += 1;
+                    break :blk COMPACT_TOOL_IMAGE_PLACEHOLDER;
+                };
+                const placeholder = try conversation.allocator.dupe(u8, chosen);
+                out.recordFirst(ordinal, safe_media, safe_tid, img_bytes);
+                conversation.replaceToolResultContentLocked(mi, bi, placeholder);
+                out.degraded += 1;
+                out.bytes_before +|= img_bytes;
+                out.bytes_after +|= placeholder.len;
+            },
+            .image => |img| {
+                if (m.delivered) continue;
+                ordinal += 1;
+                const img_bytes = img.data.len;
+                if (kept_bytes +| img_bytes <= options.image_cap) {
+                    kept_bytes +|= img_bytes;
+                    continue;
+                }
+                const remaining = options.image_cap -| kept_bytes;
+                const safe_media = truncateUtf8ScalarBoundary(img.media_type, MAX_PLACEHOLDER_MEDIA_TYPE_BYTES);
+                var placeholder_buf: [384]u8 = undefined;
+                const descriptive = out.degraded < options.max_descriptive_placeholders;
+                const candidate = if (descriptive)
+                    std.fmt.bufPrint(
+                        &placeholder_buf,
+                        "[image {d} of {d} ({s}, {d} bytes) omitted: exceeds remaining image budget of {d} bytes (request cap {d} bytes)]",
+                        .{ ordinal, total_undelivered, safe_media, img_bytes, remaining, options.request_cap },
+                    ) catch FALLBACK_STATIC_PLACEHOLDER
+                else
+                    COMPACT_USER_IMAGE_PLACEHOLDER;
+                const extra = jsonEscapedLen(candidate) -| IMAGE_ESTIMATION_STUB_BYTES;
+                const chosen = if (descriptive and extra_placeholder_bytes +| extra <= options.max_extra_placeholder_bytes) blk: {
+                    extra_placeholder_bytes +|= extra;
+                    break :blk candidate;
+                } else blk: {
+                    out.compact_degraded += 1;
+                    break :blk COMPACT_USER_IMAGE_PLACEHOLDER;
+                };
+                out.recordFirst(ordinal, safe_media, null, img_bytes);
+                const after = conversation.replaceUserImageLocked(mi, bi, chosen) orelse return error.OutOfMemory;
+                out.degraded += 1;
+                out.bytes_before +|= img_bytes;
+                out.bytes_after +|= after;
+            },
+            else => {},
+        };
+    }
+    out.remaining_over_cap = kept_bytes -| options.image_cap;
+    return out;
+}
+
 pub const REJECTED_IMAGE_STUB = "[image removed: the model provider rejected this image, so it is no longer sent; do not guess its contents]";
 
 pub fn dropUndeliveredImages(conversation: *Conversation) usize {
@@ -1427,6 +1695,7 @@ pub fn dropUndeliveredImages(conversation: *Conversation) usize {
     defer conversation.unlockSnapshot();
     var dropped: usize = 0;
     for (conversation.messages.items[conversation.activeStart()..], conversation.activeStart()..) |m, mi| {
+        if (conversation.isRefused(mi)) continue;
         if (m.role != .user) continue;
         for (m.blocks, 0..) |b, bi| switch (b) {
             .tool_result => |tr| {
@@ -1794,6 +2063,125 @@ fn captureTimeEnvelope(allocator: std.mem.Allocator, root: []const u8, payload: 
     var rendered = try body.render(allocator);
     defer rendered.deinit(allocator);
     return allocator.dupe(u8, rendered.bytes);
+}
+
+test "UTF-8 tool results: price replacement bytes against the item and turn budgets" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const budget = result_budget.Budget.floor;
+    for ([_]usize{ 1, 4 }) |count| {
+        const input_len: usize = if (count == 1) 4096 else 2048;
+        var contents = [_][]const u8{""} ** 4;
+        defer for (contents) |content| a.free(content);
+        var items: [4]Item = undefined;
+        for (items[0..count], 0..) |*item, i| {
+            contents[i] = try a.dupe(u8, ("\xff" ** 4096)[0..input_len]);
+            item.* = .{ .tool_name = "Grep", .content = &contents[i], .is_error = false };
+        }
+        const stats = try project(a, items[0..count], .{ .session_root = root_buffer[0..root_len], .budget = budget });
+        try std.testing.expectEqual(count * input_len, stats.raw_bytes);
+        try std.testing.expect(!stats.budget_exhausted);
+        try std.testing.expect(stats.projected_bytes <= budget.per_turn_bytes);
+        for (contents[0..count]) |content| {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(content));
+            try std.testing.expect(content.len <= budget.per_result_bytes);
+            try std.testing.expect(isRecoverableEnvelope(content));
+        }
+    }
+}
+
+test "UTF-8 tool results: retained binary envelopes share the turn budget" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const budget = result_budget.Budget.floor;
+    for ([_][]const u8{ "\xff" ** 1536, "\xff" ** 4096 }) |payload| {
+        var contents = [_][]const u8{""} ** 8;
+        defer for (contents) |content| a.free(content);
+        var items: [contents.len]Item = undefined;
+        for (&items, &contents) |*item, *content| {
+            content.* = try captureTimeEnvelope(a, root, payload);
+            item.* = .{ .tool_name = "HostStream", .content = content, .is_error = false };
+        }
+        const stats = try project(a, &items, .{ .session_root = root, .budget = budget });
+        try std.testing.expectEqual(0, stats.envelope_reinlined_count);
+        try std.testing.expect(!stats.budget_exhausted);
+        try std.testing.expect(stats.projected_bytes <= budget.per_turn_bytes);
+        for (contents) |content| try std.testing.expect(isRecoverableEnvelope(content));
+    }
+}
+
+test "UTF-8 tool results: over-budget previews distinguish control bytes from malformed omitted text" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const budget = result_budget.Budget.floor;
+    const prefix = "\x00" ** (artifact.MAX_READ_BYTES - 1);
+    const valid = try captureTimeEnvelope(a, root, prefix ++ "中" ++ "a" ** 4096);
+    defer a.free(valid);
+    const invalid = try captureTimeEnvelope(a, root, prefix ++ "中\xff" ++ "a" ** 4096);
+    defer a.free(invalid);
+    var contents = [_][]const u8{""} ** 8;
+    defer for (contents) |content| a.free(content);
+    var items: [contents.len]Item = undefined;
+    for (&items, &contents, 0..) |*item, *content, i| {
+        content.* = try a.dupe(u8, if (i == 0) valid else invalid);
+        item.* = .{ .tool_name = "HostStream", .content = content, .is_error = false };
+    }
+    const stats = try project(a, &items, .{ .session_root = root, .budget = budget });
+    try std.testing.expectEqualStrings(valid, contents[0]);
+    try std.testing.expect(stats.projected_bytes <= budget.per_turn_bytes);
+    for (contents[1..]) |content| {
+        try std.testing.expect(content.len < invalid.len);
+        try std.testing.expect(isRecoverableEnvelope(content));
+    }
+}
+
+test "UTF-8 tool results: mixed previews share the remaining budget after valid envelopes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const budget = result_budget.Budget.fromModel(32_000);
+    const valid = try captureTimeEnvelope(a, root, "\x00" ** 4096);
+    defer a.free(valid);
+    const payload = "a" ** 2048 ++ "\xff" ++ "a" ** 2047;
+    const invalid = try captureTimeEnvelope(a, root, payload);
+    defer a.free(invalid);
+    var contents = [_][]const u8{""} ** 16;
+    defer for (contents) |content| a.free(content);
+    var items: [contents.len]Item = undefined;
+    for (&items, &contents, 0..) |*item, *content, i| {
+        content.* = try a.dupe(u8, if (i < 12) valid else invalid);
+        item.* = .{ .tool_name = "HostStream", .content = content, .is_error = false };
+    }
+    const stats = try project(a, &items, .{ .session_root = root, .budget = budget });
+    for (contents[0..12]) |content| try std.testing.expectEqualStrings(valid, content);
+    var binary_bytes: usize = 0;
+    for (contents[12..]) |content| {
+        try std.testing.expect(isRecoverableEnvelope(content));
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, content, .{});
+        defer parsed.deinit();
+        const id = parsed.value.object.get("artifact_id").?.string;
+        var chunk = try artifact.readChunk(a, root, id, 0, payload.len);
+        defer chunk.deinit();
+        try std.testing.expectEqualSlices(u8, payload, chunk.bytes);
+        binary_bytes += content.len;
+    }
+    try std.testing.expectEqual(12 * valid.len + binary_bytes, stats.projected_bytes);
+    try std.testing.expect(binary_bytes <= budget.per_turn_bytes - 12 * valid.len);
+    try std.testing.expect(!stats.budget_exhausted);
 }
 
 test "a capture-time envelope small enough for the budget is re-inlined" {
@@ -2573,4 +2961,186 @@ test "per-turn image byte cap spills the largest images into envelopes, keeps th
     // The spilled image is priced as an envelope from here on, the others at the estimate.
     try std.testing.expectEqual(2 * IMAGE_RESULT_BUDGET_BYTES + big.len, accountedTotal(&items));
     try std.testing.expect(!stats.budget_exhausted);
+}
+
+test "trimUndeliveredImageBytes keeps images that fit in order and replaces the rest with descriptive placeholders" {
+    const allocator = std.testing.allocator;
+    var conv = Conversation.init(allocator);
+    defer conv.deinit();
+
+    const blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, 3);
+    const img1 = try allocator.alloc(u8, 1000);
+    @memset(img1, 'A');
+    const img2 = try allocator.alloc(u8, 1200);
+    @memset(img2, 'B');
+    const img3 = try allocator.alloc(u8, 600);
+    @memset(img3, 'C');
+    blocks[0] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/png"), .data = img1 } };
+    blocks[1] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/jpeg"), .data = img2 } };
+    blocks[2] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/webp"), .data = img3 } };
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const fallback = try trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 1500,
+        .request_cap = 4096,
+    });
+    try std.testing.expectEqual(@as(usize, 3), fallback.total_undelivered);
+    try std.testing.expectEqual(@as(usize, 2), fallback.degraded);
+    try std.testing.expectEqual(@as(usize, 0), fallback.compact_degraded);
+    try std.testing.expectEqual(@as(usize, 1800), fallback.bytes_before);
+    try std.testing.expectEqual(@as(usize, 0), fallback.remaining_over_cap);
+    try std.testing.expectEqual(@as(usize, 2), fallback.first_ordinal);
+    try std.testing.expectEqual(@as(usize, 1200), fallback.first_bytes);
+    try std.testing.expectEqualStrings("image/jpeg", fallback.firstMediaType());
+    try std.testing.expect(fallback.firstToolUseId() == null);
+
+    const out_blocks = conv.messages.items[0].blocks;
+    try std.testing.expect(out_blocks[0] == .image);
+    try std.testing.expectEqualStrings(
+        "[image 2 of 3 (image/jpeg, 1200 bytes) omitted: exceeds remaining image budget of 500 bytes (request cap 4096 bytes)]",
+        out_blocks[1].text,
+    );
+    try std.testing.expectEqualStrings(
+        "[image 3 of 3 (image/webp, 600 bytes) omitted: exceeds remaining image budget of 500 bytes (request cap 4096 bytes)]",
+        out_blocks[2].text,
+    );
+}
+
+test "trimUndeliveredImageBytes keeps a later image that exactly fills the remaining budget" {
+    const allocator = std.testing.allocator;
+    var conv = Conversation.init(allocator);
+    defer conv.deinit();
+
+    const blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, 3);
+    const img1 = try allocator.alloc(u8, 1000);
+    @memset(img1, 'A');
+    const img2 = try allocator.alloc(u8, 800);
+    @memset(img2, 'B');
+    const img3 = try allocator.alloc(u8, 500);
+    @memset(img3, 'C');
+    blocks[0] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/png"), .data = img1 } };
+    blocks[1] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/jpeg"), .data = img2 } };
+    blocks[2] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/webp"), .data = img3 } };
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const fallback = try trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 1500,
+        .request_cap = 4096,
+    });
+    try std.testing.expectEqual(@as(usize, 3), fallback.total_undelivered);
+    try std.testing.expectEqual(@as(usize, 1), fallback.degraded);
+    try std.testing.expectEqual(@as(usize, 800), fallback.bytes_before);
+    try std.testing.expectEqual(@as(usize, 0), fallback.remaining_over_cap);
+
+    const out_blocks = conv.messages.items[0].blocks;
+    try std.testing.expect(out_blocks[0] == .image);
+    try std.testing.expectEqualStrings(
+        "[image 2 of 3 (image/jpeg, 800 bytes) omitted: exceeds remaining image budget of 500 bytes (request cap 4096 bytes)]",
+        out_blocks[1].text,
+    );
+    try std.testing.expect(out_blocks[2] == .image);
+}
+
+test "trimUndeliveredImageBytes degrades the first new image when it alone exceeds the budget" {
+    const allocator = std.testing.allocator;
+    var conv = Conversation.init(allocator);
+    defer conv.deinit();
+
+    const blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, 1);
+    const img1 = try allocator.alloc(u8, 2000);
+    @memset(img1, 'Z');
+    blocks[0] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/png"), .data = img1 } };
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const fallback = try trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 1024,
+        .request_cap = 2048,
+    });
+    try std.testing.expectEqual(@as(usize, 1), fallback.total_undelivered);
+    try std.testing.expectEqual(@as(usize, 1), fallback.degraded);
+    try std.testing.expectEqual(@as(usize, 0), fallback.remaining_over_cap);
+    try std.testing.expectEqualStrings(
+        "[image 1 of 1 (image/png, 2000 bytes) omitted: exceeds remaining image budget of 1024 bytes (request cap 2048 bytes)]",
+        conv.messages.items[0].blocks[0].text,
+    );
+}
+
+test "trimUndeliveredImageBytes truncates long media_type and multibyte tool_use_id on UTF-8 boundaries" {
+    const allocator = std.testing.allocator;
+    var conv = Conversation.init(allocator);
+    defer conv.deinit();
+
+    const long_media = try allocator.alloc(u8, 300);
+    @memset(long_media, 'x');
+    const img1 = try allocator.alloc(u8, 2000);
+    @memset(img1, 'A');
+    const user_blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, 1);
+    user_blocks[0] = .{ .image = .{ .media_type = long_media, .data = img1 } };
+    try conv.append(.{ .role = .user, .blocks = user_blocks });
+
+    const fallback_user = try trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 512,
+        .request_cap = 1024,
+    });
+    try std.testing.expectEqual(@as(usize, 1), fallback_user.degraded);
+    try std.testing.expect(fallback_user.firstMediaType().len <= MAX_PLACEHOLDER_MEDIA_TYPE_BYTES);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(fallback_user.firstMediaType()));
+    try std.testing.expect(conv.messages.items[0].blocks[0] == .text);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(conv.messages.items[0].blocks[0].text));
+
+    var conv_tool = Conversation.init(allocator);
+    defer conv_tool.deinit();
+    const tid = ("a" ** 63) ++ "\xc3\xa9tail";
+    const img_json = try testImageResult(allocator, 2048);
+    const tool_blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, 1);
+    tool_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = try allocator.dupe(u8, tid),
+        .content = img_json,
+        .is_error = false,
+    } };
+    try conv_tool.append(.{ .role = .user, .blocks = tool_blocks });
+
+    const fallback_tool = try trimUndeliveredImageBytes(&conv_tool, .{
+        .image_cap = 512,
+        .request_cap = 1024,
+    });
+    try std.testing.expectEqual(@as(usize, 1), fallback_tool.degraded);
+    try std.testing.expectEqual(@as(usize, 63), fallback_tool.firstToolUseId().?.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(fallback_tool.firstToolUseId().?));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(conv_tool.messages.items[0].blocks[0].tool_result.content));
+    try std.testing.expectEqualStrings("a", truncateUtf8ScalarBoundary("a\xe2\x82\xac", 3));
+    try std.testing.expectEqualStrings("a", truncateUtf8ScalarBoundary("a\xf0\x9f\x98\x80", 4));
+    try std.testing.expectEqualStrings("ab", truncateUtf8ScalarBoundary("ab\x80cd", 5));
+}
+
+test "trimUndeliveredImageBytes compacts placeholders when many images exceed slack budget" {
+    const allocator = std.testing.allocator;
+    var conv = Conversation.init(allocator);
+    defer conv.deinit();
+
+    const count: usize = 800;
+    const blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, count);
+    for (blocks) |*b| {
+        const data = try allocator.alloc(u8, 64);
+        @memset(data, 'Q');
+        b.* = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/png"), .data = data } };
+    }
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const fallback = try trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 0,
+        .request_cap = 64 * 1024,
+        .max_extra_placeholder_bytes = 512,
+    });
+    try std.testing.expectEqual(count, fallback.total_undelivered);
+    try std.testing.expectEqual(count, fallback.degraded);
+    try std.testing.expect(fallback.compact_degraded > 0);
+    try std.testing.expectEqual(@as(usize, 0), fallback.remaining_over_cap);
+
+    var extra_bytes: usize = 0;
+    for (conv.messages.items[0].blocks) |b| {
+        try std.testing.expect(b == .text);
+        extra_bytes += jsonEscapedLen(b.text) -| IMAGE_ESTIMATION_STUB_BYTES;
+    }
+    try std.testing.expect(extra_bytes <= 512);
 }

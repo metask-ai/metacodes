@@ -13,6 +13,9 @@
  * JavaScript answers through completeCall(); the JavaScript thread itself never
  * blocks on a Run. */
 
+#ifdef __linux__
+#define _POSIX_C_SOURCE 200809L
+#endif
 #define NAPI_VERSION 8
 #include <node_api.h>
 
@@ -111,8 +114,17 @@ static void throw_status(napi_env env, const char *operation, uint32_t status,
         memcpy(message + used + 2, diagnostic->ptr, take);
         message[used + 2 + take] = '\0';
     }
+    napi_value error, code, text, value;
+    napi_create_string_utf8(env, status_name(status), NAPI_AUTO_LENGTH, &code);
+    napi_create_string_utf8(env, message, NAPI_AUTO_LENGTH, &text);
+    napi_create_error(env, code, text, &error);
+    napi_create_uint32(env, status, &value);
+    napi_set_named_property(env, error, "status", value);
+    napi_create_string_utf8(env, diagnostic && diagnostic->ptr ? (const char *)diagnostic->ptr : "",
+                            diagnostic ? (size_t)diagnostic->len : 0, &value);
+    napi_set_named_property(env, error, "diagnostic", value);
     if (diagnostic != NULL) g_api->buffer_release(diagnostic);
-    napi_throw_error(env, status_name(status), message);
+    napi_throw(env, error);
 }
 
 static int get_string(napi_env env, napi_value value, owned_t *out) {
@@ -158,9 +170,44 @@ static int get_property_u32(napi_env env, napi_value object, const char *name, u
     return napi_get_value_uint32(env, value, out) == napi_ok;
 }
 
-static bool get_run_id(napi_env env, napi_value value, uint64_t *out) {
+static bool get_u64(napi_env env, napi_value value, const char *name, uint64_t *out) {
     bool lossless = false;
-    return napi_get_value_bigint_uint64(env, value, out, &lossless) == napi_ok && lossless && *out != 0;
+    char message[96];
+    if (!value || napi_get_value_bigint_uint64(env, value, out, &lossless) != napi_ok) {
+        snprintf(message, sizeof(message), "%s must be a bigint", name);
+        napi_throw_type_error(env, NULL, message);
+        return false;
+    }
+    if (!lossless) {
+        snprintf(message, sizeof(message), "%s must fit in a uint64", name);
+        napi_throw_range_error(env, NULL, message);
+        return false;
+    }
+    return true;
+}
+
+static bool get_property_u64(napi_env env, napi_value object, const char *name, uint64_t *out) {
+    napi_value value;
+    napi_valuetype type;
+    if (napi_get_named_property(env, object, name, &value) != napi_ok ||
+        napi_typeof(env, value, &type) != napi_ok) return false;
+    return type == napi_undefined || get_u64(env, value, name, out);
+}
+
+static bool get_optional_object(napi_env env, napi_value object, const char *name, napi_value *out) {
+    napi_valuetype type;
+    bool array = false;
+    if (napi_get_named_property(env, object, name, out) != napi_ok ||
+        napi_typeof(env, *out, &type) != napi_ok) return false;
+    if (type == napi_undefined) {
+        *out = NULL;
+        return true;
+    }
+    if (type == napi_object && napi_is_array(env, *out, &array) == napi_ok && !array) return true;
+    char message[96];
+    snprintf(message, sizeof(message), "%s must be an object", name);
+    napi_throw_type_error(env, NULL, message);
+    return false;
 }
 
 /* A list of strings kept alive together with the views that borrow them. */
@@ -347,6 +394,7 @@ typedef struct {
     cond_t cond;
     int done;
     uint32_t status;
+    uint32_t media;
     owned_t result;
 } pending_t;
 
@@ -355,14 +403,16 @@ static void pending_init(pending_t *pending) {
     cond_init(&pending->cond);
     pending->done = 0;
     pending->status = 0;
+    pending->media = 0;
     pending->result.ptr = NULL;
     pending->result.len = 0;
 }
 
-static void pending_finish(pending_t *pending, uint32_t status, owned_t result) {
+static void pending_finish_media(pending_t *pending, uint32_t status, owned_t result, uint32_t media) {
     mutex_lock(&pending->mutex);
     if (!pending->done) {
         pending->status = status;
+        pending->media = media;
         pending->result = result;
         pending->done = 1;
         result.ptr = NULL;
@@ -372,6 +422,10 @@ static void pending_finish(pending_t *pending, uint32_t status, owned_t result) 
     free(result.ptr);
 }
 
+static void pending_finish(pending_t *pending, uint32_t status, owned_t result) {
+    pending_finish_media(pending, status, result, 0);
+}
+
 static int pending_finished(pending_t *pending) {
     mutex_lock(&pending->mutex);
     int done = pending->done;
@@ -379,22 +433,30 @@ static int pending_finished(pending_t *pending) {
     return done;
 }
 
-static void pending_wait(pending_t *pending) {
-    mutex_lock(&pending->mutex);
-    while (!pending->done) cond_wait(&pending->cond, &pending->mutex);
-    mutex_unlock(&pending->mutex);
-    mutex_destroy(&pending->mutex);
-    cond_destroy(&pending->cond);
+static napi_status dispatch_locked(napi_threadsafe_function *channel, void *message) {
+    if (!*channel) return napi_closing;
+    napi_status status = napi_call_threadsafe_function(*channel, message, napi_tsfn_nonblocking);
+    if (status == napi_closing) *channel = NULL;
+    return status;
 }
 
-static void pending_await(pending_t *pending) {
-    mutex_lock(&pending->mutex);
-    while (!pending->done) cond_wait(&pending->cond, &pending->mutex);
-    mutex_unlock(&pending->mutex);
+static void release_locked(napi_threadsafe_function *channel, napi_threadsafe_function_release_mode mode) {
+    if (*channel) napi_release_threadsafe_function(*channel, mode);
+    *channel = NULL;
+}
+
+static bool ref_locked(napi_env env, napi_threadsafe_function *channel, bool ref) {
+    if (!*channel) return false;
+    napi_status status = ref ? napi_ref_threadsafe_function(env, *channel) : napi_unref_threadsafe_function(env, *channel);
+    if (status == napi_closing) *channel = NULL;
+    return status == napi_ok;
 }
 
 typedef struct host_call_s {
     pending_t pending;
+    uint64_t max_bytes;
+    const metask_agentcore_bytes_view_v1 *chunk;
+    uint32_t write_status;
     metask_agentcore_session *session;
     owned_t session_id;
     uint64_t run_id;
@@ -421,10 +483,23 @@ typedef struct {
     metask_agentcore_run_result_v1 result; /* MSG_DONE */
 } message_t;
 
-static napi_value make_external_pending(napi_env env, pending_t *pending) {
-    napi_value external = NULL;
-    napi_create_external(env, pending, NULL, NULL, &external);
-    return external;
+typedef struct session_call_s {
+    pending_t pending;
+    atomic_uint refs;
+    uint32_t failure;
+    struct session_call_s *next;
+} session_call_t;
+
+static void session_call_release(session_call_t *call) {
+    if (atomic_fetch_sub(&call->refs, 1) != 1) return;
+    mutex_destroy(&call->pending.mutex);
+    cond_destroy(&call->pending.cond);
+    free(call->pending.result.ptr);
+    free(call);
+}
+
+static void session_call_finalize(napi_env env, void *data, void *hint) {
+    session_call_release(data);
 }
 
 static void host_call_retain(host_call_t *call) {
@@ -455,6 +530,10 @@ static host_call_t *host_call_create(const metask_agentcore_run_context_v1 *run)
     call->session_id = copy_bytes(run->session_id.ptr, (size_t)run->session_id.len);
     call->job_id = copy_bytes(run->job_id.ptr, (size_t)run->job_id.len);
     atomic_init(&call->refs, 1);
+    if (call->session_id.len != run->session_id.len || call->job_id.len != run->job_id.len) {
+        host_call_release(call);
+        return NULL;
+    }
     return call;
 }
 
@@ -462,6 +541,471 @@ static napi_value make_string(napi_env env, const owned_t *bytes) {
     napi_value value = NULL;
     napi_create_string_utf8(env, bytes->ptr ? (const char *)bytes->ptr : "", bytes->len, &value);
     return value;
+}
+
+typedef enum { MCP_OPEN, MCP_REQUEST, MCP_TOOL, MCP_NOTIFY, MCP_CLOSE, MCP_ABORT } mcp_kind_t;
+
+static _Thread_local napi_env mcp_js_env;
+
+typedef struct {
+    mutex_t mutex;
+    napi_threadsafe_function tsfn;
+    unsigned owners;
+    bool finalized;
+    bool cleanup_registered;
+} mcp_dispatch_t;
+
+static void mcp_dispatch_unlock(mcp_dispatch_t *dispatch) {
+    bool dispose = dispatch->finalized && !dispatch->owners;
+    mutex_unlock(&dispatch->mutex);
+    if (dispose) {
+        mutex_destroy(&dispatch->mutex);
+        free(dispatch);
+    }
+}
+
+static void mcp_cleanup(void *data) {
+    mcp_dispatch_t *dispatch = data;
+    mutex_lock(&dispatch->mutex);
+    dispatch->cleanup_registered = false;
+    release_locked(&dispatch->tsfn, napi_tsfn_abort);
+    mutex_unlock(&dispatch->mutex);
+}
+
+static void mcp_dispatch_finalize(napi_env env, void *data, void *hint) {
+    mcp_dispatch_t *dispatch = data;
+    mutex_lock(&dispatch->mutex);
+    if (dispatch->cleanup_registered) napi_remove_env_cleanup_hook(env, mcp_cleanup, dispatch);
+    dispatch->finalized = true;
+    mcp_dispatch_unlock(dispatch);
+}
+
+typedef struct {
+    mcp_kind_t kind;
+    uint64_t id;
+    bool keep_alive;
+} mcp_message_t;
+
+typedef struct {
+    mcp_message_t message;
+    pending_t pending;
+    atomic_uint refs;
+    uint32_t timeout_ms;
+    uint64_t deadline;
+    uint32_t purpose, era;
+    uint64_t connection_id;
+    owned_t request;
+    uint64_t max_bytes;
+    const metask_agentcore_host_result_sink_v1 *sink;
+    uint32_t http_status;
+} mcp_call_t;
+
+static uint32_t mcp_failure(mcp_kind_t kind) {
+    if (kind == MCP_OPEN) return METASK_AGENTCORE_MCP_OPEN_FATAL;
+    if (kind == MCP_NOTIFY) return METASK_AGENTCORE_MCP_NOTIFY_FAILED;
+    return METASK_AGENTCORE_MCP_EXCHANGE_FATAL;
+}
+
+static void mcp_call_release(mcp_call_t *call) {
+    if (atomic_fetch_sub(&call->refs, 1) != 1) return;
+    mutex_destroy(&call->pending.mutex);
+    cond_destroy(&call->pending.cond);
+    free(call->request.ptr);
+    free(call->pending.result.ptr);
+    free(call);
+}
+
+static void mcp_call_finalize(napi_env env, void *data, void *hint) {
+    mcp_call_release(data);
+}
+
+static void mcp_call_js(napi_env env, napi_value callback, void *context, void *data) {
+    static const char *const kinds[] = {"open", "request", "requestToolStream", "notify", "close", "abort"};
+    mcp_message_t *message = data;
+    napi_value receiver, args[7], ignored;
+    bool ready = env && napi_get_undefined(env, &receiver) == napi_ok &&
+        napi_create_string_utf8(env, kinds[message->kind], NAPI_AUTO_LENGTH, &args[0]) == napi_ok &&
+        napi_create_bigint_uint64(env, message->id, &args[1]) == napi_ok;
+    if (message->kind == MCP_CLOSE || message->kind == MCP_ABORT) {
+        if (env && message->keep_alive) {
+            mcp_dispatch_t *dispatch = context;
+            mutex_lock(&dispatch->mutex);
+            ref_locked(env, &dispatch->tsfn, false);
+            mutex_unlock(&dispatch->mutex);
+        }
+        if (ready && napi_call_function(env, receiver, callback, 2, args, NULL) != napi_ok)
+            napi_get_and_clear_last_exception(env, &ignored);
+        free(message);
+        return;
+    }
+    mcp_call_t *call = data;
+    uint32_t failure = mcp_failure(message->kind);
+    if (!ready || pending_finished(&call->pending) ||
+        napi_create_external(env, call, mcp_call_finalize, NULL, &args[2]) != napi_ok) {
+        pending_finish(&call->pending, failure, (owned_t){0});
+        mcp_call_release(call);
+        return;
+    }
+    if (message->kind == MCP_OPEN) {
+        ready = napi_create_uint32(env, call->purpose, &args[4]) == napi_ok &&
+                napi_create_uint32(env, call->era, &args[5]) == napi_ok;
+    } else {
+        args[5] = make_string(env, &call->request);
+        free(call->request.ptr);
+        call->request.ptr = NULL;
+        ready = args[5] && napi_create_bigint_uint64(env, call->connection_id, &args[4]) == napi_ok;
+    }
+    if (!ready || napi_create_uint32(env, call->timeout_ms, &args[3]) != napi_ok ||
+        napi_create_bigint_uint64(env, call->max_bytes, &args[6]) != napi_ok ||
+        napi_call_function(env, receiver, callback, 7, args, NULL) != napi_ok) {
+        napi_get_and_clear_last_exception(env, &ignored);
+        pending_finish(&call->pending, failure, (owned_t){0});
+    }
+}
+
+static void mcp_send_notice(mcp_dispatch_t *dispatch, mcp_message_t *message) {
+    mutex_lock(&dispatch->mutex);
+    message->keep_alive = mcp_js_env && ref_locked(mcp_js_env, &dispatch->tsfn, true);
+    if (dispatch_locked(&dispatch->tsfn, message) != napi_ok) {
+        if (message->keep_alive) ref_locked(mcp_js_env, &dispatch->tsfn, false);
+        free(message);
+    }
+    mutex_unlock(&dispatch->mutex);
+}
+
+static uint32_t mcp_invoke(mcp_dispatch_t *dispatch, mcp_kind_t kind, mcp_message_t *connection,
+                           uint32_t purpose, uint32_t era, metask_agentcore_bytes_view_v1 request,
+                           uint32_t timeout_ms, const metask_agentcore_mcp_cancellation_v1 *cancel,
+                           metask_agentcore_mcp_response_v1 *response, const metask_agentcore_host_result_sink_v1 *sink) {
+    static atomic_uint_fast64_t next_id = 1;
+    mcp_call_t *call = calloc(1, sizeof(*call));
+    if (!call) return mcp_failure(kind);
+    call->message = (mcp_message_t){.kind = kind, .id = atomic_fetch_add(&next_id, 1)};
+    call->timeout_ms = timeout_ms;
+    call->deadline = monotonic_ms() + timeout_ms;
+    call->purpose = purpose;
+    call->era = era;
+    if (kind == MCP_OPEN) *connection = (mcp_message_t){.kind = MCP_CLOSE, .id = call->message.id};
+    call->connection_id = connection->id;
+    call->request = copy_bytes(request.ptr, request.len);
+    call->sink = sink;
+    call->max_bytes = sink ? sink->max_bytes : 0;
+    pending_t *pending = &call->pending;
+    pending_init(pending);
+    atomic_init(&call->refs, 2);
+    mutex_lock(&dispatch->mutex);
+    bool sent = call->request.len == request.len && dispatch_locked(&dispatch->tsfn, call) == napi_ok;
+    mutex_unlock(&dispatch->mutex);
+    if (!sent) {
+        mcp_call_release(call);
+        mcp_call_release(call);
+        return mcp_failure(kind);
+    }
+    mutex_lock(&pending->mutex);
+    while (!pending->done) {
+        mutex_lock(&dispatch->mutex);
+        bool closed = !dispatch->tsfn;
+        mutex_unlock(&dispatch->mutex);
+        if (closed) {
+            pending->done = 1;
+            pending->status = mcp_failure(kind);
+            break;
+        }
+        uint64_t now = monotonic_ms();
+        bool cancelled = cancel && cancel->is_cancelled(cancel->ctx);
+        if (cancelled || now >= call->deadline) {
+            pending->done = 1;
+            if (kind == MCP_OPEN) pending->status = METASK_AGENTCORE_MCP_OPEN_TIMEOUT;
+            else {
+                pending->status = kind == MCP_NOTIFY ? METASK_AGENTCORE_MCP_NOTIFY_FAILED :
+                    cancelled ? METASK_AGENTCORE_MCP_EXCHANGE_CANCELLED : METASK_AGENTCORE_MCP_EXCHANGE_TIMEOUT;
+                mcp_message_t *abort = malloc(sizeof(*abort));
+                if (abort) {
+                    *abort = (mcp_message_t){.kind = MCP_ABORT, .id = call->message.id};
+                    mcp_send_notice(dispatch, abort);
+                }
+            }
+            break;
+        }
+        uint32_t remaining = (uint32_t)(call->deadline - now);
+        cond_wait_ms(&pending->cond, &pending->mutex, remaining < 10 ? remaining : 10);
+    }
+    call->sink = NULL;
+    uint32_t status = pending->status;
+    if (response && status == METASK_AGENTCORE_MCP_EXCHANGE_RESPONSE) {
+        response->http_status = call->http_status;
+        response->body.ptr = pending->result.ptr;
+        response->body.len = pending->result.len;
+        pending->result.ptr = NULL;
+    }
+    mutex_unlock(&pending->mutex);
+    mcp_call_release(call);
+    return status;
+}
+
+static uint32_t mcp_open(void *ctx, uint32_t purpose, uint32_t era, uint32_t timeout, void **out) {
+    mcp_message_t *connection = malloc(sizeof(*connection));
+    if (!connection) return METASK_AGENTCORE_MCP_OPEN_FATAL;
+    uint32_t status = mcp_invoke(ctx, MCP_OPEN, connection, purpose, era, (metask_agentcore_bytes_view_v1){0},
+                                 timeout, NULL, NULL, NULL);
+    if (status == METASK_AGENTCORE_MCP_OPEN_OK) *out = connection;
+    else free(connection);
+    return status;
+}
+
+static uint32_t mcp_request(void *ctx, void *connection, metask_agentcore_bytes_view_v1 request, uint32_t timeout,
+                            const metask_agentcore_mcp_cancellation_v1 *cancel, metask_agentcore_mcp_response_v1 *out) {
+    return mcp_invoke(ctx, MCP_REQUEST, connection, 0, 0, request, timeout, cancel, out, NULL);
+}
+
+static uint32_t mcp_request_tool_stream(void *ctx, void *connection, metask_agentcore_bytes_view_v1 request,
+                                        uint32_t timeout, const metask_agentcore_mcp_cancellation_v1 *cancel,
+                                        const metask_agentcore_host_result_sink_v1 *sink) {
+    return mcp_invoke(ctx, MCP_TOOL, connection, 0, 0, request, timeout, cancel, NULL, sink);
+}
+
+static uint32_t mcp_notify(void *ctx, void *connection, metask_agentcore_bytes_view_v1 request, uint32_t timeout,
+                           const metask_agentcore_mcp_cancellation_v1 *cancel) {
+    return mcp_invoke(ctx, MCP_NOTIFY, connection, 0, 0, request, timeout, cancel, NULL, NULL);
+}
+
+static void mcp_close(void *ctx, void *connection) {
+    mcp_send_notice(ctx, connection);
+}
+
+static void mcp_release_response(void *ctx, void *connection, metask_agentcore_owned_bytes_v1 *body) {
+    free(body->ptr);
+}
+
+static void mcp_retain(void *ctx) {
+    mcp_dispatch_t *dispatch = ctx;
+    mutex_lock(&dispatch->mutex);
+    dispatch->owners++;
+    mutex_unlock(&dispatch->mutex);
+}
+
+static void mcp_release(void *ctx) {
+    mcp_dispatch_t *dispatch = ctx;
+    mutex_lock(&dispatch->mutex);
+    if (!--dispatch->owners) release_locked(&dispatch->tsfn, napi_tsfn_release);
+    mcp_dispatch_unlock(dispatch);
+}
+
+static bool get_byte_view(napi_env env, napi_value value, metask_agentcore_bytes_view_v1 *view) {
+    napi_typedarray_type type;
+    size_t len;
+    void *data;
+    if (napi_get_typedarray_info(env, value, &type, &len, &data, NULL, NULL) != napi_ok ||
+        type != napi_uint8_array || (len && !data)) return false;
+    view->ptr = len ? data : NULL;
+    view->len = len;
+    return true;
+}
+
+static napi_value complete_mcp(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4], result;
+    void *data;
+    uint32_t status, http_status = 0;
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc < 2 || napi_get_value_external(env, argv[0], &data) != napi_ok ||
+        napi_get_value_uint32(env, argv[1], &status) != napi_ok) return NULL;
+    mcp_call_t *call = data;
+    owned_t body = {0};
+    if (call->message.kind == MCP_REQUEST && status == METASK_AGENTCORE_MCP_EXCHANGE_RESPONSE) {
+        metask_agentcore_bytes_view_v1 bytes;
+        if (argc != 4 || napi_get_value_uint32(env, argv[2], &http_status) != napi_ok ||
+            !get_byte_view(env, argv[3], &bytes) || bytes.len > METASK_AGENTCORE_MAX_MCP_FRAME_BYTES_V1 ||
+            (body = copy_bytes(bytes.ptr, bytes.len)).len != bytes.len)
+            status = METASK_AGENTCORE_MCP_EXCHANGE_FATAL;
+    }
+    pending_t *pending = &call->pending;
+    mutex_lock(&pending->mutex);
+    bool accepted = !pending->done && monotonic_ms() < call->deadline;
+    if (accepted) {
+        call->http_status = http_status;
+        pending->status = status;
+        pending->result = body;
+        pending->done = 1;
+    } else free(body.ptr);
+    cond_signal(&pending->cond);
+    mutex_unlock(&pending->mutex);
+    napi_get_boolean(env, accepted, &result);
+    return result;
+}
+
+static napi_value write_mcp(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2], result;
+    void *data;
+    metask_agentcore_bytes_view_v1 chunk;
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2 || napi_get_value_external(env, argv[0], &data) != napi_ok ||
+        !get_byte_view(env, argv[1], &chunk)) return NULL;
+    mcp_call_t *call = data;
+    uint32_t status = METASK_AGENTCORE_HOST_SINK_CLOSED;
+    mutex_lock(&call->pending.mutex);
+    if (!call->pending.done && call->sink && monotonic_ms() < call->deadline)
+        status = call->sink->write(call->sink->ctx, chunk);
+    mutex_unlock(&call->pending.mutex);
+    napi_create_uint32(env, status, &result);
+    return result;
+}
+
+static bool mcp_identity(napi_env env, napi_value object, const char *name, uint8_t out[32]) {
+    napi_value value;
+    metask_agentcore_bytes_view_v1 bytes;
+    if (napi_get_named_property(env, object, name, &value) != napi_ok) return false;
+    if (!get_byte_view(env, value, &bytes) || bytes.len != 32) {
+        char message[96];
+        snprintf(message, sizeof(message), "%s must be a 32-byte Uint8Array", name);
+        napi_throw_type_error(env, NULL, message);
+        return false;
+    }
+    memcpy(out, bytes.ptr, 32);
+    return true;
+}
+
+static bool get_owned_view(napi_env env, napi_value object, const char *name, metask_agentcore_bytes_view_v1 *view) {
+    owned_t text;
+    if (!get_property_string(env, object, name, &text)) return false;
+    *view = view_of(&text);
+    return true;
+}
+
+static bool get_required_u64(napi_env env, napi_value object, const char *name, uint64_t *out) {
+    napi_value value;
+    return napi_get_named_property(env, object, name, &value) == napi_ok && get_u64(env, value, name, out);
+}
+
+static bool mcp_catalog_limits(napi_env env, napi_value config, metask_agentcore_mcp_catalog_limits_v1 *limits) {
+    napi_value object;
+    if (!get_optional_object(env, config, "mcpCatalogLimits", &object)) return false;
+    if (!object) return true;
+    limits->struct_size = sizeof(*limits);
+    return get_required_u64(env, object, "maxServers", &limits->max_servers) &&
+           get_required_u64(env, object, "maxNamespaceBytes", &limits->max_namespace_bytes) &&
+           get_required_u64(env, object, "maxIssues", &limits->max_issues);
+}
+
+static bool mcp_protocol_limits(napi_env env, napi_value server, metask_agentcore_mcp_server_v1 *out) {
+    napi_value object;
+    if (!get_optional_object(env, server, "protocolLimits", &object)) return false;
+    if (!object) return true;
+    metask_agentcore_mcp_protocol_limits_v1 *limits = calloc(1, sizeof(*limits));
+    if (!limits) {
+        napi_throw_error(env, NULL, "out of memory");
+        return false;
+    }
+    out->protocol_limits = limits;
+    limits->struct_size = sizeof(*limits);
+    return get_required_u64(env, object, "maxFrameBytes", &limits->max_frame_bytes) &&
+           get_required_u64(env, object, "maxTools", &limits->max_tools) &&
+           get_required_u64(env, object, "maxToolNameBytes", &limits->max_tool_name_bytes) &&
+           get_required_u64(env, object, "maxTextBytes", &limits->max_text_bytes) &&
+           get_required_u64(env, object, "maxSchemaBytes", &limits->max_schema_bytes) &&
+           get_required_u64(env, object, "maxJsonDepth", &limits->max_json_depth) &&
+           get_required_u64(env, object, "maxJsonNodes", &limits->max_json_nodes) &&
+           get_required_u64(env, object, "maxCursorBytes", &limits->max_cursor_bytes) &&
+           get_required_u64(env, object, "maxVersions", &limits->max_versions);
+}
+
+static void free_mcp_servers(metask_agentcore_mcp_configuration_v1 *config) {
+    for (uint64_t i = 0; i < config->server_count; i++) {
+        const metask_agentcore_mcp_server_v1 *server = &config->servers[i];
+        if (server->connector.ctx) mcp_release(server->connector.ctx);
+        free((void *)server->namespace_.ptr);
+        free((void *)server->client_name.ptr);
+        free((void *)server->client_version.ptr);
+        free((void *)server->protocol_limits);
+    }
+    free((void *)config->servers);
+}
+
+static bool get_mcp_servers(napi_env env, napi_value config, metask_agentcore_mcp_configuration_v1 *out) {
+    napi_value array, name;
+    uint32_t count;
+    if (napi_get_named_property(env, config, "servers", &array) != napi_ok ||
+        napi_get_array_length(env, array, &count) != napi_ok) return false;
+    out->struct_size = sizeof(*out);
+    if (!count) return true;
+    metask_agentcore_mcp_server_v1 *servers = calloc(count, sizeof(*servers));
+    if (!servers) {
+        napi_throw_error(env, NULL, "out of memory");
+        return false;
+    }
+    out->servers = servers;
+    napi_create_string_utf8(env, "metacodes.mcp", NAPI_AUTO_LENGTH, &name);
+    for (uint32_t i = 0; i < count; i++) {
+        napi_value spec, callback;
+        metask_agentcore_mcp_server_v1 *server = &servers[i];
+        out->server_count++;
+        server->struct_size = sizeof(*server);
+        if (napi_get_element(env, array, i, &spec) != napi_ok ||
+            !get_property_u32(env, spec, "transport", &server->transport_code) ||
+            !get_property_u32(env, spec, "negotiationPolicy", &server->negotiation_policy_code) ||
+            !get_property_u32(env, spec, "timeoutMs", &server->timeout_ms) ||
+            !mcp_identity(env, spec, "serverBindingIdentity", server->server_binding_identity) ||
+            !mcp_identity(env, spec, "configurationFingerprint", server->configuration_fingerprint) ||
+            !get_owned_view(env, spec, "namespace", &server->namespace_) ||
+            !get_owned_view(env, spec, "clientName", &server->client_name) ||
+            !get_owned_view(env, spec, "clientVersion", &server->client_version) ||
+            !mcp_protocol_limits(env, spec, server) ||
+            napi_get_named_property(env, spec, "dispatch", &callback) != napi_ok) return false;
+        mcp_dispatch_t *dispatch = calloc(1, sizeof(*dispatch));
+        if (!dispatch || napi_create_threadsafe_function(env, callback, NULL, name, 0, 1, dispatch,
+                mcp_dispatch_finalize, dispatch, mcp_call_js, &dispatch->tsfn) != napi_ok) {
+            free(dispatch);
+            napi_throw_error(env, NULL, "cannot create the MCP dispatcher");
+            return false;
+        }
+        mutex_init(&dispatch->mutex);
+        dispatch->owners = 1;
+        if (napi_add_env_cleanup_hook(env, mcp_cleanup, dispatch) != napi_ok) {
+            mcp_release(dispatch);
+            napi_throw_error(env, NULL, "cannot register MCP cleanup");
+            return false;
+        }
+        dispatch->cleanup_registered = true;
+        ref_locked(env, &dispatch->tsfn, false);
+        server->connector = (metask_agentcore_mcp_connector_v1){
+            .struct_size = sizeof(server->connector), .ctx = dispatch,
+            .open = mcp_open, .request = mcp_request, .request_tool_stream = mcp_request_tool_stream,
+            .notify = mcp_notify, .close = mcp_close, .release_response = mcp_release_response,
+            .retain_connector = mcp_retain, .release_connector = mcp_release,
+        };
+    }
+    return true;
+}
+
+static void free_mcp_selection(metask_agentcore_mcp_selection_v1 *selection) {
+    for (uint64_t i = 0; i < selection->selector_count; i++) free((void *)selection->selectors[i].tool_name.ptr);
+    free((void *)selection->selectors);
+}
+
+static bool get_mcp_selection(napi_env env, napi_value array, metask_agentcore_mcp_selection_v1 *out) {
+    napi_valuetype type;
+    uint32_t count;
+    if (napi_typeof(env, array, &type) != napi_ok) return false;
+    if (type == napi_undefined) return true;
+    if (napi_get_array_length(env, array, &count) != napi_ok) return false;
+    out->struct_size = sizeof(*out);
+    if (!count) return true;
+    metask_agentcore_mcp_selector_v1 *selectors = calloc(count, sizeof(*selectors));
+    if (!selectors) {
+        napi_throw_error(env, NULL, "out of memory");
+        return false;
+    }
+    out->selectors = selectors;
+    for (uint32_t i = 0; i < count; i++) {
+        napi_value selector;
+        selectors[i].struct_size = sizeof(*selectors);
+        if (napi_get_element(env, array, i, &selector) != napi_ok ||
+            !mcp_identity(env, selector, "serverBindingIdentity", selectors[i].server_binding_identity) ||
+            !get_owned_view(env, selector, "toolName", &selectors[i].tool_name)) return false;
+        out->selector_count++;
+    }
+    return true;
 }
 
 /* ---------- Runtime ---------- */
@@ -478,10 +1022,13 @@ typedef struct runtime_s {
     metask_agentcore_runtime *handle;
     napi_threadsafe_function tsfn;
     tool_ctx_t *tool_contexts;
-    owned_t *tool_strings; /* 3 per tool: name, description, schema */
-    uint32_t tool_count;
+    size_t transfers;
+    struct catalog_s *catalogs;
     int destroyed;
+    bool worker;
     mutex_t host_mutex;
+    cond_t drained;
+    unsigned threads;
     host_call_t *host_calls;
     struct session_s *sessions;
 } runtime_t;
@@ -510,15 +1057,59 @@ static int refuse_inside_handler(napi_env env, metask_agentcore_session *session
     return 1;
 }
 
-static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *run,
-                             metask_agentcore_bytes_view_v1 arguments,
-                             metask_agentcore_owned_bytes_v1 *out) {
+static napi_value write_host(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2], result;
+    void *data;
+    metask_agentcore_bytes_view_v1 chunk;
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2 || napi_get_value_external(env, argv[0], &data) != napi_ok ||
+        !get_byte_view(env, argv[1], &chunk)) {
+        napi_throw_type_error(env, NULL, "expected a stream handle and Uint8Array");
+        return NULL;
+    }
+    host_call_t *call = data;
+    pending_t *pending = &call->pending;
+    uint32_t status = METASK_AGENTCORE_HOST_SINK_CLOSED;
+    mutex_lock(&pending->mutex);
+    if (!pending->done) {
+        call->chunk = &chunk;
+        cond_signal(&pending->cond);
+        while (call->chunk) cond_wait(&pending->cond, &pending->mutex);
+        status = call->write_status;
+    }
+    mutex_unlock(&pending->mutex);
+    napi_create_uint32(env, status, &result);
+    return result;
+}
+
+static void host_await(host_call_t *call, const metask_agentcore_host_result_sink_v1 *sink) {
+    pending_t *pending = &call->pending;
+    mutex_lock(&pending->mutex);
+    while (!pending->done || call->chunk) {
+        if (call->chunk) {
+            call->write_status = pending->done || !sink ? METASK_AGENTCORE_HOST_SINK_CLOSED :
+                                 sink->write(sink->ctx, *call->chunk);
+            call->chunk = NULL;
+            cond_signal(&pending->cond);
+        } else {
+            cond_wait(&pending->cond, &pending->mutex);
+        }
+    }
+    mutex_unlock(&pending->mutex);
+}
+
+static uint32_t host_invoke(void *ctx, const metask_agentcore_run_context_v1 *run,
+                            metask_agentcore_bytes_view_v1 arguments,
+                            const metask_agentcore_host_result_sink_v1 *sink, uint32_t *media,
+                            metask_agentcore_owned_bytes_v1 *out) {
     tool_ctx_t *tool = (tool_ctx_t *)ctx;
     runtime_t *runtime = tool->runtime;
     out->ptr = NULL;
     out->len = 0;
     host_call_t *call = host_call_create(run);
     if (call == NULL) return METASK_AGENTCORE_HOST_FAILED;
+    if (sink) call->max_bytes = sink->max_bytes;
     message_t *message = (message_t *)calloc(1, sizeof(message_t));
     if (message == NULL) {
         host_call_release(call);
@@ -526,36 +1117,35 @@ static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *r
     }
     message->kind = MSG_TOOL;
     message->data = copy_bytes(arguments.ptr, (size_t)arguments.len);
+    if (message->data.len != arguments.len) {
+        free(message);
+        host_call_release(call);
+        return METASK_AGENTCORE_HOST_FAILED;
+    }
     message->pending = &call->pending;
     message->host_call = call;
     host_call_retain(call);
     message->tool_index = tool->index;
+    napi_status sent = napi_closing;
     mutex_lock(&runtime->host_mutex);
     const char *closing = host_session_closing_locked(runtime, run->session);
-    if (closing == NULL) {
+    if (!closing && runtime->tsfn) {
         call->next = runtime->host_calls;
         runtime->host_calls = call;
         call->linked = 1;
+        sent = dispatch_locked(&runtime->tsfn, message);
     }
     mutex_unlock(&runtime->host_mutex);
-    if (closing != NULL) {
-        free(message->data.ptr);
-        free(message);
-        host_call_release(call);
-        host_call_release(call);
-        owned_t answer = copy_bytes(closing, strlen(closing));
-        out->ptr = answer.ptr;
-        out->len = answer.len;
-        return METASK_AGENTCORE_HOST_FAILED;
-    }
-    if (napi_call_threadsafe_function(runtime->tsfn, message, napi_tsfn_blocking) != napi_ok) {
+    if (sent != napi_ok) {
         free(message->data.ptr);
         host_call_release(call);
         free(message);
-        pending_finish(&call->pending, METASK_AGENTCORE_HOST_FAILED, copy_bytes("runtime is closing", 18));
+        const char *reason = closing ? closing : "runtime is closing";
+        pending_finish(&call->pending, METASK_AGENTCORE_HOST_FAILED, copy_bytes(reason, strlen(reason)));
     }
-    pending_await(&call->pending);
+    host_await(call, sink);
     host_calls_unlink(runtime, call);
+    if (media) *media = call->pending.media;
     out->ptr = call->pending.result.ptr;
     out->len = call->pending.result.len;
     call->pending.result.ptr = NULL;
@@ -563,6 +1153,19 @@ static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *r
     uint32_t status = call->pending.status;
     host_call_release(call);
     return status;
+}
+
+static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *run,
+                             metask_agentcore_bytes_view_v1 arguments,
+                             metask_agentcore_owned_bytes_v1 *out) {
+    return host_invoke(ctx, run, arguments, NULL, NULL, out);
+}
+
+static uint32_t host_execute_stream(void *ctx, const metask_agentcore_run_context_v1 *run,
+                                    metask_agentcore_bytes_view_v1 arguments,
+                                    const metask_agentcore_host_result_sink_v1 *sink, uint32_t *media,
+                                    metask_agentcore_owned_bytes_v1 *detail) {
+    return host_invoke(ctx, run, arguments, sink, media, detail);
 }
 
 static void host_release(void *ctx, metask_agentcore_owned_bytes_v1 *owned) {
@@ -589,10 +1192,10 @@ static void runtime_call_js(napi_env env, napi_value callback, void *context, vo
         free(message);
         return;
     }
-    napi_value argv[7];
+    napi_value argv[8];
     napi_value undefined;
     napi_get_undefined(env, &undefined);
-    napi_create_string_utf8(env, "tool", NAPI_AUTO_LENGTH, &argv[0]);
+    napi_create_string_utf8(env, call->max_bytes ? "stream" : "tool", NAPI_AUTO_LENGTH, &argv[0]);
     host_call_retain(call);
     if (napi_create_external(env, message->pending, host_call_finalize, call, &argv[1]) != napi_ok) {
         host_call_release(call);
@@ -607,9 +1210,10 @@ static void runtime_call_js(napi_env env, napi_value callback, void *context, vo
     argv[4] = make_string(env, &call->session_id);
     napi_create_bigint_uint64(env, call->run_id, &argv[5]);
     argv[6] = make_string(env, &call->job_id);
+    napi_create_bigint_uint64(env, call->max_bytes, &argv[7]);
     metask_agentcore_session *outer = handler_session;
     handler_session = call->session;
-    napi_status called = napi_call_function(env, undefined, callback, 7, argv, NULL);
+    napi_status called = napi_call_function(env, undefined, callback, 8, argv, NULL);
     handler_session = outer;
     if (called != napi_ok) {
         /* The JS wrapper never throws synchronously; if it does, fail the call. */
@@ -622,11 +1226,26 @@ static void runtime_call_js(napi_env env, napi_value callback, void *context, vo
     free(message);
 }
 
+static void thread_started(runtime_t *runtime) {
+    mutex_lock(&runtime->host_mutex);
+    runtime->threads++;
+    mutex_unlock(&runtime->host_mutex);
+}
+
+static void thread_finished(runtime_t *runtime) {
+    mutex_lock(&runtime->host_mutex);
+    if (!--runtime->threads) cond_signal(&runtime->drained);
+    mutex_unlock(&runtime->host_mutex);
+}
+
+static void runtime_cleanup(void *data);
+
 static void runtime_finalize(napi_env env, void *data, void *hint) {
     (void)env;
     (void)hint;
     runtime_t *runtime = (runtime_t *)data;
     if (!runtime->destroyed) return; /* still referenced by native state; leaked by design */
+    cond_destroy(&runtime->drained);
     mutex_destroy(&runtime->host_mutex);
     free(runtime);
 }
@@ -645,55 +1264,174 @@ static runtime_t *get_runtime(napi_env env, napi_value value) {
     return runtime;
 }
 
-typedef struct {
-    metask_agentcore_runtime_settings_v1 value;
-    owned_t state_dir;
-    owned_t sessions_dir;
-    owned_t log_modules;
-    owned_t log_file;
-} runtime_settings_t;
-
-static void free_runtime_settings(runtime_settings_t *settings) {
-    free(settings->state_dir.ptr);
-    free(settings->sessions_dir.ptr);
-    free(settings->log_modules.ptr);
-    free(settings->log_file.ptr);
-    memset(settings, 0, sizeof(*settings));
+static void free_runtime_settings(metask_agentcore_runtime_settings_v1 *settings) {
+    for (uint64_t i = 0; i < settings->model_price_count; i++)
+        free((void *)settings->model_prices[i].model.ptr);
+    free((void *)settings->model_prices);
+    free((void *)settings->kg_service_executable.ptr);
+    free((void *)settings->writer_product.ptr);
+    free((void *)settings->state_dir.ptr);
+    free((void *)settings->sessions_dir.ptr);
+    free((void *)settings->log_modules.ptr);
+    free((void *)settings->log_file.ptr);
 }
 
-static int get_runtime_settings(napi_env env, napi_value object, runtime_settings_t *out) {
-    if (!get_property_string(env, object, "stateDir", &out->state_dir) ||
-        !get_property_string(env, object, "sessionsDir", &out->sessions_dir) ||
-        !get_property_string(env, object, "logModules", &out->log_modules) ||
-        !get_property_string(env, object, "logFile", &out->log_file) ||
-        !get_property_u32(env, object, "logLevelCode", &out->value.log_level_code) ||
-        !get_property_u32(env, object, "logStderrCode", &out->value.log_stderr_code)) {
-        free_runtime_settings(out);
-        return 0;
+static bool get_price(napi_env env, napi_value object, const char *name, double *out) {
+    napi_value value;
+    if (napi_get_named_property(env, object, name, &value) != napi_ok) return false;
+    if (napi_get_value_double(env, value, out) == napi_ok) return true;
+    napi_throw_type_error(env, NULL, "model prices must be numbers");
+    return false;
+}
+
+static bool get_model_prices(napi_env env, napi_value object, metask_agentcore_runtime_settings_v1 *settings) {
+    napi_value array;
+    uint32_t count;
+    if (napi_get_named_property(env, object, "modelPrices", &array) != napi_ok ||
+        napi_get_array_length(env, array, &count) != napi_ok) return false;
+    if (!count) return true;
+    metask_agentcore_model_price_v1 *prices = calloc(count, sizeof(*prices));
+    if (!prices) {
+        napi_throw_error(env, NULL, "out of memory");
+        return false;
     }
-    out->value.struct_size = (uint32_t)sizeof(out->value);
-    out->value.state_dir = view_of(&out->state_dir);
-    out->value.sessions_dir = view_of(&out->sessions_dir);
-    out->value.log_modules = view_of(&out->log_modules);
-    out->value.log_file = view_of(&out->log_file);
-    return 1;
+    settings->model_prices = prices;
+    settings->model_price_count = count;
+    for (uint32_t i = 0; i < count; i++) {
+        napi_value entry;
+        metask_agentcore_model_price_v1 *price = &prices[i];
+        price->struct_size = sizeof(*price);
+        if (napi_get_element(env, array, i, &entry) != napi_ok ||
+            !get_owned_view(env, entry, "model", &price->model) ||
+            !get_price(env, entry, "inputPerMtok", &price->input_per_mtok) ||
+            !get_price(env, entry, "outputPerMtok", &price->output_per_mtok) ||
+            !get_price(env, entry, "cacheReadPerMtok", &price->cache_read_per_mtok) ||
+            !get_price(env, entry, "cacheWritePerMtok", &price->cache_write_per_mtok)) return false;
+    }
+    return true;
 }
 
-/* runtimeCreate(tools: string[], hostTools: {name, description, schema}[], dispatch, preview, settings: object | null) */
+static bool get_runtime_settings(napi_env env, napi_value object, metask_agentcore_runtime_settings_v1 *out) {
+    out->struct_size = sizeof(*out);
+    return get_owned_view(env, object, "stateDir", &out->state_dir) &&
+           get_owned_view(env, object, "sessionsDir", &out->sessions_dir) &&
+           get_owned_view(env, object, "logModules", &out->log_modules) &&
+           get_owned_view(env, object, "logFile", &out->log_file) &&
+           get_property_u32(env, object, "logLevelCode", &out->log_level_code) &&
+           get_property_u32(env, object, "logStderrCode", &out->log_stderr_code) &&
+           get_model_prices(env, object, out) &&
+           get_property_u32(env, object, "installLayoutCode", &out->install_layout_code) &&
+           get_property_u32(env, object, "signalPolicyCode", &out->signal_policy_code) &&
+           get_property_u32(env, object, "telemetryCode", &out->telemetry_code) &&
+           get_owned_view(env, object, "kgServiceExecutable", &out->kg_service_executable) &&
+           get_owned_view(env, object, "writerProduct", &out->writer_product);
+}
+
+typedef struct {
+    metask_agentcore_runtime_plugin_config_v1 plugins;
+    metask_agentcore_host_tool_v1 *host_tools;
+    owned_t *strings;
+    size_t count;
+} runtime_tools_t;
+
+static void free_runtime_tools(runtime_tools_t *tools) {
+    for (uint64_t i = 0; i < tools->plugins.process_plugin_count; i++)
+        free((void *)tools->plugins.process_plugins[i].root.ptr);
+    free((void *)tools->plugins.process_plugins);
+    free((void *)tools->plugins.host_stream_tools);
+    free(tools->host_tools);
+    for (size_t i = 0; i < tools->count * 3; i++) free(tools->strings[i].ptr);
+    free(tools->strings);
+}
+
+static bool get_process_plugins(napi_env env, napi_value config, metask_agentcore_runtime_plugin_config_v1 *plugins) {
+    napi_value array;
+    uint32_t count;
+    if (napi_get_named_property(env, config, "processPlugins", &array) != napi_ok ||
+        napi_get_array_length(env, array, &count) != napi_ok) return false;
+    if (!count) return true;
+    metask_agentcore_process_plugin_source_v1 *sources = calloc(count, sizeof(*sources));
+    if (!sources) {
+        napi_throw_error(env, NULL, "out of memory");
+        return false;
+    }
+    plugins->process_plugins = sources;
+    plugins->process_plugin_count = count;
+    for (uint32_t i = 0; i < count; i++) {
+        napi_value spec;
+        sources[i].struct_size = sizeof(*sources);
+        if (napi_get_element(env, array, i, &spec) != napi_ok ||
+            !get_property_u32(env, spec, "layerCode", &sources[i].layer_code) ||
+            !get_owned_view(env, spec, "root", &sources[i].root)) return false;
+    }
+    return true;
+}
+
+static bool get_host_tools(napi_env env, napi_value hosts, napi_value streams, runtime_t *runtime,
+                           runtime_tools_t *tools, metask_agentcore_runtime_config_v1 *config) {
+    uint32_t host_count, stream_count = 0;
+    if (napi_get_array_length(env, hosts, &host_count) != napi_ok ||
+        (streams && napi_get_array_length(env, streams, &stream_count) != napi_ok)) return false;
+    size_t count = (size_t)host_count + stream_count;
+    if (!count) return true;
+    runtime->tool_contexts = calloc(count, sizeof(tool_ctx_t));
+    tools->strings = calloc(count * 3, sizeof(owned_t));
+    if (host_count) tools->host_tools = calloc(host_count, sizeof(*tools->host_tools));
+    metask_agentcore_host_stream_tool_v1 *stream_tools = stream_count ? calloc(stream_count, sizeof(*stream_tools)) : NULL;
+    tools->plugins.host_stream_tools = stream_tools;
+    if (!runtime->tool_contexts || !tools->strings || (host_count && !tools->host_tools) || (stream_count && !stream_tools)) {
+        napi_throw_error(env, NULL, "out of memory");
+        return false;
+    }
+    tools->count = count;
+    config->host_tools = tools->host_tools;
+    config->host_tool_count = host_count;
+    tools->plugins.host_stream_tool_count = stream_count;
+    for (size_t i = 0; i < count; i++) {
+        bool stream = i >= host_count;
+        uint32_t index = (uint32_t)(stream ? i - host_count : i);
+        napi_value spec;
+        owned_t *strings = &tools->strings[i * 3];
+        if (napi_get_element(env, stream ? streams : hosts, index, &spec) != napi_ok ||
+            !get_property_string(env, spec, "name", &strings[0]) ||
+            !get_property_string(env, spec, "description", &strings[1]) ||
+            !get_property_string(env, spec, "schema", &strings[2])) return false;
+        tool_ctx_t *ctx = &runtime->tool_contexts[i];
+        *ctx = (tool_ctx_t){ .runtime = runtime, .index = index };
+        if (stream) {
+            stream_tools[index] = (metask_agentcore_host_stream_tool_v1){
+                .struct_size = sizeof(*stream_tools), .ctx = ctx, .name = view_of(&strings[0]),
+                .description = view_of(&strings[1]), .input_schema_json = view_of(&strings[2]),
+                .execute_stream = host_execute_stream, .release_detail = host_release,
+            };
+        } else {
+            tools->host_tools[index] = (metask_agentcore_host_tool_v1){
+                .struct_size = sizeof(*tools->host_tools), .ctx = ctx, .name = view_of(&strings[0]),
+                .description = view_of(&strings[1]), .input_schema_json = view_of(&strings[2]),
+                .execute = host_execute, .release_result = host_release,
+            };
+        }
+    }
+    return true;
+}
+
 static napi_value runtime_create(napi_env env, napi_callback_info info) {
-    size_t argc = 5;
-    napi_value argv[5];
+    size_t argc = 6;
+    napi_value argv[6];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     bool preview = false;
     if (argc >= 4 && napi_get_value_bool(env, argv[3], &preview) != napi_ok) {
         napi_throw_type_error(env, NULL, "preview must be a boolean");
         return NULL;
     }
-    runtime_settings_t settings = {0};
+    metask_agentcore_runtime_settings_v1 settings = {0};
     if (argc >= 5) {
         napi_valuetype settings_type;
         if (napi_typeof(env, argv[4], &settings_type) != napi_ok) return NULL;
-        if (settings_type == napi_object && !get_runtime_settings(env, argv[4], &settings)) return NULL;
+        if (settings_type == napi_object && !get_runtime_settings(env, argv[4], &settings)) {
+            free_runtime_settings(&settings);
+            return NULL;
+        }
     }
     if (g_api == NULL) {
         free_runtime_settings(&settings);
@@ -709,90 +1447,77 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
         return NULL;
     }
 
-    uint32_t host_count = 0;
-    napi_get_array_length(env, argv[1], &host_count);
     runtime_t *runtime = (runtime_t *)calloc(1, sizeof(runtime_t));
-    metask_agentcore_host_tool_v1 *host_tools = NULL;
-    if (runtime != NULL) mutex_init(&runtime->host_mutex);
+    runtime_tools_t tools = {0};
+    metask_agentcore_runtime_config_v1 config = {0};
+    napi_value streams = NULL, external = NULL;
+    metask_agentcore_mcp_configuration_v1 mcp = {0};
+    metask_agentcore_mcp_catalog_limits_v1 limits = {0};
     if (runtime == NULL) {
         free_runtime_settings(&settings);
         free_list(&builtin);
         napi_throw_error(env, NULL, "out of memory");
         return NULL;
     }
-    if (host_count > 0) {
-        runtime->tool_contexts = (tool_ctx_t *)calloc(host_count, sizeof(tool_ctx_t));
-        runtime->tool_strings = (owned_t *)calloc((size_t)host_count * 3, sizeof(owned_t));
-        host_tools = (metask_agentcore_host_tool_v1 *)calloc(host_count, sizeof(metask_agentcore_host_tool_v1));
-        if (runtime->tool_contexts == NULL || runtime->tool_strings == NULL || host_tools == NULL) {
-            napi_throw_error(env, NULL, "out of memory");
-            goto fail;
-        }
+    mutex_init(&runtime->host_mutex);
+    cond_init(&runtime->drained);
+    napi_value worker;
+    if (argc >= 6 && napi_get_named_property(env, argv[5], "worker", &worker) == napi_ok)
+        napi_get_value_bool(env, worker, &runtime->worker);
+    if (runtime->worker && napi_add_env_cleanup_hook(env, runtime_cleanup, runtime) != napi_ok) {
+        runtime->worker = false;
+        napi_throw_error(env, NULL, "cannot register Runtime cleanup");
+        goto done;
     }
-    for (uint32_t i = 0; i < host_count; i++) {
-        napi_value spec;
-        napi_get_element(env, argv[1], i, &spec);
-        if (!get_property_string(env, spec, "name", &runtime->tool_strings[i * 3]) ||
-            !get_property_string(env, spec, "description", &runtime->tool_strings[i * 3 + 1]) ||
-            !get_property_string(env, spec, "schema", &runtime->tool_strings[i * 3 + 2]))
-            goto fail;
-        runtime->tool_count = i + 1;
-        runtime->tool_contexts[i].runtime = runtime;
-        runtime->tool_contexts[i].index = i;
-        host_tools[i].struct_size = (uint32_t)sizeof(host_tools[i]);
-        host_tools[i].ctx = &runtime->tool_contexts[i];
-        host_tools[i].name = view_of(&runtime->tool_strings[i * 3]);
-        host_tools[i].description = view_of(&runtime->tool_strings[i * 3 + 1]);
-        host_tools[i].input_schema_json = view_of(&runtime->tool_strings[i * 3 + 2]);
-        host_tools[i].execute = host_execute;
-        host_tools[i].release_result = host_release;
-    }
+    if (argc >= 6 && (!mcp_catalog_limits(env, argv[5], &limits) || !get_mcp_servers(env, argv[5], &mcp) ||
+                      !get_required_u64(env, argv[5], "enableTeams", &config.enable_teams) ||
+                      !get_required_u64(env, argv[5], "progressUpdates", &config.progress_updates) ||
+                      !get_process_plugins(env, argv[5], &tools.plugins) ||
+                      napi_get_named_property(env, argv[5], "hostStreamTools", &streams) != napi_ok)) goto done;
+    if (!get_host_tools(env, argv[1], streams, runtime, &tools, &config)) goto done;
 
     napi_value resource_name;
     napi_create_string_utf8(env, "metacodes.runtime", NAPI_AUTO_LENGTH, &resource_name);
     if (napi_create_threadsafe_function(env, argv[2], NULL, resource_name, 0, 1, NULL, NULL,
                                         runtime, runtime_call_js, &runtime->tsfn) != napi_ok) {
         napi_throw_error(env, NULL, "cannot create the tool dispatcher");
-        goto fail;
+        goto done;
     }
-    napi_unref_threadsafe_function(env, runtime->tsfn);
+    ref_locked(env, &runtime->tsfn, false);
 
-    metask_agentcore_runtime_config_v1 config;
-    memset(&config, 0, sizeof(config));
     config.struct_size = (uint32_t)sizeof(config);
     config.builtin_tools = builtin.views;
     config.builtin_tool_count = builtin.count;
-    config.host_tools = host_tools;
-    config.host_tool_count = host_count;
+    config.mcp_servers = mcp.servers;
+    config.mcp_server_count = mcp.server_count;
+    if (limits.struct_size) config.mcp_catalog_limits = &limits;
     config.preview = preview ? METASK_AGENTCORE_PREVIEW_ALL : 0;
-    if (settings.value.struct_size != 0) config.settings = &settings.value;
+    if (settings.struct_size) config.settings = &settings;
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-    uint32_t status = g_api->runtime->create(&config, NULL, &runtime->handle, &diagnostic);
-    free_runtime_settings(&settings);
-    free_list(&builtin);
-    free(host_tools);
-    host_tools = NULL;
+    tools.plugins.struct_size = sizeof(tools.plugins);
+    bool has_plugins = tools.plugins.process_plugin_count || tools.plugins.host_stream_tool_count;
+    uint32_t status = g_api->runtime->create(&config, has_plugins ? &tools.plugins : NULL, &runtime->handle, &diagnostic);
     if (status != METASK_AGENTCORE_STATUS_OK) {
-        napi_release_threadsafe_function(runtime->tsfn, napi_tsfn_abort);
-        runtime->tsfn = NULL;
+        release_locked(&runtime->tsfn, napi_tsfn_abort);
         throw_status(env, "runtime.create", status, &diagnostic);
-        goto fail_after_list;
+        goto done;
     }
     g_api->buffer_release(&diagnostic);
-    napi_value external;
     napi_create_external(env, runtime, runtime_finalize, NULL, &external);
-    return external;
 
-fail:
+done:
+    free_runtime_tools(&tools);
+    free_mcp_servers(&mcp);
     free_runtime_settings(&settings);
     free_list(&builtin);
-fail_after_list:
-    free(host_tools);
-    for (uint32_t i = 0; i < runtime->tool_count * 3; i++) free(runtime->tool_strings[i].ptr);
-    free(runtime->tool_strings);
-    free(runtime->tool_contexts);
-    free(runtime);
-    return NULL;
+    if (!runtime->handle) {
+        if (runtime->worker) napi_remove_env_cleanup_hook(env, runtime_cleanup, runtime);
+        free(runtime->tool_contexts);
+        cond_destroy(&runtime->drained);
+        mutex_destroy(&runtime->host_mutex);
+        free(runtime);
+    }
+    return external;
 }
 
 static void attach_refusal(napi_env env, const metask_agentcore_owned_bytes_v1 *refusal) {
@@ -828,7 +1553,7 @@ static napi_value json_output(napi_env env, const char *operation, uint32_t stat
     return value;
 }
 
-static napi_value runtime_transcript_json(
+static napi_value runtime_json(
     napi_env env,
     napi_callback_info info,
     const char *operation,
@@ -849,43 +1574,43 @@ static napi_value runtime_transcript_json(
 }
 
 static napi_value runtime_transcript_list_sessions(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.list_sessions", g_api->transcript->list_sessions);
+    return runtime_json(env, info, "transcript.list_sessions", g_api->transcript->list_sessions);
 }
 
 static napi_value runtime_transcript_read_messages(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.read_messages", g_api->transcript->read_messages);
+    return runtime_json(env, info, "transcript.read_messages", g_api->transcript->read_messages);
 }
 
 static napi_value runtime_transcript_resolve_session_id(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.resolve_session_id", g_api->transcript->resolve_session_id);
+    return runtime_json(env, info, "transcript.resolve_session_id", g_api->transcript->resolve_session_id);
 }
 
 static napi_value runtime_transcript_rename_session(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.rename_session", g_api->transcript->rename_session);
+    return runtime_json(env, info, "transcript.rename_session", g_api->transcript->rename_session);
 }
 
 static napi_value runtime_transcript_set_archived(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.set_archived", g_api->transcript->set_archived);
+    return runtime_json(env, info, "transcript.set_archived", g_api->transcript->set_archived);
 }
 
 static napi_value runtime_transcript_migrate_sessions(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.migrate_sessions", g_api->transcript->migrate_sessions);
+    return runtime_json(env, info, "transcript.migrate_sessions", g_api->transcript->migrate_sessions);
 }
 
 static napi_value runtime_transcript_session_occupancy(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.session_occupancy", g_api->transcript->session_occupancy);
+    return runtime_json(env, info, "transcript.session_occupancy", g_api->transcript->session_occupancy);
 }
 
 static napi_value runtime_transcript_delete_session(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.delete_session", g_api->transcript->delete_session);
+    return runtime_json(env, info, "transcript.delete_session", g_api->transcript->delete_session);
 }
 
 static napi_value runtime_transcript_request_handoff(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "transcript.request_handoff", g_api->transcript->request_handoff);
+    return runtime_json(env, info, "transcript.request_handoff", g_api->transcript->request_handoff);
 }
 
 static napi_value runtime_describe_directories(napi_env env, napi_callback_info info) {
-    return runtime_transcript_json(env, info, "runtime.describe_directories", g_api->runtime->describe_directories);
+    return runtime_json(env, info, "runtime.describe_directories", g_api->runtime->describe_directories);
 }
 
 static napi_value runtime_connect_configured(napi_env env, napi_callback_info info) {
@@ -915,27 +1640,126 @@ static napi_value runtime_describe_mcp(napi_env env, napi_callback_info info) {
     return json_output(env, "mcp.describe", status, &output, &diagnostic);
 }
 
-static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
+typedef struct catalog_s {
+    runtime_t *runtime;
+    metask_agentcore_skill_catalog *handle;
+    struct catalog_s *next;
+} catalog_t;
+
+static const napi_type_tag catalog_tag = {0x7087ac81de954cc2ULL, 0xb250569ef9270383ULL};
+
+static catalog_t *get_catalog(napi_env env, napi_value value) {
+    bool tagged = false;
+    void *data = NULL;
+    if (napi_check_object_type_tag(env, value, &catalog_tag, &tagged) != napi_ok || !tagged ||
+        napi_unwrap(env, value, &data) != napi_ok || !data) {
+        napi_throw_type_error(env, NULL, "expected a Skill catalog handle");
+        return NULL;
+    }
+    catalog_t *catalog = data;
+    if (!catalog->handle) {
+        napi_throw_error(env, "INVALID_STATE", "Skill catalog is released");
+        return NULL;
+    }
+    return catalog;
+}
+
+static bool get_optional_catalog(napi_env env, napi_value value, metask_agentcore_skill_catalog **out) {
+    napi_valuetype type;
+    if (napi_typeof(env, value, &type) != napi_ok) return false;
+    if (type == napi_undefined) return true;
+    catalog_t *catalog = get_catalog(env, value);
+    if (!catalog) return false;
+    *out = catalog->handle;
+    return true;
+}
+
+static bool release_catalog(napi_env env, catalog_t *catalog) {
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    uint32_t status = g_api->skill->release_catalog(catalog->handle, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK && env) {
+        throw_status(env, "skill.release_catalog", status, &diagnostic);
+        return false;
+    }
+    g_api->buffer_release(&diagnostic);
+    catalog_t **link = &catalog->runtime->catalogs;
+    while (*link != catalog) link = &(*link)->next;
+    *link = catalog->next;
+    catalog->handle = NULL;
+    catalog->runtime = NULL;
+    return true;
+}
+
+static void catalog_finalize(napi_env env, void *data, void *hint) {
+    catalog_t *catalog = data;
+    if (catalog->handle) release_catalog(NULL, catalog);
+    free(catalog);
+}
+
+static napi_value skill_release_catalog(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    runtime_t *runtime = get_runtime(env, argv[0]);
+    if (!runtime) return NULL;
+    catalog_t *catalog = get_catalog(env, argv[1]);
+    if (!catalog) return NULL;
+    if (catalog->runtime != runtime) {
+        napi_throw_type_error(env, NULL, "Skill catalog belongs to another Runtime");
+        return NULL;
+    }
+    release_catalog(env, catalog);
+    return NULL;
+}
+
+static napi_value skill_set_overrides(napi_env env, napi_callback_info info) {
+    return runtime_json(env, info, "skill.set_overrides", g_api->skill->set_overrides);
+}
+
+static runtime_t *runtime_for_close(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     runtime_t *runtime = get_runtime(env, argv[0]);
     if (runtime == NULL) return NULL;
-    metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-    uint32_t status = g_api->runtime->destroy(runtime->handle, &diagnostic);
-    if (status != METASK_AGENTCORE_STATUS_OK) {
-        throw_status(env, "runtime.destroy", status, &diagnostic);
+    if (runtime->transfers) {
+        throw_status(env, "runtime.destroy", METASK_AGENTCORE_STATUS_BUSY, NULL);
         return NULL;
     }
+    return runtime;
+}
+
+static napi_value runtime_check_close(napi_env env, napi_callback_info info) {
+    runtime_for_close(env, info);
+    return NULL;
+}
+
+static void runtime_release(napi_env env, runtime_t *runtime) {
+    metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
+    while (runtime->catalogs) {
+        if (!release_catalog(env, runtime->catalogs)) return;
+    }
+    uint32_t status = g_api->runtime->destroy(runtime->handle, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK && env) {
+        throw_status(env, "runtime.destroy", status, &diagnostic);
+        return;
+    }
     g_api->buffer_release(&diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK) return;
     runtime->destroyed = 1;
     runtime->handle = NULL;
-    napi_release_threadsafe_function(runtime->tsfn, napi_tsfn_release);
-    for (uint32_t i = 0; i < runtime->tool_count * 3; i++) free(runtime->tool_strings[i].ptr);
-    free(runtime->tool_strings);
+    if (env && runtime->worker) napi_remove_env_cleanup_hook(env, runtime_cleanup, runtime);
+    mutex_lock(&runtime->host_mutex);
+    release_locked(&runtime->tsfn, napi_tsfn_release);
+    while (runtime->threads) cond_wait(&runtime->drained, &runtime->host_mutex);
+    mutex_unlock(&runtime->host_mutex);
     free(runtime->tool_contexts);
-    runtime->tool_strings = NULL;
     runtime->tool_contexts = NULL;
+}
+
+static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
+    runtime_t *runtime = runtime_for_close(env, info);
+    if (runtime) runtime_release(env, runtime);
     return NULL;
 }
 
@@ -1036,28 +1860,36 @@ static int get_context_blocks(napi_env env, napi_value value, context_blocks_t *
 
 typedef struct {
     owned_t text;
+    owned_t skill_id, catalog_revision, arguments_json;
     input_parts_t parts;
     context_blocks_t context;
 } run_payload_t;
 
 static void free_run_payload(run_payload_t *payload) {
     free(payload->text.ptr);
-    payload->text.ptr = NULL;
-    payload->text.len = 0;
+    free(payload->skill_id.ptr);
+    free(payload->catalog_revision.ptr);
+    free(payload->arguments_json.ptr);
     free_input_parts(&payload->parts);
     free_context_blocks(&payload->context);
+    memset(payload, 0, sizeof(*payload));
 }
 
 typedef struct session_s {
     metask_agentcore_session *handle;
     struct runtime_s *runtime;
     napi_threadsafe_function tsfn;
+    session_call_t *calls;
+    bool cleanup_registered;
+    uint64_t compact_id;
     int destroyed;
     int running;
     uint64_t run_id;
     run_payload_t payload;
     uint32_t max_turns;
     uint32_t stream_retry_budget;
+    uint32_t time_context_code;
+    int32_t utc_offset_minutes;
     uint32_t input_kind;
     metask_agentcore_run_constraints_v1 *constraints;
     atomic_uint constraint_owners;
@@ -1070,6 +1902,91 @@ typedef struct session_s {
     struct session_s *next_registered;
     int closing_reason;
 } session_t;
+
+static void session_abort_run(session_t *session, uint64_t id) {
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    uint32_t status = g_api->session->abort(session->handle, id, atomic_load(&session->abort_reason), &diagnostic);
+    g_api->buffer_release(&diagnostic);
+    if (status == METASK_AGENTCORE_STATUS_OK || status == METASK_AGENTCORE_STATUS_TOO_LATE)
+        atomic_store(&session->abort_sent_run_id, id);
+}
+
+static void session_cleanup(void *data) {
+    session_t *session = data;
+    session->cleanup_registered = false;
+    if (session->compact_id) {
+        metask_agentcore_owned_bytes_v1 diagnostic = {0};
+        g_api->session_control->abort_compact(session->handle, session->compact_id, &diagnostic);
+        g_api->buffer_release(&diagnostic);
+    } else if (session->running && !session->lifecycle_active && session->run_id) {
+        atomic_store(&session->abort_run_id, session->run_id);
+        session_abort_run(session, session->run_id);
+    }
+    mutex_lock(&session->runtime->host_mutex);
+    release_locked(&session->tsfn, napi_tsfn_abort);
+    for (session_call_t *call = session->calls; call; call = call->next)
+        pending_finish(&call->pending, call->failure, (owned_t){0});
+    mutex_unlock(&session->runtime->host_mutex);
+}
+
+static void session_release_dispatch(napi_env env, session_t *session, napi_threadsafe_function_release_mode mode) {
+    if (session->cleanup_registered) napi_remove_env_cleanup_hook(env, session_cleanup, session);
+    mutex_lock(&session->runtime->host_mutex);
+    release_locked(&session->tsfn, mode);
+    mutex_unlock(&session->runtime->host_mutex);
+}
+
+static napi_status session_send(session_t *session, message_t *message) {
+    mutex_lock(&session->runtime->host_mutex);
+    if (message->pending) {
+        session_call_t *call = (session_call_t *)message->pending;
+        call->next = session->calls;
+        session->calls = call;
+    }
+    napi_status status = dispatch_locked(&session->tsfn, message);
+    mutex_unlock(&session->runtime->host_mutex);
+    if (status != napi_ok) {
+        free(message->data.ptr);
+        free(message);
+    }
+    return status;
+}
+
+static uint32_t session_wait(session_t *session, message_t *message, uint32_t failure,
+                             metask_agentcore_owned_bytes_v1 *out) {
+    session_call_t *call = calloc(1, sizeof(*call));
+    if (!call) {
+        free(message->data.ptr);
+        free(message);
+        return failure;
+    }
+    pending_t *pending = &call->pending;
+    pending_init(pending);
+    call->failure = failure;
+    atomic_init(&call->refs, 2);
+    message->pending = pending;
+    mutex_t *mutex = &session->runtime->host_mutex;
+    if (session_send(session, message) != napi_ok) {
+        pending_finish(pending, failure, (owned_t){0});
+        session_call_release(call);
+    }
+    mutex_lock(&pending->mutex);
+    while (!pending->done) cond_wait(&pending->cond, &pending->mutex);
+    mutex_unlock(&pending->mutex);
+    mutex_lock(mutex);
+    session_call_t **link = &session->calls;
+    while (*link != call) link = &(*link)->next;
+    *link = call->next;
+    mutex_unlock(mutex);
+    if (out) {
+        out->ptr = pending->result.ptr;
+        out->len = pending->result.len;
+        pending->result.ptr = NULL;
+    }
+    uint32_t status = pending->status;
+    session_call_release(call);
+    return status;
+}
 
 static const char *host_session_closing_locked(runtime_t *runtime, metask_agentcore_session *session) {
     for (session_t *candidate = runtime->sessions; candidate != NULL; candidate = candidate->next_registered) {
@@ -1095,6 +2012,30 @@ static void session_unregister(runtime_t *runtime, session_t *session) {
     if (*link == session) *link = session->next_registered;
     session->next_registered = NULL;
     mutex_unlock(&runtime->host_mutex);
+}
+
+static void runtime_cleanup(void *data) {
+    runtime_t *runtime = data;
+    mutex_lock(&runtime->host_mutex);
+    release_locked(&runtime->tsfn, napi_tsfn_abort);
+    for (host_call_t *call = runtime->host_calls; call; call = call->next)
+        pending_finish(&call->pending, METASK_AGENTCORE_HOST_FAILED, (owned_t){0});
+    while (runtime->threads) cond_wait(&runtime->drained, &runtime->host_mutex);
+    mutex_unlock(&runtime->host_mutex);
+
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    session_t *next;
+    for (session_t *session = runtime->sessions; session; session = next) {
+        next = session->next_registered;
+        if (session->lifecycle_active) continue;
+        uint32_t status = g_api->session->destroy(session->handle, &diagnostic);
+        g_api->buffer_release(&diagnostic);
+        if (status != METASK_AGENTCORE_STATUS_OK) continue;
+        session_unregister(runtime, session);
+        session->destroyed = 1;
+        session->handle = NULL;
+    }
+    if (!runtime->sessions) runtime_release(NULL, runtime);
 }
 
 static void session_set_closing(runtime_t *runtime, session_t *session, int reason) {
@@ -1134,7 +2075,7 @@ static void constraint_drop(constraint_context_t *ctx) {
     if (message) {
         message->kind = MSG_CONSTRAINT_RELEASE;
         message->constraint_id = ctx->id;
-        if (napi_call_threadsafe_function(ctx->session->tsfn, message, napi_tsfn_blocking) != napi_ok) free(message);
+        session_send(ctx->session, message);
     }
     free(ctx);
 }
@@ -1151,21 +2092,12 @@ static uint32_t constraint_request(void *raw, const metask_agentcore_run_context
     if (!message || !run || !bound) { free(message); return 2; }
     message->data = copy_bytes(run->session_id.ptr, (size_t)run->session_id.len);
     if (!message->data.ptr && run->session_id.len) { free(message); return 2; }
-    pending_t pending;
-    pending_init(&pending);
     message->kind = MSG_REQUEST_GATE;
-    message->pending = &pending;
     message->constraint_id = ctx->id;
     message->run_id = run->run_id;
     message->max_input_tokens = bound->max_input_tokens;
     message->max_output_tokens = bound->max_output_tokens;
-    if (napi_call_threadsafe_function(ctx->session->tsfn, message, napi_tsfn_blocking) != napi_ok) {
-        free(message->data.ptr); free(message);
-        pending_finish(&pending, 2, (owned_t){NULL,0});
-    }
-    pending_wait(&pending);
-    free(pending.result.ptr);
-    return pending.status;
+    return session_wait(ctx->session, message, 2, NULL);
 }
 
 static uint32_t session_pending_input(void *ctx, const metask_agentcore_run_context_v1 *run) {
@@ -1178,36 +2110,17 @@ static uint32_t session_pending_input(void *ctx, const metask_agentcore_run_cont
         free(message);
         return 2;
     }
-    pending_t pending;
-    pending_init(&pending);
     message->kind = MSG_PENDING_INPUT;
-    message->pending = &pending;
     message->run_id = run->run_id;
-    if (napi_call_threadsafe_function(session->tsfn, message, napi_tsfn_blocking) != napi_ok) {
-        free(message->data.ptr);
-        free(message);
-        owned_t none = {NULL, 0};
-        pending_finish(&pending, 2, none);
-    }
-    pending_wait(&pending);
-    free(pending.result.ptr);
-    return pending.status;
+    return session_wait(session, message, 2, NULL);
 }
 
 static void run_thread_hold(session_t *session, uint32_t stage) {
     message_t *message = (message_t *)calloc(1, sizeof(message_t));
     if (message == NULL) return;
-    pending_t pending;
-    pending_init(&pending);
     message->kind = MSG_RUN_THREAD_HOLD;
-    message->pending = &pending;
     message->status = stage;
-    if (napi_call_threadsafe_function(session->tsfn, message, napi_tsfn_blocking) != napi_ok) {
-        free(message);
-        pending_finish(&pending, 0, (owned_t){NULL, 0});
-    }
-    pending_wait(&pending);
-    free(pending.result.ptr);
+    session_wait(session, message, 2, NULL);
 }
 
 static uint32_t session_on_event(void *ctx, const metask_agentcore_run_context_v1 *run,
@@ -1231,19 +2144,16 @@ static uint32_t session_on_event(void *ctx, const metask_agentcore_run_context_v
     if (run != NULL && run->session == session->handle && run->run_id != 0 &&
         atomic_load(&session->abort_run_id) == run->run_id &&
         atomic_exchange(&session->abort_sent_run_id, run->run_id) != run->run_id) {
-        metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-        g_api->session->abort(run->session, run->run_id, atomic_load(&session->abort_reason), &diagnostic);
-        g_api->buffer_release(&diagnostic);
+        session_abort_run(session, run->run_id);
     }
     message_t *message = (message_t *)calloc(1, sizeof(message_t));
     if (message == NULL) return METASK_AGENTCORE_EVENT_CONTINUE; /* observation only */
     message->kind = MSG_EVENT;
     message->is_run_event = run != NULL;
     message->data = copy_bytes(event_json.ptr, (size_t)event_json.len);
-    if (napi_call_threadsafe_function(session->tsfn, message, napi_tsfn_blocking) != napi_ok) {
-        free(message->data.ptr);
-        free(message);
-    }
+    if (session_send(session, message) == napi_closing && run && run->session == session->handle &&
+        run->run_id && atomic_load(&session->abort_sent_run_id) != run->run_id)
+        session_abort_run(session, run->run_id);
     return METASK_AGENTCORE_EVENT_CONTINUE;
 }
 
@@ -1254,23 +2164,11 @@ static uint32_t session_on_ui_request(void *ctx, const metask_agentcore_run_cont
     session_t *session = (session_t *)ctx;
     out->ptr = NULL;
     out->len = 0;
-    pending_t pending;
-    pending_init(&pending);
     message_t *message = (message_t *)calloc(1, sizeof(message_t));
     if (message == NULL) return METASK_AGENTCORE_UI_UNAVAILABLE;
     message->kind = MSG_UI;
     message->data = copy_bytes(request_json.ptr, (size_t)request_json.len);
-    message->pending = &pending;
-    if (napi_call_threadsafe_function(session->tsfn, message, napi_tsfn_blocking) != napi_ok) {
-        free(message->data.ptr);
-        free(message);
-        owned_t none = {NULL, 0};
-        pending_finish(&pending, METASK_AGENTCORE_UI_UNAVAILABLE, none);
-    }
-    pending_wait(&pending);
-    out->ptr = pending.result.ptr;
-    out->len = pending.result.len;
-    return pending.status;
+    return session_wait(session, message, METASK_AGENTCORE_UI_UNAVAILABLE, out);
 }
 
 static void session_release_response(void *ctx, metask_agentcore_owned_bytes_v1 *owned) {
@@ -1280,21 +2178,24 @@ static void session_release_response(void *ctx, metask_agentcore_owned_bytes_v1 
     owned->len = 0;
 }
 
+static void session_ref_dispatch(napi_env env, session_t *session, bool ref) {
+    mutex_lock(&session->runtime->host_mutex);
+    ref_locked(env, &session->tsfn, ref);
+    mutex_unlock(&session->runtime->host_mutex);
+}
+
 static void session_call_js(napi_env env, napi_value callback, void *context, void *data) {
     session_t *session = (session_t *)context;
     message_t *message = (message_t *)data;
-    if (env == NULL) {
-        if (message->pending) {
-            owned_t none = {NULL, 0};
-            pending_finish(message->pending, (message->kind == MSG_PENDING_INPUT || message->kind == MSG_REQUEST_GATE) ? 2 : METASK_AGENTCORE_UI_UNAVAILABLE, none);
-        }
-        free(message->data.ptr);
-        free(message);
-        return;
+    session_call_t *call = (session_call_t *)message->pending;
+    napi_value argv[3];
+    if (!env || (call && napi_create_external(env, call, session_call_finalize, NULL, &argv[1]) != napi_ok)) {
+        if (call) pending_finish(&call->pending, call->failure, (owned_t){0});
+        goto done;
     }
+    if (call) atomic_fetch_add(&call->refs, 1);
     napi_value undefined;
     napi_get_undefined(env, &undefined);
-    napi_value argv[3];
     size_t argc = 0;
     if (message->kind == MSG_EVENT) {
         napi_create_string_utf8(env, "event", NAPI_AUTO_LENGTH, &argv[0]);
@@ -1307,7 +2208,6 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
         argc = 2;
     } else if (message->kind == MSG_REQUEST_GATE) {
         napi_create_string_utf8(env, "request_gate", NAPI_AUTO_LENGTH, &argv[0]);
-        argv[1] = make_external_pending(env, message->pending);
         napi_create_object(env, &argv[2]);
         napi_value value;
         napi_create_double(env, (double)message->constraint_id, &value);
@@ -1322,7 +2222,6 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
         argc = 3;
     } else if (message->kind == MSG_PENDING_INPUT) {
         napi_create_string_utf8(env, "pending_input", NAPI_AUTO_LENGTH, &argv[0]);
-        argv[1] = make_external_pending(env, message->pending);
         napi_create_object(env, &argv[2]);
         napi_value value;
         napi_set_named_property(env, argv[2], "sessionId", make_string(env, &message->data));
@@ -1331,17 +2230,15 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
         argc = 3;
     } else if (message->kind == MSG_RUN_THREAD_HOLD) {
         napi_create_string_utf8(env, "run_thread_hold", NAPI_AUTO_LENGTH, &argv[0]);
-        argv[1] = make_external_pending(env, message->pending);
         napi_create_uint32(env, message->status, &argv[2]);
         argc = 3;
     } else if (message->kind == MSG_UI) {
         napi_create_string_utf8(env, "ui", NAPI_AUTO_LENGTH, &argv[0]);
-        argv[1] = make_external_pending(env, message->pending);
         argv[2] = make_string(env, &message->data);
         argc = 3;
     } else {
         session->running = 0;
-        napi_unref_threadsafe_function(env, session->tsfn);
+        session_ref_dispatch(env, session, false);
         napi_value result, value;
         napi_create_object(env, &result);
         napi_create_uint32(env, message->status, &value);
@@ -1378,11 +2275,10 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
     if (napi_call_function(env, undefined, callback, argc, argv, NULL) != napi_ok) {
         napi_value ignored;
         napi_get_and_clear_last_exception(env, &ignored);
-        if (message->kind == MSG_UI || message->kind == MSG_PENDING_INPUT || message->kind == MSG_REQUEST_GATE || message->kind == MSG_RUN_THREAD_HOLD) {
-            owned_t none = {NULL, 0};
-            pending_finish(message->pending, (message->kind == MSG_PENDING_INPUT || message->kind == MSG_REQUEST_GATE) ? 2 : METASK_AGENTCORE_UI_UNAVAILABLE, none);
-        }
+        if (call) pending_finish(&call->pending, call->failure, (owned_t){0});
     }
+done:
+    if (call) session_call_release(call);
     free(message->data.ptr);
     free(message);
 }
@@ -1423,17 +2319,55 @@ static session_t *get_session(napi_env env, napi_value value) {
     return session;
 }
 
-static metask_agentcore_checkpoint_limits_v1 checkpoint_limits(void) {
-    metask_agentcore_checkpoint_limits_v1 limits;
-    memset(&limits, 0, sizeof(limits));
-    limits.struct_size = (uint32_t)sizeof(limits);
-    limits.hard_bytes = METASK_AGENTCORE_MAX_CHECKPOINT_BYTES_V1;
-    limits.max_section_bytes = 256u * 1024 * 1024;
-    limits.max_string_bytes = 16u * 1024 * 1024;
-    limits.max_messages = 1000000;
-    limits.max_blocks_per_message = 4096;
-    limits.chunk_bytes = METASK_AGENTCORE_MAX_CHECKPOINT_CHUNK_BYTES_V1;
-    return limits;
+static bool get_checkpoint_limits(napi_env env, napi_value cfg, metask_agentcore_checkpoint_limits_v1 *limits) {
+    *limits = (metask_agentcore_checkpoint_limits_v1){
+        .struct_size = sizeof(*limits),
+        .hard_bytes = METASK_AGENTCORE_MAX_CHECKPOINT_BYTES_V1,
+        .max_section_bytes = 256u * 1024 * 1024,
+        .max_string_bytes = 16u * 1024 * 1024,
+        .max_messages = 1000000,
+        .max_blocks_per_message = 4096,
+        .chunk_bytes = METASK_AGENTCORE_MAX_CHECKPOINT_CHUNK_BYTES_V1,
+    };
+    napi_value value, chunk;
+    napi_valuetype type;
+    if (!get_optional_object(env, cfg, "limits", &value)) return false;
+    if (!value) return true;
+    if (napi_get_named_property(env, value, "chunkBytes", &chunk) != napi_ok ||
+        napi_typeof(env, chunk, &type) != napi_ok) return false;
+    if (type != napi_undefined) {
+        double bytes;
+        if (type != napi_number) {
+            napi_throw_type_error(env, NULL, "chunkBytes must be a number");
+            return false;
+        }
+        if (napi_get_value_double(env, chunk, &bytes) != napi_ok ||
+            napi_get_value_uint32(env, chunk, &limits->chunk_bytes) != napi_ok || bytes != limits->chunk_bytes) {
+            napi_throw_range_error(env, NULL, "chunkBytes must fit in a uint32");
+            return false;
+        }
+    }
+    return get_property_u64(env, value, "hardBytes", &limits->hard_bytes) &&
+           get_property_u64(env, value, "maxSectionBytes", &limits->max_section_bytes) &&
+           get_property_u64(env, value, "maxStringBytes", &limits->max_string_bytes) &&
+           get_property_u64(env, value, "maxMessages", &limits->max_messages) &&
+           get_property_u64(env, value, "maxBlocksPerMessage", &limits->max_blocks_per_message);
+}
+
+static bool get_durable_budget(napi_env env, napi_value cfg, metask_agentcore_durable_budget_profile_v1 *budget) {
+    napi_value value;
+    if (!get_optional_object(env, cfg, "durableBudget", &value)) return false;
+    if (!value) return true;
+    budget->struct_size = sizeof(*budget);
+    return get_property_u64(env, value, "hardBytes", &budget->hard_bytes) &&
+           get_property_u64(env, value, "softBytes", &budget->soft_bytes) &&
+           get_property_u64(env, value, "inputCapBytes", &budget->input_cap_bytes) &&
+           get_property_u64(env, value, "providerRequestCapBytes", &budget->provider_request_cap_bytes) &&
+           get_property_u64(env, value, "providerResultCapBytes", &budget->provider_result_cap_bytes) &&
+           get_property_u64(env, value, "toolResultCapBytes", &budget->tool_result_cap_bytes) &&
+           get_property_u64(env, value, "mcpResultCapBytes", &budget->mcp_result_cap_bytes) &&
+           get_property_u64(env, value, "auditReserveBytes", &budget->audit_reserve_bytes) &&
+           get_property_u64(env, value, "terminalReserveBytes", &budget->terminal_reserve_bytes);
 }
 
 typedef struct {
@@ -1471,6 +2405,94 @@ static int get_property_checkpoint(napi_env env, napi_value object, const char *
     return 1;
 }
 
+typedef struct {
+    string_list_t allow, ask, deny;
+    metask_agentcore_permission_rule_set_v1 value;
+} permission_rules_t;
+
+static void free_permission_rules(permission_rules_t *rules) {
+    free_list(&rules->allow);
+    free_list(&rules->ask);
+    free_list(&rules->deny);
+}
+
+static bool get_permission_rules(napi_env env, napi_value cfg, permission_rules_t *rules) {
+    if (!get_string_list(env, cfg, "allow", &rules->allow) ||
+        !get_string_list(env, cfg, "ask", &rules->ask) ||
+        !get_string_list(env, cfg, "deny", &rules->deny)) return false;
+    rules->value = (metask_agentcore_permission_rule_set_v1){
+        .struct_size = sizeof(rules->value),
+        .allow = rules->allow.views, .allow_count = rules->allow.count,
+        .ask = rules->ask.views, .ask_count = rules->ask.count,
+        .deny = rules->deny.views, .deny_count = rules->deny.count,
+    };
+    return true;
+}
+
+static napi_value session_update_permission_rules(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    permission_rules_t rules = {0};
+    if (get_permission_rules(env, argv[1], &rules)) {
+        session_t *session = get_session(env, argv[0]);
+        if (session) {
+            metask_agentcore_owned_bytes_v1 diagnostic = {0};
+            uint32_t status = g_api->session_control->update_permission_rules(session->handle, &rules.value, &diagnostic);
+            if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "session_control.update_permission_rules", status, &diagnostic);
+            else g_api->buffer_release(&diagnostic);
+        }
+    }
+    free_permission_rules(&rules);
+    return NULL;
+}
+
+typedef struct {
+    metask_agentcore_skill_policy_v1 value;
+    string_list_t ids;
+} skill_policy_t;
+
+static bool get_skill_policy(napi_env env, napi_value value, skill_policy_t *policy) {
+    napi_value states;
+    napi_valuetype type;
+    if (!get_string_list(env, value, "grantedSkillIds", &policy->ids) ||
+        napi_get_named_property(env, value, "grantedSkillStates", &states) != napi_ok ||
+        napi_typeof(env, states, &type) != napi_ok) return false;
+    policy->value.struct_size = sizeof(policy->value);
+    policy->value.granted_skill_ids = policy->ids.views;
+    policy->value.granted_skill_id_count = policy->ids.count;
+    if (type == napi_undefined) return true;
+    napi_typedarray_type element;
+    size_t count;
+    void *data;
+    if (napi_get_typedarray_info(env, states, &element, &count, &data, NULL, NULL) != napi_ok ||
+        element != napi_uint32_array || count != policy->ids.count) {
+        napi_throw_type_error(env, NULL, "grantedSkillStates needs one state per granted Skill id");
+        return false;
+    }
+    policy->value.granted_skill_states = count ? data : NULL;
+    return true;
+}
+
+static napi_value skill_bind_policy(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    skill_policy_t policy = {0};
+    metask_agentcore_skill_catalog *catalog = NULL;
+    if (get_skill_policy(env, argv[2], &policy) && get_optional_catalog(env, argv[1], &catalog)) {
+        session_t *session = get_session(env, argv[0]);
+        if (session) {
+            metask_agentcore_owned_bytes_v1 diagnostic = {0};
+            uint32_t status = g_api->skill->bind_policy(session->handle, catalog, &policy.value, &diagnostic);
+            if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "skill.bind_policy", status, &diagnostic);
+            else g_api->buffer_release(&diagnostic);
+        }
+    }
+    free_list(&policy.ids);
+    return NULL;
+}
+
 /* sessionCreate(runtime, config, dispatch, output: { restoreReport }) */
 static napi_value session_create(napi_env env, napi_callback_info info) {
     size_t argc = 4;
@@ -1487,7 +2509,11 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     uint32_t sync_gate_code = METASK_AGENTCORE_SYNC_GATE_OFF;
     uint32_t callback_flags = 0;
     uint32_t pending_input_enabled = 0;
-    string_list_t tools = {0}, allow = {0}, ask = {0}, deny = {0};
+    string_list_t tools = {0};
+    permission_rules_t rules = {0};
+    skill_policy_t policy = {0};
+    metask_agentcore_durable_budget_profile_v1 budget = {0};
+    metask_agentcore_checkpoint_limits_v1 limits;
     model_capabilities_t model_capabilities = {0};
     prompt_profile_t prompt_profile = {0};
     metask_agentcore_session_host_config_v1 host;
@@ -1496,6 +2522,23 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     session_t *session = NULL;
     napi_value external = NULL;
     checkpoint_input_t checkpoint = {0};
+    metask_agentcore_team_config_v1 team = {0};
+    metask_agentcore_mcp_selection_v1 selection = {0};
+    napi_value membership;
+    if (!get_optional_object(env, cfg, "team", &membership)) goto done;
+    if (membership) {
+        team.struct_size = sizeof(team);
+        if (!get_property_u32(env, membership, "roleCode", &team.role_code) ||
+            !get_owned_view(env, membership, "teamName", &team.team_name) ||
+            !get_owned_view(env, membership, "memberName", &team.member_name) ||
+            !get_owned_view(env, membership, "leadSessionId", &team.lead_session_id) ||
+            !get_owned_view(env, membership, "memberLease", &team.member_lease)) goto done;
+        host.team = &team;
+    }
+    napi_value selectors;
+    if (napi_get_named_property(env, cfg, "mcpSelection", &selectors) != napi_ok ||
+        !get_mcp_selection(env, selectors, &selection)) goto done;
+    if (selection.struct_size) host.mcp_selection = &selection;
 
     if (!get_property_u32(env, cfg, "provider", &host.provider_kind_code) ||
         !get_property_u32(env, cfg, "protocol", &host.protocol_kind_code) ||
@@ -1515,13 +2558,20 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_property_u32(env, cfg, "pendingInputEnabled", &pending_input_enabled) ||
         !get_property_string(env, cfg, "model", &model) ||
         !get_string_list(env, cfg, "tools", &tools) ||
-        !get_string_list(env, cfg, "allow", &allow) ||
-        !get_string_list(env, cfg, "ask", &ask) ||
-        !get_string_list(env, cfg, "deny", &deny) ||
+        !get_permission_rules(env, cfg, &rules) ||
+        !get_property_u32(env, cfg, "runJournalMode", &host.run_journal_mode_code) ||
+        !get_durable_budget(env, cfg, &budget) ||
         !get_model_capabilities(env, cfg, "modelCapabilities", &model_capabilities) ||
         !get_property_prompt_profile(env, cfg, "promptProfile", &prompt_profile))
         goto done;
     if (!get_property_checkpoint(env, cfg, "checkpoint", &checkpoint)) goto done;
+    if (checkpoint.ptr && !get_checkpoint_limits(env, cfg, &limits)) goto done;
+    napi_value skill_policy, skill_catalog;
+    if (!get_optional_object(env, cfg, "skillPolicy", &skill_policy) ||
+        (skill_policy && !get_skill_policy(env, skill_policy, &policy)) ||
+        napi_get_named_property(env, cfg, "skillCatalog", &skill_catalog) != napi_ok ||
+        !get_optional_catalog(env, skill_catalog, &host.skill_catalog)) goto done;
+    if (skill_policy) host.skill_policy = &policy.value;
 
     host.api_key = view_of(&api_key);
     host.base_url = view_of(&base_url);
@@ -1531,18 +2581,8 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     host.allowed_tool_count = tools.count;
     host.model_capabilities = model_capabilities.entries;
     host.model_capability_count = model_capabilities.count;
-    metask_agentcore_permission_rule_set_v1 rules;
-    memset(&rules, 0, sizeof(rules));
-    if (allow.count || ask.count || deny.count) {
-        rules.struct_size = (uint32_t)sizeof(rules);
-        rules.allow = allow.views;
-        rules.allow_count = allow.count;
-        rules.ask = ask.views;
-        rules.ask_count = ask.count;
-        rules.deny = deny.views;
-        rules.deny_count = deny.count;
-        host.permission_rules = &rules;
-    }
+    if (budget.struct_size) host.durable_budget = &budget;
+    if (rules.allow.count || rules.ask.count || rules.deny.count) host.permission_rules = &rules.value;
     metask_agentcore_session_create_config_v1 config;
     memset(&config, 0, sizeof(config));
     config.struct_size = (uint32_t)sizeof(config);
@@ -1574,8 +2614,16 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         session = NULL;
         goto done;
     }
-    napi_unref_threadsafe_function(env, session->tsfn);
+    ref_locked(env, &session->tsfn, false);
+    if (runtime->worker && napi_add_env_cleanup_hook(env, session_cleanup, session) != napi_ok) {
+        release_locked(&session->tsfn, napi_tsfn_abort);
+        free(session);
+        session = NULL;
+        napi_throw_error(env, NULL, "cannot register Session cleanup");
+        goto done;
+    }
 
+    session->cleanup_registered = runtime->worker;
     metask_agentcore_session_callbacks_v1 callbacks;
     memset(&callbacks, 0, sizeof(callbacks));
     callbacks.struct_size = (uint32_t)sizeof(callbacks);
@@ -1588,7 +2636,6 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0}, report = {NULL, 0};
     uint32_t status;
     if (checkpoint.ptr != NULL) {
-        metask_agentcore_checkpoint_limits_v1 limits = checkpoint_limits();
         metask_agentcore_checkpoint_source_v1 source;
         memset(&source, 0, sizeof(source));
         source.struct_size = (uint32_t)sizeof(source);
@@ -1605,7 +2652,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         const metask_agentcore_session_control_api_v1 *control = g_api->session_control;
         if (!metask_agentcore_table_covers(control->struct_size, offsetof(metask_agentcore_session_control_api_v1, initialize)) ||
         control->initialize == NULL) {
-            napi_release_threadsafe_function(session->tsfn, napi_tsfn_abort);
+            session_release_dispatch(env, session, napi_tsfn_abort);
             free(session);
             session = NULL;
             napi_throw_error(env, NULL, "Session initialization is unavailable in this library");
@@ -1621,7 +2668,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         status = g_api->session->create(runtime->handle, &config, &callbacks, &session->handle, &diagnostic);
     }
     if (status != METASK_AGENTCORE_STATUS_OK) {
-        napi_release_threadsafe_function(session->tsfn, napi_tsfn_abort);
+        session_release_dispatch(env, session, napi_tsfn_abort);
         free(session);
         session = NULL;
         throw_status(env, checkpoint.ptr != NULL ? "session.restore" : "session.create", status, &diagnostic);
@@ -1638,6 +2685,11 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     g_api->buffer_release(&report);
 
 done:
+    free((void *)team.team_name.ptr);
+    free((void *)team.member_name.ptr);
+    free((void *)team.lead_session_id.ptr);
+    free((void *)team.member_lease.ptr);
+    free_mcp_selection(&selection);
     free(api_key.ptr);
     free(base_url.ptr);
     free(workspace_root.ptr);
@@ -1647,9 +2699,8 @@ done:
     free(saved_session_id.ptr);
     free(initial_goal.ptr);
     free_list(&tools);
-    free_list(&allow);
-    free_list(&ask);
-    free_list(&deny);
+    free_permission_rules(&rules);
+    free_list(&policy.ids);
     free_model_capabilities(&model_capabilities);
     free_prompt_profile(&prompt_profile);
     return external;
@@ -1657,11 +2708,17 @@ done:
 
 static THREAD_RESULT run_thread(void *arg) {
     session_t *session = (session_t *)arg;
+    runtime_t *runtime = session->runtime;
     metask_agentcore_run_input_v1 input;
     memset(&input, 0, sizeof(input));
     input.struct_size = (uint32_t)sizeof(input);
     input.kind_code = session->input_kind;
     if (input.kind_code == METASK_AGENTCORE_RUN_INPUT_TEXT) input.text = view_of(&session->payload.text);
+    if (input.kind_code == METASK_AGENTCORE_RUN_INPUT_SKILL) {
+        input.skill_id = view_of(&session->payload.skill_id);
+        input.catalog_revision = view_of(&session->payload.catalog_revision);
+        input.arguments_json = view_of(&session->payload.arguments_json);
+    }
     input.parts = session->payload.parts.parts;
     input.part_count = session->payload.parts.count;
     metask_agentcore_run_options_v1 options;
@@ -1669,6 +2726,8 @@ static THREAD_RESULT run_thread(void *arg) {
     options.struct_size = (uint32_t)sizeof(options);
     options.max_turns = session->max_turns;
     options.stream_retry_budget = session->stream_retry_budget;
+    options.time_context_code = session->time_context_code;
+    options.utc_offset_minutes = session->utc_offset_minutes;
     options.context_blocks = session->payload.context.blocks;
     options.context_block_count = session->payload.context.count;
     message_t *message = (message_t *)calloc(1, sizeof(message_t));
@@ -1679,7 +2738,7 @@ static THREAD_RESULT run_thread(void *arg) {
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status;
     if (session->hold_run_thread) run_thread_hold(session, 1);
-    int aborted = atomic_load(&session->abort_run_id) == session->run_id;
+    int aborted = session->run_id && atomic_load(&session->abort_run_id) == session->run_id;
     if (!aborted && session->hold_run_thread) run_thread_hold(session, 2);
     if (aborted) {
         status = METASK_AGENTCORE_STATUS_OK;
@@ -1696,24 +2755,23 @@ static THREAD_RESULT run_thread(void *arg) {
     free_run_payload(&session->payload);
     if (message == NULL) {
         g_api->buffer_release(&diagnostic);
+        thread_finished(runtime);
         return THREAD_DONE; /* out of memory: the Promise cannot be settled */
     }
     message->kind = MSG_DONE;
     message->status = status;
     message->data = copy_bytes(diagnostic.ptr, (size_t)diagnostic.len);
     g_api->buffer_release(&diagnostic);
-    if (napi_call_threadsafe_function(session->tsfn, message, napi_tsfn_blocking) != napi_ok) {
-        free(message->data.ptr);
-        free(message);
-    }
+    session_send(session, message);
+    thread_finished(runtime);
     return THREAD_DONE;
 }
 
 /* sessionRun(session, runId, text, maxTurns, streamRetryBudget): starts the Run;
  * completion is a "done" dispatch. */
 static napi_value session_run(napi_env env, napi_callback_info info) {
-    size_t argc = 11;
-    napi_value argv[11];
+    size_t argc = 13;
+    napi_value argv[13];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     session_t *session = get_session(env, argv[0]);
     if (session == NULL) return NULL;
@@ -1726,23 +2784,32 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
     uint32_t stream_retry_budget = 0;
     uint32_t input_kind = METASK_AGENTCORE_RUN_INPUT_TEXT;
     run_payload_t payload = {0};
-    bool parts = false;
-    if (argc < 5 || !get_run_id(env, argv[1], &run_id) ||
+    if (argc < 13 || !get_u64(env, argv[1], "runId", &run_id) ||
+        napi_get_value_uint32(env, argv[11], &session->time_context_code) != napi_ok ||
+        napi_get_value_int32(env, argv[12], &session->utc_offset_minutes) != napi_ok ||
         napi_get_value_uint32(env, argv[3], &max_turns) != napi_ok ||
         napi_get_value_uint32(env, argv[4], &stream_retry_budget) != napi_ok ||
-        napi_is_array(env, argv[2], &parts) != napi_ok ||
-        !(parts ? get_input_parts(env, argv[2], &payload.parts) : get_string(env, argv[2], &payload.text))) {
+        napi_get_value_uint32(env, argv[5], &input_kind) != napi_ok) {
         bool pending = false;
         napi_is_exception_pending(env, &pending);
         if (!pending) napi_throw_type_error(env, NULL, "invalid Run arguments");
         return NULL;
     }
+    if (input_kind == METASK_AGENTCORE_RUN_INPUT_SKILL) {
+        if (!get_property_string(env, argv[2], "skillId", &payload.skill_id) ||
+            !get_property_string(env, argv[2], "catalogRevision", &payload.catalog_revision) ||
+            !get_property_string(env, argv[2], "argumentsJson", &payload.arguments_json)) {
+            free_run_payload(&payload);
+            return NULL;
+        }
+    } else if (input_kind == METASK_AGENTCORE_RUN_INPUT_MULTIMODAL) {
+        if (!get_input_parts(env, argv[2], &payload.parts)) return NULL;
+    } else if (!get_string(env, argv[2], &payload.text)) return NULL;
     session->run_id = run_id;
-    if (argc >= 6 && napi_get_value_uint32(env, argv[5], &input_kind) != napi_ok) {
-        free_run_payload(&payload);
-        napi_throw_type_error(env, NULL, "invalid input kind");
-        return NULL;
-    }
+    atomic_store(&session->abort_reason, METASK_AGENTCORE_ABORT_USER_REQUEST);
+    atomic_store(&session->abort_run_id, 0);
+    atomic_store(&session->abort_sent_run_id, 0);
+    session->held_admitted_run_id = 0;
     if (argc >= 11 && !get_context_blocks(env, argv[10], &payload.context)) {
         free_run_payload(&payload);
         return NULL;
@@ -1784,11 +2851,13 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
     session->max_turns = max_turns;
     session->stream_retry_budget = stream_retry_budget;
     session->running = 1;
-    napi_ref_threadsafe_function(env, session->tsfn);
+    session_ref_dispatch(env, session, true);
+    thread_started(session->runtime);
     int failed = spawn_detached_thread(run_thread, session, 8 * 1024 * 1024);
     if (failed) {
+        thread_finished(session->runtime);
         session->running = 0;
-        napi_unref_threadsafe_function(env, session->tsfn);
+        session_ref_dispatch(env, session, false);
         free_run_payload(&session->payload);
         if (session->constraints) {
             if (session->constraints->ctx) constraint_drop((constraint_context_t *)session->constraints->ctx);
@@ -1807,7 +2876,8 @@ static napi_value session_abort(napi_env env, napi_callback_info info) {
     if (session == NULL) return NULL;
     uint64_t run_id = 0;
     uint32_t reason = 0;
-    if (argc < 3 || !get_run_id(env, argv[1], &run_id) ||
+    if (argc >= 3 && !get_u64(env, argv[1], "runId", &run_id)) return NULL;
+    if (argc < 3 || !run_id ||
         napi_get_value_uint32(env, argv[2], &reason) != napi_ok) {
         napi_throw_type_error(env, NULL, "expected (session, runId, reason)");
         return NULL;
@@ -1882,6 +2952,19 @@ static napi_value session_table_tails(napi_env env, napi_callback_info info) {
     return result;
 }
 
+static bool has_import_progress(uint32_t size) {
+    return metask_agentcore_table_covers(size, offsetof(metask_agentcore_transcript_api_v1, import_progress)) &&
+           g_api->transcript->import_progress != NULL;
+}
+
+static napi_value runtime_transcript_import_progress(napi_env env, napi_callback_info info) {
+    if (!has_import_progress(g_api->transcript->struct_size)) {
+        napi_throw_error(env, "UNSUPPORTED", "the library has no import_progress extension");
+        return NULL;
+    }
+    return runtime_json(env, info, "transcript.import_progress", g_api->transcript->import_progress);
+}
+
 static napi_value transcript_table_has_import_progress(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -1897,9 +2980,358 @@ static napi_value transcript_table_has_import_progress(napi_env env, napi_callba
     }
     if (struct_size > g_api->transcript->struct_size) struct_size = g_api->transcript->struct_size;
     napi_value result;
-    napi_get_boolean(env, metask_agentcore_table_covers(struct_size, offsetof(metask_agentcore_transcript_api_v1, import_progress)) &&
-                               g_api->transcript->import_progress != NULL, &result);
+    napi_get_boolean(env, has_import_progress(struct_size), &result);
     return result;
+}
+
+typedef struct {
+    metask_agentcore_skill_catalog_query_v1 value;
+    owned_t root, home, epoch;
+    metask_agentcore_skill_source_v1 *sources;
+    owned_t *strings;
+    metask_agentcore_skill_catalog *handle;
+} catalog_query_t;
+
+static void free_catalog_query(catalog_query_t *query) {
+    if (query->handle) {
+        metask_agentcore_owned_bytes_v1 diagnostic = {0};
+        g_api->skill->release_catalog(query->handle, &diagnostic);
+        g_api->buffer_release(&diagnostic);
+    }
+    free(query->root.ptr);
+    free(query->home.ptr);
+    free(query->epoch.ptr);
+    for (size_t i = 0; i < query->value.additional_source_count * 3; ++i) free(query->strings[i].ptr);
+    free(query->strings);
+    free(query->sources);
+}
+
+static bool get_property_i32(napi_env env, napi_value object, const char *name, int32_t *out) {
+    napi_value value;
+    return napi_get_named_property(env, object, name, &value) == napi_ok &&
+           napi_get_value_int32(env, value, out) == napi_ok;
+}
+
+static bool get_catalog_query(napi_env env, napi_value request, catalog_query_t *query) {
+    metask_agentcore_skill_catalog_query_v1 *value = &query->value;
+    napi_value sources;
+    uint32_t count;
+    if (!get_property_string(env, request, "workspaceRoot", &query->root) ||
+        !get_property_string(env, request, "workspaceHome", &query->home) ||
+        !get_property_string(env, request, "workspaceEpoch", &query->epoch) ||
+        !get_property_i32(env, request, "defaultUserSourcePriority", &value->default_user_source_priority) ||
+        !get_property_i32(env, request, "defaultWorkspaceSourcePriority", &value->default_workspace_source_priority) ||
+        napi_get_named_property(env, request, "additionalSources", &sources) != napi_ok ||
+        napi_get_array_length(env, sources, &count) != napi_ok) return false;
+    value->struct_size = sizeof(*value);
+    value->workspace_root = view_of(&query->root);
+    value->workspace_home = view_of(&query->home);
+    value->workspace_epoch = view_of(&query->epoch);
+    if (!count) return true;
+    query->sources = calloc(count, sizeof(*query->sources));
+    query->strings = calloc(count, 3 * sizeof(*query->strings));
+    if (!query->sources || !query->strings) {
+        napi_throw_error(env, NULL, "out of memory");
+        return false;
+    }
+    value->additional_sources = query->sources;
+    value->additional_source_count = count;
+    for (uint32_t i = 0; i < count; i++) {
+        napi_value entry;
+        metask_agentcore_skill_source_v1 *source = &query->sources[i];
+        owned_t *strings = &query->strings[(size_t)i * 3];
+        if (napi_get_element(env, sources, i, &entry) != napi_ok ||
+            !get_property_u32(env, entry, "scopeCode", &source->scope_code) ||
+            !get_property_i32(env, entry, "priority", &source->priority) ||
+            !get_property_string(env, entry, "root", &strings[0]) ||
+            !get_property_string(env, entry, "sourceInstanceId", &strings[1]) ||
+            !get_property_string(env, entry, "skillNamespace", &strings[2])) return false;
+        source->struct_size = sizeof(*source);
+        source->root = view_of(&strings[0]);
+        source->source_instance_id = view_of(&strings[1]);
+        source->skill_namespace = view_of(&strings[2]);
+    }
+    return true;
+}
+
+static napi_value catalog_result(napi_env env, runtime_t *runtime, catalog_query_t *query, napi_value descriptor) {
+    napi_value result, object;
+    catalog_t *catalog = calloc(1, sizeof(*catalog));
+    if (!catalog || napi_create_object(env, &result) != napi_ok ||
+        napi_create_object(env, &object) != napi_ok ||
+        napi_type_tag_object(env, object, &catalog_tag) != napi_ok ||
+        napi_set_named_property(env, result, "catalog", object) != napi_ok ||
+        napi_set_named_property(env, result, "descriptor", descriptor) != napi_ok ||
+        napi_wrap(env, object, catalog, catalog_finalize, NULL, NULL) != napi_ok) {
+        free(catalog);
+        napi_throw_error(env, NULL, "cannot create Skill catalog");
+        return NULL;
+    }
+    catalog->handle = query->handle;
+    query->handle = NULL;
+    catalog->runtime = runtime;
+    catalog->next = runtime->catalogs;
+    runtime->catalogs = catalog;
+    return result;
+}
+
+static napi_value session_update_mcp_selection(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (!session) return NULL;
+    metask_agentcore_mcp_selection_v1 selection = {0};
+    if (get_mcp_selection(env, argv[1], &selection)) {
+        metask_agentcore_owned_bytes_v1 diagnostic = {0};
+        uint32_t status = g_api->mcp->update_selection(session->handle, &selection, &diagnostic);
+        if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "mcp.update_selection", status, &diagnostic);
+        else g_api->buffer_release(&diagnostic);
+    }
+    free_mcp_selection(&selection);
+    return NULL;
+}
+
+typedef enum { WORK_COMPACT, WORK_TRANSFER, WORK_CATALOG, WORK_MCP_REFRESH, WORK_MCP_APPLY } work_kind_t;
+
+typedef struct {
+    work_kind_t kind;
+    napi_threadsafe_function completion;
+    napi_ref owner;
+    napi_deferred deferred;
+    const char *operation;
+    uint32_t status;
+    metask_agentcore_owned_bytes_v1 diagnostic;
+    session_t *session;
+    uint64_t operation_id;
+    metask_agentcore_compact_result_v1 compact;
+    runtime_t *runtime;
+    metask_agentcore_json_request_fn_v1 transfer;
+    union {
+        catalog_query_t query;
+        owned_t request;
+        uint64_t generation;
+        struct {
+            metask_agentcore_mcp_configuration_v1 configuration;
+            metask_agentcore_mcp_apply_report_v1 report;
+        } mcp;
+    };
+    metask_agentcore_owned_bytes_v1 output;
+} session_work_t;
+
+static void free_session_work(session_work_t *work) {
+    if (work->kind == WORK_CATALOG) free_catalog_query(&work->query);
+    if (work->kind == WORK_TRANSFER) free(work->request.ptr);
+    if (work->kind == WORK_MCP_APPLY) free_mcp_servers(&work->mcp.configuration);
+    free(work);
+}
+
+static void set_bigint(napi_env env, napi_value result, const char *name, uint64_t n) {
+    napi_value value;
+    napi_create_bigint_uint64(env, n, &value);
+    napi_set_named_property(env, result, name, value);
+}
+
+static napi_value compact_result(napi_env env, session_work_t *work) {
+    const metask_agentcore_compact_result_v1 *compact = &work->compact;
+    napi_value result, value;
+    napi_create_object(env, &result);
+    napi_create_uint32(env, compact->outcome_code, &value);
+    napi_set_named_property(env, result, "outcomeCode", value);
+    set_bigint(env, result, "beforeContextTokens", compact->before_context_tokens);
+    set_bigint(env, result, "afterContextTokens", compact->after_context_tokens);
+    set_bigint(env, result, "inputTokens", compact->input_tokens);
+    set_bigint(env, result, "outputTokens", compact->output_tokens);
+    set_bigint(env, result, "cacheReadInputTokens", compact->cache_read_input_tokens);
+    set_bigint(env, result, "cacheCreationInputTokens", compact->cache_creation_input_tokens);
+    set_bigint(env, result, "windowTokens", compact->window_tokens);
+    set_bigint(env, result, "manualCompactThreshold", compact->manual_compact_threshold);
+    napi_create_uint32(env, compact->transcript_outcome_code, &value);
+    napi_set_named_property(env, result, "transcriptOutcomeCode", value);
+    napi_create_uint32(env, compact->transcript_error_code, &value);
+    napi_set_named_property(env, result, "transcriptErrorCode", value);
+    napi_create_string_utf8(env, work->diagnostic.ptr ? (const char *)work->diagnostic.ptr : "",
+                            (size_t)work->diagnostic.len, &value);
+    napi_set_named_property(env, result, "diagnostic", value);
+    return result;
+}
+
+static napi_value mcp_work_result(napi_env env, session_work_t *work) {
+    if (work->status != METASK_AGENTCORE_STATUS_OK) {
+        throw_status(env, work->operation, work->status, &work->diagnostic);
+        return NULL;
+    }
+    g_api->buffer_release(&work->diagnostic);
+    napi_value result, disposition;
+    if (work->kind == WORK_MCP_REFRESH) {
+        napi_create_bigint_uint64(env, work->generation, &result);
+        return result;
+    }
+    const metask_agentcore_mcp_apply_report_v1 *report = &work->mcp.report;
+    napi_create_object(env, &result);
+    napi_create_uint32(env, report->disposition_code, &disposition);
+    napi_set_named_property(env, result, "dispositionCode", disposition);
+    set_bigint(env, result, "desiredRevision", report->desired_revision);
+    set_bigint(env, result, "activeRevision", report->active_revision);
+    set_bigint(env, result, "catalogGeneration", report->catalog_generation);
+    return result;
+}
+
+static void session_work_complete(napi_env env, napi_value callback, void *context, void *data) {
+    session_work_t *work = data;
+    if (!env) {
+        g_api->buffer_release(&work->output);
+        g_api->buffer_release(&work->diagnostic);
+    } else {
+        napi_value result = NULL;
+        if (work->kind == WORK_COMPACT) {
+            work->session->running = 0;
+            work->session->compact_id = 0;
+            if (work->status == METASK_AGENTCORE_STATUS_OK) {
+                result = compact_result(env, work);
+                g_api->buffer_release(&work->diagnostic);
+            } else throw_status(env, work->operation, work->status, &work->diagnostic);
+        } else {
+            if (work->kind == WORK_MCP_REFRESH || work->kind == WORK_MCP_APPLY)
+                result = mcp_work_result(env, work);
+            else result = json_output(env, work->operation, work->status, &work->output, &work->diagnostic);
+            if (result && work->kind == WORK_CATALOG) result = catalog_result(env, work->runtime, &work->query, result);
+            work->runtime->transfers--;
+        }
+        if (result) napi_resolve_deferred(env, work->deferred, result);
+        else {
+            napi_value error;
+            napi_get_and_clear_last_exception(env, &error);
+            napi_reject_deferred(env, work->deferred, error);
+        }
+        napi_delete_reference(env, work->owner);
+    }
+    free_session_work(work);
+}
+
+static THREAD_RESULT session_work_thread(void *arg) {
+    session_work_t *work = arg;
+    runtime_t *runtime = work->runtime;
+    napi_threadsafe_function completion = work->completion;
+    if (work->kind == WORK_COMPACT) {
+        work->status = g_api->session_control->compact(work->session->handle, work->operation_id,
+                                                       &work->compact, &work->diagnostic);
+    } else if (work->kind == WORK_MCP_REFRESH) {
+        work->status = g_api->mcp->refresh(work->runtime->handle, &work->generation, &work->diagnostic);
+    } else if (work->kind == WORK_MCP_APPLY) {
+        work->status = g_api->mcp->apply_configuration(work->runtime->handle, &work->mcp.configuration,
+                                                       &work->mcp.report, &work->diagnostic);
+    } else if (work->kind == WORK_CATALOG) {
+        work->status = g_api->skill->resolve_catalog(work->runtime->handle, &work->query.value, &work->query.handle,
+                                                      &work->output, &work->diagnostic);
+    } else {
+        work->status = work->transfer(work->runtime->handle, view_of(&work->request), &work->output, &work->diagnostic);
+    }
+    napi_status queued = napi_call_threadsafe_function(completion, work, napi_tsfn_blocking);
+    if (queued != napi_ok) session_work_complete(NULL, NULL, NULL, work);
+    if (queued != napi_closing) napi_release_threadsafe_function(completion, napi_tsfn_release);
+    thread_finished(runtime);
+    return THREAD_DONE;
+}
+
+static napi_value session_abort_compact(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (!session) return NULL;
+    uint64_t id;
+    if (!get_u64(env, argc < 2 ? NULL : argv[1], "operationId", &id)) return NULL;
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    uint32_t status = g_api->session_control->abort_compact(session->handle, id, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "session_control.abort_compact", status, &diagnostic);
+    else g_api->buffer_release(&diagnostic);
+    return NULL;
+}
+
+static napi_value start_session_work(napi_env env, napi_callback_info info, const char *operation, work_kind_t kind,
+                                     metask_agentcore_json_request_fn_v1 transfer) {
+    size_t argc = 2;
+    napi_value argv[2], name, promise;
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_work_t *work = calloc(1, sizeof(*work));
+    if (!work) {
+        throw_status(env, operation, METASK_AGENTCORE_STATUS_OUT_OF_MEMORY, NULL);
+        return NULL;
+    }
+    work->operation = operation;
+    work->kind = kind;
+    if (kind != WORK_COMPACT) {
+        work->transfer = transfer;
+        if (kind == WORK_CATALOG) {
+            if (!get_catalog_query(env, argv[1], &work->query)) goto fail;
+        } else if (kind == WORK_MCP_APPLY) {
+            if (!get_mcp_servers(env, argv[1], &work->mcp.configuration) ||
+                !get_required_u64(env, argv[1], "desiredRevision", &work->mcp.configuration.desired_revision)) goto fail;
+        } else if (kind == WORK_TRANSFER && !get_string(env, argv[1], &work->request)) goto fail;
+        work->runtime = get_runtime(env, argv[0]);
+        if (!work->runtime) goto fail;
+    } else {
+        work->session = get_session(env, argv[0]);
+        if (!work->session) goto fail;
+        work->runtime = work->session->runtime;
+        if (work->session->running) {
+            throw_status(env, operation, METASK_AGENTCORE_STATUS_BUSY, NULL);
+            goto fail;
+        }
+        if (!get_u64(env, argc < 2 ? NULL : argv[1], "operationId", &work->operation_id)) goto fail;
+        work->compact.struct_size = sizeof(work->compact);
+    }
+    if (napi_create_string_utf8(env, operation, NAPI_AUTO_LENGTH, &name) != napi_ok ||
+        napi_create_reference(env, argv[0], 1, &work->owner) != napi_ok ||
+        napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, NULL, NULL, NULL,
+                                        session_work_complete, &work->completion) != napi_ok ||
+        napi_create_promise(env, &work->deferred, &promise) != napi_ok) {
+        throw_status(env, operation, METASK_AGENTCORE_STATUS_INTERNAL_ERROR, NULL);
+        goto fail;
+    }
+    if (kind != WORK_COMPACT) work->runtime->transfers++;
+    else {
+        work->session->compact_id = work->operation_id;
+        work->session->running = 1;
+    }
+    thread_started(work->runtime);
+    if (spawn_detached_thread(session_work_thread, work, 8 * 1024 * 1024)) {
+        thread_finished(work->runtime);
+        napi_release_threadsafe_function(work->completion, napi_tsfn_abort);
+        work->status = METASK_AGENTCORE_STATUS_INTERNAL_ERROR;
+        session_work_complete(env, NULL, NULL, work);
+    }
+    return promise;
+fail:
+    if (work->completion) napi_release_threadsafe_function(work->completion, napi_tsfn_abort);
+    if (work->owner) napi_delete_reference(env, work->owner);
+    free_session_work(work);
+    return NULL;
+}
+
+static napi_value runtime_refresh_mcp(napi_env env, napi_callback_info info) {
+    return start_session_work(env, info, "mcp.refresh", WORK_MCP_REFRESH, NULL);
+}
+
+static napi_value runtime_apply_mcp_configuration(napi_env env, napi_callback_info info) {
+    return start_session_work(env, info, "mcp.apply_configuration", WORK_MCP_APPLY, NULL);
+}
+
+static napi_value session_compact(napi_env env, napi_callback_info info) {
+    return start_session_work(env, info, "session_control.compact", WORK_COMPACT, NULL);
+}
+
+static napi_value skill_resolve_catalog(napi_env env, napi_callback_info info) {
+    return start_session_work(env, info, "skill.resolve_catalog", WORK_CATALOG, NULL);
+}
+
+static napi_value runtime_transcript_import_session(napi_env env, napi_callback_info info) {
+    return start_session_work(env, info, "transcript.import_session", WORK_TRANSFER, g_api->transcript->import_session);
+}
+
+static napi_value runtime_transcript_export_session(napi_env env, napi_callback_info info) {
+    return start_session_work(env, info, "transcript.export_session", WORK_TRANSFER, g_api->transcript->export_session);
 }
 
 /* sessionSubmit(session, runId, inputId, text) -> receipt sequence */
@@ -1910,17 +3342,18 @@ static napi_value session_submit(napi_env env, napi_callback_info info) {
     session_t *session = get_session(env, argv[0]);
     if (session == NULL) return NULL;
     uint64_t run_id = 0;
-    int64_t input_id = 0;
+    uint64_t input_id = 0;
     owned_t text;
-    if (argc < 4 || !get_run_id(env, argv[1], &run_id) || napi_get_value_int64(env, argv[2], &input_id) != napi_ok) {
+    if (argc < 4) {
         napi_throw_type_error(env, NULL, "expected (session, runId, inputId, text)");
         return NULL;
     }
+    if (!get_u64(env, argv[1], "runId", &run_id) || !get_u64(env, argv[2], "inputId", &input_id)) return NULL;
     if (!get_string(env, argv[3], &text)) return NULL;
     metask_agentcore_submitted_input_v1 input;
     memset(&input, 0, sizeof(input));
     input.struct_size = (uint32_t)sizeof(input);
-    input.input_id = (uint64_t)input_id;
+    input.input_id = input_id;
     input.text = view_of(&text);
     metask_agentcore_input_receipt_v1 receipt;
     memset(&receipt, 0, sizeof(receipt));
@@ -2041,6 +3474,122 @@ static napi_value session_set_route(napi_env env, napi_callback_info info) {
     return json_output(env, "session.set_route", status, &output, &diagnostic);
 }
 
+static napi_value session_query(napi_env env, napi_callback_info info, const char *operation,
+                                metask_agentcore_session_describe_fn_v1 fn) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (!session) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {0}, diagnostic = {0};
+    uint32_t status = fn(session->handle, &output, &diagnostic);
+    return json_output(env, operation, status, &output, &diagnostic);
+}
+
+static napi_value session_json_request(napi_env env, napi_callback_info info, const char *operation,
+                                       metask_agentcore_session_json_request_fn_v1 fn) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "session and request are required"); return NULL; }
+    session_t *session = get_session(env, argv[0]);
+    if (!session) return NULL;
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {0}, diagnostic = {0};
+    uint32_t status = fn(session->handle, view_of(&request), &output, &diagnostic);
+    free(request.ptr);
+    return json_output(env, operation, status, &output, &diagnostic);
+}
+
+static napi_value team_describe(napi_env env, napi_callback_info info) {
+    return session_query(env, info, "team.describe", g_api->team->describe);
+}
+
+static napi_value team_poll(napi_env env, napi_callback_info info) {
+    return session_query(env, info, "team.poll", g_api->team->poll);
+}
+
+static napi_value team_deliver_message(napi_env env, napi_callback_info info) {
+    return session_json_request(env, info, "team.deliver_message", g_api->team->deliver_message);
+}
+
+static napi_value team_read_inbox(napi_env env, napi_callback_info info) {
+    return session_json_request(env, info, "team.read_inbox", g_api->team->read_inbox);
+}
+
+static napi_value team_take_spawn(napi_env env, napi_callback_info info) {
+    return session_json_request(env, info, "team.take_spawn", g_api->team->take_spawn);
+}
+
+static napi_value goal_get(napi_env env, napi_callback_info info) {
+    return session_query(env, info, "goal.get", g_api->goal->get);
+}
+
+static napi_value goal_set(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    metask_agentcore_goal_set_v1 request = { .struct_size = sizeof(request) };
+    owned_t objective;
+    if (!session || !get_u64(env, argv[2], "tokenBudget", &request.token_budget) ||
+        !get_string(env, argv[1], &objective)) return NULL;
+    request.objective = view_of(&objective);
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    uint32_t status = g_api->goal->set(session->handle, &request, &diagnostic);
+    free(objective.ptr);
+    if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "goal.set", status, &diagnostic);
+    else g_api->buffer_release(&diagnostic);
+    return NULL;
+}
+
+static napi_value goal_update(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (!session) return NULL;
+    metask_agentcore_goal_update_v1 update = { .struct_size = sizeof(update) };
+    napi_valuetype type;
+    if (napi_typeof(env, argv[3], &type) != napi_ok) return NULL;
+    if (type != napi_undefined) {
+        if (napi_get_value_uint32(env, argv[3], &update.action_code) != napi_ok) return NULL;
+        update.fields |= METASK_AGENTCORE_GOAL_FIELD_ACTION;
+    }
+    if (napi_typeof(env, argv[2], &type) != napi_ok) return NULL;
+    if (type != napi_undefined) {
+        if (!get_u64(env, argv[2], "tokenBudget", &update.token_budget)) return NULL;
+        update.fields |= METASK_AGENTCORE_GOAL_FIELD_TOKEN_BUDGET;
+    }
+    owned_t objective = {0};
+    if (napi_typeof(env, argv[1], &type) != napi_ok) return NULL;
+    if (type != napi_undefined) {
+        if (!get_string(env, argv[1], &objective)) return NULL;
+        update.objective = view_of(&objective);
+        update.fields |= METASK_AGENTCORE_GOAL_FIELD_OBJECTIVE;
+    }
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    uint32_t status = g_api->goal->update(session->handle, &update, &diagnostic);
+    free(objective.ptr);
+    if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "goal.update", status, &diagnostic);
+    else g_api->buffer_release(&diagnostic);
+    return NULL;
+}
+
+static napi_value goal_clear(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (!session) return NULL;
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    uint32_t status = g_api->goal->clear(session->handle, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "goal.clear", status, &diagnostic);
+    else g_api->buffer_release(&diagnostic);
+    return NULL;
+}
+
 static napi_value session_describe(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -2115,13 +3664,14 @@ static uint32_t checkpoint_write(void *ctx, metask_agentcore_bytes_view_v1 bytes
 
 static napi_value session_export(napi_env env, napi_callback_info info, const char *operation,
                                  metask_agentcore_session_export_checkpoint_fn_v1 fn) {
-    size_t argc = 1;
-    napi_value argv[1];
+    size_t argc = 2;
+    napi_value argv[2];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    metask_agentcore_checkpoint_limits_v1 limits;
+    if (!get_checkpoint_limits(env, argv[1], &limits)) return NULL;
     session_t *session = get_session(env, argv[0]);
     if (session == NULL) return NULL;
     checkpoint_output_t output = {0};
-    metask_agentcore_checkpoint_limits_v1 limits = checkpoint_limits();
     metask_agentcore_checkpoint_sink_v1 sink;
     memset(&sink, 0, sizeof(sink));
     sink.struct_size = (uint32_t)sizeof(sink);
@@ -2366,7 +3916,7 @@ static napi_value session_destroy(napi_env env, napi_callback_info info) {
     session_unregister(session->runtime, session);
     session->destroyed = 1;
     session->handle = NULL;
-    napi_release_threadsafe_function(session->tsfn, napi_tsfn_release);
+    session_release_dispatch(env, session, napi_tsfn_release);
     return NULL;
 }
 
@@ -2398,7 +3948,7 @@ static void lifecycle_complete(napi_env env, napi_status completion, void *raw) 
             session_unregister(work->session->runtime, work->session);
             work->session->destroyed = 1;
             work->session->handle = NULL;
-            napi_release_threadsafe_function(work->session->tsfn, napi_tsfn_release);
+            session_release_dispatch(env, work->session, napi_tsfn_release);
         }
         napi_value value;
         napi_get_undefined(env, &value);
@@ -2443,24 +3993,45 @@ static napi_value session_lifecycle_async(napi_env env, napi_callback_info info)
     return promise;
 }
 
-/* completeCall(pendingExternal, status, text?) answers a tool call or UI request. */
 static napi_value complete_call(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value argv[3];
+    size_t argc = 4;
+    napi_value argv[4];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     void *data = NULL;
-    uint32_t status = 0;
+    uint32_t status = 0, media = 0;
     owned_t text;
-    if (napi_get_value_external(env, argv[0], &data) != napi_ok || data == NULL ||
+    if (argc < 3 || napi_get_value_external(env, argv[0], &data) != napi_ok || data == NULL ||
+        (argc == 4 && napi_get_value_uint32(env, argv[3], &media) != napi_ok) ||
         napi_get_value_uint32(env, argv[1], &status) != napi_ok || !get_string(env, argv[2], &text)) {
         napi_throw_type_error(env, NULL, "invalid completion");
         return NULL;
     }
-    pending_finish((pending_t *)data, status, text);
+    pending_finish_media((pending_t *)data, status, text, media);
     return NULL;
 }
 
 /* load(path) -> ABI revision */
+static const char *missing_operation(const metask_agentcore_api_v1 *api) {
+    if (!api || (uintptr_t)api % sizeof(void *) || api->struct_size != sizeof(*api) ||
+        api->abi_version != METASK_AGENTCORE_ABI_V1 || api->abi_revision != METASK_AGENTCORE_ABI_REVISION) return NULL;
+    const metask_agentcore_skill_api_v1 *skill = api->skill;
+    const metask_agentcore_goal_api_v1 *goal = api->goal;
+    const metask_agentcore_mcp_api_v1 *mcp = api->mcp;
+    const metask_agentcore_team_api_v1 *team = api->team;
+    if ((uintptr_t)team % sizeof(void *)) return NULL;
+    if (!team || team->struct_size < sizeof(*team) || !team->describe || !team->poll || !team->deliver_message ||
+        !team->read_inbox || !team->take_spawn) return "the library lacks a required Team operation";
+    if ((uintptr_t)mcp % sizeof(void *)) return NULL;
+    if (!mcp || mcp->struct_size < sizeof(*mcp) || !mcp->refresh || !mcp->apply_configuration ||
+        !mcp->update_selection || !mcp->describe) return "the library lacks a required MCP operation";
+    if ((uintptr_t)skill % sizeof(void *) || (uintptr_t)goal % sizeof(void *)) return NULL;
+    if (!skill || skill->struct_size < sizeof(*skill) || !skill->resolve_catalog || !skill->release_catalog ||
+        !skill->bind_policy || !skill->set_overrides) return "the library lacks a required Skill operation";
+    if (!goal || goal->struct_size < sizeof(*goal) || !goal->get || !goal->set || !goal->update || !goal->clear)
+        return "the library lacks a required Goal operation";
+    return NULL;
+}
+
 static napi_value load_library(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -2488,7 +4059,12 @@ static napi_value load_library(napi_env env, napi_callback_info info) {
         const metask_agentcore_api_v1 *api = (const metask_agentcore_api_v1 *)get_api(METASK_AGENTCORE_ABI_V1_EXTENSIONS);
         if (api == NULL) api = (const metask_agentcore_api_v1 *)get_api(METASK_AGENTCORE_ABI_V1);
         if (!metask_agentcore_api_v1_is_compatible(api)) {
+            const char *missing = missing_operation(api);
             close_library(library);
+            if (missing) {
+                napi_throw_error(env, "UNSUPPORTED", missing);
+                return NULL;
+            }
             char message[96];
             snprintf(message, sizeof message,
                      "library does not provide AgentCore ABI v1 revision %u with the expected layout",
@@ -2514,13 +4090,37 @@ NAPI_MODULE_INIT() {
 #ifdef _WIN32
     if (!load_host_api()) return NULL;
 #endif
+    mcp_js_env = env;
     EXPORT("load", load_library);
     EXPORT("runtimeCreate", runtime_create);
+    EXPORT("runtimeCheckClose", runtime_check_close);
     EXPORT("runtimeDestroy", runtime_destroy);
+    EXPORT("skillResolveCatalog", skill_resolve_catalog);
+    EXPORT("skillReleaseCatalog", skill_release_catalog);
+    EXPORT("skillBindPolicy", skill_bind_policy);
+    EXPORT("skillSetOverrides", skill_set_overrides);
+    EXPORT("goalGet", goal_get);
+    EXPORT("goalSet", goal_set);
+    EXPORT("goalUpdate", goal_update);
+    EXPORT("goalClear", goal_clear);
+    EXPORT("teamDescribe", team_describe);
+    EXPORT("teamPoll", team_poll);
+    EXPORT("teamDeliverMessage", team_deliver_message);
+    EXPORT("teamReadInbox", team_read_inbox);
+    EXPORT("teamTakeSpawn", team_take_spawn);
     EXPORT("runtimeConnectConfigured", runtime_connect_configured);
     EXPORT("runtimeDescribeMcp", runtime_describe_mcp);
+    EXPORT("runtimeRefreshMcp", runtime_refresh_mcp);
+    EXPORT("runtimeApplyMcpConfiguration", runtime_apply_mcp_configuration);
+    EXPORT("sessionUpdateMcpSelection", session_update_mcp_selection);
+    EXPORT("completeMcp", complete_mcp);
+    EXPORT("writeMcp", write_mcp);
+    EXPORT("writeHost", write_host);
     EXPORT("runtimeTranscriptListSessions", runtime_transcript_list_sessions);
     EXPORT("runtimeTranscriptReadMessages", runtime_transcript_read_messages);
+    EXPORT("runtimeTranscriptImportSession", runtime_transcript_import_session);
+    EXPORT("runtimeTranscriptExportSession", runtime_transcript_export_session);
+    EXPORT("runtimeTranscriptImportProgress", runtime_transcript_import_progress);
     EXPORT("runtimeTranscriptResolveSessionId", runtime_transcript_resolve_session_id);
     EXPORT("runtimeTranscriptRenameSession", runtime_transcript_rename_session);
     EXPORT("runtimeTranscriptSetArchived", runtime_transcript_set_archived);
@@ -2536,6 +4136,9 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionTableTails", session_table_tails);
     EXPORT("transcriptTableHasImportProgress", transcript_table_has_import_progress);
     EXPORT("sessionSubmit", session_submit);
+    EXPORT("sessionCompact", session_compact);
+    EXPORT("sessionAbortCompact", session_abort_compact);
+    EXPORT("sessionUpdatePermissionRules", session_update_permission_rules);
     EXPORT("sessionUpdateCredential", session_update_credential);
     EXPORT("sessionDescribe", session_describe);
     EXPORT("sessionRenameSession", session_rename_session);

@@ -15,6 +15,7 @@
 //! names the wiring point.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const types = @import("types.zig");
 
 const Role = types.Role;
@@ -193,7 +194,7 @@ pub const Candidates = struct {
 /// Parse the text of a `teamwork` object. Strings in the result live in
 /// `arena`.
 pub fn parse(arena: std.mem.Allocator, text: []const u8, diag: ?*Diagnostic) ParseError!Layer {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
     };
@@ -744,4 +745,12 @@ test "config: a launched manager needs its own cost allowance below the cap" {
     try testing.expectError(error.InvalidManagerBudget, load(a, "{\"enabled\":true,\"budget_usd\":5,\"manager_budget_usd\":0," ++ manager ++ "}"));
     try testing.expectError(error.ExternalManagerWallclockOnly, load(a, "{\"enabled\":true,\"budget_usd\":5,\"manager_budget_usd\":1,\"seats\":{\"manager\":{\"harness\":\"claude_code\",\"command\":\"" ++ abs_claude ++ "\",\"budget_enforcement\":\"wallclock_only\",\"wallclock_seconds\":60}}}"));
     try testing.expectError(error.WrongType, load(a, "{\"manager_budget_usd\":\"1\"}"));
+}
+
+test "config: rejects teamwork JSON nested 300 levels deep" {
+    var arena = arenaFixture();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const deep = try json_depth.nested(a, "{\"enabled\":true,\"x\":", 300, "}");
+    try testing.expectError(error.InvalidJson, load(a, deep));
 }

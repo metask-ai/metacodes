@@ -46,7 +46,7 @@
       "package_sha256": "36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9",
       "path": "bin/busybox-windows-x86_64.exe",
       "revision": "FRP-6354-g5f09fb446",
-      "sha256": "36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9",
+      "sha256": "24888139b2d1dc755d4dab3ad40beacebdc94c5097d1965e8c6aeb0b3a428832",
       "source": "https://frippery.org/files/busybox/busybox-w32-FRP-6354-g5f09fb446.tgz",
       "targets": [
         "aarch64-windows",

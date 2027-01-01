@@ -238,6 +238,20 @@ var started_as: ?[]const u8 = null;
 
 var forwarded_as: ?[]const u8 = null;
 
+var kg_service_capable = false;
+
+pub fn markKgServiceCapable() void {
+    kg_service_capable = true;
+}
+
+pub fn isKgServiceCapable() bool {
+    return kg_service_capable;
+}
+
+pub fn resetKgServiceCapableForTest() void {
+    kg_service_capable = false;
+}
+
 pub fn recordForwardedCommand(allocator: std.mem.Allocator) void {
     const paths = @import("platform").paths;
     const name = allocator.dupe(u8, paths.invokedCommandEnv() orelse return) catch return;

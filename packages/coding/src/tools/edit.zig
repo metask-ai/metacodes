@@ -46,10 +46,14 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     // again before writing. Requiring ReadState here would reintroduce a model
     // round trip after the deterministic host rewrite and can reject a valid
     // recovery even though its stronger source check is already authoritative.
+    try filesystem.checkPathLength(ctx, file_path);
+    try filesystem.expectRegularOrMissing(ctx, file_path);
     if (ctx.project_edit_mode != .whole_file_exact) {
         if (ctx.read_state) |rs| {
             const st = filesystem.statPath(ctx, file_path) catch |err| {
+                if (err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong) return err;
                 if (filesystem.enabled(ctx)) return err;
+                if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, file_path);
                 return error.FileNotFound;
             };
             const rec = rs.get(file_path) orelse return error.NotRead;
@@ -91,8 +95,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const new_stripped = try stripLineNumberPrefix(new_unesc, allocator);
     defer allocator.free(new_stripped);
 
-    const fd = filesystem.openRead(ctx, file_path) catch |err| {
-        if (err == error.NotRegularFile or filesystem.enabled(ctx)) return err;
+    const fd = filesystem.openReadForWrite(ctx, file_path) catch |err| {
+        if (err == error.NotRegularFile or err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong or filesystem.enabled(ctx)) return err;
+        if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, file_path);
+        if (pfs.lastErrnoIs(.ISDIR)) return filesystem.refuseDirectory(ctx, file_path, false);
         return error.FileNotFound;
     };
     var read_file = filesystem.describeOpened(ctx, fd) catch |err| {
@@ -182,7 +188,12 @@ fn finalizeWrite(
     try @import("comment_check.zig").checkFile(ctx, file_path, old_content, content);
     try filesystem.expectSameFile(ctx, file_path, read_file);
     const write_fd = filesystem.openForReplace(ctx, "Edit", file_path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, false) catch |err| {
+        if (err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong) return err;
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
+        const errno_raw = pfs.lastErrno();
+        if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, file_path);
+        if (pfs.lastErrnoIs(.ISDIR)) return filesystem.refuseDirectory(ctx, file_path, false);
+        _ = filesystem.formatWriteErrnoDetail(ctx, file_path, errno_raw);
         return error.WriteError;
     };
     defer _ = pfs.close(write_fd);
@@ -1118,4 +1129,25 @@ test "Edit of a FIFO returns an error at once" {
     const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .error_detail = &detail };
     try std.testing.expectError(error.NotRegularFile, execute(&ctx, "{\"file_path\":\"pipe.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}"));
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
+}
+
+test "Edit of a directory reports directory error before NotRead" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "adir");
+    const dir_path = try std.fs.path.join(a, &.{ root, "adir" });
+    defer a.free(dir_path);
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .read_state = &rs, .error_detail = &detail };
+    try std.testing.expectError(error.IsADirectory, execute(&ctx, "{\"file_path\":\"adir\",\"old_string\":\"a\",\"new_string\":\"b\"}"));
+    const expected = try std.fmt.allocPrint(a, "'{s}' is a directory, not a file: pass the path of a file in it.", .{dir_path});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, detail.?);
 }

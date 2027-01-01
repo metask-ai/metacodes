@@ -579,11 +579,12 @@ pub const Environment = struct {
     fn metadata(raw: *const anyopaque, name: []const u8) ?core.tools.ToolMeta {
         const self: *const Environment = @ptrCast(@alignCast(raw));
         return switch (self.resolveTool(name)) {
-            .mcp => .{
+            .mcp => |entry| .{
                 .kind = .external,
                 .category = .execute,
                 .replay = .never,
                 .prefetch_safe = false,
+                .read_only_hint = canonical.isReadOnlyAnnotationsJson(entry.tool.annotations_json),
             },
             .base => self.base_dispatcher.metadata(name),
         };

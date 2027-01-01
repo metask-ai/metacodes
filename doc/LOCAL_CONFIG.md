@@ -377,7 +377,8 @@ Offline management commands:
   root has active project rules (what `update` and `install --upgrade` use to
   decide whether to download the new version's kernel).
 - `metacodes lean install [--from <path>]`: download and verify the pinned Lean
-  kernel, or install from a local unpacked directory or archive matching this
+  kernel (writing live progress lines to stderr during network downloads), or
+  install from a local unpacked directory or archive matching this
   build's pin. Development builds without an archive pin reject network
   downloads and unpinned archives and ask for `--from <dir>` (or the
   `METACODES_LEAN_KERNEL_PATH` / `METACODES_LEAN_KERNEL_SHA256` pair). When a
@@ -583,7 +584,11 @@ At start, metacodes takes the first of these that applies:
    looked up there: in the list the gateway serves, or in the copy kept on
    this machine when that cannot be fetched, then in OpenRouter's. When no
    list has it, the terminal UI passes it over too and says why in red under
-   its banner; `-p` and `serve` stop and say what to do.
+   its banner; `-p` and `serve` stop and say what to do. One exception: when
+   the gateway no longer offers a Metask default and neither `--model` nor
+   `METACODES_MODEL` in the shell names a model, `-p` and `serve` continue on
+   the newer batch of the same model, or on the stored model when there is
+   none, with a warning.
 5. **A Metask sign-in**: `--api-key`, `METASK_API_KEY` in the shell, a key in
    `auth.json`, or the Metask session `metacodes login` (or `/login`) stored
    in `oauth/metask.json`; a key comes before the session. `METASK_API_KEY` in this
@@ -819,7 +824,8 @@ that still apply in every mode, are in [doc/API.md](API.md#permission-modes-at-s
 The Rust TUI picks dark or light colors from the terminal background.
 `--no-theme` draws without colors and with ASCII rules, and `NO_COLOR=1` draws
 without colors. A `theme` key at the top level of `config.json` is ignored
-with one startup notice that names the file.
+without a notice, except `mono` and `monochrome`, which print one startup
+notice naming the file, `--no-theme`, and `NO_COLOR=1`.
 
 ## `permission_rules` in `config.json`
 

@@ -8,12 +8,15 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 if os.environ.get("METACODES_PY_SDK_TEST_INSTALLED") != "1":
     sys.path.insert(0, str(ROOT / "sdk/python/src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from metacodes import _native as n  # noqa: E402
+from mock_provider import MockProvider  # noqa: E402
 
 
 def permission_cases():
@@ -98,3 +101,45 @@ class SetRouteFixtureTest(unittest.TestCase):
             n.PROVIDERS["openai"], n.OPENAI_PROTOCOL_RESPONSES, fixture["base_url"], fixture["api_key"], fixture["model"], backend._request()
         )
         self.assertEqual(json.dumps(request), json.dumps(fixture))
+
+
+class MockProviderBindTest(unittest.TestCase):
+    def test_mock_provider_bind_skips_reverse_dns_lookup(self):
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("unexpected reverse DNS lookup")):
+            with MockProvider([("text", "ok")]) as provider:
+                self.assertTrue(provider.base_url.startswith("http://127.0.0.1:"))
+
+
+class AgentCoreErrorRefusalTest(unittest.TestCase):
+    def test_ambiguous_session_error_lists_candidates(self):
+        err = n.AgentCoreError(
+            "transcript.resolve_session_id",
+            4,
+            "multiple sessions matched",
+            {
+                "error": "ambiguous_session",
+                "query": "fix",
+                "total": 4,
+                "candidates": [
+                    {"session_id": "s-1", "display_label": "Fix login", "match_reason": "title_prefix"},
+                    {"session_id": "s-2", "title": "Fix cache", "match_reason": "id_prefix"},
+                ],
+                "truncated_count": 2,
+            },
+        )
+        msg = str(err)
+        self.assertIn("s-1 (Fix login, title_prefix)", msg)
+        self.assertIn("s-2 (Fix cache, id_prefix)", msg)
+        self.assertIn("(+2 more)", msg)
+        self.assertEqual(err.refusal["error"], "ambiguous_session")
+
+    def test_no_matching_session_error_reports_query_and_total(self):
+        err = n.AgentCoreError(
+            "transcript.resolve_session_id",
+            4,
+            "",
+            {"error": "no_matching_session", "query": "missing", "total": 3},
+        )
+        msg = str(err)
+        self.assertIn("query='missing'", msg)
+        self.assertIn("total=3", msg)

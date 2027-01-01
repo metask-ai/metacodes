@@ -51,6 +51,7 @@
 
 const std = @import("std");
 const msg = @import("metacodes-kernel").message;
+const tools_mod = @import("../tools.zig");
 const tool_exec = @import("tool_exec.zig");
 const verification_progress = @import("verification_progress.zig");
 const delivery_cadence = @import("delivery_cadence.zig");
@@ -120,6 +121,7 @@ pub const Key = u64;
 const CALL_DOMAIN = "C";
 const ACTION_DOMAIN = "A";
 const OBSERVATION_DOMAIN = "O";
+const QUERY_OBSERVATION_DOMAIN = "Q";
 
 /// Numeric result fields that describe the host's own handling of a call
 /// rather than anything about the world. Their digits are left out of the key;
@@ -158,8 +160,7 @@ pub fn actionKey(name: []const u8, input: []const u8) Key {
     return h.final();
 }
 
-pub fn observationKey(name: []const u8, content: []const u8) Key {
-    var h = keyed(OBSERVATION_DOMAIN, name);
+fn updateNormalizedObservation(h: *std.hash.Wyhash, content: []const u8) void {
     var rest = content;
     while (rest.len > 0) {
         var at: ?usize = null;
@@ -175,37 +176,199 @@ pub fn observationKey(name: []const u8, content: []const u8) Key {
             h.update(rest);
             break;
         };
-        // Keep the field name, drop its digits.
         var end = start + field_len;
         while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
         h.update(rest[0 .. start + field_len]);
         rest = rest[end..];
     }
+}
+
+pub fn observationKey(name: []const u8, content: []const u8) Key {
+    var h = keyed(OBSERVATION_DOMAIN, name);
+    updateNormalizedObservation(&h, content);
     return h.final();
 }
 
-/// One counted slot as the policy sees it (Lean `Slot`).
+fn hashCanonicalLen(h: *std.hash.Wyhash, len: usize) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, @intCast(len), .little);
+    h.update(&buf);
+}
+
+fn hashCanonicalJson(h: *std.hash.Wyhash, value: std.json.Value, depth: u8) bool {
+    if (depth > 32) return false;
+    switch (value) {
+        .null => h.update("n"),
+        .bool => |flag| h.update(if (flag) "T" else "F"),
+        .integer => |n| {
+            h.update("i");
+            var buf: [32]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return false;
+            hashCanonicalLen(h, text.len);
+            h.update(text);
+        },
+        .float => |f| {
+            h.update("f");
+            var buf: [64]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d}", .{f}) catch return false;
+            hashCanonicalLen(h, text.len);
+            h.update(text);
+        },
+        .number_string => |s| {
+            h.update("d");
+            hashCanonicalLen(h, s.len);
+            h.update(s);
+        },
+        .string => |s| {
+            h.update("s");
+            hashCanonicalLen(h, s.len);
+            h.update(s);
+        },
+        .array => |arr| {
+            h.update("[");
+            hashCanonicalLen(h, arr.items.len);
+            for (arr.items) |item| {
+                if (!hashCanonicalJson(h, item, depth + 1)) return false;
+            }
+            h.update("]");
+        },
+        .object => |obj| {
+            var order: [128]usize = undefined;
+            const count = obj.count();
+            if (count > order.len) return false;
+            const keys = obj.keys();
+            const vals = obj.values();
+            for (0..count) |i| order[i] = i;
+            var i: usize = 1;
+            while (i < count) : (i += 1) {
+                const cur = order[i];
+                var j = i;
+                while (j > 0 and std.mem.order(u8, keys[order[j - 1]], keys[cur]) == .gt) : (j -= 1) {
+                    order[j] = order[j - 1];
+                }
+                order[j] = cur;
+            }
+            h.update("{");
+            hashCanonicalLen(h, count);
+            for (order[0..count]) |idx| {
+                h.update("k");
+                hashCanonicalLen(h, keys[idx].len);
+                h.update(keys[idx]);
+                if (!hashCanonicalJson(h, vals[idx], depth + 1)) return false;
+            }
+            h.update("}");
+        },
+    }
+    return true;
+}
+
+fn updateNormalizedInput(h: *std.hash.Wyhash, input: []const u8) void {
+    var buf: [8192]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), input, .{}) catch {
+        h.update("?");
+        return;
+    };
+    defer parsed.deinit();
+    var sub = std.hash.Wyhash.init(0);
+    if (hashCanonicalJson(&sub, parsed.value, 0)) {
+        var digest: [8]u8 = undefined;
+        std.mem.writeInt(u64, &digest, sub.final(), .little);
+        h.update("J");
+        h.update(&digest);
+    } else {
+        h.update("?");
+    }
+}
+
+pub fn queryObservationKey(name: []const u8, input: []const u8, content: []const u8) Key {
+    var h = keyed(QUERY_OBSERVATION_DOMAIN, name);
+    updateNormalizedInput(&h, input);
+    h.update(&.{0});
+    updateNormalizedObservation(&h, content);
+    return h.final();
+}
+
+const BUILTIN_READ_ONLY_QUERY_TOOLS = [_][]const u8{
+    "Read",
+    "Glob",
+    "Grep",
+    "CodeMap",
+    "FindSymbol",
+    "ReadArtifact",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+    "CronList",
+    "WebFetch",
+    "WebSearch",
+    "KgRecall",
+    "KgContext",
+    "FormalAuditTask",
+    "TaskGet",
+    "TaskList",
+    "ToolSearch",
+};
+
+fn isBuiltinReadOnlyQueryTool(name: []const u8) bool {
+    for (BUILTIN_READ_ONLY_QUERY_TOOLS) |allowed| {
+        if (std.mem.eql(u8, name, allowed)) return true;
+    }
+    return false;
+}
+
+pub fn isReadOnlyQueryToolWithContext(
+    name: []const u8,
+    dispatcher: ?tools_mod.ToolDispatcher,
+    dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry,
+) bool {
+    if (dispatcher) |d| {
+        const meta = d.metadata(name) orelse return false;
+        return switch (meta.kind) {
+            .builtin => isBuiltinReadOnlyQueryTool(name),
+            .host => meta.category == .read and meta.replay == .read_only,
+            .external => meta.read_only_hint,
+        };
+    }
+    if (isBuiltinReadOnlyQueryTool(name)) return true;
+    if (dyn_registry) |dyn| return dyn.isMcpReadOnlyHint(name);
+    return false;
+}
+
+pub fn isReadOnlyQueryTool(name: []const u8, dispatcher: ?tools_mod.ToolDispatcher) bool {
+    return isReadOnlyQueryToolWithContext(name, dispatcher, null);
+}
+
 pub const Reading = struct {
     call: Key,
-    /// null: the call failed. There is no non-error result to count.
     evidence: ?Key,
-    /// Borrowed; copied into the stretch for the report.
     name: []const u8,
 };
 
-/// The sensor's view of one executed slot; null when it never ran. Same
-/// "started" rule as the delivery-cadence and check-gate sensors.
-pub fn readSlot(slot: *const tool_exec.Slot) ?Reading {
+pub fn readSlotWithContext(
+    slot: *const tool_exec.Slot,
+    dispatcher: ?tools_mod.ToolDispatcher,
+    dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry,
+) ?Reading {
     if (slot.decision != .run or slot.pending) return null;
     const realized = verification_progress.isRealizedMutation(slot.effect, slot.effect_valid) or
         delivery_cadence.State.fileChangesRealized(slot.*);
     const call = callKey(slot.name, slot.input);
-    // A realized change counts by its action even when the tool also reported
-    // an error (a partial apply): the world did change.
     if (realized) return .{ .call = call, .evidence = actionKey(slot.name, slot.input), .name = slot.name };
     const content = slot.content orelse return null;
     if (slot.is_error) return .{ .call = call, .evidence = null, .name = slot.name };
-    return .{ .call = call, .evidence = observationKey(slot.name, content), .name = slot.name };
+    const evidence = if (isReadOnlyQueryToolWithContext(slot.name, dispatcher, dyn_registry))
+        queryObservationKey(slot.name, slot.input, content)
+    else
+        observationKey(slot.name, content);
+    return .{ .call = call, .evidence = evidence, .name = slot.name };
+}
+
+pub fn readSlotWithDispatcher(slot: *const tool_exec.Slot, dispatcher: ?tools_mod.ToolDispatcher) ?Reading {
+    return readSlotWithContext(slot, dispatcher, null);
+}
+
+pub fn readSlot(slot: *const tool_exec.Slot) ?Reading {
+    return readSlotWithDispatcher(slot, null);
 }
 
 pub const ToolName = struct {
@@ -424,14 +587,25 @@ pub const State = struct {
         self.forgotten +|= self.memory.forgetInvisible(messages, active_start);
     }
 
-    /// Observe one executed batch (before its content moves into the
-    /// conversation). Lean mirror: `observe`.
     pub fn observeSlots(self: *State, slots: []const tool_exec.Slot) Tag {
+        return self.observeSlotsWithDispatcher(slots, null);
+    }
+
+    pub fn observeSlotsWithContext(
+        self: *State,
+        slots: []const tool_exec.Slot,
+        dispatcher: ?tools_mod.ToolDispatcher,
+        dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry,
+    ) Tag {
         var scan = RoundScan{};
         for (slots, 0..) |*slot, index| {
-            if (readSlot(slot)) |reading| self.scanOne(&scan, reading, index);
+            if (readSlotWithContext(slot, dispatcher, dyn_registry)) |reading| self.scanOne(&scan, reading, index);
         }
         return self.closeRound(scan);
+    }
+
+    pub fn observeSlotsWithDispatcher(self: *State, slots: []const tool_exec.Slot, dispatcher: ?tools_mod.ToolDispatcher) Tag {
+        return self.observeSlotsWithContext(slots, dispatcher, null);
     }
 
     /// Same, over readings already taken: reading `i` is slot `i`.
@@ -802,4 +976,372 @@ test "renderStopNotice names the cause, the evidence and how to continue" {
     const stale = try renderStopNotice(testing.allocator, .{ .cause = .stale, .stale_rounds = 8, .tool = .{}, .repeats = 1, .round = 9 });
     defer testing.allocator.free(stale);
     try testing.expect(std.mem.indexOf(u8, stale, "8 轮") != null);
+}
+
+test "readSlotWithDispatcher: keys read-only builtin and host queries by input while keeping polling and execute tools result-only" {
+    const FakeDispatcher = struct {
+        fn dispatch(_: *const anyopaque, _: *const tools_mod.ToolContext, _: []const u8, _: []const u8) anyerror!tools_mod.ToolDispatchOutcome {
+            return error.UnknownTool;
+        }
+
+        fn metadata(_: *const anyopaque, name: []const u8) ?tools_mod.ToolMeta {
+            if (std.mem.eql(u8, name, "host_lookup")) {
+                return .{ .kind = .host, .category = .read, .replay = .read_only, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "host_exec")) {
+                return .{ .kind = .host, .category = .execute, .replay = .never, .prefetch_safe = false };
+            }
+            return null;
+        }
+
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+    };
+
+    var sentinel: u8 = 0;
+    const dispatcher = tools_mod.ToolDispatcher{
+        .ctx = @ptrCast(&sentinel),
+        .dispatchFn = FakeDispatcher.dispatch,
+        .metadataFn = FakeDispatcher.metadata,
+        .nameAtFn = FakeDispatcher.nameAt,
+    };
+
+    var content_a = "No matches found".*;
+    var content_b = "No matches found".*;
+    const grep_a = tool_exec.Slot{ .decision = .run, .name = "Grep", .id = "1", .input = "{\"pattern\":\"alpha\"}", .content = &content_a };
+    const grep_b = tool_exec.Slot{ .decision = .run, .name = "Grep", .id = "2", .input = "{\"pattern\":\"beta\"}", .content = &content_b };
+    try testing.expect(readSlotWithDispatcher(&grep_a, null).?.evidence.? != readSlotWithDispatcher(&grep_b, null).?.evidence.?);
+    try testing.expectEqual(readSlotWithDispatcher(&grep_a, null).?.evidence.?, readSlotWithDispatcher(&grep_a, null).?.evidence.?);
+
+    var avail_a = "AVAILABLE".*;
+    var avail_b = "AVAILABLE".*;
+    const host_ro_a = tool_exec.Slot{ .decision = .run, .name = "host_lookup", .id = "3", .input = "{\"ref\":\"s1\"}", .content = &avail_a };
+    const host_ro_b = tool_exec.Slot{ .decision = .run, .name = "host_lookup", .id = "4", .input = "{\"ref\":\"s2\"}", .content = &avail_b };
+    try testing.expect(readSlotWithDispatcher(&host_ro_a, dispatcher).?.evidence.? != readSlotWithDispatcher(&host_ro_b, dispatcher).?.evidence.?);
+
+    const host_ex_a = tool_exec.Slot{ .decision = .run, .name = "host_exec", .id = "5", .input = "{\"x\":1}", .content = &avail_a };
+    const host_ex_b = tool_exec.Slot{ .decision = .run, .name = "host_exec", .id = "6", .input = "{\"x\":2}", .content = &avail_b };
+    try testing.expectEqual(readSlotWithDispatcher(&host_ex_a, dispatcher).?.evidence.?, readSlotWithDispatcher(&host_ex_b, dispatcher).?.evidence.?);
+
+    var poll_a = "{\"status\":\"running\",\"waited_ms\":1000}".*;
+    var poll_b = "{\"status\":\"running\",\"waited_ms\":2000}".*;
+    const bo_a = tool_exec.Slot{ .decision = .run, .name = "BashOutput", .id = "7", .input = "{\"job_id\":\"j1\",\"wait_ms\":1000}", .content = &poll_a };
+    const bo_b = tool_exec.Slot{ .decision = .run, .name = "BashOutput", .id = "8", .input = "{\"job_id\":\"j1\",\"wait_ms\":2000}", .content = &poll_b };
+    try testing.expectEqual(readSlotWithDispatcher(&bo_a, null).?.evidence.?, readSlotWithDispatcher(&bo_b, null).?.evidence.?);
+
+    var bash_out_a = "ok".*;
+    var bash_out_b = "ok".*;
+    const bash_a = tool_exec.Slot{ .decision = .run, .name = "Bash", .id = "9", .input = "{\"command\":\"echo ok #1\"}", .content = &bash_out_a };
+    const bash_b = tool_exec.Slot{ .decision = .run, .name = "Bash", .id = "10", .input = "{\"command\":\"echo ok #2\"}", .content = &bash_out_b };
+    try testing.expectEqual(readSlotWithDispatcher(&bash_a, null).?.evidence.?, readSlotWithDispatcher(&bash_b, null).?.evidence.?);
+}
+
+test "isReadOnlyQueryTool: allowlists only the 17 built-in read-only query tools and explicitly read-only host tools" {
+    const FakeDispatcher = struct {
+        fn dispatch(_: *const anyopaque, _: *const tools_mod.ToolContext, _: []const u8, _: []const u8) anyerror!tools_mod.ToolDispatchOutcome {
+            return error.UnknownTool;
+        }
+
+        fn metadata(_: *const anyopaque, name: []const u8) ?tools_mod.ToolMeta {
+            if (std.mem.eql(u8, name, "host_ro")) {
+                return .{ .kind = .host, .category = .read, .replay = .read_only, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "host_read_never")) {
+                return .{ .kind = .host, .category = .read, .replay = .never, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "host_exec_ro")) {
+                return .{ .kind = .host, .category = .execute, .replay = .read_only, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "host_exec")) {
+                return .{ .kind = .host, .category = .execute, .replay = .never, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "ext_ro")) {
+                return .{ .kind = .external, .category = .read, .replay = .read_only, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "unregistered_read")) {
+                return null;
+            }
+            if (tools_mod.builtinEntry(name)) |entry| {
+                return .{ .kind = .builtin, .category = entry.category, .replay = entry.replay, .prefetch_safe = true };
+            }
+            return null;
+        }
+
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+    };
+
+    var sentinel: u8 = 0;
+    const dispatcher = tools_mod.ToolDispatcher{
+        .ctx = @ptrCast(&sentinel),
+        .dispatchFn = FakeDispatcher.dispatch,
+        .metadataFn = FakeDispatcher.metadata,
+        .nameAtFn = FakeDispatcher.nameAt,
+    };
+
+    const allowed = [_][]const u8{
+        "Read",
+        "Glob",
+        "Grep",
+        "CodeMap",
+        "FindSymbol",
+        "ReadArtifact",
+        "ListMcpResourcesTool",
+        "ReadMcpResourceTool",
+        "CronList",
+        "WebFetch",
+        "WebSearch",
+        "KgRecall",
+        "KgContext",
+        "FormalAuditTask",
+        "TaskGet",
+        "TaskList",
+        "ToolSearch",
+    };
+    for (allowed) |name| {
+        try testing.expect(isReadOnlyQueryTool(name, null));
+        try testing.expect(isReadOnlyQueryTool(name, dispatcher));
+    }
+
+    const rejected = [_][]const u8{
+        "ExecuteCode",
+        "TaskStop",
+        "Task",
+        "Agent",
+        "TaskBatch",
+        "SendMessage",
+        "SpawnTeammate",
+        "TeamCreate",
+        "TeamDelete",
+        "TaskCreate",
+        "TaskUpdate",
+        "CronCreate",
+        "CronDelete",
+        "ScheduleWakeup",
+        "PushNotification",
+        "AskUserQuestion",
+        "BashOutput",
+        "TaskOutput",
+        "KillShell",
+        "Bash",
+        "Write",
+        "Edit",
+        "ApplyPatch",
+    };
+    for (rejected) |name| {
+        try testing.expect(!isReadOnlyQueryTool(name, null));
+        try testing.expect(!isReadOnlyQueryTool(name, dispatcher));
+    }
+
+    try testing.expect(isReadOnlyQueryTool("host_ro", dispatcher));
+    try testing.expect(!isReadOnlyQueryTool("host_read_never", dispatcher));
+    try testing.expect(!isReadOnlyQueryTool("host_exec_ro", dispatcher));
+    try testing.expect(!isReadOnlyQueryTool("host_exec", dispatcher));
+    try testing.expect(!isReadOnlyQueryTool("ext_ro", dispatcher));
+    try testing.expect(!isReadOnlyQueryTool("unregistered_read", dispatcher));
+}
+
+test "stall_gate: varied inputs with identical results still stall for non-query read-category builtins and non-read-only host tools" {
+    const HostReadNeverDispatcher = struct {
+        fn dispatch(_: *const anyopaque, _: *const tools_mod.ToolContext, _: []const u8, _: []const u8) anyerror!tools_mod.ToolDispatchOutcome {
+            return error.UnknownTool;
+        }
+
+        fn metadata(_: *const anyopaque, name: []const u8) ?tools_mod.ToolMeta {
+            if (std.mem.eql(u8, name, "host_read_never")) {
+                return .{ .kind = .host, .category = .read, .replay = .never, .prefetch_safe = false };
+            }
+            return null;
+        }
+
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+    };
+
+    var sentinel: u8 = 0;
+    const dispatcher = tools_mod.ToolDispatcher{
+        .ctx = @ptrCast(&sentinel),
+        .dispatchFn = HostReadNeverDispatcher.dispatch,
+        .metadataFn = HostReadNeverDispatcher.metadata,
+        .nameAtFn = HostReadNeverDispatcher.nameAt,
+    };
+
+    const non_query_builtins = [_][]const u8{
+        "ExecuteCode",
+        "Agent",
+        "SendMessage",
+        "TaskStop",
+        "Task",
+        "TaskBatch",
+        "CronCreate",
+        "ScheduleWakeup",
+        "PushNotification",
+        "AskUserQuestion",
+    };
+
+    for (non_query_builtins) |tool_name| {
+        var s = State{};
+        var round: u32 = 0;
+        while (round <= DEFAULT_STALE_ROUNDS) : (round += 1) {
+            var input_buf: [32]u8 = undefined;
+            const input = try std.fmt.bufPrint(&input_buf, "{{\"n\":{d}}}", .{round});
+            var content = "unchanged".*;
+            const slot = tool_exec.Slot{
+                .decision = .run,
+                .name = tool_name,
+                .id = "id",
+                .input = input,
+                .content = &content,
+            };
+            const tag = s.observeSlotsWithDispatcher(&.{slot}, null);
+            if (round == 0) {
+                try testing.expectEqual(Tag.progress, tag);
+                try testing.expectEqual(@as(?Cause, null), s.decide(.{}));
+            } else if (round < DEFAULT_STALE_ROUNDS) {
+                try testing.expectEqual(Tag.stale, tag);
+                try testing.expectEqual(@as(?Cause, null), s.decide(.{}));
+            } else {
+                try testing.expectEqual(Tag.stale, tag);
+                try testing.expectEqual(@as(?Cause, .stale), s.decide(.{}));
+            }
+        }
+    }
+
+    var s_host = State{};
+    var round: u32 = 0;
+    while (round <= DEFAULT_STALE_ROUNDS) : (round += 1) {
+        var input_buf: [32]u8 = undefined;
+        const input = try std.fmt.bufPrint(&input_buf, "{{\"n\":{d}}}", .{round});
+        var content = "unchanged".*;
+        const slot = tool_exec.Slot{
+            .decision = .run,
+            .name = "host_read_never",
+            .id = "id",
+            .input = input,
+            .content = &content,
+        };
+        const tag = s_host.observeSlotsWithDispatcher(&.{slot}, dispatcher);
+        if (round == 0) {
+            try testing.expectEqual(Tag.progress, tag);
+            try testing.expectEqual(@as(?Cause, null), s_host.decide(.{}));
+        } else if (round < DEFAULT_STALE_ROUNDS) {
+            try testing.expectEqual(Tag.stale, tag);
+            try testing.expectEqual(@as(?Cause, null), s_host.decide(.{}));
+        } else {
+            try testing.expectEqual(Tag.stale, tag);
+            try testing.expectEqual(@as(?Cause, .stale), s_host.decide(.{}));
+        }
+    }
+}
+
+test "queryObservationKey normalizes JSON whitespace and key order" {
+    try testing.expectEqual(
+        queryObservationKey("mcp__s__q", "{\"a\":1,\"ref\":\"slot1\"}", "AVAILABLE"),
+        queryObservationKey("mcp__s__q", "{ \"ref\" : \"slot1\" , \"a\" : 1 }", "AVAILABLE"),
+    );
+    try testing.expect(
+        queryObservationKey("mcp__s__q", "{\"ref\":\"slot1\"}", "AVAILABLE") !=
+            queryObservationKey("mcp__s__q", "{\"ref\":\"slot2\"}", "AVAILABLE"),
+    );
+}
+
+test "readSlotWithContext keys read-only external MCP tools by normalized input and keeps non-read-only external tools result-only" {
+    const ExtDispatcher = struct {
+        fn dispatch(_: *const anyopaque, _: *const tools_mod.ToolContext, _: []const u8, _: []const u8) anyerror!tools_mod.ToolDispatchOutcome {
+            return error.UnknownTool;
+        }
+        fn metadata(_: *const anyopaque, name: []const u8) ?tools_mod.ToolMeta {
+            if (std.mem.eql(u8, name, "mcp__plc__qa_audit")) {
+                return .{ .kind = .external, .category = .execute, .replay = .never, .prefetch_safe = false, .read_only_hint = true };
+            }
+            if (std.mem.eql(u8, name, "mcp__plc__mutate")) {
+                return .{ .kind = .external, .category = .execute, .replay = .never, .prefetch_safe = false, .read_only_hint = false };
+            }
+            return null;
+        }
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+    };
+    var sentinel: u8 = 0;
+    const dispatcher = tools_mod.ToolDispatcher{
+        .ctx = @ptrCast(&sentinel),
+        .dispatchFn = ExtDispatcher.dispatch,
+        .metadataFn = ExtDispatcher.metadata,
+        .nameAtFn = ExtDispatcher.nameAt,
+    };
+    var content = "AVAILABLE".*;
+    const ro_1 = tool_exec.Slot{ .decision = .run, .name = "mcp__plc__qa_audit", .id = "1", .input = "{\"ref\":\"slot1\"}", .content = &content };
+    const ro_2 = tool_exec.Slot{ .decision = .run, .name = "mcp__plc__qa_audit", .id = "2", .input = "{\"ref\":\"slot2\"}", .content = &content };
+    const ro_1_ws = tool_exec.Slot{ .decision = .run, .name = "mcp__plc__qa_audit", .id = "3", .input = "{ \"ref\" : \"slot1\" }", .content = &content };
+    try testing.expect(readSlotWithContext(&ro_1, dispatcher, null).?.evidence.? != readSlotWithContext(&ro_2, dispatcher, null).?.evidence.?);
+    try testing.expectEqual(readSlotWithContext(&ro_1, dispatcher, null).?.evidence.?, readSlotWithContext(&ro_1_ws, dispatcher, null).?.evidence.?);
+
+    const rw_1 = tool_exec.Slot{ .decision = .run, .name = "mcp__plc__mutate", .id = "4", .input = "{\"ref\":\"slot1\"}", .content = &content };
+    const rw_2 = tool_exec.Slot{ .decision = .run, .name = "mcp__plc__mutate", .id = "5", .input = "{\"ref\":\"slot2\"}", .content = &content };
+    try testing.expectEqual(readSlotWithContext(&rw_1, dispatcher, null).?.evidence.?, readSlotWithContext(&rw_2, dispatcher, null).?.evidence.?);
+
+    const DynFixture = struct {
+        fn exec(_: *const tools_mod.ToolContext, _: []const u8, _: ?*anyopaque) anyerror!tools_mod.ToolResultBody {
+            return tools_mod.ToolResultBody.initInline(try testing.allocator.dupe(u8, "AVAILABLE"));
+        }
+    };
+    var dyn = @import("../tools/dynamic.zig").DynRegistry.init(testing.allocator);
+    defer dyn.deinit();
+    try dyn.registerMcpDefinitionBodyWithReadOnlyHint(.{
+        .name = "mcp__plc__qa_audit",
+        .description = "audit",
+        .input_schema = .{ .type = "object" },
+    }, DynFixture.exec, null, "plc", true);
+    try dyn.registerMcpDefinitionBody(.{
+        .name = "mcp__plc__mutate",
+        .description = "mutate",
+        .input_schema = .{ .type = "object" },
+    }, DynFixture.exec, null, "plc");
+    try testing.expect(readSlotWithContext(&ro_1, null, &dyn).?.evidence.? != readSlotWithContext(&ro_2, null, &dyn).?.evidence.?);
+    try testing.expectEqual(readSlotWithContext(&rw_1, null, &dyn).?.evidence.?, readSlotWithContext(&rw_2, null, &dyn).?.evidence.?);
+}
+
+test "queryObservationKey falls back to result-only evidence when JSON canonicalization exceeds limits" {
+    const a = testing.allocator;
+    var big_a: std.ArrayList(u8) = .empty;
+    defer big_a.deinit(a);
+    var big_b: std.ArrayList(u8) = .empty;
+    defer big_b.deinit(a);
+
+    try big_a.appendSlice(a, "{");
+    try big_b.appendSlice(a, "{ ");
+    for (0..140) |i| {
+        if (i > 0) {
+            try big_a.appendSlice(a, ",");
+            try big_b.appendSlice(a, ", ");
+        }
+        try big_a.print(a, "\"k{d}\":{d}", .{ i, i });
+        try big_b.print(a, "\"k{d}\" : {d}", .{ 139 - i, 139 - i });
+    }
+    try big_a.appendSlice(a, "}");
+    try big_b.appendSlice(a, " }");
+    try testing.expectEqual(
+        queryObservationKey("mcp__s__q", big_a.items, "AVAILABLE"),
+        queryObservationKey("mcp__s__q", big_b.items, "AVAILABLE"),
+    );
+    try testing.expect(
+        queryObservationKey("mcp__s__q", big_a.items, "AVAILABLE") !=
+            queryObservationKey("mcp__s__q", big_a.items, "BUSY"),
+    );
+
+    const pad = try a.alloc(u8, 9000);
+    defer a.free(pad);
+    @memset(pad, 'x');
+    const huge_a = try std.fmt.allocPrint(a, "{{\"p\":\"{s}\"}}", .{pad});
+    defer a.free(huge_a);
+    const huge_b = try std.fmt.allocPrint(a, "{{ \"p\" : \"{s}\" }}", .{pad});
+    defer a.free(huge_b);
+    try testing.expectEqual(
+        queryObservationKey("mcp__s__q", huge_a, "AVAILABLE"),
+        queryObservationKey("mcp__s__q", huge_b, "AVAILABLE"),
+    );
 }

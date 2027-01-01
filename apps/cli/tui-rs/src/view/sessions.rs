@@ -10,13 +10,13 @@ use super::pane::Pane;
 use super::pane::Row;
 use super::pane::clipped;
 use super::readonly::wrapped;
+use super::search_bar;
 use super::theme;
 use crate::app::load_failure::NEXT_STEP;
 use crate::app::load_failure::Start;
-use crate::app::sessions::EMPTY;
-use crate::app::sessions::NO_MATCH;
 use crate::app::sessions::Picker;
 use crate::app::sessions::SourceTab;
+use crate::app::sessions::folder_display_label;
 use crate::app::sessions::format_size;
 use crate::app::sessions::list_rows;
 use crate::app::sessions::shown;
@@ -30,6 +30,7 @@ pub const HINT: &str =
 pub const EMPTY_HINT: &str = "tab source · ctrl+s sort · esc close";
 pub const RENAME_HINT: &str = "enter save · esc cancel · empty resets title";
 const MODEL_MAX: usize = 24;
+const FOLDER_MAX: usize = 32;
 pub const START_HINT: &str =
     "↑/↓ select · enter resume · esc new session · tab source · ctrl+s sort · ctrl+r rename";
 pub const LIST_AGAIN: &str = "Press enter to try again, or esc to start a new session.";
@@ -72,18 +73,54 @@ pub fn lines_for(
     cols: u16,
     rows: u16,
 ) -> Vec<Line<'static>> {
+    lines_for_mode(picker, marks, start, cols, rows, true)
+}
+
+pub fn lines_for_mode(
+    picker: &Picker,
+    marks: &HashMap<String, Option<Probed>>,
+    start: &Start,
+    cols: u16,
+    rows: u16,
+    unicode: bool,
+) -> Vec<Line<'static>> {
+    render(picker, marks, start, cols, rows, unicode).0
+}
+
+pub fn cursor_pos_for(
+    picker: &Picker,
+    marks: &HashMap<String, Option<Probed>>,
+    start: &Start,
+    cols: u16,
+    rows: u16,
+    unicode: bool,
+) -> Option<(u16, u16)> {
+    render(picker, marks, start, cols, rows, unicode).1
+}
+
+fn render(
+    picker: &Picker,
+    marks: &HashMap<String, Option<Probed>>,
+    start: &Start,
+    cols: u16,
+    rows: u16,
+    unicode: bool,
+) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
     let mut d = picker.clone();
     let failure = failure_lines(start, cols);
     let visible = list_rows((rows as usize).saturating_sub(failure.len()));
     d.scroll_into_view(visible);
     let (hint, empty_hint) = if start.choosing() {
-        (START_HINT, EMPTY_START_HINT)
+        (
+            crate::l10n::resume_start_hint(),
+            crate::l10n::resume_empty_start_hint(),
+        )
     } else {
-        (HINT, EMPTY_HINT)
+        (crate::l10n::resume_hint(), crate::l10n::resume_empty_hint())
     };
     let mut p = Pane::new(cols as usize);
     p.rule();
-    p.title(TITLE);
+    p.title(crate::l10n::resume_title());
     p.lines.extend(failure);
     let mut tabs: Vec<(Style, String)> = Vec::new();
     for (idx, tab) in [SourceTab::All, SourceTab::Metacodes, SourceTab::Metawork]
@@ -99,21 +136,34 @@ pub fn lines_for(
             tabs.push((theme::dim(), tab.label().to_string()));
         }
     }
-    tabs.push((theme::dim(), format!("   sort: {}", d.sort.label())));
+    tabs.push((
+        theme::dim(),
+        crate::l10n::resume_sort_label(&d.sort.label()),
+    ));
     let tab_refs: Vec<(Style, &str)> = tabs.iter().map(|(s, t)| (*s, t.as_str())).collect();
     p.spans(&tab_refs);
-    p.search(&d.query, "Type to filter sessions...");
+    let (search_lines, mut cursor) = search_bar::render(&d.query, p.lines.len(), p.cols, unicode);
+    p.lines.extend(search_lines);
 
     if let Some(draft) = &d.renaming {
-        p.spans(&[
-            (theme::accent(), "Rename: "),
-            (Style::default(), &draft.input),
-        ]);
+        let rename_y = p.lines.len();
+        let rename_prefix = crate::l10n::resume_rename_label();
+        let prefix_w = INDENT.len() + rename_prefix.width();
+        let room = p.cols.saturating_sub(prefix_w + 2);
+        let shown = search_bar::tail_clip(&draft.input, room, unicode);
+        p.spans(&[(theme::accent(), rename_prefix), (Style::default(), &shown)]);
+        cursor = search_bar::input_cursor(prefix_w, &shown, rename_y, p.cols);
         if let Some(hint) = &draft.hint {
             p.line(theme::warn(), hint);
         } else {
-            p.dim(RENAME_HINT);
+            p.dim(crate::l10n::resume_rename_hint());
         }
+    } else if let Some(confirm) = &d.confirm_folder {
+        p.line(
+            theme::accent(),
+            &crate::l10n::resume_confirm_folder(&confirm.folder_label),
+        );
+        p.dim(crate::l10n::resume_confirm_folder_hint());
     } else if let Some(notice) = &d.notice {
         p.line(theme::warn(), notice);
     } else {
@@ -121,16 +171,9 @@ pub fn lines_for(
         if total == 0 {
             p.dim(empty_hint);
         } else if !d.query.is_empty() {
-            p.dim(&format!(
-                "{total} match{} — keep typing, press enter, or Ctrl+R to rename",
-                if total == 1 { "" } else { "es" }
-            ));
+            p.dim(&crate::l10n::resume_matches(total as u64));
         } else {
-            p.dim(&format!(
-                "{total} session{} · {}",
-                if total == 1 { "" } else { "s" },
-                hint
-            ));
+            p.dim(&crate::l10n::resume_sessions(total as u64, &hint));
         }
     }
 
@@ -138,16 +181,16 @@ pub fn lines_for(
     let total = d.sessions.len();
     if let Some(unlisted) = &d.unlisted {
         told(&mut p, theme::warn(), unlisted);
-        told(&mut p, theme::dim(), LIST_AGAIN);
-        return p.lines;
+        told(&mut p, theme::dim(), crate::l10n::resume_list_again());
+        return (p.lines, cursor);
     }
     if total == 0 {
         if !d.query.is_empty() || d.source != SourceTab::All {
-            p.text(NO_MATCH);
+            p.text(crate::l10n::resume_no_match());
         } else {
-            p.text(EMPTY);
+            p.text(crate::l10n::resume_empty());
         }
-        return p.lines;
+        return (p.lines, cursor);
     }
 
     struct RowMeta {
@@ -156,7 +199,21 @@ pub fn lines_for(
         source: String,
         count: String,
         model: String,
+        folder: String,
     }
+
+    let has_other_folder = d
+        .sessions
+        .iter()
+        .skip(d.top)
+        .take(visible)
+        .any(|e| !e.in_current_folder);
+    let folder_max = if cols <= 84 { 18 } else { FOLDER_MAX };
+    let model_max = if has_other_folder && cols <= 96 {
+        14
+    } else {
+        MODEL_MAX
+    };
 
     let window: Vec<RowMeta> = d
         .sessions
@@ -167,16 +224,22 @@ pub fn lines_for(
         .map(|(i, e)| {
             let size = format_size(e.byte_size);
             let count = if size.is_empty() {
-                format!("{} msgs", e.message_count)
+                crate::l10n::resume_msgs(&e.message_count)
             } else {
-                format!("{} msgs · {size}", e.message_count)
+                crate::l10n::resume_msgs_size(&e.message_count, &size)
+            };
+            let folder = if e.in_current_folder {
+                String::new()
+            } else {
+                search_bar::tail_clip(&folder_display_label(e), folder_max, unicode)
             };
             RowMeta {
                 index: i,
                 age: d.age(e),
                 source: e.shown_source(),
                 count,
-                model: clipped(&shown(&e.model), MODEL_MAX).0,
+                model: clipped(&shown(&e.model), model_max).0,
+                folder,
             }
         })
         .collect();
@@ -184,13 +247,14 @@ pub fn lines_for(
     let source_w = window.iter().map(|m| m.source.width()).max().unwrap_or(0);
     let count_w = window.iter().map(|m| m.count.width()).max().unwrap_or(0);
     let model_w = window.iter().map(|m| m.model.width()).max().unwrap_or(0);
+    let folder_w = window.iter().map(|m| m.folder.width()).max().unwrap_or(0);
     let shown_rows: Vec<Row> = window
         .into_iter()
         .map(|m| {
             let entry = &d.sessions[m.index];
             let mut label = title(entry);
             if entry.is_read_only_future() {
-                label.push_str(&format!(" [v{} read-only]", entry.format_version));
+                label.push_str(&crate::l10n::resume_read_only_future(&entry.format_version));
             }
             let mark = marks
                 .get(&entry.session_id)
@@ -209,6 +273,13 @@ pub fn lines_for(
             if model_w > 0 {
                 detail.push_str(&format!(" · {}", padded(&m.model, model_w)));
             }
+            if folder_w > 0 {
+                if m.folder.is_empty() {
+                    detail.push_str(&" ".repeat(3 + folder_w));
+                } else {
+                    detail.push_str(&format!(" · {}", padded(&m.folder, folder_w)));
+                }
+            }
             Row {
                 number: None,
                 selected: m.index == d.sel,
@@ -223,11 +294,11 @@ pub fn lines_for(
         p.row(row, &columns);
     }
     if d.top + visible < total {
-        p.dim(&format!("  ↓ {} more", total - d.top - visible));
+        p.dim(&crate::l10n::resume_more(&(total - d.top - visible)));
     }
-    p.lines
+    (p.lines, cursor)
 }
 
-fn padded(text: &str, width: usize) -> String {
+pub(super) fn padded(text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(width.saturating_sub(text.width())))
 }
