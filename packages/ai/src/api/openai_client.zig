@@ -1328,6 +1328,10 @@ const OpenAIStream = struct {
             model_error.noteAbnormalStop(.unknown, "cancelled", "The response was cancelled by the provider.");
             return self.finishResponsesTerminal(data);
         }
+        // 失败终止(response.failed)/流级 error 事件:服务端声明的失败 → ApiError(不是断连,
+        // agent_loop 不兜底重发;见 stream.zig midStreamReadError 的名字约定);过载是
+        // ServiceUnavailable,见 client.reportServerError;上下文超限识别并走
+        // error.ContextWindowExceeded。
         if (std.mem.eql(u8, ev_type, "response.failed") or std.mem.eql(u8, ev_type, "error")) {
             const response = util_json.topLevelObjectField(data, "response") orelse data;
             const err_obj = util_json.topLevelObjectField(response, "error") orelse
@@ -1455,15 +1459,6 @@ const OpenAIStream = struct {
     /// 没收尾的参数可能残缺,调用方本来也要丢弃整段残片重发(deinit 释放这些槽)。
     /// 取消与 stall 优先:被 cancel / 监视线程关掉的连接,缓冲里剩下的 `[DONE]` 或随后
     /// 的 EOF 都只是它们的症状(issue #269 review)。
-    fn reportStreamServerError(self: *OpenAIStream, err_obj: []const u8) error{ ApiError, ServiceUnavailable, ContextWindowExceeded } {
-        const reported = client_mod.reportServerError("openai", self.id, err_obj, self.credential);
-        if (error_class.isContextWindowExceeded(err_obj)) {
-            self.context_window_numbers = error_class.parseContextWindowNumbers(err_obj);
-            return error.ContextWindowExceeded;
-        }
-        return reported;
-    }
-
     fn incomplete(self: *OpenAIStream) error{ StreamIncomplete, Aborted, StreamStalled } {
         self.done = true;
         if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
@@ -1473,6 +1468,15 @@ const OpenAIStream = struct {
         }
         client_mod.reportStreamIncomplete("openai", self.id);
         return error.StreamIncomplete;
+    }
+
+    fn reportStreamServerError(self: *OpenAIStream, err_obj: []const u8) error{ ApiError, ServiceUnavailable, ContextWindowExceeded } {
+        const reported = client_mod.reportServerError("openai", self.id, err_obj, self.credential);
+        if (error_class.isContextWindowExceeded(err_obj)) {
+            self.context_window_numbers = error_class.parseContextWindowNumbers(err_obj);
+            return error.ContextWindowExceeded;
+        }
+        return reported;
     }
 
     fn finishFlush(self: *OpenAIStream) !?StreamEvent {

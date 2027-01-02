@@ -4997,6 +4997,7 @@ const TurnDriver = struct {
                 }
             }
 
+            // 抓本轮 API 报告的 stop_reason(stream.deinit 前读;defer 在 turn 末才执行)
             turn_stop_reason = stream.stopReason();
             const context_window_exceeded = stream_context_window_exceeded or turn_stop_reason == .context_window_exceeded;
 
@@ -5159,6 +5160,9 @@ const TurnDriver = struct {
 
             // Stream error：不把残缺的 assistant_text / tool_uses commit 到 conversation
             // 否则下一轮会把残片作为 context 导致模型"续写"残片。
+            // context-window-exceeded 若发生在任何预取工具执行之前，可以安全丢弃残片、压缩/删老
+            // history 并重开同一 turn；已流出的可见输出经 discarded 段与撤回通知收回，一旦预取
+            // 工具已执行则不再重放。
             if (stream_error) {
                 settleCandidate(
                     opts.response_observer,
