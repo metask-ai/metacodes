@@ -34,6 +34,9 @@ unicode-width = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
+[build-dependencies]
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
 [dev-dependencies]
 insta = "1"
 portable-pty = "0.9"
@@ -53,3 +56,218 @@ strip = true
 name = "windows_shell_resume_hint"
 path = "tests/windows_shell_resume_hint.rs"
 harness = false
+
+[[test]]
+name = "kernel_abort"
+path = "tests/kernel_abort.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_commands"
+path = "tests/kernel_commands.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_compact"
+path = "tests/kernel_compact.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_e2e"
+path = "tests/kernel_e2e.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_footer_status"
+path = "tests/kernel_footer_status.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_interject"
+path = "tests/kernel_interject.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_jobs"
+path = "tests/kernel_jobs.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_kg_startup"
+path = "tests/kernel_kg_startup.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_l10n"
+path = "tests/kernel_l10n.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_legacy_rules_notice"
+path = "tests/kernel_legacy_rules_notice.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_login"
+path = "tests/kernel_login.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_loop_stop"
+path = "tests/kernel_loop_stop.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_mcp_follow"
+path = "tests/kernel_mcp_follow.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_mcp_notice"
+path = "tests/kernel_mcp_notice.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_mcp_permission"
+path = "tests/kernel_mcp_permission.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_mcp_permission_label"
+path = "tests/kernel_mcp_permission_label.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_mode"
+path = "tests/kernel_mode.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_model_use"
+path = "tests/kernel_model_use.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_models"
+path = "tests/kernel_models.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_moved_sessions"
+path = "tests/kernel_moved_sessions.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_openrouter"
+path = "tests/kernel_openrouter.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_permission"
+path = "tests/kernel_permission.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_prices"
+path = "tests/kernel_prices.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_protections"
+path = "tests/kernel_protections.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_resume"
+path = "tests/kernel_resume.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_resume_all_folders"
+path = "tests/kernel_resume_all_folders.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_resume_failure"
+path = "tests/kernel_resume_failure.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_route"
+path = "tests/kernel_route.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_rules"
+path = "tests/kernel_rules.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_rules_entries"
+path = "tests/kernel_rules_entries.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_session"
+path = "tests/kernel_session.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_share"
+path = "tests/kernel_share.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_shell"
+path = "tests/kernel_shell.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_shell_interrupt"
+path = "tests/kernel_shell_interrupt.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_skills"
+path = "tests/kernel_skills.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_skip_guard"
+path = "tests/kernel_skip_guard.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_slots"
+path = "tests/kernel_slots.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_teamwork"
+path = "tests/kernel_teamwork.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_telemetry"
+path = "tests/kernel_telemetry.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_tools"
+path = "tests/kernel_tools.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_turn"
+path = "tests/kernel_turn.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "kernel_unbound"
+path = "tests/kernel_unbound.rs"
+required-features = ["kernel"]
+
+[[test]]
+name = "launcher_smoke"
+path = "tests/launcher_smoke.rs"
+required-features = ["kernel"]

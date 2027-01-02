@@ -170,3 +170,400 @@ test "L2 compact abort actively interrupts in-flight provider IO" {
     try std.testing.expect(worker.ended_aborted);
     try std.testing.expect(elapsed >= 0 and elapsed < 1000);
 }
+
+test "L2 compact summary retries HTTP 429, 500, and dropped connection before succeeding" {
+    const ok_sse =
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"test-model\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Recovered compact summary\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    const FirstReply = union(enum) {
+        status: struct { line: []const u8, body: []const u8, extra_headers: []const u8 = "" },
+        drop,
+    };
+    const cases = [_]FirstReply{
+        .{ .status = .{ .line = "HTTP/1.1 429 Too Many Requests", .body = "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}", .extra_headers = "retry-after: 0\r\n" } },
+        .{ .status = .{ .line = "HTTP/1.1 500 Internal Server Error", .body = "{\"error\":{\"type\":\"api_error\",\"message\":\"transient\"}}" } },
+        .drop,
+    };
+    for (cases) |first_reply| {
+        const Server = struct {
+            listener: std.Io.net.Server,
+            first: FirstReply,
+            ok_body: []const u8,
+            requests: std.atomic.Value(usize) = .init(0),
+            thread: std.Thread = undefined,
+
+            fn run(self: *@This()) void {
+                var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
+                defer threaded.deinit();
+                const io = threaded.io();
+                var req_buf: [16384]u8 = undefined;
+                var idx: usize = 0;
+                while (idx < 2) : (idx += 1) {
+                    var stream = self.listener.accept(io) catch return;
+                    defer stream.close(io);
+                    var r = stream.reader(io, &req_buf);
+                    _ = r.interface.peekByte() catch {};
+                    _ = r.interface.discardDelimiterExclusive('\n') catch {};
+                    _ = self.requests.fetchAdd(1, .release);
+                    var wbuf: [4096]u8 = undefined;
+                    var w = stream.writer(io, &wbuf);
+                    if (idx == 0) switch (self.first) {
+                        .drop => continue,
+                        .status => |st| {
+                            w.interface.print("{s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n{s}\r\n{s}", .{ st.line, st.body.len, st.extra_headers, st.body }) catch {};
+                            w.interface.flush() catch {};
+                        },
+                    } else {
+                        w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ self.ok_body.len, self.ok_body }) catch {};
+                        w.interface.flush() catch {};
+                    }
+                }
+            }
+        };
+        var io_runtime = @import("platform").signal.threadedIo(std.testing.allocator, .{});
+        defer io_runtime.deinit();
+        const loopback: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        var srv = Server{
+            .listener = try loopback.listen(io_runtime.io(), .{}),
+            .first = first_reply,
+            .ok_body = ok_sse,
+        };
+        const port = srv.listener.socket.address.getPort();
+        srv.thread = try std.Thread.spawn(.{}, Server.run, .{&srv});
+        defer {
+            srv.thread.join();
+            srv.listener.deinit(io_runtime.io());
+        }
+        var url_buf: [256]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/messages", .{port});
+        var client = cc.client_mod.Client.initWithBaseUrl(std.testing.allocator, io_runtime.io(), "test-key", "test-model", url);
+        defer client.deinit();
+        var input = try msg.textMessage(.user, "earlier history", std.testing.allocator);
+        defer input.deinit(std.testing.allocator);
+        var abort = cc.abort.AbortSignal.init();
+        var usage: cc.api_stream.UsageDelta = .{};
+        const summary = (try cc.compact_summary.summarizeAbortable(std.testing.allocator, client.provider(), &.{input}, null, &abort, &usage)) orelse return error.TestUnexpectedResult;
+        defer std.testing.allocator.free(summary);
+        try std.testing.expect(std.mem.indexOf(u8, summary, "Recovered compact summary") != null);
+        try std.testing.expectEqual(@as(usize, 2), srv.requests.load(.acquire));
+    }
+}
+
+test "L2 compact retry rechecks request gate and preserves usage from failed attempt" {
+    const FakeStream = struct {
+        step: u8 = 0,
+
+        fn next(ctx: *anyopaque) anyerror!?cc.api_stream.StreamEvent {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.step == 0) {
+                self.step = 1;
+                return .{ .usage = .{ .input_tokens = 120, .output_tokens = 30 } };
+            }
+            return error.StreamIncomplete;
+        }
+        fn deinit(_: *anyopaque) void {}
+        fn stopReason(_: *anyopaque) cc.api_stream.StopReason {
+            return .unknown;
+        }
+        fn requestId(_: *anyopaque) cc.util_log.RequestId {
+            return cc.util_log.genRequestId();
+        }
+    };
+    const FakeProvider = struct {
+        calls: usize = 0,
+        last_max_retries: u32 = 0,
+        stream: FakeStream = .{},
+
+        fn model(_: *anyopaque) []const u8 {
+            return "test-model";
+        }
+        fn sendStream(
+            _: *anyopaque,
+            _: []const cc.types_mod.ApiMessage,
+            _: ?[]const u8,
+            _: ?[]const cc.json_mod.ToolDefinition,
+            _: ?*const cc.abort.AbortSignal,
+            _: ?[]const u8,
+            _: ?cc.json_mod.ToolChoice,
+            _: []const u8,
+        ) anyerror!cc.api_provider.StreamHandle {
+            return error.TestUnexpectedResult;
+        }
+        fn sendStreamRetry(
+            ctx: *anyopaque,
+            _: []const cc.types_mod.ApiMessage,
+            _: ?[]const u8,
+            _: ?[]const cc.json_mod.ToolDefinition,
+            _: ?*const cc.abort.AbortSignal,
+            _: ?[]const u8,
+            _: ?cc.json_mod.ToolChoice,
+            max_retries: u32,
+            _: u64,
+            _: ?cc.api_provider.RetryReporter,
+            _: []const u8,
+        ) anyerror!cc.api_provider.StreamHandle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.last_max_retries = max_retries;
+            self.stream = .{};
+            return .{
+                .ctx = &self.stream,
+                .nextFn = FakeStream.next,
+                .deinitFn = FakeStream.deinit,
+                .stopReasonFn = FakeStream.stopReason,
+                .requestIdFn = FakeStream.requestId,
+            };
+        }
+        fn send(
+            _: *anyopaque,
+            _: []const cc.types_mod.ApiMessage,
+            _: ?[]const u8,
+            _: ?[]const cc.json_mod.ToolDefinition,
+            _: ?[]const u8,
+        ) anyerror!cc.api_provider.ApiResponse {
+            return error.TestUnexpectedResult;
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 1024;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 100_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?cc.types_mod.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: cc.api_provider.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) cc.api_provider.Provider {
+            return .{
+                .ctx = self,
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+    const BudgetProbe = struct {
+        budget: cc.evaluation_backend.EvaluationBudget = .{},
+        abort: *cc.abort.AbortSignal,
+        calls: usize = 0,
+
+        fn allows(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.budget.allowsAnotherRequest();
+        }
+        fn allowsRequest(ctx: *anyopaque, bound: cc.request_gate.RequestBound) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.budget.allowsRequest(bound);
+        }
+        fn allowsRequestWithPending(
+            ctx: *anyopaque,
+            bound: cc.request_gate.RequestBound,
+            pending: cc.request_gate.UsageCharge,
+        ) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == 1) {
+                self.budget.max_metered_tokens = bound.max_input_tokens + bound.max_output_tokens + 50;
+            }
+            if (self.budget.allowsRequestWithPending(bound, pending)) return true;
+            self.abort.abort(.evaluation_budget);
+            return false;
+        }
+    };
+
+    var fake_provider = FakeProvider{};
+    var input = try msg.textMessage(.user, "earlier history", std.testing.allocator);
+    defer input.deinit(std.testing.allocator);
+    var abort = cc.abort.AbortSignal.init();
+    var probe = BudgetProbe{ .abort = &abort };
+    var usage: cc.api_stream.UsageDelta = .{};
+    const result = cc.compact_summary.summarizeAbortableWithGate(
+        std.testing.allocator,
+        fake_provider.provider(),
+        &.{input},
+        null,
+        &abort,
+        &usage,
+        .{
+            .ctx = &probe,
+            .allows_fn = BudgetProbe.allows,
+            .allows_request_fn = BudgetProbe.allowsRequest,
+            .allows_request_with_pending_fn = BudgetProbe.allowsRequestWithPending,
+        },
+    );
+    try std.testing.expectError(error.RequestBudgetDenied, result);
+    try std.testing.expectEqual(@as(usize, 1), fake_provider.calls);
+    try std.testing.expectEqual(@as(u32, 1), fake_provider.last_max_retries);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+    try std.testing.expectEqual(@as(u64, 120), usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 30), usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 0), probe.budget.used_metered_tokens);
+}
+
+test "L2 compact retry keeps host RequestBound unchanged on mid-stream retry and skips gate on connect retry" {
+    const ScriptedStream = struct {
+        mode: enum { fail_with_usage, succeed },
+        step: u8 = 0,
+        allocator: std.mem.Allocator,
+
+        fn next(ctx: *anyopaque) anyerror!?cc.api_stream.StreamEvent {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            defer self.step += 1;
+            return switch (self.mode) {
+                .fail_with_usage => switch (self.step) {
+                    0 => .{ .usage = .{ .input_tokens = 120, .output_tokens = 30 } },
+                    else => error.StreamIncomplete,
+                },
+                .succeed => switch (self.step) {
+                    0 => .{ .text = try self.allocator.dupe(u8, "ok summary") },
+                    1 => .{ .usage = .{ .input_tokens = 10, .output_tokens = 5 } },
+                    2 => .{ .done = {} },
+                    else => null,
+                },
+            };
+        }
+        fn deinit(_: *anyopaque) void {}
+        fn stopReason(ctx: *anyopaque) cc.api_stream.StopReason {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return switch (self.mode) {
+                .fail_with_usage => .unknown,
+                .succeed => .end_turn,
+            };
+        }
+        fn requestId(_: *anyopaque) cc.util_log.RequestId {
+            return cc.util_log.genRequestId();
+        }
+    };
+    const ScriptedProvider = struct {
+        allocator: std.mem.Allocator,
+        connect_fail_first: bool,
+        calls: usize = 0,
+        stream: ScriptedStream = undefined,
+
+        fn model(_: *anyopaque) []const u8 {
+            return "test-model";
+        }
+        fn sendStream(_: *anyopaque, _: []const cc.types_mod.ApiMessage, _: ?[]const u8, _: ?[]const cc.json_mod.ToolDefinition, _: ?*const cc.abort.AbortSignal, _: ?[]const u8, _: ?cc.json_mod.ToolChoice, _: []const u8) anyerror!cc.api_provider.StreamHandle {
+            return error.TestUnexpectedResult;
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const cc.types_mod.ApiMessage, _: ?[]const u8, _: ?[]const cc.json_mod.ToolDefinition, _: ?*const cc.abort.AbortSignal, _: ?[]const u8, _: ?cc.json_mod.ToolChoice, _: u32, _: u64, _: ?cc.api_provider.RetryReporter, _: []const u8) anyerror!cc.api_provider.StreamHandle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.connect_fail_first and self.calls == 1) return error.ServerError;
+            self.stream = .{
+                .mode = if (!self.connect_fail_first and self.calls == 1) .fail_with_usage else .succeed,
+                .allocator = self.allocator,
+            };
+            return .{
+                .ctx = &self.stream,
+                .nextFn = ScriptedStream.next,
+                .deinitFn = ScriptedStream.deinit,
+                .stopReasonFn = ScriptedStream.stopReason,
+                .requestIdFn = ScriptedStream.requestId,
+            };
+        }
+        fn send(_: *anyopaque, _: []const cc.types_mod.ApiMessage, _: ?[]const u8, _: ?[]const cc.json_mod.ToolDefinition, _: ?[]const u8) anyerror!cc.api_provider.ApiResponse {
+            return error.TestUnexpectedResult;
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 1024;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 100_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?cc.types_mod.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: cc.api_provider.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) cc.api_provider.Provider {
+            return .{
+                .ctx = self,
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+    const HostGate = struct {
+        bounds: [4]cc.request_gate.RequestBound = undefined,
+        calls: usize = 0,
+
+        fn allows(_: *anyopaque) bool {
+            return false;
+        }
+        fn allowsRequest(ctx: *anyopaque, bound: cc.request_gate.RequestBound) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.calls < self.bounds.len) self.bounds[self.calls] = bound;
+            self.calls += 1;
+            return true;
+        }
+    };
+
+    const a = std.testing.allocator;
+    var input = try msg.textMessage(.user, "earlier history", a);
+    defer input.deinit(a);
+    var abort = cc.abort.AbortSignal.init();
+
+    var mid_provider = ScriptedProvider{ .allocator = a, .connect_fail_first = false };
+    var mid_gate = HostGate{};
+    var mid_usage: cc.api_stream.UsageDelta = .{};
+    const mid_res = cc.compact_summary.attemptSummary(
+        a,
+        mid_provider.provider(),
+        &.{input},
+        null,
+        &abort,
+        &mid_usage,
+        .{ .ctx = &mid_gate, .allows_fn = HostGate.allows, .allows_request_fn = HostGate.allowsRequest },
+    );
+    switch (mid_res) {
+        .summary => |s| a.free(s),
+        .failed => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 2), mid_provider.calls);
+    try std.testing.expectEqual(@as(usize, 2), mid_gate.calls);
+    try std.testing.expectEqual(mid_gate.bounds[0].max_input_tokens, mid_gate.bounds[1].max_input_tokens);
+    try std.testing.expectEqual(@as(u64, 1024), mid_gate.bounds[0].max_output_tokens);
+    try std.testing.expectEqual(@as(u64, 1024), mid_gate.bounds[1].max_output_tokens);
+    try std.testing.expectEqual(@as(u64, 130), mid_usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 35), mid_usage.output_tokens);
+
+    var conn_provider = ScriptedProvider{ .allocator = a, .connect_fail_first = true };
+    var conn_gate = HostGate{};
+    var conn_usage: cc.api_stream.UsageDelta = .{};
+    const conn_res = cc.compact_summary.attemptSummary(
+        a,
+        conn_provider.provider(),
+        &.{input},
+        null,
+        &abort,
+        &conn_usage,
+        .{ .ctx = &conn_gate, .allows_fn = HostGate.allows, .allows_request_fn = HostGate.allowsRequest },
+    );
+    switch (conn_res) {
+        .summary => |s| a.free(s),
+        .failed => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 2), conn_provider.calls);
+    try std.testing.expectEqual(@as(usize, 1), conn_gate.calls);
+    try std.testing.expectEqual(@as(u64, 10), conn_usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 5), conn_usage.output_tokens);
+}

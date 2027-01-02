@@ -120,6 +120,89 @@ fn no_key(wait: Duration) -> bool {
     false
 }
 
+#[cfg(unix)]
+fn assert_startup_external_signal_ends_wait(sig: libc::c_int) {
+    let status = unsafe {
+        match libc::fork() {
+            -1 => panic!("fork"),
+            0 => {
+                libc::signal(sig, libc::SIG_DFL);
+                metacodes_tui::term::rescue::arm_mode_only();
+                let done = AtomicBool::new(false);
+                let mut next = |_: Duration| {
+                    libc::raise(sig);
+                    done.store(true, Ordering::SeqCst);
+                    None
+                };
+                let waited = wait_for_start(&done, Vec::new(), &mut next);
+                libc::alarm(0);
+                let code = if metacodes_tui::term::ended_by() != Some(sig) {
+                    2
+                } else if matches!(waited, Waited::Ready(_)) {
+                    1
+                } else {
+                    0
+                };
+                libc::_exit(code);
+            }
+            pid => {
+                let mut status = 0;
+                while libc::waitpid(pid, &mut status, 0) < 0 {}
+                status
+            }
+        }
+    };
+    assert!(libc::WIFEXITED(status), "signal {sig}: {status}");
+    assert_eq!(libc::WEXITSTATUS(status), 0, "signal {sig}");
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_external_sigint_ends_wait() {
+    assert_startup_external_signal_ends_wait(libc::SIGINT);
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_external_sigusr1_ends_wait() {
+    assert_startup_external_signal_ends_wait(libc::SIGUSR1);
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_external_sigusr2_ends_wait() {
+    assert_startup_external_signal_ends_wait(libc::SIGUSR2);
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_external_signal_stops_the_splash_clock() {
+    let status = unsafe {
+        match libc::fork() {
+            -1 => panic!("fork"),
+            0 => {
+                libc::signal(libc::SIGUSR1, libc::SIG_DFL);
+                metacodes_tui::term::rescue::arm_mode_only();
+                let mut clock = RealClock::with_input(
+                    std::sync::Arc::new(AtomicBool::new(false)),
+                    Readable(|_| false),
+                );
+                libc::raise(libc::SIGUSR1);
+                let stopped = clock.wait_key(Duration::from_millis(1)) == Woken::Stop;
+                libc::alarm(0);
+                libc::_exit(if stopped { 0 } else { 1 });
+            }
+            pid => {
+                let mut status = 0;
+                while libc::waitpid(pid, &mut status, 0) < 0 {}
+                status
+            }
+        }
+    };
+    assert!(libc::WIFEXITED(status), "{status}");
+    assert_eq!(libc::WEXITSTATUS(status), 0);
+}
+
 fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
     Event::Key(KeyEvent::new(code, modifiers))
 }

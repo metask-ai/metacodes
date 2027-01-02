@@ -451,6 +451,16 @@ pub struct SessionTitleUpdated {
     pub title_source: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct RequestOverridesUnsent {
+    #[serde(default)]
+    pub fields: Vec<String>,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
     TextChunk(String),
@@ -480,6 +490,7 @@ pub enum CoreEvent {
     InputAdopted(InputAdopted),
     GoalUpdated(GoalUpdated),
     SessionTitleUpdated(SessionTitleUpdated),
+    RequestOverridesUnsent(RequestOverridesUnsent),
     Other(String),
 }
 
@@ -526,6 +537,7 @@ impl CoreEvent {
             "input_adopted" => CoreEvent::InputAdopted(de(data)?),
             "goal_updated" => CoreEvent::GoalUpdated(de(data)?),
             "session_title_updated" => CoreEvent::SessionTitleUpdated(de(data)?),
+            "request_overrides_unsent" => CoreEvent::RequestOverridesUnsent(de(data)?),
             _ => CoreEvent::Other(tag),
         })
     }

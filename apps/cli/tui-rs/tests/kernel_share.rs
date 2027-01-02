@@ -16,7 +16,6 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
-use common::BIN;
 use common::CTRL_C;
 use common::ENTER;
 use common::MARKS_ENV;
@@ -111,7 +110,7 @@ impl World {
         args.extend(["--no-kitty", "--permission", "bypass"].map(str::to_string));
         args.extend(extra.iter().map(|a| a.to_string()));
         let spec = Spawn {
-            program: BIN,
+            program: common::bin(),
             args,
             cols: 130,
             rows: 32,
@@ -133,7 +132,7 @@ impl World {
     }
 
     fn piped(&self, extra: &[&str], stdin: &[u8]) -> std::process::Output {
-        let mut child = Command::new(BIN)
+        let mut child = Command::new(common::bin())
             .args(self.args())
             .args(extra)
             .env_clear()
@@ -1556,9 +1555,10 @@ fn a_terminal_closed_during_a_reply_still_saves_the_turn() {
     let saved = || transcript_of(&session);
     say(&mut a, "second question");
     until(&mut a, "counting");
-    assert!(!saved().contains("second question"), "{}", saved());
+    assert!(!saved().contains("counting"), "{}", saved());
     close_like_a_terminal(&mut a);
     assert!(saved().contains("second question"), "{}", saved());
+    assert!(saved().contains("counting"), "{}", saved());
 }
 
 #[test]

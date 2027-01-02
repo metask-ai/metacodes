@@ -30,11 +30,12 @@ const time_context = @import("../time_context.zig");
 
 /// env 关闭开关(对齐 cc CLAUDE_CODE_DISABLE_CLAUDE_MDS / --bare)。
 pub fn isDisabled() bool {
-    if (std.c.getenv("CLAUDE_CODE_DISABLE_CLAUDE_MDS")) |v| {
-        const s = std.mem.span(v);
-        return !(std.mem.eql(u8, s, "0") or s.len == 0);
-    }
-    return false;
+    var buf: [32]u8 = undefined;
+    return switch (ppaths.envRaw("CLAUDE_CODE_DISABLE_CLAUDE_MDS", &buf)) {
+        .unset, .empty => false,
+        .value => |s| !std.mem.eql(u8, s, "0"),
+        .too_long => true,
+    };
 }
 
 pub const BuildOptions = struct {

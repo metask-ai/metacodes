@@ -77,6 +77,10 @@ pub const Refresh = struct {
             .url = self.models_url,
             .bearer = self.bearer,
         });
+        if (!answer.complete) {
+            gpa.free(answer.body);
+            return error.IncompleteModelList;
+        }
         return answer.body;
     }
 

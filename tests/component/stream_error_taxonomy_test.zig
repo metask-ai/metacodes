@@ -543,7 +543,7 @@ test "L2 stream errors ⑤: exhausted overload retries do not fall through to th
     try std.testing.expect(std.mem.startsWith(u8, detail, "API error frame (gave up after 2 attempts): "));
 }
 
-test "L2 stream errors ⑤: an overload after a tool call started is not re-sent, even under the headless Run allowance" {
+test "L2 stream errors ⑤: an overload after a tool call started before execution is re-sent" {
     const a = std.testing.allocator;
     const tool_then_overload = ANTHROPIC_START ++
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Glob\",\"input\":{}}}\n\n" ++
@@ -556,8 +556,8 @@ test "L2 stream errors ⑤: an overload after a tool call started is not re-sent
     clearLastError();
     var notices = RetryNotices{};
     const result = try anthropicRun(url, &notices, HEADLESS_STREAM_RETRIES, null);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, result.stop_reason);
-    try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
     clearLastError();
 }
 
@@ -1085,6 +1085,60 @@ test "L2 200 text/html with valid slow 1-3 byte SSE chunks and Bedrock 12-byte C
     }
 }
 
+test "L2 non-streaming Client.sendMessage replays valid slow 2-byte JSON chunks across text/html, missing Content-Type, and application/json and unregisters abort_registry slot" {
+    const a = std.testing.allocator;
+    const nonstream_json =
+        "{\"id\":\"msg_nonstream_01\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-3-5-haiku-20241022\"," ++
+        "\"content\":[{\"type\":\"text\",\"text\":\"compacted non-stream replay ok\"}],\"stop_reason\":\"end_turn\"," ++
+        "\"usage\":{\"input_tokens\":4,\"output_tokens\":6}}";
+    const content_types = [_]?[]const u8{
+        "text/html; charset=utf-8",
+        null,
+        "application/json",
+    };
+
+    for (content_types) |ct| {
+        var srv = try RawHttpServer.start(a, .{
+            .content_type = ct,
+            .body = nonstream_json,
+            .chunked = true,
+            .chunk_size = 2,
+            .chunk_delay_ms = 1,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        clearLastError();
+
+        const msgs = [_]cc.types_mod.ApiMessage{
+            .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "summarize" }} },
+        };
+        const resp = try client.sendMessage(&msgs, null, null);
+        defer {
+            if (resp.content.len > 0) a.free(resp.content);
+            if (resp.tool_calls.len > 0) {
+                for (resp.tool_calls) |tc| {
+                    a.free(tc.id);
+                    a.free(tc.name);
+                    a.free(tc.input);
+                }
+                a.free(resp.tool_calls);
+            }
+        }
+
+        try std.testing.expectEqual(@as(usize, 0), client.abort_registry.slots.items.len);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"compacted non-stream replay ok\"}]", resp.content);
+        const sr = resp.stop_reason orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("end_turn", sr);
+        clearLastError();
+    }
+}
+
 test "L2 standard streaming content-type does 0-byte preread and body stall still reports StreamStalled" {
     const a = std.testing.allocator;
     {
@@ -1375,6 +1429,220 @@ test "L2 terminal codes for endpoint_redirect, response_head_timeout, response_b
         try std.testing.expectEqualStrings("response_body_timeout", code);
         try std.testing.expectEqual(true, try viewSyntheticMessage(view));
         try std.testing.expect((try viewElapsedMs(view)) >= 100);
+        clearLastError();
+    }
+}
+
+fn runPortalTurnConfigured(
+    a: std.mem.Allocator,
+    wire: PortalWire,
+    url: []const u8,
+    retry_base_ms: u64,
+    head_idle_ms: u64,
+    body_idle_ms: ?u64,
+    wait_tuning: ?cc.api_provider.WaitTuning,
+    be: *const cc.ui_backend.UiBackend,
+    detail_out: *?cc.api_model_error.Detail,
+) !cc.agent_loop.RunResult {
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "hi");
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.no_interactive_prompt = true;
+    const defs: []const cc.json_mod.ToolDefinition = &.{};
+
+    switch (wire) {
+        .anthropic => {
+            var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+            defer client.deinit();
+            client.retry_base_ms = retry_base_ms;
+            client.stream_idle_timeout_ms = head_idle_ms;
+            client.stream_body_idle_timeout_ms = body_idle_ms;
+            if (wait_tuning) |wt| client.abort_registry.wait_tuning = wt;
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, be, a);
+        },
+        .openai_chat, .openai_responses => {
+            var client = cc.api_openai.OpenAIClient.init(a, io, "k", "model", url);
+            defer client.deinit();
+            if (wire == .openai_responses) client.protocol = .responses;
+            client.retry_base_ms = retry_base_ms;
+            client.stream_idle_timeout_ms = head_idle_ms;
+            client.stream_body_idle_timeout_ms = body_idle_ms;
+            if (wait_tuning) |wt| client.abort_registry.wait_tuning = wt;
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, be, a);
+        },
+        .gemini => {
+            var client = cc.api_gemini.GeminiClient.init(a, io, "k", "gemini-2.5-flash", url);
+            defer client.deinit();
+            client.retry_base_ms = retry_base_ms;
+            client.stream_idle_timeout_ms = head_idle_ms;
+            client.stream_body_idle_timeout_ms = body_idle_ms;
+            if (wait_tuning) |wt| client.abort_registry.wait_tuning = wt;
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, be, a);
+        },
+        .bedrock => {
+            var client = cc.api_bedrock.BedrockClient.init(a, io, "k", "anthropic.claude-3", url);
+            defer client.deinit();
+            client.retry_base_ms = retry_base_ms;
+            client.stream_idle_timeout_ms = head_idle_ms;
+            client.stream_body_idle_timeout_ms = body_idle_ms;
+            if (wait_tuning) |wt| client.abort_registry.wait_tuning = wt;
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, be, a);
+        },
+    }
+}
+
+test "L2 non-200 gateway HTML error pages preserve HTTP status classification and retry rules without captive portal misdiagnosis across all four clients" {
+    const a = std.testing.allocator;
+    var retries = try MaxRetries.set("2");
+    defer retries.restore();
+
+    const gateway_cases = [_]struct {
+        status_line: []const u8,
+        expected_status: u16,
+        expected_cat: cc.api_model_error.Category,
+        expected_retry: cc.api_model_error.Retry,
+        expected_requests: usize,
+    }{
+        .{ .status_line = "HTTP/1.1 403 Forbidden", .expected_status = 403, .expected_cat = .permission, .expected_retry = .not_retryable, .expected_requests = 1 },
+        .{ .status_line = "HTTP/1.1 500 Internal Server Error", .expected_status = 500, .expected_cat = .server_error, .expected_retry = .retryable, .expected_requests = 2 },
+        .{ .status_line = "HTTP/1.1 502 Bad Gateway", .expected_status = 502, .expected_cat = .server_error, .expected_retry = .retryable, .expected_requests = 2 },
+        .{ .status_line = "HTTP/1.1 503 Service Unavailable", .expected_status = 503, .expected_cat = .overloaded, .expected_retry = .retryable, .expected_requests = 2 },
+        .{ .status_line = "HTTP/1.1 504 Gateway Timeout", .expected_status = 504, .expected_cat = .timeout, .expected_retry = .retryable, .expected_requests = 2 },
+    };
+
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+
+    for (gateway_cases) |gc| {
+        inline for (ALL_PORTAL_WIRES) |wire| {
+            var srv = try RawHttpServer.start(a, .{
+                .status_line = gc.status_line,
+                .content_type = "text/html; charset=utf-8",
+                .body = "<!DOCTYPE html><html><head><title>Gateway Error</title></head><body><h1>Gateway Error</h1></body></html>",
+            });
+            defer srv.stop(a);
+            const url = try srv.urlOwned(a);
+            defer a.free(url);
+            clearLastError();
+            var captured: ?cc.api_model_error.Detail = null;
+            const res = try runPortalTurnConfigured(a, wire, url, 1, 5_000, null, null, &be, &captured);
+            try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+            try std.testing.expectEqual(gc.expected_requests, srv.requestCount());
+            const detail = captured orelse return error.TestUnexpectedResult;
+            const view = detail.view();
+            try std.testing.expect(view.category != .unexpected_html);
+            try std.testing.expectEqual(gc.expected_cat, view.category);
+            try std.testing.expectEqual(gc.expected_retry, view.retry);
+            try std.testing.expectEqual(@as(?u16, gc.expected_status), view.http_status);
+            try std.testing.expect(view.code == null);
+            try std.testing.expect(std.mem.indexOf(u8, view.message, "Wi-Fi") == null);
+            try std.testing.expect(std.mem.indexOf(u8, view.message, "captive") == null);
+            try std.testing.expect(std.mem.indexOf(u8, view.message, "HTML web page") == null);
+            try std.testing.expectEqual(true, try viewSyntheticMessage(view));
+            clearLastError();
+        }
+    }
+}
+
+test "L2 post-200 silent response without Content-Type switches wait watch to body phase and never re-enters connect retry across all four clients" {
+    const a = std.testing.allocator;
+    var retries = try MaxRetries.set("3");
+    defer retries.restore();
+
+    const WaitCatcher = struct {
+        mutex: @import("platform").sync.Mutex = .{},
+        waiting_head: usize = 0,
+        waiting_body: usize = 0,
+        retrying_head_timeout: usize = 0,
+
+        fn emit(ctx: *anyopaque, _: cc.ui_backend.SessionId, ev: cc.ui_event.CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            switch (ev) {
+                .wait_notice => |w| {
+                    if (w.active and w.kind == .waiting_head) self.waiting_head += 1;
+                    if (w.active and w.kind == .waiting_body) self.waiting_body += 1;
+                    if (w.active and w.kind == .retrying_head_timeout) self.retrying_head_timeout += 1;
+                },
+                else => {},
+            }
+        }
+
+        fn poll(_: *anyopaque, _: cc.ui_backend.SessionId) ?cc.ui_event.UiEvent {
+            return null;
+        }
+
+        fn backend(self: *@This()) cc.ui_backend.UiBackend {
+            return .{
+                .ctx = @ptrCast(self),
+                .emit = emit,
+                .poll = poll,
+                .supports_async_wait_notice = true,
+            };
+        }
+    };
+
+    inline for (ALL_PORTAL_WIRES) |wire| {
+        var srv = try RawHttpServer.start(a, .{
+            .status_line = "HTTP/1.1 200 OK",
+            .content_type = null,
+            .hold_silent = true,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        clearLastError();
+        var catcher = WaitCatcher{};
+        const be = catcher.backend();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try runPortalTurnConfigured(a, wire, url, 1, 300, 620, .{
+            .head_notice_ms = 40,
+            .body_notice_ms = 60,
+            .repeat_interval_ms = 60_000,
+            .outage_debounce_ms = 2_000,
+            .recovery_note_ms = 30_000,
+        }, &be, &captured);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+
+        catcher.mutex.lock();
+        const head_hits = catcher.waiting_head;
+        const body_hits = catcher.waiting_body;
+        const head_retry_hits = catcher.retrying_head_timeout;
+        catcher.mutex.unlock();
+
+        try std.testing.expectEqual(@as(usize, 0), head_hits);
+        try std.testing.expectEqual(@as(usize, 0), head_retry_hits);
+        try std.testing.expect(body_hits >= 1);
+
+        const detail = captured orelse return error.TestUnexpectedResult;
+        const view = detail.view();
+        try std.testing.expectEqual(cc.api_model_error.Category.timeout, view.category);
+        try std.testing.expectEqual(@as(?u16, 200), view.http_status);
+        const code = view.code orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("response_body_timeout", code);
         clearLastError();
     }
 }

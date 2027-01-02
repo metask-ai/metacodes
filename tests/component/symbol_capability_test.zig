@@ -105,7 +105,8 @@ fn expectNamesAConcreteReason(text: []const u8) !void {
     const outside_repo = std.mem.indexOf(u8, text, "outside a git workspace") != null;
     const not_started = std.mem.indexOf(u8, text, "could not be started") != null;
     const not_registered = std.mem.indexOf(u8, text, "not registered") != null;
-    if (!(not_installed or outside_repo or not_started or not_registered)) {
+    const wrapper_unsupported = std.mem.indexOf(u8, text, "found on PATH") != null;
+    if (!(not_installed or outside_repo or not_started or not_registered or wrapper_unsupported)) {
         std.debug.print("no concrete capability reason in:\n{s}\n", .{text});
         return error.NoConcreteReason;
     }

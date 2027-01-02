@@ -149,6 +149,7 @@ pub const Surface = struct {
             .category = entry.category orelse .execute,
             .replay = .never,
             .prefetch_safe = false,
+            .read_only_hint = entry.mcp_server != null and entry.read_only_hint,
         };
     }
 

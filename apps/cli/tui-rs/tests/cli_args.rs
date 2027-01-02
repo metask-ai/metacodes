@@ -27,12 +27,14 @@ fn run(args: &[&str]) -> (i32, String, String) {
     run_with_home(Some(home.path().as_os_str()), args)
 }
 
+fn tui_bin() -> std::path::PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_metacodes-tui")
+        .expect("cargo sets CARGO_BIN_EXE_metacodes-tui")
+        .into()
+}
+
 fn run_with_home(home: Option<&std::ffi::OsStr>, args: &[&str]) -> (i32, String, String) {
-    run_program(
-        std::path::Path::new(env!("CARGO_BIN_EXE_metacodes-tui")),
-        home,
-        args,
-    )
+    run_program(&tui_bin(), home, args)
 }
 
 fn run_program(
@@ -343,22 +345,15 @@ fn the_interface_starts_in_and_from_a_drive_root_folder_whose_name_starts_with_a
     std::fs::create_dir(&work).unwrap();
     let home = tempfile::tempdir().expect("home");
 
-    let (code, out, err) = run_program_in(
-        std::path::Path::new(env!("CARGO_BIN_EXE_metacodes-tui")),
-        Some(home.path().as_os_str()),
-        Some(&work),
-        &[],
-    );
+    let (code, out, err) =
+        run_program_in(&tui_bin(), Some(home.path().as_os_str()), Some(&work), &[]);
     assert!(!err.contains("panicked"), "{out}{err}");
     assert_eq!(code, 0, "{out}{err}");
 
     let bin = root.join("软件").join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let program = bin.join("metacodes-tui.exe");
-    runnable::copy(
-        std::path::Path::new(env!("CARGO_BIN_EXE_metacodes-tui")),
-        &program,
-    );
+    runnable::copy(&tui_bin(), &program);
     let (code, out, err) = run_program_in(&program, Some(home.path().as_os_str()), Some(&bin), &[]);
     assert!(!err.contains("panicked"), "{out}{err}");
     assert_eq!(code, 0, "{out}{err}");
@@ -371,10 +366,7 @@ fn an_installed_binary_keeps_its_state_where_install_json_says() {
     let bin = prefix.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let program = bin.join("metacodes-tui");
-    runnable::copy(
-        std::path::Path::new(env!("CARGO_BIN_EXE_metacodes-tui")),
-        &program,
-    );
+    runnable::copy(&tui_bin(), &program);
     let manifest = prefix.path().join("etc/metacodes/install.json");
     std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     std::fs::write(
@@ -1001,5 +993,28 @@ fn a_resume_the_engine_refuses_at_startup_is_reported_once_with_the_cli_exit_cod
     assert_eq!(
         start_refusal("unknown provider 'x'"),
         ("error: unknown provider 'x'\n".to_string(), EXIT_USAGE)
+    );
+}
+
+#[test]
+fn start_refusal_for_strips_picker_hint_for_piped_stdin_and_dumb_term() {
+    use metacodes_tui::app::lines::draws_tui;
+    use metacodes_tui::entry::EXIT_FAILURE;
+    use metacodes_tui::entry::start_refusal_for;
+
+    let raw = "error: --resume: no session matching 'x' (3 sessions in this directory). Run --resume in a terminal to pick one.";
+    let trimmed = "error: --resume: no session matching 'x' (3 sessions in this directory).\n";
+
+    assert_eq!(
+        start_refusal_for(raw, draws_tui(false, Some("xterm-256color"))),
+        (trimmed.to_string(), EXIT_FAILURE)
+    );
+    assert_eq!(
+        start_refusal_for(raw, draws_tui(true, Some("dumb"))),
+        (trimmed.to_string(), EXIT_FAILURE)
+    );
+    assert_eq!(
+        start_refusal_for(raw, draws_tui(true, Some("xterm-256color"))),
+        (format!("{raw}\n"), EXIT_FAILURE)
     );
 }

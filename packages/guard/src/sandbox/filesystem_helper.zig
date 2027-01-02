@@ -17,7 +17,7 @@ pub const timeout_ms = 15_000;
 pub const Operation = union(enum) {
     open: struct { flags: pfs.O, mode: c_uint, mkdir_parents: bool = false },
     unlink,
-    rename: struct { to: []const u8, replace: bool },
+    rename: struct { to: []const u8, replace: bool, strict_no_replace: bool = false },
 };
 
 pub const Request = struct { path: []const u8, operation: Operation };
@@ -25,6 +25,7 @@ pub const Request = struct { path: []const u8, operation: Operation };
 const unlink_bit: u32 = 1 << 7;
 const rename_bit: u32 = 1 << 8;
 const replace_bit: u32 = 1 << 9;
+const strict_no_replace_bit: u32 = 1 << 10;
 
 // libc's ancillary ABI differs on Darwin (4-byte alignment/length) and Linux
 // (size_t). Keep it explicit rather than importing platform C headers at build.
@@ -100,7 +101,10 @@ pub fn sendRequest(socket: c_int, req: Request) !void {
         .unlink => std.mem.writeInt(u32, header[8..12], unlink_bit, .little),
         .rename => |rename| {
             if (!isPlainAbsolute(rename.to)) return error.InvalidSandboxPath;
-            std.mem.writeInt(u32, header[8..12], rename_bit | (if (rename.replace) replace_bit else 0), .little);
+            const flags: u32 = rename_bit |
+                (if (rename.replace) replace_bit else 0) |
+                (if (rename.strict_no_replace) strict_no_replace_bit else 0);
+            std.mem.writeInt(u32, header[8..12], flags, .little);
             std.mem.writeInt(u32, header[16..20], @intCast(rename.to.len), .little);
         },
     }
@@ -127,6 +131,13 @@ fn sendResponse(socket: c_int, fd: ?c_int, errno: c_int) !void {
     if (n <= 0) return error.SandboxHelperProtocol;
     if (n < bytes.len) try transfer(socket, bytes[@intCast(n)..], true);
 }
+
+fn isAllowlistedErrno(errno: c_int) bool {
+    const tag = pfs.errnoTag(errno) orelse return false;
+    return tag == .NOENT or tag == .PERM or tag == .NOSPC or tag == dquot or tag == .ISDIR or tag == .NAMETOOLONG;
+}
+
+const dquot: std.c.E = if (@hasField(std.c.E, "DQUOT")) .DQUOT else .NOSPC;
 
 pub fn receiveResponse(socket: c_int, operation: std.meta.Tag(Operation)) !?pfs.Fd {
     var bytes: [response_size]u8 = undefined;
@@ -164,10 +175,17 @@ pub fn receiveResponse(socket: c_int, operation: std.meta.Tag(Operation)) !?pfs.
     if (errno != 0) {
         if (received != null) return error.SandboxHelperProtocol;
         if (errno > std.math.maxInt(c_int)) return error.SandboxHelperProtocol;
-        // Preserve meaningful native open errors without relying on the
-        // parent's unrelated errno left by process/IPC operations.
-        if (pfs.errnoTag(@intCast(errno))) |tag| pfs.setErrno(tag);
-        return if (errno == @intFromEnum(std.c.E.NOENT)) error.FileNotFound else error.SandboxAccessDenied;
+        const errno_c: c_int = @intCast(errno);
+        if (errno_c == @intFromEnum(std.c.E.NOENT)) {
+            pfs.setErrno(.NOENT);
+            return error.FileNotFound;
+        }
+        if (isAllowlistedErrno(errno_c)) {
+            if (pfs.errnoTag(errno_c)) |tag| pfs.setErrno(tag);
+        } else {
+            pfs.setErrno(.ACCES);
+        }
+        return error.SandboxAccessDenied;
     }
     if ((received != null) != (operation == .open)) return error.SandboxHelperProtocol;
     if (received) |fd| try pfs.makeCloseOnExec(fd);
@@ -211,12 +229,17 @@ pub fn serve() !void {
     // Native file tools consume regular files; never transfer directory,
     // device, socket, or FIFO capabilities to the unsandboxed host.
     const info = pfs.fileInfo(fd) catch return sendResponse(0, null, @intFromEnum(std.c.E.ACCES));
-    if (!info.is_regular) return sendResponse(0, null, @intFromEnum(std.c.E.ACCES));
+    if (!info.is_regular) {
+        const deny_errno: c_int = if (info.is_dir) @intFromEnum(std.c.E.ISDIR) else @intFromEnum(std.c.E.ACCES);
+        return sendResponse(0, null, deny_errno);
+    }
     try sendResponse(0, fd, 0);
 }
 
 fn serveRename(from_len: u32, to_len: u32, bits: u32, mode: u32) !void {
-    if (bits & ~(rename_bit | replace_bit) != 0 or mode != 0 or from_len >= std.fs.max_path_bytes or to_len >= std.fs.max_path_bytes)
+    if (bits & ~(rename_bit | replace_bit | strict_no_replace_bit) != 0 or mode != 0 or from_len >= std.fs.max_path_bytes or to_len >= std.fs.max_path_bytes)
+        return error.SandboxHelperProtocol;
+    if (bits & replace_bit != 0 and bits & strict_no_replace_bit != 0)
         return error.SandboxHelperProtocol;
     var from_buf: [std.fs.max_path_bytes]u8 = undefined;
     var to_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -227,8 +250,47 @@ fn serveRename(from_len: u32, to_len: u32, bits: u32, mode: u32) !void {
     const from = from_buf[0..from_len :0];
     const to = to_buf[0..to_len :0];
     if (!isPlainAbsolute(from) or !isPlainAbsolute(to)) return error.SandboxHelperProtocol;
-    const renamed = if (bits & replace_bit != 0) pfs.renameReplace(from.ptr, to.ptr) == 0 else pfs.renameFresh(from.ptr, to.ptr);
+    const renamed = if (bits & replace_bit != 0)
+        pfs.renameReplace(from.ptr, to.ptr) == 0
+    else if (bits & strict_no_replace_bit != 0)
+        pfs.renameNoOverwrite(from.ptr, to.ptr)
+    else
+        pfs.renameFresh(from.ptr, to.ptr);
     if (renamed) return sendResponse(0, null, 0);
     const failed = pfs.lastErrno();
     return sendResponse(0, null, if (failed != 0) failed else @intFromEnum(std.c.E.ACCES));
+}
+
+test "receiveResponse preserves PERM and allowlisted errnos while mapping unlisted errnos to ACCES" {
+    if (comptime !supported) return error.SkipZigTest;
+    const Case = struct {
+        wire_errno: c_int,
+        want_err: anyerror,
+        want_errno: std.c.E,
+    };
+    const cases = [_]Case{
+        .{ .wire_errno = @intFromEnum(std.c.E.PERM), .want_err = error.SandboxAccessDenied, .want_errno = .PERM },
+        .{ .wire_errno = @intFromEnum(std.c.E.ACCES), .want_err = error.SandboxAccessDenied, .want_errno = .ACCES },
+        .{ .wire_errno = @intFromEnum(std.c.E.NOENT), .want_err = error.FileNotFound, .want_errno = .NOENT },
+        .{ .wire_errno = @intFromEnum(std.c.E.NOSPC), .want_err = error.SandboxAccessDenied, .want_errno = .NOSPC },
+        .{ .wire_errno = @intFromEnum(dquot), .want_err = error.SandboxAccessDenied, .want_errno = dquot },
+        .{ .wire_errno = @intFromEnum(std.c.E.ISDIR), .want_err = error.SandboxAccessDenied, .want_errno = .ISDIR },
+        .{ .wire_errno = @intFromEnum(std.c.E.NAMETOOLONG), .want_err = error.SandboxAccessDenied, .want_errno = .NAMETOOLONG },
+        .{ .wire_errno = @intFromEnum(std.c.E.IO), .want_err = error.SandboxAccessDenied, .want_errno = .ACCES },
+        .{ .wire_errno = @intFromEnum(std.c.E.INVAL), .want_err = error.SandboxAccessDenied, .want_errno = .ACCES },
+        .{ .wire_errno = @intFromEnum(std.c.E.ROFS), .want_err = error.SandboxAccessDenied, .want_errno = .ACCES },
+        .{ .wire_errno = 99999, .want_err = error.SandboxAccessDenied, .want_errno = .ACCES },
+    };
+    for (cases) |case| {
+        var pair: [2]c_int = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+        defer _ = std.c.close(pair[0]);
+        defer _ = std.c.close(pair[1]);
+        try sendResponse(pair[1], null, case.wire_errno);
+        pfs.setErrno(.SUCCESS);
+        try std.testing.expectError(case.want_err, receiveResponse(pair[0], .open));
+        try std.testing.expect(pfs.lastErrnoIs(case.want_errno));
+        if (case.want_errno == .PERM) try std.testing.expect(!pfs.lastErrnoIs(.ACCES));
+        if (case.want_errno == .ACCES) try std.testing.expect(!pfs.lastErrnoIs(.PERM));
+    }
 }

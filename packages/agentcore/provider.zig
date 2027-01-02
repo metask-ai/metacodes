@@ -1,4 +1,6 @@
 const std = @import("std");
+const paths = @import("platform").paths;
+const json_depth = @import("metacodes-base").util.json_depth;
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const catalog_mod = @import("catalog.zig");
@@ -169,7 +171,7 @@ fn invalidProvider(failure: *Failure, kind: RefusalKind, fields: []const Field) 
 }
 
 pub fn parse(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, failure: *Failure) Error!T {
-    return std.json.parseFromSliceLeaky(T, arena, if (bytes.len == 0) "{}" else bytes, .{}) catch |err| switch (err) {
+    return json_depth.parseFromSliceLeaky(T, arena, if (bytes.len == 0) "{}" else bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         else => auth.refuse(failure, wire.STATUS_INVALID_ARGUMENT, "request_json is not a valid request object for this call"),
     };
@@ -194,16 +196,12 @@ pub fn storeFailure(failure: *Failure, err: anyerror, path: []const u8) Error {
 }
 
 fn nonEmptyEnv(arena: std.mem.Allocator, name: []const u8) bool {
-    const name_z = arena.dupeZ(u8, name) catch return false;
-    const value = std.c.getenv(name_z) orelse return false;
-    return std.mem.span(value).len > 0;
+    _ = arena;
+    return paths.envIsSet(name);
 }
 
 fn envValue(arena: std.mem.Allocator, name: []const u8) ?[]const u8 {
-    const name_z = arena.dupeZ(u8, name) catch return null;
-    const value = std.mem.span(std.c.getenv(name_z) orelse return null);
-    if (value.len == 0) return null;
-    return value;
+    return paths.envOwned(arena, name) catch null;
 }
 
 const Loaded = struct {
@@ -224,7 +222,7 @@ const Loaded = struct {
         errdefer allocator.free(text);
         const host = (try catalog_mod.build(failure, root, .{ .remembered = false })).host;
         var definitions_error: ?anyerror = null;
-        const definitions = custom_provider.parse(allocator, text) catch |err| blk: {
+        const definitions = custom_provider.parseLenient(allocator, text) catch |err| blk: {
             definitions_error = err;
             break :blk null;
         };
@@ -1051,4 +1049,105 @@ fn writeProbeResult(out: *Writer, target: Target, result: model_probe.Probe) !vo
     try out.raw("],\"dropped\":");
     try out.number(dropped);
     try out.raw("}");
+}
+
+test "a Host request nested 300 levels deep is an invalid argument, not a crash" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "{\"entry\":", 300, "}");
+    var failure: Failure = .{ .status = 0, .message = "" };
+    try std.testing.expectError(error.Refused, parse(struct { entry: ?std.json.Value = null }, arena, deep, &failure));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, failure.status);
+    failure = .{ .status = 0, .message = "" };
+    try std.testing.expectError(error.Refused, auth.parseRequest(struct { entry: ?std.json.Value = null }, arena, deep, &failure));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, failure.status);
+    const fits = try json_depth.nested(arena, "{\"entry\":", json_depth.max_depth - 1, "}");
+    const parsed = try parse(struct { entry: ?std.json.Value = null }, arena, fits, &failure);
+    try std.testing.expect(parsed.entry.? == .array);
+}
+
+test "provider list sees a runtime wide-char OPENAI_API_KEY" {
+    const platform_paths = @import("platform").paths;
+    const state_root = @import("metacodes-base").util.state_root;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const saved_home = try platform_paths.envUtf8(a, state_root.env_variable);
+    defer {
+        defer if (saved_home) |v| a.free(v);
+        platform_paths.setEnvUtf8(state_root.env_variable, saved_home) catch {};
+        if (saved_home == null) platform_paths.unsetEnv(state_root.env_variable);
+    }
+    const saved_key = try platform_paths.envUtf8(a, "OPENAI_API_KEY");
+    defer {
+        defer if (saved_key) |v| {
+            std.crypto.secureZero(u8, v[0..v.len]);
+            a.free(v);
+        };
+        platform_paths.setEnvUtf8("OPENAI_API_KEY", saved_key) catch {};
+        if (saved_key == null) platform_paths.unsetEnv("OPENAI_API_KEY");
+    }
+
+    state_root.resetForTest();
+    defer state_root.resetForTest();
+    try platform_paths.setEnvUtf8(state_root.env_variable, root);
+    platform_paths.unsetEnv("OPENAI_API_KEY");
+    try platform_paths.setEnvUtf8("OPENAI_API_KEY", "sk-test-runtime-openai-key");
+
+    var failure: Failure = .{ .status = 0, .message = "" };
+    const json_bytes = try list(&failure);
+    defer allocator.free(json_bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.TestUnexpectedResult;
+    const providers_val = parsed.value.object.get("providers") orelse return error.TestUnexpectedResult;
+    if (providers_val != .array) return error.TestUnexpectedResult;
+
+    var saw_openai_key_set = false;
+    for (providers_val.array.items) |provider_item| {
+        if (provider_item != .object) continue;
+        const id_val = provider_item.object.get("id") orelse continue;
+        if (id_val != .string or !std.mem.eql(u8, id_val.string, "openai")) continue;
+        const key_val = provider_item.object.get("key") orelse return error.TestUnexpectedResult;
+        if (key_val != .object) return error.TestUnexpectedResult;
+        const env_val = key_val.object.get("env") orelse return error.TestUnexpectedResult;
+        if (env_val != .array) return error.TestUnexpectedResult;
+        for (env_val.array.items) |env_item| {
+            if (env_item != .object) continue;
+            const name_val = env_item.object.get("name") orelse continue;
+            if (name_val != .string or !std.mem.eql(u8, name_val.string, "OPENAI_API_KEY")) continue;
+            const set_val = env_item.object.get("set") orelse return error.TestUnexpectedResult;
+            if (set_val != .bool) return error.TestUnexpectedResult;
+            saw_openai_key_set = set_val.bool;
+        }
+    }
+    try std.testing.expect(saw_openai_key_set);
+}
+
+test "provider envValue returns exact UTF-8 bytes for a runtime non-ASCII value" {
+    const platform_paths = @import("platform").paths;
+    const a = std.testing.allocator;
+    const name = "METACODES_TEST_PROVIDER_UTF8_ENV";
+    const expected = "键值-中文-测试";
+
+    const saved = try platform_paths.envUtf8(a, name);
+    defer {
+        defer if (saved) |v| a.free(v);
+        platform_paths.setEnvUtf8(name, saved) catch {};
+        if (saved == null) platform_paths.unsetEnv(name);
+    }
+
+    platform_paths.unsetEnv(name);
+    try platform_paths.setEnvUtf8(name, expected);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const got = envValue(arena_state.allocator(), name) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.eql(u8, got, expected));
 }

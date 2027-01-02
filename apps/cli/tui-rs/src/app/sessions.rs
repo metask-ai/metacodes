@@ -21,7 +21,11 @@ use crate::kernel::SessionListQuery;
 use crate::kernel::event::SavedMessage;
 use crate::transcript::CellKind;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+fn default_in_current_folder() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SessionEntry {
     pub session_id: String,
     #[serde(default)]
@@ -54,6 +58,92 @@ pub struct SessionEntry {
     pub writer_product: String,
     #[serde(default)]
     pub creator_product: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub folder_source: String,
+    #[serde(default = "default_in_current_folder")]
+    pub in_current_folder: bool,
+}
+
+impl Default for SessionEntry {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            display_label: String::new(),
+            title: String::new(),
+            title_guess: String::new(),
+            custom_title: String::new(),
+            auto_title: String::new(),
+            title_source: String::new(),
+            model: String::new(),
+            message_count: 0,
+            byte_size: 0,
+            created_at_ms: 0,
+            last_modified_ns: 0,
+            archived: false,
+            format_version: 0,
+            writer_product: String::new(),
+            creator_product: String::new(),
+            folder: None,
+            folder_source: String::new(),
+            in_current_folder: true,
+        }
+    }
+}
+
+fn is_metawork_workspace_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let parts: Vec<&str> = normalized
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 4 {
+        return false;
+    }
+    let n = parts.len();
+    parts[n - 4].eq_ignore_ascii_case("metawork")
+        && parts[n - 3].eq_ignore_ascii_case("data")
+        && parts[n - 2].eq_ignore_ascii_case("workspaces")
+        && !parts[n - 1].is_empty()
+}
+
+pub fn is_metawork_automatic(entry: &SessionEntry) -> bool {
+    entry.folder_source == "metawork_automatic"
+        || entry
+            .folder
+            .as_deref()
+            .is_some_and(is_metawork_workspace_path)
+}
+
+pub fn compact_folder_path(path: &str) -> String {
+    let clean = crate::term::title::sanitize(path);
+    if let Some(home) = crate::kernel::home_dir() {
+        let home_str = home.display().to_string();
+        let home_trim = home_str.trim_end_matches(['/', '\\']);
+        if !home_trim.is_empty() {
+            if clean == home_trim {
+                return "~".to_string();
+            }
+            if let Some(rest) = clean.strip_prefix(home_trim)
+                && (rest.starts_with('/') || rest.starts_with('\\'))
+            {
+                return format!("~{rest}");
+            }
+        }
+    }
+    clean
+}
+
+pub fn folder_display_label(entry: &SessionEntry) -> String {
+    if is_metawork_automatic(entry) {
+        return crate::l10n::resume_folder_metawork_auto().to_string();
+    }
+    match entry.folder.as_deref().filter(|p| !p.is_empty()) {
+        Some(path) => compact_folder_path(path),
+        None => crate::l10n::resume_folder_unknown().to_string(),
+    }
 }
 
 impl SessionEntry {
@@ -130,7 +220,7 @@ impl SourceTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
+            Self::All => crate::l10n::resume_tab_all(),
             Self::Metacodes => "metacodes",
             Self::Metawork => "metawork",
         }
@@ -170,8 +260,8 @@ impl SortOrder {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Updated => "updated",
-            Self::Created => "created",
+            Self::Updated => crate::l10n::resume_sort_updated(),
+            Self::Created => crate::l10n::resume_sort_created(),
         }
     }
 
@@ -188,6 +278,14 @@ pub struct RenameDraft {
     pub session_id: String,
     pub input: String,
     pub hint: Option<String>,
+    pub folder: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderSwitchConfirm {
+    pub index: usize,
+    pub folder_path: String,
+    pub folder_label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,10 +294,17 @@ pub enum Step {
     Redraw,
     Query,
     Close,
+    Cancel,
     Resume(usize),
+    ConfirmFolderSwitch {
+        index: usize,
+        folder_path: String,
+        folder_label: String,
+    },
     RenameSubmit {
         session_id: String,
         custom_title: String,
+        folder: Option<String>,
     },
 }
 
@@ -214,12 +319,14 @@ pub struct Picker {
     pub sel: usize,
     pub top: usize,
     pub renaming: Option<RenameDraft>,
+    pub confirm_folder: Option<FolderSwitchConfirm>,
     pub notice: Option<String>,
     pub unlisted: Option<String>,
+    pub list_seq: u64,
 }
 
 pub fn list_rows(term_rows: usize) -> usize {
-    super::help::list_rows(term_rows, 10)
+    super::help::list_rows(term_rows, 11)
 }
 
 impl Picker {
@@ -238,8 +345,10 @@ impl Picker {
             sel: 0,
             top: 0,
             renaming: None,
+            confirm_folder: None,
             notice: None,
             unlisted: None,
+            list_seq: 1,
         }
     }
 
@@ -265,6 +374,7 @@ impl Picker {
     pub fn apply_sessions(&mut self, sessions: Vec<SessionEntry>, now_ns: i128) {
         self.sessions = sessions;
         self.unlisted = None;
+        self.confirm_folder = None;
         self.now_ns = now_ns;
         if self.sessions.is_empty() {
             self.sel = 0;
@@ -274,9 +384,43 @@ impl Picker {
         }
     }
 
+    pub fn apply_all_sessions(&mut self, sessions: Vec<SessionEntry>, now_ns: i128) {
+        let selected_id = self.sessions.get(self.sel).map(|e| e.session_id.clone());
+        let old_offset = self.sel.saturating_sub(self.top);
+        let (mut current, other): (Vec<SessionEntry>, Vec<SessionEntry>) =
+            sessions.into_iter().partition(|e| e.in_current_folder);
+        current.extend(other);
+        self.sessions = current;
+        self.unlisted = None;
+        self.now_ns = now_ns;
+        if self.sessions.is_empty() {
+            self.sel = 0;
+            self.top = 0;
+            self.confirm_folder = None;
+            return;
+        }
+        if let Some(id) = selected_id
+            && let Some(pos) = self.sessions.iter().position(|e| e.session_id == id)
+        {
+            self.sel = pos;
+            self.top = pos.saturating_sub(old_offset);
+            if let Some(confirm) = &mut self.confirm_folder {
+                confirm.index = pos;
+            }
+        } else {
+            if self.sel >= self.sessions.len() {
+                self.sel = self.sessions.len() - 1;
+            }
+            self.confirm_folder = None;
+        }
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Step {
         if self.renaming.is_some() {
             return self.rename_key(key);
+        }
+        if self.confirm_folder.is_some() {
+            return self.confirm_folder_key(key);
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let foreign = key
@@ -293,7 +437,7 @@ impl Picker {
             return Step::None;
         };
         match mapped {
-            Key::Cancel => Step::Close,
+            Key::Cancel => Step::Cancel,
             Key::Escape => {
                 if !self.query.is_empty() {
                     self.query.clear();
@@ -389,16 +533,32 @@ impl Picker {
                     ));
                     return Step::Redraw;
                 }
+                if !entry.in_current_folder {
+                    let valid = entry
+                        .folder
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .is_some_and(|p| std::path::Path::new(p).is_dir());
+                    if !valid {
+                        self.notice =
+                            Some(crate::l10n::resume_rename_folder_unavailable().to_string());
+                        return Step::Redraw;
+                    }
+                }
                 let initial = crate::term::title::sanitize(if !entry.custom_title.is_empty() {
                     &entry.custom_title
                 } else {
                     &entry.title
                 });
                 let hint = validate_rename_input(&initial);
+                let folder = (!entry.in_current_folder)
+                    .then(|| entry.folder.clone())
+                    .flatten();
                 self.renaming = Some(RenameDraft {
                     session_id: entry.session_id.clone(),
                     input: initial,
                     hint,
+                    folder,
                 });
                 self.notice = None;
                 Step::Redraw
@@ -456,10 +616,59 @@ impl Picker {
                     ));
                     return Step::Redraw;
                 }
+                if !entry.in_current_folder {
+                    let Some(path) = entry.folder.as_deref().filter(|p| !p.is_empty()) else {
+                        self.notice =
+                            Some(crate::l10n::resume_folder_unknown_refused().to_string());
+                        return Step::Redraw;
+                    };
+                    let label = folder_display_label(entry);
+                    if !std::path::Path::new(path).is_dir() {
+                        self.notice = Some(crate::l10n::resume_folder_missing_refused(&label));
+                        return Step::Redraw;
+                    }
+                    self.confirm_folder = Some(FolderSwitchConfirm {
+                        index: self.sel,
+                        folder_path: path.to_string(),
+                        folder_label: label,
+                    });
+                    self.notice = None;
+                    return Step::Redraw;
+                }
                 Step::Resume(self.sel)
             }
             Key::Left | Key::Right => Step::None,
         }
+    }
+
+    fn confirm_folder_key(&mut self, key: KeyEvent) -> Step {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let foreign = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META);
+        if ctrl && !foreign && key.code == KeyCode::Char('c') {
+            self.confirm_folder = None;
+            return Step::Cancel;
+        }
+        if !ctrl && !foreign {
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if let Some(confirm) = self.confirm_folder.take() {
+                        return Step::ConfirmFolderSwitch {
+                            index: confirm.index,
+                            folder_path: confirm.folder_path,
+                            folder_label: confirm.folder_label,
+                        };
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.confirm_folder = None;
+                    return Step::Redraw;
+                }
+                _ => {}
+            }
+        }
+        Step::None
     }
 
     fn rename_key(&mut self, key: KeyEvent) -> Step {
@@ -470,7 +679,7 @@ impl Picker {
             return Step::None;
         };
         match mapped {
-            Key::Cancel => Step::Close,
+            Key::Cancel => Step::Cancel,
             Key::Escape => {
                 self.renaming = None;
                 self.notice = None;
@@ -484,6 +693,7 @@ impl Picker {
                 Step::RenameSubmit {
                     session_id: draft.session_id.clone(),
                     custom_title: draft.input.clone(),
+                    folder: draft.folder.clone(),
                 }
             }
             Key::Char(c) => {
@@ -521,6 +731,9 @@ impl Picker {
     }
 
     pub fn paste(&mut self, text: &str) -> Step {
+        if self.confirm_folder.is_some() {
+            return Step::None;
+        }
         let single_line = text.lines().next().unwrap_or("");
         if let Some(draft) = self.renaming.as_mut() {
             let mut changed = false;
@@ -625,14 +838,14 @@ pub fn now_ns() -> i128 {
 
 pub fn ago(now_ns: i128, then_ns: i128) -> String {
     if then_ns <= 0 {
-        return "unknown time".to_string();
+        return crate::l10n::resume_age_unknown().to_string();
     }
     let secs = (now_ns - then_ns).max(0) / 1_000_000_000;
     match secs {
-        0..60 => "just now".to_string(),
-        60..3600 => format!("{}m ago", secs / 60),
-        3600..86_400 => format!("{}h ago", secs / 3600),
-        _ => format!("{}d ago", secs / 86_400),
+        0..60 => crate::l10n::resume_age_just_now().to_string(),
+        60..3600 => crate::l10n::resume_age_minutes(&(secs / 60)),
+        3600..86_400 => crate::l10n::resume_age_hours(&(secs / 3600)),
+        _ => crate::l10n::resume_age_days(&(secs / 86_400)),
     }
 }
 
@@ -666,7 +879,7 @@ pub fn tab_title(title: &str) -> Option<String> {
 pub fn title(entry: &SessionEntry) -> String {
     let label = crate::term::title::sanitize(entry.display_label.trim());
     if label.is_empty() {
-        session_title(entry).unwrap_or_else(|| NO_TITLE.to_string())
+        session_title(entry).unwrap_or_else(|| crate::l10n::resume_untitled().to_string())
     } else {
         label
     }
@@ -741,8 +954,28 @@ pub fn choose_again() -> Vec<Effect> {
 }
 
 pub fn unlisted_line(why: &str) -> String {
-    let why = load_failure::in_words(why);
-    format!("{UNLISTED}{}.", why.trim_end_matches('.'))
+    if let Some(problem) = Problem::of(why) {
+        return format!("{UNLISTED}{}.", problem.says().trim_end_matches('.'));
+    }
+    let cleaned = load_failure::in_words(why);
+    let stripped = cleaned
+        .strip_prefix("listSessions failed: ")
+        .or_else(|| cleaned.strip_prefix("list_sessions failed: "))
+        .unwrap_or(&cleaned);
+    let stripped = super::share_text::strip_engine_prefixes(stripped)
+        .trim()
+        .trim_end_matches('.');
+    if stripped == "Unsupported" {
+        return format!("{UNLISTED}Unsupported.");
+    }
+    match super::share_text::readable_part(stripped) {
+        Some(readable)
+            if !readable.contains("listSessions") && !readable.contains("list_sessions") =>
+        {
+            format!("{UNLISTED}{readable}.")
+        }
+        _ => format!("{UNLISTED}please try again."),
+    }
 }
 
 pub fn unlisted(state: &mut UiState, why: &str) -> Vec<Effect> {
@@ -898,6 +1131,7 @@ fn leave_for_new_session(state: &mut UiState) -> Vec<Effect> {
         return vec![Effect::NewSession, Effect::Redraw];
     }
     state.start = Start::Settled;
+    state.warning_after_resume = None;
     state.transcript.push(CellKind::ResultDim, NEW_SESSION);
     state.transcript.scroll_to_bottom();
     vec![Effect::Redraw]
@@ -908,13 +1142,27 @@ fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
         Step::None => Vec::new(),
         Step::Redraw => vec![Effect::Redraw],
         Step::Query => {
-            let Some(picker) = &state.resume_picker else {
+            let Some(picker) = &mut state.resume_picker else {
                 return Vec::new();
             };
+            picker.list_seq = picker.list_seq.wrapping_add(1);
+            let seq = picker.list_seq;
+            let req = picker.request();
             vec![
-                Effect::Kernel(Ask::SessionsQuery(picker.request())),
+                Effect::Kernel(Ask::SessionsQuery(req.clone())),
+                Effect::ListAllSessions { seq, query: req },
                 Effect::Redraw,
             ]
+        }
+        Step::Cancel => {
+            state.resume_picker = None;
+            if state.start.choosing() {
+                return vec![Effect::Quit];
+            }
+            state.close_segment();
+            state.transcript.push(CellKind::ResultDim, DISMISSED);
+            state.transcript.scroll_to_bottom();
+            vec![Effect::Redraw]
         }
         Step::Close => {
             state.resume_picker = None;
@@ -960,17 +1208,57 @@ fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
                 },
             )
         }
+        Step::ConfirmFolderSwitch {
+            index,
+            folder_path,
+            folder_label,
+        } => {
+            let Some(picker) = state.resume_picker.take() else {
+                return Vec::new();
+            };
+            let Some(entry) = picker.sessions.get(index) else {
+                return vec![Effect::Redraw];
+            };
+            let target = OpenTarget {
+                id: entry.session_id.clone(),
+                line: format!("/resume {}", title(entry)),
+                title: session_title(entry),
+                untitled: entry.untitled(),
+            };
+            state.close_segment();
+            if state.start.choosing() {
+                state.start = Start::Choosing(None);
+            }
+            if state.is_generating() {
+                return super::hold_confirmed_folder_switch(
+                    state,
+                    folder_path,
+                    folder_label,
+                    target,
+                );
+            }
+            vec![
+                Effect::SwitchFolder {
+                    folder: folder_path,
+                    folder_label,
+                    target,
+                },
+                Effect::Redraw,
+            ]
+        }
         Step::RenameSubmit {
             session_id,
             custom_title,
+            folder,
         } => {
-            if state.share.on {
+            if folder.is_none() && state.share.on {
                 return super::attach::rename(state, session_id, custom_title);
             }
             vec![
                 Effect::Kernel(Ask::RenameSession {
                     session_id,
                     custom_title,
+                    folder,
                 }),
                 Effect::Redraw,
             ]
@@ -982,8 +1270,9 @@ pub fn key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
     let holder = state
         .resume_picker
         .as_ref()
-        .filter(|picker| picker.renaming.is_none())
+        .filter(|picker| picker.renaming.is_none() && picker.confirm_folder.is_none())
         .and_then(|picker| picker.sessions.get(picker.sel))
+        .filter(|entry| entry.in_current_folder)
         .and_then(|entry| super::attach::row_holder(state, &entry.session_id));
     let rows = visible_rows(state);
     let Some(picker) = &mut state.resume_picker else {
@@ -1015,7 +1304,7 @@ pub fn parse(json: &str) -> Result<Vec<SessionEntry>, String> {
 }
 
 fn say(state: &mut UiState, text: &str) -> Vec<Effect> {
-    state.push_result(text);
+    state.transcript.push(CellKind::ResultDanger, text);
     state.transcript.scroll_to_bottom();
     vec![Effect::Redraw]
 }
@@ -1027,6 +1316,7 @@ pub fn listed(state: &mut UiState, arg: &str, json: &str) -> Vec<Effect> {
         Err(err) => return say(state, &unlisted_line(&err)),
     };
     let now = now_ns();
+    let mut start_all: Option<(u64, SessionListQuery)> = None;
     if let Some(picker) = &mut state.resume_picker {
         picker.apply_sessions(list, now);
     } else {
@@ -1034,6 +1324,7 @@ pub fn listed(state: &mut UiState, arg: &str, json: &str) -> Vec<Effect> {
         let mut picker = Picker::with_query(list, arg.trim().to_string(), now);
         picker.select(failed.as_deref());
         picker.scroll_into_view(visible_rows(state));
+        start_all = Some((picker.list_seq, picker.request()));
         state.resume_picker = Some(picker);
     }
     if let Some(notice) = state.share.list_notice.take()
@@ -1041,6 +1332,30 @@ pub fn listed(state: &mut UiState, arg: &str, json: &str) -> Vec<Effect> {
     {
         picker.notice = Some(notice);
     }
+    let mut fx = vec![Effect::Redraw];
+    if let Some((seq, query)) = start_all {
+        fx.push(Effect::ListAllSessions { seq, query });
+    }
+    fx.extend(super::attach::probe_list(state));
+    fx
+}
+
+pub fn all_listed(state: &mut UiState, seq: u64, outcome: Result<String, String>) -> Vec<Effect> {
+    let Ok(json) = outcome else {
+        return Vec::new();
+    };
+    let Ok(list) = parse(&json) else {
+        return Vec::new();
+    };
+    let rows = visible_rows(state);
+    let Some(picker) = &mut state.resume_picker else {
+        return Vec::new();
+    };
+    if picker.list_seq != seq {
+        return Vec::new();
+    }
+    picker.apply_all_sessions(list, now_ns());
+    picker.scroll_into_view(rows);
     let mut fx = vec![Effect::Redraw];
     fx.extend(super::attach::probe_list(state));
     fx
@@ -1067,8 +1382,14 @@ pub fn renamed(
             if let Some(picker) = &mut state.resume_picker {
                 picker.renaming = None;
                 picker.notice = None;
+                picker.list_seq = picker.list_seq.wrapping_add(1);
+                let seq = picker.list_seq;
                 let req = picker.request();
-                return vec![Effect::Kernel(Ask::SessionsQuery(req)), Effect::Redraw];
+                return vec![
+                    Effect::Kernel(Ask::SessionsQuery(req.clone())),
+                    Effect::ListAllSessions { seq, query: req },
+                    Effect::Redraw,
+                ];
             }
             vec![Effect::Redraw]
         }
@@ -1107,10 +1428,16 @@ pub fn reset(state: &mut UiState, untitled: bool) -> Vec<super::Queued> {
     let dropped = std::mem::take(&mut state.queued);
     state.start = Start::Settled;
     state.pending_resume = None;
+    state.pending_folder_switch = None;
     state.pending_skill_changes.clear();
     state.transcript.clear();
     state.tool_cells.clear();
     state.segment_cell = None;
+    state.continue_cell = None;
+    state.discarded_segment = false;
+    state.wait_status = None;
+    state.last_wait_seq = 0;
+    state.model_error = None;
     state.goal_status = None;
     state.session_title = None;
     state.auto_title_pending = false;
@@ -1150,6 +1477,9 @@ pub fn resumed(
         state.transcript.push(CellKind::ResultWarn, &text);
     }
     fx.push(Effect::Kernel(Ask::GoalRefresh {
+        epoch: state.session_epoch,
+    }));
+    fx.push(Effect::Kernel(Ask::RouteRefresh {
         epoch: state.session_epoch,
     }));
     fx.push(super::reports::ask(

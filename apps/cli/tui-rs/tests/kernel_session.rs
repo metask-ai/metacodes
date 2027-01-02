@@ -523,6 +523,71 @@ fn a_refused_request_ends_the_run_with_the_provider_error() {
 }
 
 #[test]
+fn an_unexpected_html_page_reports_synthetic_html_response_model_error_on_abi_40() {
+    if kernel_support::skip_below_abi_revision(40) {
+        return;
+    }
+    kernel_support::run_on_big_stack(|| {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let sandbox = kernel_support::sandbox();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind html server");
+        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let body = "<!doctype html><html><body>Sign in to Wi-Fi</body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.read(&mut req_buf);
+        });
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = metacodes_tui::kernel::real::RealConfig::new(
+            sandbox.state.clone(),
+            sandbox.workspace.clone(),
+            url,
+            "mock-model".into(),
+        );
+        cfg.api_key = metacodes_tui::route::Secret::new("test-key");
+        cfg.cli_session();
+        cfg.permission_mode = "bypassPermissions".into();
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        kernel.run_input("hello").expect("run");
+        let ended = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let _ = server.join();
+        let KernelMsg::RunEnded(end) = ended else {
+            unreachable!()
+        };
+        assert_eq!(
+            end.outcome,
+            metacodes_tui::kernel::RunOutcome::Failed,
+            "{end:?}"
+        );
+        assert_eq!(end.stop, Some(metacodes_tui::kernel::StopReason::ApiError));
+        let model_error = inbox
+            .seen
+            .iter()
+            .find_map(|m| match m {
+                KernelMsg::Event(metacodes_tui::kernel::CoreEvent::ModelError(e)) => Some(e),
+                _ => None,
+            })
+            .expect("model_error event");
+        assert_eq!(model_error.category, "unexpected_html");
+        assert_eq!(model_error.code.as_deref(), Some("html_response"));
+        assert!(model_error.synthetic_message);
+    });
+}
+
+#[test]
 fn a_stream_cut_mid_reply_is_retried_or_reported() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();

@@ -3,33 +3,33 @@ exit: 0
 --- stdout
 --- stderr
 metask/default [anthropic_messages] model=claude-opus-4-6
-  endpoint https://napi.metask-ai.com/v1/messages
-  offer    offer-e301cd5f8df009761fe9d849d6a18824
+  endpoint https://www.metask-ai.com/v1/messages
+  offer    offer-7eca0c89e1ec5bd00048cc6155fa29c1
   context  200000
   price    USD per 1M tokens (estimated)
 metask/default [anthropic_messages] model=claude-opus-4-5
-  endpoint https://napi.metask-ai.com/v1/messages
-  offer    offer-58e31833bd8e825afb4d81a0c657ca93
+  endpoint https://www.metask-ai.com/v1/messages
+  offer    offer-02888b2991aba5060ed6da54b9a7f490
   context  200000
   price    USD per 1M tokens (estimated)
 metask/default [anthropic_messages] model=claude-sonnet-4-6
-  endpoint https://napi.metask-ai.com/v1/messages
-  offer    offer-9acfbe8b86cec1e30a0a11d5d8e3929b
+  endpoint https://www.metask-ai.com/v1/messages
+  offer    offer-b6a09f6aeb1111af5ce050d51c5056fc
   context  200000
   price    USD per 1M tokens (estimated)
 metask/default [anthropic_messages] model=claude-sonnet-4-20250514
-  endpoint https://napi.metask-ai.com/v1/messages
-  offer    offer-8d9f53e7530ca390737ea00e1a3dd9c3
+  endpoint https://www.metask-ai.com/v1/messages
+  offer    offer-390100d81982739cfbae216ce8da2a9a
   context  200000
   price    USD per 1M tokens (estimated)
 metask/default [anthropic_messages] model=claude-haiku-4-5-20251001
-  endpoint https://napi.metask-ai.com/v1/messages
-  offer    offer-60a866ee4b20778516b629685e7472ae
+  endpoint https://www.metask-ai.com/v1/messages
+  offer    offer-d2b35cc6e99048a214d6b011752aff86
   context  200000
   price    USD per 1M tokens (estimated)
 metask/default [anthropic_messages] model=claude-3-5-haiku-20241022
-  endpoint https://napi.metask-ai.com/v1/messages
-  offer    offer-834427a96de516b27cb3a2a2f59d5b87
+  endpoint https://www.metask-ai.com/v1/messages
+  offer    offer-0f96c639b13e55a633ec90c27fe40e64
   context  200000
   price    USD per 1M tokens (estimated)
 openai/default [openai_responses] model=gpt-6-astra

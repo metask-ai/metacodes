@@ -30,7 +30,9 @@ pub const Opened = struct {
 
 pub fn open(gpa: std.mem.Allocator, options: OpenOptions) !Opened {
     if (options.state_root.len == 0 or options.anchor.len == 0) return error.KgUnconfigured;
-    const domain_override: ?[]const u8 = if (std.c.getenv("METACODES_KG_DOMAIN")) |value| std.mem.span(value) else null;
+    const domain_override_owned = try @import("platform").paths.envUtf8(gpa, "METACODES_KG_DOMAIN");
+    defer if (domain_override_owned) |value| gpa.free(value);
+    const domain_override: ?[]const u8 = domain_override_owned;
     const domain = try @import("project.zig").domain(gpa, options.anchor, domain_override);
     errdefer gpa.free(domain);
     const projects_dir = try @import("project.zig").projectsDir(gpa, options.state_root, options.anchor);

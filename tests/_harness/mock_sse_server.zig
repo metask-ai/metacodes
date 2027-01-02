@@ -100,6 +100,7 @@ pub const MockServer = struct {
     /// cassette 当前轮游标(serveLoop 递增)。
     cassette_pos: usize = 0,
     reject_request: ?RejectRule = null,
+    routes: []Route = &.{},
     /// 流中期截断:该 0-based 响应序号只发一半 SSE body 就断连(模拟正文流
     /// 中断,与 flaky 的建连期断相互独立)。null = 不截断。
     midstream_cut_index: ?usize = null,
@@ -257,6 +258,19 @@ pub const MockServer = struct {
         if (rule.needle.len == 0) return error.InvalidRejectRule;
         const self = try startCassette(bodies, 0);
         self.reject_request = rule;
+        return self;
+    }
+
+    pub const Route = struct {
+        needle: []const u8,
+        bodies: []const []const u8,
+        served: usize = 0,
+    };
+
+    pub fn startCassetteRouted(bodies: []const []const u8, routes: []Route) !*MockServer {
+        for (routes) |route| if (route.needle.len == 0 or route.bodies.len == 0) return error.InvalidRoute;
+        const self = try startCassette(bodies, 0);
+        self.routes = routes;
         return self;
     }
 
@@ -567,6 +581,12 @@ pub const MockServer = struct {
                     self.status_line = "HTTP/1.1 200 OK";
                 }
             }
+            for (self.routes) |*route| if (std.mem.indexOf(u8, buf[0..total], route.needle) != null) {
+                self.cassette_pos -= 1;
+                self.body = route.bodies[@min(route.served, route.bodies.len - 1)];
+                route.served += 1;
+                break;
+            };
             std.heap.page_allocator.free(buf);
 
             if (self.gate_response_index.load(.acquire) == response_index) {
@@ -1370,6 +1390,41 @@ test "MockServer: an empty cassette is refused at start" {
     };
     server.stop();
     return error.EmptyCassetteAccepted;
+}
+
+test "MockServer: a routed request takes the next reply of its route and leaves the cassette's order alone" {
+    const reply = struct {
+        fn sse(comptime text: []const u8) []const u8 {
+            return "data: {\"type\":\"" ++ text ++ "\"}\n\n";
+        }
+    };
+    const cassette = [_][]const u8{ reply.sse("main-1"), reply.sse("main-2") };
+    const child = [_][]const u8{ reply.sse("child-1"), reply.sse("child-2") };
+    var routes = [_]MockServer.Route{.{ .needle = "from-child", .bodies = &child }};
+    var srv = try MockServer.startCassetteRouted(&cassette, &routes);
+    defer srv.stop();
+
+    const exchanges = [_][2][]const u8{
+        .{ "{\"from-child\":1}", "child-1" },
+        .{ "{\"from-main\":1}", "main-1" },
+        .{ "{\"from-child\":2}", "child-2" },
+        .{ "{\"from-child\":3}", "child-2" },
+        .{ "{\"from-main\":2}", "main-2" },
+    };
+    for (exchanges) |exchange| {
+        var request_buf: [256]u8 = undefined;
+        const request = try std.fmt.bufPrint(
+            &request_buf,
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ exchange[0].len, exchange[0] },
+        );
+        const answer = try clientRoundtrip(std.testing.allocator, srv.port, request, null);
+        defer std.testing.allocator.free(answer);
+        try std.testing.expect(std.mem.indexOf(u8, answer, exchange[1]) != null);
+    }
+    try std.testing.expectEqual(@as(usize, 5), srv.requestCount());
+    var unnamed = [_]MockServer.Route{.{ .needle = "", .bodies = &child }};
+    try std.testing.expectError(error.InvalidRoute, MockServer.startCassetteRouted(&cassette, &unnamed));
 }
 
 test "MockServer: start/stop does not leak" {

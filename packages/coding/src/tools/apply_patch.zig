@@ -22,9 +22,6 @@
 //!   - **phase 1(校验,事务性)**:内存里算出所有文件最终内容 + 校验所有 context/old_lines 定位得到、
 //!     Add 目标不存在、Delete/Update 目标存在、所有路径过权限门。**任一失败 → 整批零落盘**。这是相对
 //!     codex(非事务)的真价值:解析/定位/权限错误绝不留半成品。
-//!   - **phase 2(落盘,非原子)**:校验全过后逐文件写入。**此阶段非原子、无回滚**——若中途 IO 失败
-//!     (磁盘满/权限被并发改),已写文件保留,后续不再写。真正的 crash-safe 多文件原子提交(temp+rename+
-//!     fsync)本实现不做(codex 亦不做)。绝大多数失败在 phase 1 被挡下;phase 2 失败罕见但可能留部分写入。
 //!
 //! **已知差距(未实现,登记非沉默)**:① codex `*** Environment ID:` 行(远程执行用)——遇到会报
 //! InvalidHunkHeader;② heredoc lenient 包裹(`apply_patch <<'EOF'`)——invocation 层特性,JSON `patch`
@@ -343,18 +340,107 @@ const ApplyError = error{
     OutOfMemory,
 };
 
-/// 把一个文件的所有 chunk 应用到 original,产出新内容(arena owned)。context 定位失败即报错。
-fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []const Chunk, path: []const u8, detail: *?[]const u8) ApplyError![]u8 {
-    // split '\n',去掉末尾因结尾换行产生的空元素。
-    var lines = std.ArrayList([]const u8).empty;
-    {
-        var it = std.mem.splitScalar(u8, original, '\n');
-        while (it.next()) |ln| try lines.append(arena, ln);
-    }
-    const had_trailing_nl = lines.items.len > 0 and lines.items[lines.items.len - 1].len == 0;
-    if (had_trailing_nl) _ = lines.pop();
+const UTF8_BOM = "\xEF\xBB\xBF";
 
-    const Replacement = struct { start: usize, old_len: usize, new_lines: []const []const u8, order: usize };
+const Line = struct {
+    text: []const u8,
+    ending: []const u8,
+};
+
+fn splitLines(arena: std.mem.Allocator, body: []const u8) error{OutOfMemory}!std.ArrayList(Line) {
+    var lines = std.ArrayList(Line).empty;
+    var pos: usize = 0;
+    while (pos < body.len) {
+        const nl = std.mem.indexOfScalarPos(u8, body, pos, '\n') orelse {
+            try lines.append(arena, .{ .text = body[pos..], .ending = "" });
+            break;
+        };
+        if (nl > pos and body[nl - 1] == '\r') {
+            try lines.append(arena, .{ .text = body[pos .. nl - 1], .ending = "\r\n" });
+        } else {
+            try lines.append(arena, .{ .text = body[pos..nl], .ending = "\n" });
+        }
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+fn detectFileEnding(lines: []const Line) []const u8 {
+    var crlf_count: usize = 0;
+    var lf_count: usize = 0;
+    var first: ?[]const u8 = null;
+    for (lines) |ln| {
+        if (ln.ending.len == 0) continue;
+        if (first == null) first = ln.ending;
+        if (std.mem.eql(u8, ln.ending, "\r\n")) {
+            crlf_count += 1;
+        } else {
+            lf_count += 1;
+        }
+    }
+    if (crlf_count > lf_count) return "\r\n";
+    if (lf_count > crlf_count) return "\n";
+    return first orelse "\n";
+}
+
+fn chunkAddedEnding(
+    lines: []const Line,
+    idx: usize,
+    pattern_len: usize,
+    new_old_indices: []const ?usize,
+    file_ending: []const u8,
+) []const u8 {
+    for (0..pattern_len) |k| {
+        const line_ending = lines[idx + k].ending;
+        if (line_ending.len == 0) continue;
+        var kept = false;
+        for (new_old_indices) |oi| {
+            if (oi != null and oi.? == k) {
+                kept = true;
+                break;
+            }
+        }
+        if (!kept) return line_ending;
+    }
+    for (0..pattern_len) |k| {
+        if (lines[idx + k].ending.len > 0) return lines[idx + k].ending;
+    }
+    if (idx > 0 and lines[idx - 1].ending.len > 0) return lines[idx - 1].ending;
+    if (idx + pattern_len < lines.len and lines[idx + pattern_len].ending.len > 0) return lines[idx + pattern_len].ending;
+    return file_ending;
+}
+
+fn seekWithOptionalBom(
+    arena: std.mem.Allocator,
+    line_texts: []const []const u8,
+    pattern: []const []const u8,
+    start: usize,
+    eof: bool,
+    has_bom: bool,
+) error{OutOfMemory}!?usize {
+    if (seek(arena, line_texts, pattern, start, eof)) |idx| return idx;
+    if (has_bom and start == 0 and pattern.len > 0 and std.mem.startsWith(u8, pattern[0], UTF8_BOM)) {
+        const stripped = try arena.dupe([]const u8, pattern);
+        stripped[0] = pattern[0][UTF8_BOM.len..];
+        if (seek(arena, line_texts, stripped, 0, eof)) |idx| {
+            if (idx == 0) return idx;
+        }
+    }
+    return null;
+}
+
+fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []const Chunk, path: []const u8, detail: *?[]const u8) ApplyError![]u8 {
+    const has_bom = std.mem.startsWith(u8, original, UTF8_BOM);
+    const body = if (has_bom) original[UTF8_BOM.len..] else original;
+    const lines = try splitLines(arena, body);
+    const had_trailing_nl = lines.items.len > 0 and lines.items[lines.items.len - 1].ending.len > 0;
+    const preserve_no_trailing_nl = lines.items.len > 0 and !had_trailing_nl;
+    const file_ending = detectFileEnding(lines.items);
+
+    const line_texts = try arena.alloc([]const u8, lines.items.len);
+    for (lines.items, line_texts) |ln, *text| text.* = ln.text;
+
+    const Replacement = struct { start: usize, old_len: usize, new_lines: []const Line, order: usize };
     var repls = std.ArrayList(Replacement).empty;
     var order_ctr: usize = 0;
 
@@ -363,36 +449,52 @@ fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []c
         // change_context 先定位并前移 index(仅影响 old_lines 匹配起点;纯新增仍 append 到 EOF)。
         if (chunk.change_context) |ctx_str| {
             const pat = [_][]const u8{ctx_str};
-            const idx = seek(arena, lines.items, &pat, line_index, false) orelse {
+            const idx = (try seekWithOptionalBom(arena, line_texts, &pat, line_index, false, has_bom)) orelse {
                 detail.* = std.fmt.allocPrint(arena, "Failed to find context '{s}' in {s}", .{ ctx_str, path }) catch null;
                 return error.ContextNotFound;
             };
             line_index = idx + 1;
         }
         if (chunk.old_lines.items.len == 0) {
-            // 纯新增(无 old_lines):追加到**文件末尾**(对齐 codex compute_replacements)。
-            // lines 已剥掉结尾换行产生的空元素,故 lines.items.len 即 EOF 插入点。
-            try repls.append(arena, .{ .start = lines.items.len, .old_len = 0, .new_lines = chunk.new_lines.items, .order = order_ctr });
+            const added_ending = if (lines.items.len > 0 and lines.items[lines.items.len - 1].ending.len > 0)
+                lines.items[lines.items.len - 1].ending
+            else
+                file_ending;
+            const added = try arena.alloc(Line, chunk.new_lines.items.len);
+            for (chunk.new_lines.items, added) |patch_line, *line| {
+                line.* = .{ .text = patch_line, .ending = added_ending };
+            }
+            try repls.append(arena, .{ .start = lines.items.len, .old_len = 0, .new_lines = added, .order = order_ctr });
             order_ctr += 1;
             continue;
         }
-        // 定位 old_lines。若首次失败且 pattern 末尾是空串(代表文件末尾换行,split 时被剥),
-        // 去掉该末尾空串重试(对齐 codex:end-of-file 修改的可靠定位)。
         var pattern = chunk.old_lines.items;
         var new_slice = chunk.new_lines.items;
-        var found = seek(arena, lines.items, pattern, line_index, chunk.is_end_of_file);
+        var found = try seekWithOptionalBom(arena, line_texts, pattern, line_index, chunk.is_end_of_file, has_bom);
         if (found == null and pattern.len > 0 and pattern[pattern.len - 1].len == 0) {
             pattern = pattern[0 .. pattern.len - 1];
             if (new_slice.len > 0 and new_slice[new_slice.len - 1].len == 0) new_slice = new_slice[0 .. new_slice.len - 1];
-            found = seek(arena, lines.items, pattern, line_index, chunk.is_end_of_file);
+            found = try seekWithOptionalBom(arena, line_texts, pattern, line_index, chunk.is_end_of_file, has_bom);
         }
         const idx = found orelse {
             detail.* = std.fmt.allocPrint(arena, "Failed to find expected lines in {s}", .{path}) catch null;
             return error.OldLinesNotFound;
         };
-        const kept = try arena.alloc([]const u8, new_slice.len);
-        for (new_slice, chunk.new_line_old_index.items[0..new_slice.len], kept) |patch_line, old_index, *line| {
-            line.* = if (old_index) |k| (if (k < pattern.len) lines.items[idx + k] else patch_line) else patch_line;
+        const old_indices = chunk.new_line_old_index.items[0..new_slice.len];
+        const added_ending = chunkAddedEnding(lines.items, idx, pattern.len, old_indices, file_ending);
+        const kept = try arena.alloc(Line, new_slice.len);
+        for (new_slice, old_indices, kept, 0..) |patch_line, old_index, *line, j| {
+            if (old_index) |k| {
+                if (k < pattern.len) {
+                    line.* = lines.items[idx + k];
+                    continue;
+                }
+            }
+            const text = if (has_bom and idx == 0 and j == 0 and std.mem.startsWith(u8, patch_line, UTF8_BOM))
+                patch_line[UTF8_BOM.len..]
+            else
+                patch_line;
+            line.* = .{ .text = text, .ending = added_ending };
         }
         try repls.append(arena, .{ .start = idx, .old_len = pattern.len, .new_lines = kept, .order = order_ctr });
         order_ctr += 1;
@@ -409,7 +511,7 @@ fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []c
             return a.order < b.order;
         }
     }.lt);
-    var result = std.ArrayList([]const u8).empty;
+    var result = std.ArrayList(Line).empty;
     try result.appendSlice(arena, lines.items);
     var k: usize = repls.items.len;
     while (k > 0) : (k -= 1) {
@@ -417,13 +519,16 @@ fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []c
         result.replaceRange(arena, r.start, r.old_len, r.new_lines) catch return error.OutOfMemory;
     }
 
-    // join '\n' + 结尾换行。
+    if (result.items.len == 0) return arena.dupe(u8, "");
+
     var buf = std.ArrayList(u8).empty;
+    if (has_bom) try buf.appendSlice(arena, UTF8_BOM);
     for (result.items, 0..) |ln, i| {
-        if (i > 0) try buf.append(arena, '\n');
-        try buf.appendSlice(arena, ln);
+        try buf.appendSlice(arena, ln.text);
+        const is_last = i + 1 == result.items.len;
+        if (is_last and preserve_no_trailing_nl) continue;
+        try buf.appendSlice(arena, if (ln.ending.len > 0) ln.ending else file_ending);
     }
-    try buf.append(arena, '\n'); // 保证结尾换行
     return buf.toOwnedSlice(arena);
 }
 
@@ -445,6 +550,101 @@ const PlannedWrite = struct {
     diff: ?[]const u8 = null,
     written: bool = false,
 };
+
+const PreRead = enum {
+    unread,
+    stale,
+    partial,
+    whole,
+};
+
+const Original = struct {
+    path: []const u8,
+    contents: ?[]const u8,
+    mode: ?u32,
+    link: bool,
+    link_identity: ?pfs.PathStat = null,
+    authorized_physical: ?[]const u8 = null,
+    backup: ?[]const u8 = null,
+    recovery_temp: ?[]const u8 = null,
+    stashed: bool = false,
+    landed: ?Landed = null,
+    original_identity: ?pfs.FileIdentity = null,
+    read_identity: ?pfs.FileIdentity = null,
+    original_sha256: ?Digest = null,
+    on_disk_name: ?[]const u8 = null,
+    pre_read: PreRead = .unread,
+};
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Digest = [Sha256.digest_length]u8;
+
+const Landed = struct {
+    identity: pfs.FileIdentity,
+    size: u64,
+    modified_ns: i128,
+    sha256: Digest,
+
+    fn matches(a: Landed, b: Landed) bool {
+        return sameIdentity(a.identity, b.identity) and a.size == b.size and std.mem.eql(u8, &a.sha256, &b.sha256);
+    }
+};
+
+const FailureNote = struct {
+    path: []const u8,
+    reason: []const u8,
+    backup_path: ?[]const u8 = null,
+    backup_failed: bool = false,
+};
+
+fn hashBytes(bytes: []const u8) Digest {
+    var digest: Digest = undefined;
+    Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
+fn hashFd(fd: pfs.Fd) ?Digest {
+    if (pfs.lseek(fd, 0, .set) < 0) return null;
+    var hasher = Sha256.init(.{});
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, &buf);
+        if (n < 0) {
+            if (comptime @import("builtin").os.tag != .windows) {
+                if (pfs.lastErrnoIs(.INTR)) continue;
+            }
+            return null;
+        }
+        if (n == 0) break;
+        hasher.update(buf[0..@intCast(n)]);
+    }
+    var digest: Digest = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
+fn sameIdentity(a: pfs.FileIdentity, b: pfs.FileIdentity) bool {
+    return a.volume == b.volume and std.mem.eql(u8, &a.id, &b.id);
+}
+
+var fail_landing_index_for_test: ?usize = null;
+var fail_recovery_index_for_test: ?usize = null;
+var replace_created_for_test: ?struct { from: [:0]const u8, to: [:0]const u8 } = null;
+var replacement_done_for_test = false;
+var landing_failure_hook_for_test: ?*const fn () void = null;
+var before_stash_hook_for_test: ?*const fn () void = null;
+var fail_backup_cleanup_after_for_test: ?usize = null;
+var parent_swap_for_test: ?struct { link_from: [:0]const u8, link_to: [:0]const u8, parent_from: [:0]const u8, parent_to: [:0]const u8 } = null;
+
+fn testReplaceCreated() void {
+    const replacement = replace_created_for_test orelse return;
+    replacement_done_for_test = pfs.renameReplace(replacement.from.ptr, replacement.to.ptr) == 0;
+}
+
+fn testSwapLinkParent() void {
+    const swap = parent_swap_for_test orelse return;
+    replacement_done_for_test = pfs.renameReplace(swap.link_from.ptr, swap.link_to.ptr) == 0 and pfs.renameReplace(swap.parent_from.ptr, swap.parent_to.ptr) == 0;
+}
 
 fn setDetail(ctx: *const ToolContext, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
     if (ctx.error_detail) |slot| {
@@ -596,24 +796,82 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         return error.MoveTargetExists;
     };
 
-    // ── 事务 phase 2:全部校验通过 → 逐个落盘 ──
-    // 本阶段**非原子、无回滚**(见文件头)。因此每个文件在自己落盘后立刻上报稳定文件修改契约:
-    // 中途失败时,前面的文件如实报 applied、失败那个报 partial(短写可能已改动 inode)、
-    // 后面没碰过的报 rejected。批级"部分完成"由这组逐文件真相表达,而不是一个含糊的整批状态。
     for (plans.items) |pl| try @import("comment_check.zig").checkFile(ctx, pl.path, pl.old_content, pl.new_content);
+    const originals = try arena.alloc([2]?Original, plans.items.len);
+    for (plans.items, 0..) |pl, i| {
+        var target: Original = if (pl.kind == .add) .{ .path = pl.path, .contents = null, .mode = null, .link = false } else try captureOriginal(ctx, arena, pl.path, pl.kind == .rename);
+        if (pl.kind != .add) target.pre_read = capturePreRead(ctx, pl.path, pl.alias, target);
+        if (pl.kind == .delete and target.link) {
+            target.backup = try linkBackupPath(arena, pl.path);
+            if (binding == .paths) {
+                const absolute = try filesystem.absolutePath(ctx, arena, pl.path);
+                target.authorized_physical = (binding.find(absolute, false) orelse return error.PermissionDenied).physical orelse return error.PermissionDenied;
+            }
+        }
+        if (target.contents == null and pl.kind != .delete) target.recovery_temp = try linkBackupPath(arena, pl.path);
+        const source: ?Original = if (pl.move_from) |from| blk: {
+            var captured = try captureOriginal(ctx, arena, from, pl.kind == .rename);
+            captured.pre_read = capturePreRead(ctx, from, if (pl.kind == .rename) pl.path else null, captured);
+            break :blk captured;
+        } else null;
+        originals[i] = .{ target, source };
+    }
+    const restored = try arena.alloc(bool, plans.items.len);
+    var notes: std.ArrayList(FailureNote) = .empty;
+    var recovery_ctx = ctx.*;
+    recovery_ctx.write_binding = .none;
+    recovery_ctx.error_detail = null;
     phase2_started = true;
     for (plans.items, 0..) |*pl, plan_index| {
-        const landed = applyOnePlan(&bound_ctx, pl);
+        const landed: anyerror!void = if (@import("builtin").is_test and fail_landing_index_for_test == plan_index) blk: {
+            if (landing_failure_hook_for_test) |hook| hook();
+            break :blk error.WriteError;
+        } else if (originals[plan_index][0].?.backup) |backup| blk: {
+            _ = backup;
+            break :blk stashLink(&bound_ctx, arena, &originals[plan_index][0].?);
+        } else applyOnePlan(&bound_ctx, pl, if (pl.kind != .delete) &originals[plan_index][0].?.landed else null);
         if (landed) |_| {
-            publishPlanChange(ctx, arena, pl, .applied);
             continue;
         } else |err| {
-            publishPlanChange(ctx, arena, pl, if (pl.kind == .delete) .failed else .partial);
+            for (0..plan_index + 1) |offset| {
+                const index = plan_index - offset;
+                restored[index] = restorePlan(&recovery_ctx, arena, plans.items[index], originals[index], index, &notes) catch false;
+            }
+            for (plans.items[0 .. plan_index + 1], 0..) |*attempted, i| {
+                publishPlanChange(ctx, arena, attempted, if (restored[i]) .no_change else .partial);
+            }
             for (plans.items[plan_index + 1 ..]) |*rest| publishPlanChange(ctx, arena, rest, .rejected);
-            describeStop(ctx, arena, plans.items, plan_index, err);
+            const failed_path = if (pl.written and pl.move_from != null) pl.move_from.? else pl.path;
+            describeStop(ctx, arena, plans.items, plan_index, failed_path, err, restored, notes.items);
             return err;
         }
     }
+
+    var cleaned_backups: usize = 0;
+    for (originals) |pair| {
+        const target = pair[0] orelse continue;
+        if (!target.stashed) continue;
+        const cleaned: anyerror!void = if (@import("builtin").is_test and fail_backup_cleanup_after_for_test == cleaned_backups)
+            error.WriteError
+        else if (sameLink(ctx, target, target.backup.?))
+            deleteFile(&recovery_ctx, target.backup.?)
+        else
+            error.WriteError;
+        if (cleaned) |_| {} else |err| {
+            for (0..plans.items.len) |offset| {
+                const index = plans.items.len - 1 - offset;
+                restored[index] = restorePlan(&recovery_ctx, arena, plans.items[index], originals[index], index, &notes) catch false;
+            }
+            for (plans.items, 0..) |*attempted, i| publishPlanChange(ctx, arena, attempted, if (restored[i]) .no_change else .partial);
+            describeStop(ctx, arena, plans.items, plans.items.len - 1, target.backup.?, err, restored, notes.items);
+            return err;
+        }
+        cleaned_backups += 1;
+    }
+
+    for (plans.items, originals) |pl, pair| commitPlanReadState(&bound_ctx, pl, pair);
+
+    for (plans.items) |*pl| publishPlanChange(ctx, arena, pl, .applied);
 
     return try buildResult(allocator, arena, plans.items);
 }
@@ -732,11 +990,11 @@ fn normalizeForReport(arena: std.mem.Allocator, ctx: *const ToolContext, raw: []
 }
 
 /// 落一个计划(写/删/移),并把本文件的 gitDiff 算进 plan(供上报与结果 JSON 共用)。
-fn applyOnePlan(ctx: *const ToolContext, pl: *PlannedWrite) !void {
+fn applyOnePlan(ctx: *const ToolContext, pl: *PlannedWrite, landed_slot: ?*?Landed) !void {
     switch (pl.kind) {
         .delete => try deleteFile(ctx, pl.path),
         .add, .update, .move, .rename => {
-            try writeFileMkParents(ctx, pl.new_content, pl.path, pl.mode);
+            try writeFileMkParents(ctx, pl.new_content, pl.path, pl.mode, landed_slot);
             pl.written = true;
             // Move = 写新 + 删旧。删旧失败**不吞**——否则源和目标同时存在(内容重复)却报成功。
             if (pl.kind == .move) if (pl.move_from) |from| {
@@ -744,17 +1002,134 @@ fn applyOnePlan(ctx: *const ToolContext, pl: *PlannedWrite) !void {
                 try deleteFile(ctx, from);
             };
             if (pl.kind == .rename) if (pl.move_from) |from| filesystem.renameBound(ctx, from, pl.path) catch |err| switch (err) {
-                error.PermissionDenied => return err,
+                error.PermissionDenied, error.IsADirectory, error.NameTooLong, error.PathTooLong => return err,
                 else => return error.WriteError,
             };
-            // 刷新 read_state(避免紧接着 Edit 报 stale)。
-            if (ctx.read_state) |rs| {
-                if (filesystem.statPath(ctx, pl.path) catch null) |st| {
-                    rs.recordEdited(pl.path, st.mtime_ns, st.size, std.hash.Wyhash.hash(0, pl.new_content)) catch {};
-                }
+        },
+    }
+}
+
+fn capturePreRead(ctx: *const ToolContext, path: []const u8, alias: ?[]const u8, original: Original) PreRead {
+    const rs = ctx.read_state orelse return .unread;
+    const bytes = original.contents orelse return .unread;
+    const rec = rs.get(path) orelse (if (alias) |other| rs.get(other) else null) orelse return .unread;
+    const st = filesystem.statPath(ctx, path) catch return .stale;
+    if (rec.byte_size != st.size) return .stale;
+    const cur_hash = std.hash.Wyhash.hash(0, bytes);
+    if (rec.content_hash != 0 and cur_hash != rec.content_hash) return .stale;
+    if (rec.mtime_ns != st.mtime_ns and rec.content_hash == 0) return .stale;
+    return switch (rec.seen) {
+        .whole => .whole,
+        .lines => .partial,
+    };
+}
+
+fn recordPatchedPartial(rs: *read_state.ReadState, path: []const u8, st: read_state.StatInfo, new_hash: u64) void {
+    if (rs.get(path)) |prev| {
+        if (prev.seen == .whole) {
+            const flip_size: u64 = if (prev.byte_size == 0) 1 else 0;
+            rs.recordLines(path, st.mtime_ns, flip_size, 0, .{ .first = 1, .end = 1 }, null) catch return;
+        }
+        rs.recordEdited(path, st.mtime_ns, st.size, new_hash) catch {};
+    } else {
+        rs.recordLines(path, st.mtime_ns, st.size, new_hash, .{ .first = 1, .end = 1 }, null) catch {};
+    }
+}
+
+fn invalidateDeletedEntry(rs: *read_state.ReadState, path: []const u8, original: ?Original) void {
+    const delete_identity: ?pfs.FileIdentity = if (original) |orig|
+        if (orig.link) null else orig.read_identity
+    else
+        null;
+    rs.restoreAfterRollback(path, delete_identity, std.math.minInt(i128), 1, 0, null) catch {};
+    if (rs.get(path) != null) {
+        rs.recordLines(path, std.math.minInt(i128), 0, 0, .{ .first = 1, .end = 1 }, null) catch {};
+    }
+}
+
+fn commitPlanReadState(ctx: *const ToolContext, pl: PlannedWrite, originals: [2]?Original) void {
+    const rs = ctx.read_state orelse return;
+    if (pl.kind == .delete) {
+        invalidateDeletedEntry(rs, pl.path, originals[0]);
+        return;
+    }
+    const st = filesystem.statPath(ctx, pl.path) catch return;
+    const new_hash = std.hash.Wyhash.hash(0, pl.new_content);
+    switch (pl.kind) {
+        .delete => unreachable,
+        .add => rs.recordHashed(pl.path, st.mtime_ns, st.size, new_hash) catch {},
+        .update => {
+            const pre = if (originals[0]) |target| target.pre_read else .unread;
+            const target_path = if (rs.get(pl.path) != null)
+                pl.path
+            else if (pl.alias) |alias|
+                (if (rs.get(alias) != null) alias else pl.path)
+            else
+                pl.path;
+            if (pre == .whole) {
+                rs.recordEdited(target_path, st.mtime_ns, st.size, new_hash) catch {};
+            } else {
+                recordPatchedPartial(rs, target_path, st, new_hash);
+            }
+        },
+        .rename => {
+            const pre = if (originals[1]) |source| source.pre_read else .unread;
+            const from_path = pl.move_from orelse pl.path;
+            const target_path = if (rs.get(pl.path) != null)
+                pl.path
+            else if (rs.get(from_path) != null)
+                from_path
+            else
+                pl.path;
+            if (pre == .whole) {
+                rs.recordEdited(target_path, st.mtime_ns, st.size, new_hash) catch {};
+            } else {
+                recordPatchedPartial(rs, target_path, st, new_hash);
+            }
+        },
+        .move => {
+            const src_pre = if (originals[1]) |source| source.pre_read else .unread;
+            if (pl.move_from) |from_path| {
+                invalidateDeletedEntry(rs, from_path, originals[1]);
+            }
+            const dst_original = originals[0];
+            switch (src_pre) {
+                .whole => rs.recordHashed(pl.path, st.mtime_ns, st.size, new_hash) catch {},
+                .partial => recordPatchedPartial(rs, pl.path, st, new_hash),
+                .unread, .stale => {
+                    const same_as_read_dst = if (dst_original) |dst|
+                        if (dst.contents) |old_dst|
+                            dst.pre_read == .whole and std.mem.eql(u8, old_dst, pl.new_content)
+                        else
+                            false
+                    else
+                        false;
+                    if (same_as_read_dst) {
+                        rs.recordHashed(pl.path, st.mtime_ns, st.size, new_hash) catch {};
+                    } else {
+                        recordPatchedPartial(rs, pl.path, st, new_hash);
+                    }
+                },
             }
         },
     }
+}
+
+fn restoreReadState(ctx: *const ToolContext, original: Original) void {
+    const rs = ctx.read_state orelse return;
+    if (original.stashed) return;
+    if (original.pre_read == .unread or original.pre_read == .stale) return;
+    const bytes = original.contents orelse return;
+    const st = filesystem.statPath(ctx, original.path) catch return;
+    const restored_identity = observeReadIdentity(ctx, original.path);
+    rs.restoreAfterRollback(
+        original.path,
+        original.read_identity,
+        st.mtime_ns,
+        st.size,
+        std.hash.Wyhash.hash(0, bytes),
+        restored_identity,
+    ) catch {};
 }
 
 fn planDiff(arena: std.mem.Allocator, pl: *PlannedWrite) ?[]const u8 {
@@ -779,7 +1154,7 @@ fn publishPlanChange(
         .move, .rename => .moved,
     };
     // 没落盘的条目不谈"改了什么":diff 只在真写下去时才有意义。
-    const diff = if (status.changedDisk()) planDiff(arena, pl) else null;
+    const diff = if (status == .applied) planDiff(arena, pl) else null;
     ctx.reportFileChange(.{
         .path = pl.path,
         .from_path = pl.move_from,
@@ -790,9 +1165,9 @@ fn publishPlanChange(
         else
             status,
         .before_bytes = pl.old_content.len,
-        .after_bytes = if (pl.kind == .delete) 0 else pl.new_content.len,
+        .after_bytes = if (status == .no_change) pl.old_content.len else if (pl.kind == .delete) 0 else pl.new_content.len,
         .unified_diff = diff,
-        .diff_complete = pl.kind == .delete or !status.changedDisk() or diff != null,
+        .diff_complete = status != .partial and (pl.kind == .delete or !status.changedDisk() or diff != null),
     });
 }
 
@@ -826,33 +1201,433 @@ fn targetExists(ctx: *const ToolContext, abs: []const u8) !bool {
 }
 
 fn refuseTarget(ctx: *const ToolContext, comptime verb: []const u8, path: []const u8, err: anyerror) anyerror {
-    if (err == error.NotRegularFile) return err;
+    if (err == error.NotRegularFile or err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong) return err;
     if (filesystem.enabled(ctx) and err != error.FileNotFound) {
-        setDetail(ctx, ctx.allocator, "apply_patch: cannot " ++ verb ++ " '{s}' in the sandbox ({s}): the sandbox does not let this session read it, or it is not a regular file. No file was changed.", .{ path, @errorName(err) });
+        const has_detail = if (ctx.error_detail) |slot| slot.* != null else false;
+        if (!has_detail) setDetail(ctx, ctx.allocator, "apply_patch: cannot " ++ verb ++ " '{s}' in the sandbox ({s}): the sandbox does not let this session read it, or it is not a regular file. No file was changed.", .{ path, @errorName(err) });
         return err;
     }
     setDetail(ctx, ctx.allocator, "apply_patch: cannot " ++ verb ++ " '{s}' (not found)", .{path});
     return error.FileNotFound;
 }
 
-fn describeStop(ctx: *const ToolContext, arena: std.mem.Allocator, plans: []const PlannedWrite, stopped: usize, err: anyerror) void {
-    const slot = ctx.error_detail orelse return;
-    if (slot.* != null or !filesystem.enabled(ctx)) return;
-    var out: std.Io.Writer.Allocating = .init(arena);
-    writeStop(&out.writer, plans, stopped, err) catch return;
-    setDetail(ctx, ctx.allocator, "{s}", .{out.written()});
+fn captureOriginal(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8, record_name: bool) !Original {
+    const contents = readFileArena(ctx, arena, path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    const path_z = try absolutePathZ(ctx, arena, path);
+    const link = pfs.isSymlink(path_z.ptr);
+    return .{
+        .path = path,
+        .contents = contents,
+        .mode = if (contents != null) filesystem.permissionBits(ctx, path) else null,
+        .link = link,
+        .link_identity = if (link) try pfs.statNoFollowByHandle(path_z.ptr) else null,
+        .original_identity = if (link) null else observeIdentity(ctx, path),
+        .read_identity = if (contents != null) observeReadIdentity(ctx, path) else null,
+        .original_sha256 = if (!link) if (contents) |bytes| hashBytes(bytes) else null else null,
+        .on_disk_name = if (record_name and !link and contents != null) actualBasename(ctx, arena, path) else null,
+    };
 }
 
-fn writeStop(w: *std.Io.Writer, plans: []const PlannedWrite, stopped: usize, err: anyerror) std.Io.Writer.Error!void {
-    const pl = plans[stopped];
-    if (pl.written and pl.kind == .rename) {
-        try w.print("apply_patch stopped ({s}): '{s}' was changed, but could not be renamed to '{s}' in the sandbox.", .{ @errorName(err), pl.move_from.?, pl.path });
-    } else if (pl.written and pl.move_from != null) {
-        try w.print("apply_patch stopped ({s}): '{s}' was written, but '{s}' could not be removed in the sandbox and is still there.", .{ @errorName(err), pl.path, pl.move_from.? });
-    } else {
-        try w.print("apply_patch stopped ({s}): '{s}' could not be {s} in the sandbox.", .{ @errorName(err), pl.path, if (pl.kind == .delete) "deleted" else "fully written" });
+fn observeIdentity(ctx: *const ToolContext, path: []const u8) ?pfs.FileIdentity {
+    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0, false) catch return null;
+    defer pfs.close(fd);
+    return pfs.regularFileIdentity(fd) catch null;
+}
+
+fn observeReadIdentity(ctx: *const ToolContext, path: []const u8) ?pfs.FileIdentity {
+    const fd = filesystem.openRead(ctx, path) catch return null;
+    defer pfs.close(fd);
+    return pfs.regularFileIdentity(fd) catch null;
+}
+
+fn actualBasename(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8) ?[]const u8 {
+    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0, false) catch return null;
+    defer pfs.close(fd);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const final = pfs.fdFinalPath(fd, &buf) orelse return null;
+    return arena.dupe(u8, std.fs.path.basename(final)) catch null;
+}
+
+fn saveOriginalBackup(ctx: *const ToolContext, arena: std.mem.Allocator, original: Original) ![]const u8 {
+    const bytes = original.contents orelse return error.NoOriginalContents;
+    var random: [16]u8 = undefined;
+    if (!@import("platform").rng.randomBytes(&random)) return error.BackupFailed;
+    const sibling = try std.fmt.allocPrint(arena, "{s}.metacodes-rollback-{x}", .{ original.path, random[0..] });
+    if (writeNewBackupFile(ctx, sibling, bytes)) {
+        return sibling;
+    } else |_| {}
+    const temp_dir = @import("platform").paths.tempDir();
+    const base = std.fs.path.basename(original.path);
+    const file_name = try std.fmt.allocPrint(arena, "metacodes-rollback-{s}-{x}", .{ base, random[0..] });
+    const fallback = try std.fs.path.join(arena, &.{ temp_dir, file_name });
+    try writeNewBackupFile(ctx, fallback, bytes);
+    return fallback;
+}
+
+fn writeNewBackupFile(ctx: *const ToolContext, path: []const u8, bytes: []const u8) !void {
+    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, @as(c_uint, 0o600), false) catch return error.BackupFailed;
+    var keep = false;
+    defer {
+        pfs.close(fd);
+        if (!keep) filesystem.deleteBound(ctx, path) catch {};
     }
-    try writePaths(w, " Already applied:", plans[0..stopped]);
+    if (!pfs.writeAll(fd, bytes)) return error.BackupFailed;
+    pfs.fsync(fd);
+    keep = true;
+}
+
+fn recordRecoveryFailure(
+    ctx: *const ToolContext,
+    arena: std.mem.Allocator,
+    notes: *std.ArrayList(FailureNote),
+    original: Original,
+    err: anyerror,
+) error{OutOfMemory}!void {
+    const reason = switch (err) {
+        error.ExternallyModified => if (original.contents == null)
+            "externally modified after patch created it, not deleted"
+        else
+            "externally modified after patch landed, not overwritten",
+        else => @errorName(err),
+    };
+    var note: FailureNote = .{
+        .path = original.path,
+        .reason = reason,
+    };
+    if (original.link and original.stashed) {
+        note.backup_path = original.backup;
+    } else if (!original.link and original.contents != null) {
+        if (saveOriginalBackup(ctx, arena, original)) |bp| {
+            note.backup_path = bp;
+        } else |_| {
+            note.backup_failed = true;
+        }
+    }
+    try notes.append(arena, note);
+}
+
+fn linkBackupPath(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    var random: [16]u8 = undefined;
+    if (!@import("platform").rng.randomBytes(&random)) return error.WriteError;
+    return std.fmt.allocPrint(arena, "{s}.metacodes-rollback-{x}", .{ path, random[0..] });
+}
+
+fn stashLink(ctx: *const ToolContext, arena: std.mem.Allocator, original: *Original) !void {
+    const backup = original.backup.?;
+    if (@import("builtin").is_test) if (before_stash_hook_for_test) |hook| hook();
+    if (!sameLink(ctx, original.*, original.path)) return error.WriteError;
+    const targets = [_]filesystem.Target{
+        .{ .path = original.path, .follow_final_link = false },
+        .{ .path = backup, .follow_final_link = true },
+    };
+    var binding = try filesystem.bindTargets(ctx, &targets, arena);
+    defer binding.deinit(arena);
+    if (binding == .paths) {
+        const absolute = try filesystem.absolutePath(ctx, arena, original.path);
+        const refreshed = binding.find(absolute, false) orelse return error.PermissionDenied;
+        if (!samePhysical(original.authorized_physical, refreshed.physical)) return error.PermissionDenied;
+    }
+    if (ctx.permission_ctx) |pctx| {
+        const decision = @import("metacodes-guard").permission.decision;
+        const roots: decision.SessionRoots = .{ .sessions = pctx.sessions_root_abs, .state = pctx.state_root_abs };
+        if (binding == .none) {
+            for ([_][]const u8{ original.path, backup }) |path| {
+                const absolute = try filesystem.absolutePath(ctx, arena, path);
+                if (roots.protects(arena, absolute) or decision.pathProtection(arena, absolute) != .unprotected) return error.PermissionDenied;
+                const fp_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = absolute }, .{});
+                if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) return error.PermissionDenied;
+            }
+        }
+        for (binding.boundPaths()) |entry| {
+            const physical = entry.physical orelse return error.PermissionDenied;
+            if (roots.protects(arena, physical) or decision.pathProtection(arena, physical) != .unprotected) return error.PermissionDenied;
+            const fp_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = physical }, .{});
+            if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) return error.PermissionDenied;
+        }
+    }
+    var stash_ctx = ctx.*;
+    stash_ctx.write_binding = binding;
+    stash_ctx.error_detail = null;
+    if (!sameLink(ctx, original.*, original.path)) return error.WriteError;
+    try filesystem.renameFreshBound(&stash_ctx, original.path, backup);
+    if (!sameLink(ctx, original.*, backup)) {
+        var recovery_ctx = ctx.*;
+        recovery_ctx.write_binding = .none;
+        recovery_ctx.error_detail = null;
+        filesystem.renameNoOverwriteBound(&recovery_ctx, backup, original.path) catch {};
+        return error.WriteError;
+    }
+    original.stashed = true;
+}
+
+fn samePhysical(a: ?[]const u8, b: ?[]const u8) bool {
+    const left = a orelse return false;
+    const right = b orelse return false;
+    return std.mem.eql(u8, left, right);
+}
+
+fn observeLanded(ctx: *const ToolContext, path: []const u8) ?Landed {
+    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0, false) catch return null;
+    defer _ = pfs.close(fd);
+    return observeLandedFd(fd);
+}
+
+fn observeLandedFd(fd: pfs.Fd) ?Landed {
+    const info = pfs.fileInfo(fd) catch return null;
+    const identity = (pfs.regularFileIdentity(fd) catch return null) orelse return null;
+    const sha256 = hashFd(fd) orelse return null;
+    return .{ .identity = identity, .size = info.size, .modified_ns = info.modified_wall_ns, .sha256 = sha256 };
+}
+
+fn matchesOriginalState(original: Original, current: Landed) bool {
+    const id = original.original_identity orelse return false;
+    const digest = original.original_sha256 orelse return false;
+    return sameIdentity(id, current.identity) and std.mem.eql(u8, &digest, &current.sha256);
+}
+
+fn restorePlan(
+    ctx: *const ToolContext,
+    arena: std.mem.Allocator,
+    plan: PlannedWrite,
+    originals: [2]?Original,
+    index: usize,
+    notes: *std.ArrayList(FailureNote),
+) !bool {
+    var restored = true;
+    if (plan.kind == .rename) {
+        const target = originals[0].?;
+        const source = originals[1].?;
+        if (@import("builtin").is_test and fail_recovery_index_for_test == index) {
+            restored = false;
+            try recordRecoveryFailure(ctx, arena, notes, target, error.WriteError);
+            return restored;
+        }
+        restoreRename(ctx, arena, target, source) catch |err| {
+            if (!matchesRenameOriginal(ctx, arena, source)) {
+                restored = false;
+                try recordRecoveryFailure(ctx, arena, notes, source, err);
+            }
+        };
+        return restored;
+    }
+    if (originals[1]) |source| restoreOne(ctx, source) catch |err| {
+        if (!matchesOriginal(ctx, source)) {
+            restored = false;
+            try recordRecoveryFailure(ctx, arena, notes, source, err);
+        }
+    };
+    if (originals[0]) |target| {
+        if (@import("builtin").is_test and fail_recovery_index_for_test == index) {
+            restored = false;
+            try recordRecoveryFailure(ctx, arena, notes, target, error.WriteError);
+        } else restoreOne(ctx, target) catch |err| {
+            if (!matchesOriginal(ctx, target)) {
+                restored = false;
+                try recordRecoveryFailure(ctx, arena, notes, target, err);
+            }
+        };
+    }
+    return restored;
+}
+
+fn matchesRenameOriginal(ctx: *const ToolContext, arena: std.mem.Allocator, source: Original) bool {
+    if (!matchesOriginal(ctx, source)) return false;
+    if (source.on_disk_name) |want_name| {
+        const now_name = actualBasename(ctx, arena, source.path) orelse return false;
+        if (!std.mem.eql(u8, want_name, now_name)) return false;
+    }
+    return true;
+}
+
+fn restoreRename(ctx: *const ToolContext, arena: std.mem.Allocator, target: Original, source: Original) !void {
+    if (matchesRenameOriginal(ctx, arena, source)) {
+        restoreReadState(ctx, source);
+        return;
+    }
+    const current = observeLanded(ctx, target.path) orelse return error.ExternallyModified;
+    const ok_to_restore = if (target.landed) |landed|
+        landed.matches(current) or matchesOriginalState(target, current)
+    else
+        matchesOriginalState(target, current);
+    if (!ok_to_restore) return error.ExternallyModified;
+    const orig_bytes = source.contents orelse return error.WriteError;
+    if (!matchesOriginal(ctx, source)) {
+        try writeFileMkParents(ctx, orig_bytes, target.path, source.mode, null);
+    }
+    const want_name = source.on_disk_name orelse std.fs.path.basename(source.path);
+    const now_name = actualBasename(ctx, arena, target.path) orelse return error.WriteError;
+    if (!std.mem.eql(u8, want_name, now_name)) {
+        const source_base_len = std.fs.path.basename(source.path).len;
+        const prefix = source.path[0 .. source.path.len - source_base_len];
+        const want_path = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, want_name });
+        filesystem.renameBound(ctx, target.path, want_path) catch return error.WriteError;
+    }
+    if (!matchesRenameOriginal(ctx, arena, source)) return error.WriteError;
+    restoreReadState(ctx, source);
+}
+
+fn restoreOne(ctx: *const ToolContext, original: Original) !void {
+    if (matchesOriginal(ctx, original)) {
+        if (!original.stashed) restoreReadState(ctx, original);
+        return;
+    }
+    if (original.stashed) {
+        const path_z = try absolutePathZ(ctx, ctx.allocator, original.path);
+        defer ctx.allocator.free(path_z);
+        if (pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.ExternallyModified;
+        if (!sameLink(ctx, original, original.backup.?)) return error.WriteError;
+        try filesystem.renameNoOverwriteBound(ctx, original.backup.?, original.path);
+        if (!matchesOriginal(ctx, original)) return error.WriteError;
+        return;
+    }
+    if (original.contents) |bytes| {
+        if (original.link) {
+            const path_z = try absolutePathZ(ctx, ctx.allocator, original.path);
+            defer ctx.allocator.free(path_z);
+            if (!pfs.isSymlink(path_z.ptr) or !sameLink(ctx, original, original.path)) return error.ExternallyModified;
+        } else if (observeLanded(ctx, original.path)) |current| {
+            const allowed = if (original.landed) |landed|
+                landed.matches(current) or matchesOriginalState(original, current)
+            else
+                matchesOriginalState(original, current);
+            if (!allowed) return error.ExternallyModified;
+        } else {
+            const path_z = try absolutePathZ(ctx, ctx.allocator, original.path);
+            defer ctx.allocator.free(path_z);
+            if (pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.ExternallyModified;
+        }
+        try writeFileMkParents(ctx, bytes, original.path, original.mode, null);
+    } else {
+        const landed = original.landed orelse {
+            if (targetExists(ctx, original.path) catch return error.WriteError) return error.ExternallyModified;
+            return;
+        };
+        const parked = original.recovery_temp orelse return error.WriteError;
+        try filesystem.renameFreshBound(ctx, original.path, parked);
+        const current = observeLanded(ctx, parked) orelse {
+            const parked_z = absolutePathZ(ctx, ctx.allocator, parked) catch null;
+            defer if (parked_z) |z| ctx.allocator.free(z);
+            const replaced = if (parked_z) |z| pfs.pathKindNoFollow(z.ptr) == .other else false;
+            filesystem.renameNoOverwriteBound(ctx, parked, original.path) catch {};
+            return if (replaced) error.ExternallyModified else error.WriteError;
+        };
+        if (!landed.matches(current)) {
+            filesystem.renameNoOverwriteBound(ctx, parked, original.path) catch {};
+            return error.ExternallyModified;
+        }
+        try deleteFile(ctx, parked);
+    }
+    if (!matchesOriginal(ctx, original)) return error.WriteError;
+    restoreReadState(ctx, original);
+}
+
+fn matchesOriginal(ctx: *const ToolContext, original: Original) bool {
+    const path_z = absolutePathZ(ctx, ctx.allocator, original.path) catch return false;
+    defer ctx.allocator.free(path_z);
+    if (original.stashed) {
+        const backup_z = absolutePathZ(ctx, ctx.allocator, original.backup.?) catch return false;
+        defer ctx.allocator.free(backup_z);
+        if (pfs.pathKindNoFollow(backup_z.ptr) != .missing) return false;
+    }
+    if (original.link != pfs.isSymlink(path_z.ptr)) return false;
+    if (original.link) {
+        if (original.authorized_physical) |authorized| {
+            const target = [_]filesystem.Target{.{ .path = original.path, .follow_final_link = false }};
+            var current = filesystem.bindTargets(ctx, &target, ctx.allocator) catch return false;
+            defer current.deinit(ctx.allocator);
+            const absolute = filesystem.absolutePath(ctx, ctx.allocator, original.path) catch return false;
+            defer ctx.allocator.free(absolute);
+            if (!samePhysical(authorized, (current.find(absolute, false) orelse return false).physical)) return false;
+        }
+        if (!sameLink(ctx, original, original.path)) return false;
+        if (original.stashed or original.backup != null or original.contents == null) return true;
+    }
+    if (original.contents) |bytes| {
+        const current = readFileArena(ctx, ctx.allocator, original.path) catch return false;
+        defer ctx.allocator.free(current);
+        if (!std.mem.eql(u8, bytes, current)) return false;
+        if (original.mode) |bits| return filesystem.permissionBits(ctx, original.path) == bits;
+        return true;
+    }
+    if (original.recovery_temp) |parked| {
+        const parked_z = absolutePathZ(ctx, ctx.allocator, parked) catch return false;
+        defer ctx.allocator.free(parked_z);
+        if (pfs.pathKindNoFollow(parked_z.ptr) != .missing) return false;
+    }
+    return !(targetExists(ctx, original.path) catch return false);
+}
+
+fn sameLink(ctx: *const ToolContext, original: Original, path: []const u8) bool {
+    const before = original.link_identity orelse return false;
+    const path_z = absolutePathZ(ctx, ctx.allocator, path) catch return false;
+    defer ctx.allocator.free(path_z);
+    const now = pfs.statNoFollowByHandle(path_z.ptr) catch return false;
+    return now.kind == .symlink and before.device == now.device and before.inode == now.inode and before.created_ns == now.created_ns;
+}
+
+fn absolutePathZ(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![:0]u8 {
+    const absolute = try filesystem.absolutePath(ctx, allocator, path);
+    defer allocator.free(absolute);
+    return allocator.dupeZ(u8, absolute);
+}
+
+fn describeStop(
+    ctx: *const ToolContext,
+    arena: std.mem.Allocator,
+    plans: []const PlannedWrite,
+    stopped: usize,
+    failed_path: []const u8,
+    err: anyerror,
+    restored: []const bool,
+    notes: []const FailureNote,
+) void {
+    const slot = ctx.error_detail orelse return;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    writeStop(&out.writer, plans, stopped, failed_path, err, restored, notes) catch return;
+    const previous = slot.*;
+    const detail = if (previous) |old|
+        std.fmt.allocPrint(ctx.allocator, "{s} {s}", .{ old, out.written() }) catch return
+    else
+        ctx.allocator.dupe(u8, out.written()) catch return;
+    if (previous) |old| ctx.allocator.free(old);
+    slot.* = detail;
+}
+
+fn writeStop(
+    w: *std.Io.Writer,
+    plans: []const PlannedWrite,
+    stopped: usize,
+    failed_path: []const u8,
+    err: anyerror,
+    restored: []const bool,
+    notes: []const FailureNote,
+) std.Io.Writer.Error!void {
+    try w.print("apply_patch stopped ({s}) at '{s}'.", .{ @errorName(err), failed_path });
+    try w.writeAll(" Restored original bytes and available permission bits:");
+    var any_restored = false;
+    for (plans[0 .. stopped + 1], 0..) |pl, i| {
+        if (!restored[i]) continue;
+        try w.print("{s} '{s}'", .{ if (any_restored) "," else "", pl.path });
+        any_restored = true;
+    }
+    if (!any_restored) try w.writeAll(" none");
+    try w.writeByte('.');
+    if (notes.len > 0) {
+        try w.writeAll(" Recovery failed; these paths may have changed:");
+        for (notes, 0..) |note, i| {
+            try w.print("{s} '{s}' ({s}", .{ if (i == 0) "" else ",", note.path, note.reason });
+            if (note.backup_path) |bp| {
+                try w.print("; original saved at '{s}'", .{bp});
+            } else if (note.backup_failed) {
+                try w.writeAll("; original backup could not be saved");
+            }
+            try w.writeByte(')');
+        }
+        try w.writeByte('.');
+    }
     try writePaths(w, " Not attempted:", plans[stopped + 1 ..]);
 }
 
@@ -873,7 +1648,7 @@ fn livePlan(ctx: *const ToolContext, known: *filesystem.Known, plans: []PlannedW
 
 fn isGone(ctx: *const ToolContext, known: *filesystem.Known, plans: []const PlannedWrite, path: []const u8) !bool {
     for (plans) |pl| {
-        if (pl.kind == .delete and try filesystem.sameTarget(ctx, known, pl.path, path)) return true;
+        if (pl.kind == .delete and try filesystem.sameDeletionEntry(ctx, known, pl.path, path)) return true;
         if (pl.move_from) |from| if (try filesystem.sameTarget(ctx, known, from, path)) return true;
     }
     return false;
@@ -900,8 +1675,15 @@ fn expectMovedCopy(ctx: *const ToolContext, from: []const u8, to: []const u8, si
 }
 
 fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, abs: []const u8) ![]u8 {
-    const fd = filesystem.openRead(ctx, abs) catch |err|
-        return if (err == error.NotRegularFile or filesystem.enabled(ctx)) err else error.FileNotFound;
+    try filesystem.checkPathLength(ctx, abs);
+    try filesystem.expectRegularOrMissing(ctx, abs);
+    const fd = filesystem.openReadForWrite(ctx, abs) catch |err| {
+        if (err == error.IsADirectory and filesystem.enabled(ctx)) return error.SandboxAccessDenied;
+        if (err == error.NotRegularFile or err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong or filesystem.enabled(ctx)) return err;
+        if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, abs);
+        if (pfs.lastErrnoIs(.ISDIR)) return filesystem.refuseDirectory(ctx, abs, false);
+        return error.FileNotFound;
+    };
     defer _ = pfs.close(fd);
     if (read_state.statFd(fd) catch null) |s| {
         if (s.size > MAX_PATCH_FILE_SIZE) return error.FileTooLarge;
@@ -909,17 +1691,30 @@ fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, abs: []const
     return common.readAllFromFd(fd, arena);
 }
 
-fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const u8, mode: ?u32) !void {
+fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const u8, mode: ?u32, landed_slot: ?*?Landed) !void {
+    try filesystem.checkPathLength(ctx, abs);
     const fd = filesystem.openForReplace(ctx, "Write", abs, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, true) catch |err| switch (err) {
-        error.PermissionDenied => return err,
+        error.PermissionDenied, error.IsADirectory, error.PathTooLong, error.NameTooLong => return err,
         error.MkdirFailed => {
             const errno_raw = pfs.lastErrno();
-            setDetail(ctx, ctx.allocator, "cannot create the parent directories of '{s}' (errno {d}, {s}).", .{ abs, errno_raw, pfs.errnoName(errno_raw) });
+            if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, abs);
+            if (!filesystem.formatWriteErrnoDetail(ctx, abs, errno_raw))
+                setDetail(ctx, ctx.allocator, "cannot create the parent directories of '{s}' (errno {d}, {s}).", .{ abs, errno_raw, pfs.errnoName(errno_raw) });
             return error.WriteError;
         },
-        else => return if (filesystem.enabled(ctx)) err else error.WriteError,
+        else => {
+            if (filesystem.enabled(ctx)) return err;
+            const errno_raw = pfs.lastErrno();
+            if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, abs);
+            if (pfs.lastErrnoIs(.ISDIR)) return filesystem.refuseDirectory(ctx, abs, false);
+            _ = filesystem.formatWriteErrnoDetail(ctx, abs, errno_raw);
+            return error.WriteError;
+        },
     };
     defer _ = pfs.close(fd);
+    defer {
+        if (landed_slot) |slot| slot.* = observeLandedFd(fd);
+    }
     try filesystem.replaceContents(ctx, abs, fd, content);
     if (comptime @import("builtin").os.tag != .windows) {
         if (mode) |bits| try keepMode(fd, bits);
@@ -1378,6 +2173,761 @@ fn expectFileHolds(dir: std.Io.Dir, sub_path: []const u8, expected: []const u8) 
     var buf: [256]u8 = undefined;
     const got = try dir.readFile(testing.io, sub_path, &buf);
     try testing.expectEqualStrings(expected, got);
+}
+
+fn expectLandingFailureRestores(comptime first_patch: []const u8, first_path: []const u8, expected: ?[]const u8) !void {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    if (expected) |bytes| try tmp.dir.writeFile(testing.io, .{ .sub_path = first_path, .data = bytes });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const patch = first_patch ++ "*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    if (expected) |bytes| {
+        try expectFileHolds(tmp.dir, first_path, bytes);
+    } else {
+        try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, first_path, .{}));
+    }
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+}
+
+test "landing failure restores an earlier modified file" {
+    try expectLandingFailureRestores("*** Begin Patch\n*** Update File: first.txt\n@@\n-original\n+changed\n", "first.txt", "original\n");
+}
+
+test "landing failure restores an earlier deleted file" {
+    try expectLandingFailureRestores("*** Begin Patch\n*** Delete File: first.txt\n", "first.txt", "original\n");
+}
+
+test "landing failure removes an earlier created file" {
+    try expectLandingFailureRestores("*** Begin Patch\n*** Add File: first.txt\n+created\n", "first.txt", null);
+}
+
+test "landing failure removes a partially written new file" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    filesystem.write_faults_for_test = .initOne(.extend);
+    defer filesystem.write_faults_for_test = .initEmpty();
+    try testing.expectError(error.WriteError, applyIn(a, root, null, "*** Begin Patch\n*** Add File: partial.txt\n+created\n*** End Patch\n"));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "partial.txt", .{}));
+}
+
+test "landing failure removes a new move target after a later move step fails" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source.sh", .data = "echo old\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const source = try std.fs.path.joinZ(a, &.{ root, "source.sh" });
+    defer a.free(source);
+    try testing.expectEqual(@as(c_int, 0), pfs.chmod(source.ptr, 0o750));
+    fchmod_errno_for_test = .IO;
+    defer fchmod_errno_for_test = null;
+    try testing.expectError(error.WriteError, applyIn(a, root, null, "*** Begin Patch\n*** Update File: source.sh\n*** Move to: target.sh\n@@\n-echo old\n+echo new\n*** End Patch\n"));
+    try expectFileHolds(tmp.dir, "source.sh", "echo old\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "target.sh", .{}));
+}
+
+test "landing failure restores an earlier deleted symlink" {
+    try testLandingDeletedLink(null, true);
+}
+
+test "landing failure restores an earlier deleted symlink with relative unsandboxed paths" {
+    try testLandingDeletedLink(null, false);
+}
+
+test "landing failure restores an earlier deleted symlink in the sandbox" {
+    const guard = @import("metacodes-guard").sandbox;
+    if (comptime !guard.filesystem_helper.supported) return error.SkipZigTest;
+    if (!guard.exec.hostSupported()) return error.SkipZigTest;
+    const sandbox: SandboxSettings = .{ .enabled = true, .fail_if_unavailable = true };
+    try testLandingDeletedLink(&sandbox, true);
+}
+
+fn testLandingDeletedLink(sandbox: ?*const SandboxSettings, resolve_relative_paths: bool) !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = resolve_relative_paths;
+    ctx.sandbox = sandbox;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: link.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    var link_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("target.txt", link_buf[0..try tmp.dir.readLink(testing.io, "link.txt", &link_buf)]);
+    try expectFileHolds(tmp.dir, "target.txt", "target\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("later.txt link.txt target.txt", names);
+}
+
+test "landing failure fixture permits an ordinary sandboxed symlink delete" {
+    const guard = @import("metacodes-guard").sandbox;
+    if (comptime !guard.filesystem_helper.supported) return error.SkipZigTest;
+    if (!guard.exec.hostSupported()) return error.SkipZigTest;
+    const sandbox: SandboxSettings = .{ .enabled = true, .fail_if_unavailable = true };
+    try testOrdinaryDeletedLink(&sandbox, true);
+}
+
+test "landing failure fixture permits an ordinary relative unsandboxed symlink delete" {
+    try testOrdinaryDeletedLink(null, false);
+}
+
+fn testOrdinaryDeletedLink(sandbox: ?*const SandboxSettings, resolve_relative_paths: bool) !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = resolve_relative_paths;
+    ctx.sandbox = sandbox;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: link.txt\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    const result = try execute(&ctx, args);
+    defer a.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "\"success\":true") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "link.txt", .{}));
+    try expectFileHolds(tmp.dir, "target.txt", "target\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("target.txt", names);
+}
+
+test "landing failure during backup cleanup reports a link that cannot be recovered" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "first.txt", .{});
+    try tmp.dir.symLink(testing.io, "target.txt", "second.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: first.txt\n*** Delete File: second.txt\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_backup_cleanup_after_for_test = 1;
+    defer fail_backup_cleanup_after_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "first.txt", .{}));
+    var link_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("target.txt", link_buf[0..try tmp.dir.readLink(testing.io, "second.txt", &link_buf)]);
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "first.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "metacodes-rollback") != null);
+}
+
+test "landing failure keeps a concurrent replacement of an earlier creation" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "prior.txt", .data = "before\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "replacement.txt", .data = "actor\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const replacement = try std.fs.path.joinZ(a, &.{ root, "replacement.txt" });
+    defer a.free(replacement);
+    const created = try std.fs.path.joinZ(a, &.{ root, "created.txt" });
+    defer a.free(created);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const patch = "*** Begin Patch\n*** Update File: prior.txt\n@@\n-before\n+after\n*** Add File: created.txt\n+patch\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 2;
+    defer fail_landing_index_for_test = null;
+    replace_created_for_test = .{ .from = replacement, .to = created };
+    defer replace_created_for_test = null;
+    landing_failure_hook_for_test = testReplaceCreated;
+    defer landing_failure_hook_for_test = null;
+    replacement_done_for_test = false;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(replacement_done_for_test);
+    try expectFileHolds(tmp.dir, "prior.txt", "before\n");
+    try expectFileHolds(tmp.dir, "created.txt", "actor\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "created.txt") != null);
+}
+
+test "landing failure refuses a swapped symlink before stashing it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "replacement.txt", .data = "actor\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const replacement = try std.fs.path.joinZ(a, &.{ root, "replacement.txt" });
+    defer a.free(replacement);
+    const link = try std.fs.path.joinZ(a, &.{ root, "link.txt" });
+    defer a.free(link);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: link.txt\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    replace_created_for_test = .{ .from = replacement, .to = link };
+    defer replace_created_for_test = null;
+    replacement_done_for_test = false;
+    before_stash_hook_for_test = testReplaceCreated;
+    defer before_stash_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(replacement_done_for_test);
+    try expectFileHolds(tmp.dir, "link.txt", "actor\n");
+    try expectFileHolds(tmp.dir, "target.txt", "target\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("link.txt target.txt", names);
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+}
+
+test "landing failure refuses a symlink whose parent moved to a protected path" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "safe");
+    try tmp.dir.createDirPath(testing.io, ".git");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.symLink(testing.io, "../target.txt", "safe/link.txt", .{});
+    try tmp.dir.symLink(testing.io, "safe", "entry", .{ .is_directory = true });
+    try tmp.dir.symLink(testing.io, ".git", "alternate", .{ .is_directory = true });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const link_from = try std.fs.path.joinZ(a, &.{ root, "safe/link.txt" });
+    defer a.free(link_from);
+    const link_to = try std.fs.path.joinZ(a, &.{ root, ".git/link.txt" });
+    defer a.free(link_to);
+    const parent_from = try std.fs.path.joinZ(a, &.{ root, "alternate" });
+    defer a.free(parent_from);
+    const parent_to = try std.fs.path.joinZ(a, &.{ root, "entry" });
+    defer a.free(parent_to);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: entry/link.txt\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    parent_swap_for_test = .{ .link_from = link_from, .link_to = link_to, .parent_from = parent_from, .parent_to = parent_to };
+    defer parent_swap_for_test = null;
+    replacement_done_for_test = false;
+    before_stash_hook_for_test = testSwapLinkParent;
+    defer before_stash_hook_for_test = null;
+    try testing.expectError(error.PermissionDenied, execute(&ctx, args));
+    try testing.expect(replacement_done_for_test);
+    var link_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("../target.txt", link_buf[0..try tmp.dir.readLink(testing.io, ".git/link.txt", &link_buf)]);
+    try expectFileHolds(tmp.dir, "entry/link.txt", "target\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "safe/link.txt", .{}));
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings(".git entry safe target.txt", names);
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+}
+
+test "strict no-overwrite rename refuses an existing destination even without renameNoReplace and succeeds when free" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source.txt", .data = "patch\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "destination.txt", .data = "actor\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const source = try std.fs.path.joinZ(a, &.{ root, "source.txt" });
+    defer a.free(source);
+    const destination = try std.fs.path.joinZ(a, &.{ root, "destination.txt" });
+    defer a.free(destination);
+    const free_dest = try std.fs.path.joinZ(a, &.{ root, "free.txt" });
+    defer a.free(free_dest);
+    try testing.expect(!pfs.renameNoOverwrite(source.ptr, destination.ptr));
+    try expectFileHolds(tmp.dir, "source.txt", "patch\n");
+    try expectFileHolds(tmp.dir, "destination.txt", "actor\n");
+    pfs.rename_no_replace_unsupported_for_test = true;
+    defer pfs.rename_no_replace_unsupported_for_test = false;
+    try testing.expect(!pfs.renameNoOverwrite(source.ptr, destination.ptr));
+    try expectFileHolds(tmp.dir, "source.txt", "patch\n");
+    try expectFileHolds(tmp.dir, "destination.txt", "actor\n");
+    try testing.expect(pfs.renameNoOverwrite(source.ptr, free_dest.ptr));
+    try expectFileHolds(tmp.dir, "free.txt", "patch\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "source.txt", .{}));
+    try testing.expect(pfs.renameFresh(free_dest.ptr, destination.ptr));
+    try expectFileHolds(tmp.dir, "destination.txt", "patch\n");
+}
+
+test "deleting a symlink succeeds when renameNoReplace is unsupported" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    pfs.rename_no_replace_unsupported_for_test = true;
+    defer pfs.rename_no_replace_unsupported_for_test = false;
+    const res = try applyIn(a, root, null, "*** Begin Patch\n*** Delete File: link.txt\n*** End Patch\n");
+    defer a.free(res);
+    try testing.expect(std.mem.indexOf(u8, res, "\"success\":true") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "link.txt", .{}));
+    try expectFileHolds(tmp.dir, "target.txt", "target\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("target.txt", names);
+}
+
+test "multi-file rollback restores modified, deleted, moved, and symlink files when renameNoReplace is unsupported" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "modified.txt", .data = "before\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "deleted.txt", .data = "keep\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "move_src.txt", .data = "old\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const patch = "*** Begin Patch\n*** Update File: modified.txt\n@@\n-before\n+after\n*** Delete File: deleted.txt\n*** Update File: move_src.txt\n*** Move to: move_dst.txt\n@@\n-old\n+new\n*** Delete File: link.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n";
+    pfs.rename_no_replace_unsupported_for_test = true;
+    defer pfs.rename_no_replace_unsupported_for_test = false;
+    fail_landing_index_for_test = 4;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, applyIn(a, root, null, patch));
+    try expectFileHolds(tmp.dir, "modified.txt", "before\n");
+    try expectFileHolds(tmp.dir, "deleted.txt", "keep\n");
+    try expectFileHolds(tmp.dir, "move_src.txt", "old\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "move_dst.txt", .{}));
+    var link_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("target.txt", link_buf[0..try tmp.dir.readLink(testing.io, "link.txt", &link_buf)]);
+    try expectFileHolds(tmp.dir, "target.txt", "target\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("deleted.txt later.txt link.txt modified.txt move_src.txt target.txt", names);
+}
+
+test "rollback refuses to overwrite a file created at a stashed symlink path when renameNoReplace is unsupported" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const link_z = try std.fs.path.joinZ(a, &.{ root, "link.txt" });
+    defer a.free(link_z);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: link.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    pfs.rename_no_replace_unsupported_for_test = true;
+    defer pfs.rename_no_replace_unsupported_for_test = false;
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    modify_path_for_test = link_z;
+    modify_bytes_for_test = "external\n";
+    modify_create_for_test = true;
+    modify_done_for_test = false;
+    defer modify_path_for_test = null;
+    defer modify_bytes_for_test = null;
+    defer modify_create_for_test = false;
+    landing_failure_hook_for_test = testModifyInPlace;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try expectFileHolds(tmp.dir, "link.txt", "external\n");
+    try expectFileHolds(tmp.dir, "target.txt", "target\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "link.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "metacodes-rollback") != null);
+    const backup = extractSavedBackupPath(detail.?) orelse return error.TestUnexpectedResult;
+    var link_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("target.txt", link_buf[0..try tmp.dir.readLink(testing.io, std.fs.path.basename(backup), &link_buf)]);
+}
+
+test "landing failure restores modified and deleted files and removes a creation" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "modified.txt", .data = "before\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "deleted.txt", .data = "keep\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const patch = "*** Begin Patch\n*** Update File: modified.txt\n@@\n-before\n+after\n*** Delete File: deleted.txt\n*** Add File: created.txt\n+new\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n";
+    const deleted_z = try std.fs.path.joinZ(a, &.{ root, "deleted.txt" });
+    defer a.free(deleted_z);
+    if (comptime @import("builtin").os.tag != .windows) try testing.expectEqual(@as(c_int, 0), pfs.chmod(deleted_z.ptr, 0o750));
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 3;
+    defer fail_landing_index_for_test = null;
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try expectFileHolds(tmp.dir, "modified.txt", "before\n");
+    try expectFileHolds(tmp.dir, "deleted.txt", "keep\n");
+    if (comptime @import("builtin").os.tag != .windows) try testing.expectEqual(@as(?u32, 0o750), pfs.statMode(deleted_z.ptr, true).? & 0o7777);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "created.txt", .{}));
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+}
+
+var modify_path_for_test: ?[:0]const u8 = null;
+var modify_bytes_for_test: ?[]const u8 = null;
+var modify_create_for_test = false;
+var modify_done_for_test = false;
+var chmod_dir_for_test: ?[:0]const u8 = null;
+var chmod_dir_mode_for_test: c_uint = 0;
+
+fn testModifyInPlace() void {
+    const path = modify_path_for_test orelse return;
+    const bytes = modify_bytes_for_test orelse return;
+    const flags: pfs.O = if (modify_create_for_test)
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }
+    else
+        .{ .ACCMODE = .WRONLY, .TRUNC = true };
+    const fd = pfs.open(path.ptr, flags, @as(c_uint, 0o644));
+    if (fd < 0) return;
+    defer pfs.close(fd);
+    modify_done_for_test = pfs.writeAll(fd, bytes);
+}
+
+fn testChmodDir() void {
+    const dir = chmod_dir_for_test orelse return;
+    modify_done_for_test = pfs.chmod(dir.ptr, chmod_dir_mode_for_test) == 0;
+}
+
+fn extractSavedBackupPath(detail: []const u8) ?[]const u8 {
+    const marker = "original saved at '";
+    const start = (std.mem.indexOf(u8, detail, marker) orelse return null) + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, detail, start, '\'') orelse return null;
+    return detail[start..end];
+}
+
+test "landing failure refuses to overwrite an updated file modified externally in place and backs up original bytes" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "first.txt", .data = "original\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const first_z = try std.fs.path.joinZ(a, &.{ root, "first.txt" });
+    defer a.free(first_z);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: first.txt\n@@\n-original\n+changed!\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    modify_path_for_test = first_z;
+    modify_bytes_for_test = "EXTERNAL\n";
+    modify_create_for_test = false;
+    modify_done_for_test = false;
+    defer modify_path_for_test = null;
+    defer modify_bytes_for_test = null;
+    landing_failure_hook_for_test = testModifyInPlace;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try expectFileHolds(tmp.dir, "first.txt", "EXTERNAL\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "first.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "externally modified") != null);
+    const backup = extractSavedBackupPath(detail.?) orelse return error.TestUnexpectedResult;
+    const backup_z = try a.dupeZ(u8, backup);
+    defer a.free(backup_z);
+    const saved = try readWhole(a, backup_z);
+    defer a.free(saved);
+    try testing.expectEqualStrings("original\n", saved);
+    if (comptime @import("builtin").os.tag != .windows) {
+        try testing.expectEqual(@as(?u32, 0o600), if (pfs.statMode(backup_z.ptr, false)) |m| m & 0o7777 else null);
+    }
+}
+
+test "landing failure refuses to overwrite a path recreated externally after deletion and backs up original bytes" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "deleted.txt", .data = "original\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const deleted_z = try std.fs.path.joinZ(a, &.{ root, "deleted.txt" });
+    defer a.free(deleted_z);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: deleted.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    modify_path_for_test = deleted_z;
+    modify_bytes_for_test = "recreated\n";
+    modify_create_for_test = true;
+    modify_done_for_test = false;
+    defer modify_path_for_test = null;
+    defer modify_bytes_for_test = null;
+    defer modify_create_for_test = false;
+    landing_failure_hook_for_test = testModifyInPlace;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try expectFileHolds(tmp.dir, "deleted.txt", "recreated\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "deleted.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "externally modified") != null);
+    const backup = extractSavedBackupPath(detail.?) orelse return error.TestUnexpectedResult;
+    const backup_z = try a.dupeZ(u8, backup);
+    defer a.free(backup_z);
+    const saved = try readWhole(a, backup_z);
+    defer a.free(saved);
+    try testing.expectEqualStrings("original\n", saved);
+}
+
+test "landing failure refuses to delete a newly created file modified externally in place" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const created_z = try std.fs.path.joinZ(a, &.{ root, "created.txt" });
+    defer a.free(created_z);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Add File: created.txt\n+patch\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    modify_path_for_test = created_z;
+    modify_bytes_for_test = "other\n";
+    modify_create_for_test = false;
+    modify_done_for_test = false;
+    defer modify_path_for_test = null;
+    defer modify_bytes_for_test = null;
+    landing_failure_hook_for_test = testModifyInPlace;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try expectFileHolds(tmp.dir, "created.txt", "other\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "created.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "externally modified") != null);
+}
+
+test "landing failure saves original bytes to a fallback backup when the target directory is unwritable" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sub");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/deleted.txt", .data = "original\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const sub_z = try std.fs.path.joinZ(a, &.{ root, "sub" });
+    defer a.free(sub_z);
+    defer _ = pfs.chmod(sub_z.ptr, 0o700);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: sub/deleted.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    chmod_dir_for_test = sub_z;
+    chmod_dir_mode_for_test = 0o500;
+    modify_done_for_test = false;
+    defer chmod_dir_for_test = null;
+    landing_failure_hook_for_test = testChmodDir;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "sub/deleted.txt") != null);
+    const backup = extractSavedBackupPath(detail.?) orelse return error.TestUnexpectedResult;
+    const backup_z = try a.dupeZ(u8, backup);
+    defer a.free(backup_z);
+    defer pfs.unlinkPath(backup_z.ptr) catch {};
+    const saved = try readWhole(a, backup_z);
+    defer a.free(saved);
+    try testing.expectEqualStrings("original\n", saved);
+    try testing.expectEqual(@as(?u32, 0o600), if (pfs.statMode(backup_z.ptr, false)) |m| m & 0o7777 else null);
+}
+
+test "landing failure restores the original letter case and bytes of a case-only rename" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    if (!try foldsCase(tmp.dir)) return error.SkipZigTest;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "readme.md", .data = "title\nbody\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: readme.md\n*** Move to: README.md\n@@\n-title\n+Title\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("later.txt readme.md", names);
+    try expectFileHolds(tmp.dir, "readme.md", "title\nbody\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+}
+
+test "landing failure restores the exact on-disk letter case when the patch spelled a case-only rename source differently" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    if (!try foldsCase(tmp.dir)) return error.SkipZigTest;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Readme.md", .data = "title\nbody\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: readme.md\n*** Move to: README.md\n@@\n-title\n+Title\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("Readme.md later.txt", names);
+    try expectFileHolds(tmp.dir, "Readme.md", "title\nbody\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") == null);
+}
+
+test "failed recovery names every path that may remain changed" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "first.txt", .data = "original\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const patch = "*** Begin Patch\n*** Update File: first.txt\n@@\n-original\n+changed\n*** Update File: later.txt\n@@\n-later\n+changed\n*** Add File: untouched.txt\n+new\n*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    fail_recovery_index_for_test = 0;
+    defer fail_recovery_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try expectFileHolds(tmp.dir, "first.txt", "changed\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "untouched.txt", .{}));
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "first.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Not attempted:") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "untouched.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "success") == null);
 }
 
 test "execute: ApplyPatch refuses a protected file reached through a link, a folded spelling or a move" {
@@ -1906,7 +3456,7 @@ fn testRenameInTwoSteps(sandbox: ?*const SandboxSettings) !void {
     const names = try entryNames(a, tmp.dir);
     defer a.free(names);
     try testing.expectEqualStrings("README.md lower.txt", names);
-    try expectFileHolds(tmp.dir, "lower.txt", "y\n");
+    try expectFileHolds(tmp.dir, "lower.txt", "x\n");
 }
 
 test "execute: a Move to onto another file that exists and was not read is refused; once read, the move replaces it" {
@@ -2231,7 +3781,7 @@ fn testMoveWithoutPermissionBits(sandbox: ?*const SandboxSettings) !void {
     try expectFileHolds(tmp.dir, "keep.sh", "echo keep\n");
     const names = try entryNames(a, tmp.dir);
     defer a.free(names);
-    try testing.expectEqualStrings("keep.sh moved.sh start.sh", names);
+    try testing.expectEqualStrings("keep.sh start.sh", names);
 }
 
 test "execute: moves, device files and repeated sections behave the same while the sandbox is on" {
@@ -2260,4 +3810,988 @@ test "execute: moves, device files and repeated sections behave the same while t
         errdefer std.debug.print("{s}\n", .{name});
         @field(@This(), name)(&sandbox) catch |err| if (err != error.SkipZigTest) return err;
     }
+}
+
+test "deriveNewContents and execute: CRLF file matches LF patch and keeps CRLF endings" {
+    const a = testing.allocator;
+    var arena_inst = std.heap.ArenaAllocator.init(a);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    const patch = "*** Begin Patch\n*** Update File: crlf.txt\n@@\n alpha\n-beta\n+BETA\n+delta\n gamma\n*** End Patch\n";
+    const hunks = try parseOnly(arena, patch);
+    var detail: ?[]const u8 = null;
+    const out = try deriveNewContents(arena, "alpha\r\nbeta\r\ngamma\r\n", hunks.items[0].update_file.chunks.items, "crlf.txt", &detail);
+    try testing.expectEqualStrings("alpha\r\nBETA\r\ndelta\r\ngamma\r\n", out);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "crlf.txt", .data = "alpha\r\nbeta\r\ngamma\r\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try expectApplied(a, root, null, patch);
+    try expectFileHolds(tmp.dir, "crlf.txt", "alpha\r\nBETA\r\ndelta\r\ngamma\r\n");
+}
+
+test "deriveNewContents: files without trailing newline never gain one" {
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+
+    const mid_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: f.txt\n@@\n first\n-second\n+SECOND\n third\n*** End Patch\n");
+    try testing.expectEqualStrings("first\nSECOND\nthird", try deriveNewContents(arena, "first\nsecond\nthird", mid_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+
+    const last_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: f.txt\n@@\n first\n-last\n+LAST\n*** End Patch\n");
+    try testing.expectEqualStrings("first\nLAST", try deriveNewContents(arena, "first\nlast", last_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+
+    const multi_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: f.txt\n@@\n first\n-last\n+new1\n+new2\n*** End Patch\n");
+    try testing.expectEqualStrings("first\nnew1\nnew2", try deriveNewContents(arena, "first\nlast", multi_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+
+    const append_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: f.txt\n@@\n first\n last\n+appended\n*** End Patch\n");
+    try testing.expectEqualStrings("first\nlast\nappended", try deriveNewContents(arena, "first\nlast", append_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+
+    try testing.expectEqualStrings("first\r\nLAST", try deriveNewContents(arena, "first\r\nlast", last_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+    try testing.expectEqualStrings("first\r\nlast\r\nappended", try deriveNewContents(arena, "first\r\nlast", append_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+}
+
+test "deriveNewContents and execute: UTF-8 BOM file matches without BOM and preserves BOM" {
+    const a = testing.allocator;
+    var arena_inst = std.heap.ArenaAllocator.init(a);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+
+    const first_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: bom.txt\n@@\n-first\n+FIRST\n second\n*** End Patch\n");
+    try testing.expectEqualStrings("\xEF\xBB\xBFFIRST\nsecond\nthird\n", try deriveNewContents(arena, "\xEF\xBB\xBFfirst\nsecond\nthird\n", first_hunks.items[0].update_file.chunks.items, "bom.txt", &detail));
+
+    const second_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: bom.txt\n@@\n first\n-second\n+SECOND\n third\n*** End Patch\n");
+    try testing.expectEqualStrings("\xEF\xBB\xBFfirst\nSECOND\nthird\n", try deriveNewContents(arena, "\xEF\xBB\xBFfirst\nsecond\nthird\n", second_hunks.items[0].update_file.chunks.items, "bom.txt", &detail));
+
+    const bom_patch = "*** Begin Patch\n*** Update File: bom.txt\n@@\n-\xEF\xBB\xBFfirst\n+\xEF\xBB\xBFFIRST\n second\n*** End Patch\n";
+    const bom_hunks = try parseOnly(arena, bom_patch);
+    try testing.expectEqualStrings("\xEF\xBB\xBFFIRST\nsecond\nthird\n", try deriveNewContents(arena, "\xEF\xBB\xBFfirst\nsecond\nthird\n", bom_hunks.items[0].update_file.chunks.items, "bom.txt", &detail));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bom.txt", .data = "\xEF\xBB\xBFfirst\nsecond\nthird\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try expectApplied(a, root, null, "*** Begin Patch\n*** Update File: bom.txt\n@@\n-first\n+FIRST\n second\n*** End Patch\n");
+    try expectFileHolds(tmp.dir, "bom.txt", "\xEF\xBB\xBFFIRST\nsecond\nthird\n");
+}
+
+test "deriveNewContents: mixed LF and CRLF file preserves each untouched line ending" {
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+
+    const mixed = "line1\r\nline2\nline3\r\nline4\n";
+    const h2 = try parseOnly(arena, "*** Begin Patch\n*** Update File: mixed.txt\n@@\n line1\n-line2\n+LINE2\n line3\n*** End Patch\n");
+    try testing.expectEqualStrings("line1\r\nLINE2\nline3\r\nline4\n", try deriveNewContents(arena, mixed, h2.items[0].update_file.chunks.items, "mixed.txt", &detail));
+
+    const h3 = try parseOnly(arena, "*** Begin Patch\n*** Update File: mixed.txt\n@@\n line2\n-line3\n+LINE3\n line4\n*** End Patch\n");
+    try testing.expectEqualStrings("line1\r\nline2\nLINE3\r\nline4\n", try deriveNewContents(arena, mixed, h3.items[0].update_file.chunks.items, "mixed.txt", &detail));
+}
+
+test "execute and deriveNewContents: empty file create, update, clear, and single blank line" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "empty_update.txt", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "clear_me.txt", .data = "only\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "clear_bom_crlf.txt", .data = "\xEF\xBB\xBFonly\r\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, null, "*** Begin Patch\n*** Add File: empty_new.txt\n*** Add File: after_empty.txt\n+ok\n*** Update File: empty_update.txt\n@@\n+hello\n+world\n*** Update File: clear_me.txt\n@@\n-only\n*** Update File: clear_bom_crlf.txt\n@@\n-only\n*** End Patch\n");
+    try expectFileHolds(tmp.dir, "empty_new.txt", "");
+    try expectFileHolds(tmp.dir, "after_empty.txt", "ok\n");
+    try expectFileHolds(tmp.dir, "empty_update.txt", "hello\nworld\n");
+    try expectFileHolds(tmp.dir, "clear_me.txt", "");
+    try expectFileHolds(tmp.dir, "clear_bom_crlf.txt", "");
+
+    var arena_inst = std.heap.ArenaAllocator.init(a);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+    const add_to_blank = try parseOnly(arena, "*** Begin Patch\n*** Update File: blank.txt\n@@\n+second\n*** End Patch\n");
+    try testing.expectEqualStrings("\nsecond\n", try deriveNewContents(arena, "\n", add_to_blank.items[0].update_file.chunks.items, "blank.txt", &detail));
+    const del_blank = try parseOnly(arena, "*** Begin Patch\n*** Update File: blank.txt\n@@\n-\n*** End Patch\n");
+    try testing.expectEqualStrings("", try deriveNewContents(arena, "\n", del_blank.items[0].update_file.chunks.items, "blank.txt", &detail));
+}
+
+test "landing failure rollback restores special format files byte-for-byte" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bom_crlf_orig = "\xEF\xBB\xBFalpha\r\nbeta\r\n";
+    const mixed_nonl_orig = "one\r\ntwo\nthree";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bom_crlf.txt", .data = bom_crlf_orig });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "mixed_nonl.txt", .data = mixed_nonl_orig });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "empty_existing.txt", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    const patch = "*** Begin Patch\n*** Update File: bom_crlf.txt\n@@\n-alpha\n+ALPHA\n beta\n*** Update File: mixed_nonl.txt\n@@\n one\n-two\n+TWO\n three\n*** Update File: empty_existing.txt\n@@\n+filled\n*** Add File: empty_added.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 4;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&.{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true }, args));
+
+    const want_bom_sha = hashBytes(bom_crlf_orig);
+    const want_mixed_sha = hashBytes(mixed_nonl_orig);
+    const want_empty_sha = hashBytes("");
+    for ([_]struct { name: []const u8, bytes: []const u8, sha: Digest }{
+        .{ .name = "bom_crlf.txt", .bytes = bom_crlf_orig, .sha = want_bom_sha },
+        .{ .name = "mixed_nonl.txt", .bytes = mixed_nonl_orig, .sha = want_mixed_sha },
+        .{ .name = "empty_existing.txt", .bytes = "", .sha = want_empty_sha },
+    }) |item| {
+        const z = try std.fs.path.joinZ(a, &.{ root, item.name });
+        defer a.free(z);
+        const got = try readWhole(a, z);
+        defer a.free(got);
+        try testing.expectEqualStrings(item.bytes, got);
+        const got_sha = hashBytes(got);
+        try testing.expectEqualSlices(u8, &item.sha, &got_sha);
+    }
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "empty_added.txt", .{}));
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+}
+
+test "landing failure refuses to overwrite an externally modified empty file and saves a 0-byte backup" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "empty_ext.txt", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const ext_z = try std.fs.path.joinZ(a, &.{ root, "empty_ext.txt" });
+    defer a.free(ext_z);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: empty_ext.txt\n@@\n+from-patch\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    modify_path_for_test = ext_z;
+    modify_bytes_for_test = "external\n";
+    modify_create_for_test = false;
+    modify_done_for_test = false;
+    defer modify_path_for_test = null;
+    defer modify_bytes_for_test = null;
+    landing_failure_hook_for_test = testModifyInPlace;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try expectFileHolds(tmp.dir, "empty_ext.txt", "external\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "externally modified") != null);
+    const backup = extractSavedBackupPath(detail.?) orelse return error.TestUnexpectedResult;
+    const backup_z = try a.dupeZ(u8, backup);
+    defer a.free(backup_z);
+    const saved = try readWhole(a, backup_z);
+    defer a.free(saved);
+    try testing.expectEqualStrings("", saved);
+}
+
+test "deriveNewContents and execute: CRLF-authored patch does not introduce extra CR bytes" {
+    const a = testing.allocator;
+    var arena_inst = std.heap.ArenaAllocator.init(a);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+
+    const crlf_patch = "*** Begin Patch\r\n*** Update File: target.txt\r\n@@\r\n alpha\r\n-beta\r\n+BETA\r\n \r\n gamma\r\n*** End Patch\r\n";
+    const hunks = try parseOnly(arena, crlf_patch);
+    const lf_out = try deriveNewContents(arena, "alpha\nbeta\n\ngamma\n", hunks.items[0].update_file.chunks.items, "target.txt", &detail);
+    try testing.expectEqualStrings("alpha\nBETA\n\ngamma\n", lf_out);
+    try testing.expect(std.mem.indexOfScalar(u8, lf_out, '\r') == null);
+
+    const crlf_out = try deriveNewContents(arena, "alpha\r\nbeta\r\n\r\ngamma\r\n", hunks.items[0].update_file.chunks.items, "target.txt", &detail);
+    try testing.expectEqualStrings("alpha\r\nBETA\r\n\r\ngamma\r\n", crlf_out);
+    try testing.expect(std.mem.indexOf(u8, crlf_out, "\r\r\n") == null);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try expectApplied(a, root, null, "*** Begin Patch\r\n*** Add File: added.txt\r\n+one\r\n+two\r\n*** End Patch\r\n");
+    try expectFileHolds(tmp.dir, "added.txt", "one\ntwo\n");
+}
+
+test "deriveNewContents: mixed LF and CRLF 1:1 tie uses the first line ending" {
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+
+    const append_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: tie.txt\n@@\n+d\n*** End Patch\n");
+    try testing.expectEqualStrings("a\r\nb\nc\r\nd", try deriveNewContents(arena, "a\r\nb\nc", append_hunks.items[0].update_file.chunks.items, "tie.txt", &detail));
+    try testing.expectEqualStrings("a\nb\r\nc\nd", try deriveNewContents(arena, "a\nb\r\nc", append_hunks.items[0].update_file.chunks.items, "tie.txt", &detail));
+}
+
+test "rollback leaves unread files unread across delete, update, add, and move" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "del_unread.txt", .data = "secret-del\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "upd_unread.txt", .data = "secret-upd\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "move_src.txt", .data = "secret-move\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "donor.txt", .data = "donor\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    const patch =
+        "*** Begin Patch\n" ++
+        "*** Delete File: del_unread.txt\n" ++
+        "*** Update File: upd_unread.txt\n@@\n-secret-upd\n+CHANGED\n" ++
+        "*** Add File: added_new.txt\n+fresh\n" ++
+        "*** Update File: move_src.txt\n*** Move to: moved_dst.txt\n@@\n-secret-move\n+MOVED\n" ++
+        "*** Update File: later.txt\n@@\n-later\n+CHANGED\n" ++
+        "*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+
+    fail_landing_index_for_test = 4;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+
+    try expectFileHolds(tmp.dir, "del_unread.txt", "secret-del\n");
+    try expectFileHolds(tmp.dir, "upd_unread.txt", "secret-upd\n");
+    try expectFileHolds(tmp.dir, "move_src.txt", "secret-move\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "added_new.txt", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "moved_dst.txt", .{}));
+
+    try testing.expectEqual(@as(usize, 0), rs.map.count());
+    for ([_][]const u8{ "del_unread.txt", "upd_unread.txt", "move_src.txt", "added_new.txt", "moved_dst.txt" }) |name| {
+        const full = try std.fs.path.join(a, &.{ root, name });
+        defer a.free(full);
+        try testing.expect(rs.get(full) == null);
+    }
+
+    for ([_][]const u8{ "del_unread.txt", "upd_unread.txt", "move_src.txt" }) |name| {
+        const w_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = name, .content = "overwrite\n" }, .{});
+        defer a.free(w_args);
+        try testing.expectError(error.NotRead, @import("write.zig").execute(&ctx, w_args));
+
+        const e_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = name, .old_string = "secret", .new_string = "other" }, .{});
+        defer a.free(e_args);
+        try testing.expectError(error.NotRead, @import("edit.zig").execute(&ctx, e_args));
+
+        const move_patch = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: donor.txt\n*** Move to: {s}\n@@\n-donor\n+DONOR\n*** End Patch\n", .{name});
+        defer a.free(move_patch);
+        const m_args = try std.json.Stringify.valueAlloc(a, .{ .patch = move_patch }, .{});
+        defer a.free(m_args);
+        try testing.expectError(error.MoveTargetExists, execute(&ctx, m_args));
+    }
+}
+
+test "rollback after case-alias delete keeps one entry, preserves partial read, and keeps whole read usable" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    if (!try foldsCase(tmp.dir)) return error.SkipZigTest;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Notes.txt", .data = "l1\nl2\nl3\nl4\nl5\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Full.txt", .data = "f1\nf2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs_partial = read_state.ReadState.init(a);
+    defer rs_partial.deinit();
+    var ctx_partial = ToolContext.simple(a);
+    ctx_partial.cwd_abs = root;
+    ctx_partial.resolve_relative_paths = true;
+    ctx_partial.read_state = &rs_partial;
+
+    a.free(try @import("read.zig").execute(&ctx_partial, "{\"file_path\":\"Notes.txt\",\"offset\":1,\"limit\":2}"));
+    try testing.expectEqual(@as(usize, 1), rs_partial.map.count());
+
+    const partial_patch =
+        "*** Begin Patch\n" ++
+        "*** Delete File: NOTES.TXT\n" ++
+        "*** Update File: later.txt\n@@\n-later\n+CHANGED\n" ++
+        "*** End Patch\n";
+    const partial_args = try std.json.Stringify.valueAlloc(a, .{ .patch = partial_patch }, .{});
+    defer a.free(partial_args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx_partial, partial_args));
+    fail_landing_index_for_test = null;
+
+    try expectFileHolds(tmp.dir, "Notes.txt", "l1\nl2\nl3\nl4\nl5\n");
+    try testing.expectEqual(@as(usize, 1), rs_partial.map.count());
+    try testing.expectEqual(@as(usize, 1), rs_partial.identities.count());
+
+    const notes_lower = try std.fs.path.join(a, &.{ root, "Notes.txt" });
+    defer a.free(notes_lower);
+    const notes_upper = try std.fs.path.join(a, &.{ root, "NOTES.TXT" });
+    defer a.free(notes_upper);
+    for ([_][]const u8{ notes_lower, notes_upper }) |p| {
+        const entry = rs_partial.get(p) orelse return error.TestExpectedEqual;
+        switch (entry.seen) {
+            .whole => return error.TestExpectedEqual,
+            .lines => |lines| {
+                try testing.expectEqual(@as(?u64, 5), lines.total);
+                try testing.expectEqual(@as(u8, 1), lines.len);
+                try testing.expectEqual(@as(u64, 1), lines.items()[0].first);
+                try testing.expectEqual(@as(u64, 3), lines.items()[0].end);
+            },
+        }
+    }
+    for ([_][]const u8{ "NOTES.TXT", "Notes.txt" }) |name| {
+        const w_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = name, .content = "replaced\n" }, .{});
+        defer a.free(w_args);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx_partial, w_args));
+    }
+
+    var rs_whole = read_state.ReadState.init(a);
+    defer rs_whole.deinit();
+    var ctx_whole = ToolContext.simple(a);
+    ctx_whole.cwd_abs = root;
+    ctx_whole.resolve_relative_paths = true;
+    ctx_whole.read_state = &rs_whole;
+
+    a.free(try @import("read.zig").execute(&ctx_whole, "{\"file_path\":\"Full.txt\"}"));
+    const whole_patch =
+        "*** Begin Patch\n" ++
+        "*** Delete File: FULL.TXT\n" ++
+        "*** Update File: later.txt\n@@\n-later\n+CHANGED\n" ++
+        "*** End Patch\n";
+    const whole_args = try std.json.Stringify.valueAlloc(a, .{ .patch = whole_patch }, .{});
+    defer a.free(whole_args);
+    fail_landing_index_for_test = 1;
+    try testing.expectError(error.WriteError, execute(&ctx_whole, whole_args));
+    fail_landing_index_for_test = null;
+
+    try testing.expectEqual(@as(usize, 1), rs_whole.map.count());
+    const full_upper = try std.fs.path.join(a, &.{ root, "FULL.TXT" });
+    defer a.free(full_upper);
+    const whole_entry = rs_whole.get(full_upper) orelse return error.TestExpectedEqual;
+    try testing.expect(whole_entry.seen == .whole);
+    const write_full = try std.json.Stringify.valueAlloc(a, .{ .file_path = "FULL.TXT", .content = "updated\n" }, .{});
+    defer a.free(write_full);
+    a.free(try @import("write.zig").execute(&ctx_whole, write_full));
+    try expectFileHolds(tmp.dir, "Full.txt", "updated\n");
+}
+
+test "rollback preserves partial read line spans and total across update and delete" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ten_lines = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "upd_partial.txt", .data = ten_lines });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "del_partial.txt", .data = ten_lines });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"upd_partial.txt\",\"offset\":1,\"limit\":5}"));
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"del_partial.txt\",\"offset\":1,\"limit\":5}"));
+
+    const patch =
+        "*** Begin Patch\n" ++
+        "*** Update File: upd_partial.txt\n@@\n-1\n+ONE\n" ++
+        "*** Delete File: del_partial.txt\n" ++
+        "*** Update File: later.txt\n@@\n-later\n+CHANGED\n" ++
+        "*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+
+    fail_landing_index_for_test = 2;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+
+    for ([_][]const u8{ "upd_partial.txt", "del_partial.txt" }) |name| {
+        const full = try std.fs.path.join(a, &.{ root, name });
+        defer a.free(full);
+        const entry = rs.get(full) orelse return error.TestExpectedEqual;
+        switch (entry.seen) {
+            .whole => return error.TestExpectedEqual,
+            .lines => |lines| {
+                try testing.expectEqual(@as(?u64, 10), lines.total);
+                try testing.expectEqual(@as(u8, 1), lines.len);
+                try testing.expectEqual(@as(u64, 1), lines.items()[0].first);
+                try testing.expectEqual(@as(u64, 6), lines.items()[0].end);
+            },
+        }
+        const w_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = name, .content = "overwrite\n" }, .{});
+        defer a.free(w_args);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_args));
+    }
+}
+
+test "successful ApplyPatch does not promote unread or partially read files to whole read" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "unread_upd.txt", .data = "a\nb\nc\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "unread_src.txt", .data = "x\ny\nz\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "partial_src.txt", .data = "p1\np2\np3\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "unread_over_src.txt", .data = "u1\nu2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "read_dst.txt", .data = "old\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "whole_upd.txt", .data = "w1\nw2\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"partial_src.txt\",\"offset\":1,\"limit\":1}"));
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"read_dst.txt\"}"));
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"whole_upd.txt\"}"));
+
+    const patch =
+        "*** Begin Patch\n" ++
+        "*** Update File: unread_upd.txt\n@@\n-a\n+A\n" ++
+        "*** Update File: unread_src.txt\n*** Move to: unread_dst.txt\n@@\n-x\n+X\n" ++
+        "*** Update File: partial_src.txt\n*** Move to: partial_dst.txt\n@@\n-p1\n+P1\n" ++
+        "*** Update File: unread_over_src.txt\n*** Move to: read_dst.txt\n@@\n-u1\n+U1\n" ++
+        "*** Add File: brand_new.txt\n+created\n" ++
+        "*** Update File: whole_upd.txt\n@@\n-w1\n+W1\n" ++
+        "*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    a.free(try execute(&ctx, args));
+
+    for ([_]struct { name: []const u8, old: []const u8, new: []const u8, expected: []const u8 }{
+        .{ .name = "unread_upd.txt", .old = "A", .new = "A2", .expected = "A2\nb\nc\n" },
+        .{ .name = "unread_dst.txt", .old = "X", .new = "X2", .expected = "X2\ny\nz\n" },
+        .{ .name = "partial_dst.txt", .old = "P1", .new = "P2", .expected = "P2\np2\np3\n" },
+        .{ .name = "read_dst.txt", .old = "U1", .new = "U2", .expected = "U2\nu2\n" },
+    }) |item| {
+        const full = try std.fs.path.join(a, &.{ root, item.name });
+        defer a.free(full);
+        const entry = rs.get(full) orelse return error.TestExpectedEqual;
+        try testing.expect(entry.seen == .lines);
+        const w_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = item.name, .content = "overwrite\n" }, .{});
+        defer a.free(w_args);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_args));
+        const e_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = item.name, .old_string = item.old, .new_string = item.new }, .{});
+        defer a.free(e_args);
+        a.free(try @import("edit.zig").execute(&ctx, e_args));
+        try expectFileHolds(tmp.dir, item.name, item.expected);
+    }
+
+    for ([_][]const u8{ "brand_new.txt", "whole_upd.txt" }) |name| {
+        const w_ok = try std.json.Stringify.valueAlloc(a, .{ .file_path = name, .content = "ok\n" }, .{});
+        defer a.free(w_ok);
+        a.free(try @import("write.zig").execute(&ctx, w_ok));
+    }
+}
+
+fn setTestMtimeNs(dir: std.Io.Dir, sub_path: []const u8, mtime_ns: i128) !void {
+    if (@import("builtin").os.tag == .windows) return;
+    const file = try dir.openFile(testing.io, sub_path, .{ .mode = .read_write });
+    defer file.close(testing.io);
+    const ts: std.c.timespec = .{
+        .sec = @intCast(@divFloor(mtime_ns, std.time.ns_per_s)),
+        .nsec = @intCast(@mod(mtime_ns, std.time.ns_per_s)),
+    };
+    try testing.expectEqual(@as(c_int, 0), std.c.futimens(file.handle, &.{ ts, ts }));
+}
+
+test "delete unbinds identity and moving unread file onto deleted path stays partially read at same mtime" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixed_ns: i128 = 1_700_000_000 * std.time.ns_per_s;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "foo.txt", .data = "old-read\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "unread.txt", .data = "secret-1\nsecret-2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ext.txt", .data = "ext-read\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "unread2.txt", .data = "hidden-1\nhidden-2\n" });
+    try setTestMtimeNs(tmp.dir, "foo.txt", fixed_ns);
+    try setTestMtimeNs(tmp.dir, "ext.txt", fixed_ns);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"foo.txt\"}"));
+    try testing.expectEqual(@as(usize, 1), rs.identities.count());
+
+    const del_args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: foo.txt\n*** End Patch\n" }, .{});
+    defer a.free(del_args);
+    a.free(try execute(&ctx, del_args));
+    try testing.expectEqual(@as(usize, 0), rs.identities.count());
+    const foo_full = try std.fs.path.join(a, &.{ root, "foo.txt" });
+    defer a.free(foo_full);
+    const del_entry = rs.get(foo_full) orelse return error.TestExpectedEqual;
+    try testing.expect(del_entry.seen == .lines);
+
+    const move_args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: unread.txt\n*** Move to: foo.txt\n@@\n-secret-1\n+SECRET-1\n*** End Patch\n" }, .{});
+    defer a.free(move_args);
+    a.free(try execute(&ctx, move_args));
+    try setTestMtimeNs(tmp.dir, "foo.txt", fixed_ns);
+
+    const foo_entry = rs.get(foo_full) orelse return error.TestExpectedEqual;
+    try testing.expect(foo_entry.seen == .lines);
+    const w_foo = try std.json.Stringify.valueAlloc(a, .{ .file_path = "foo.txt", .content = "overwrite\n" }, .{});
+    defer a.free(w_foo);
+    try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_foo));
+
+    const e_foo = try std.json.Stringify.valueAlloc(a, .{ .file_path = "foo.txt", .old_string = "SECRET-1", .new_string = "EDITED" }, .{});
+    defer a.free(e_foo);
+    a.free(try @import("edit.zig").execute(&ctx, e_foo));
+    try expectFileHolds(tmp.dir, "foo.txt", "EDITED\nsecret-2\n");
+
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"ext.txt\"}"));
+    try tmp.dir.deleteFile(testing.io, "ext.txt");
+    const move_ext = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: unread2.txt\n*** Move to: ext.txt\n@@\n-hidden-1\n+HIDDEN-1\n*** End Patch\n" }, .{});
+    defer a.free(move_ext);
+    a.free(try execute(&ctx, move_ext));
+    try setTestMtimeNs(tmp.dir, "ext.txt", fixed_ns);
+
+    const ext_full = try std.fs.path.join(a, &.{ root, "ext.txt" });
+    defer a.free(ext_full);
+    const ext_entry = rs.get(ext_full) orelse return error.TestExpectedEqual;
+    try testing.expect(ext_entry.seen == .lines);
+    const w_ext = try std.json.Stringify.valueAlloc(a, .{ .file_path = "ext.txt", .content = "overwrite\n" }, .{});
+    defer a.free(w_ext);
+    try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_ext));
+
+    const e_ext = try std.json.Stringify.valueAlloc(a, .{ .file_path = "ext.txt", .old_string = "HIDDEN-1", .new_string = "EDITED" }, .{});
+    defer a.free(e_ext);
+    a.free(try @import("edit.zig").execute(&ctx, e_ext));
+    try expectFileHolds(tmp.dir, "ext.txt", "EDITED\nhidden-2\n");
+}
+
+test "rollback of symlink Update preserves target identity and refreshes target entry" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixed_ns: i128 = 1_700_000_000 * std.time.ns_per_s;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "real_a.txt", .data = "alpha\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "real_b.txt", .data = "beta\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    tmp.dir.symLink(testing.io, "real_a.txt", "link_a.txt", .{}) catch return error.SkipZigTest;
+    tmp.dir.symLink(testing.io, "real_b.txt", "link_b.txt", .{}) catch return error.SkipZigTest;
+    try setTestMtimeNs(tmp.dir, "real_b.txt", fixed_ns);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs_a = read_state.ReadState.init(a);
+    defer rs_a.deinit();
+    var ctx_a = ToolContext.simple(a);
+    ctx_a.cwd_abs = root;
+    ctx_a.resolve_relative_paths = true;
+    ctx_a.read_state = &rs_a;
+
+    a.free(try @import("read.zig").execute(&ctx_a, "{\"file_path\":\"link_a.txt\"}"));
+    try testing.expectEqual(@as(usize, 1), rs_a.identities.count());
+
+    const patch_a =
+        "*** Begin Patch\n" ++
+        "*** Update File: link_a.txt\n@@\n-alpha\n+ALPHA-LONGER\n" ++
+        "*** Update File: later.txt\n@@\n-later\n+CHANGED\n" ++
+        "*** End Patch\n";
+    const args_a = try std.json.Stringify.valueAlloc(a, .{ .patch = patch_a }, .{});
+    defer a.free(args_a);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx_a, args_a));
+    fail_landing_index_for_test = null;
+
+    try expectFileHolds(tmp.dir, "real_a.txt", "alpha\n");
+    var link_buf_a: [64]u8 = undefined;
+    const target_a = link_buf_a[0..try tmp.dir.readLink(testing.io, "link_a.txt", &link_buf_a)];
+    try testing.expectEqualStrings("real_a.txt", target_a);
+    try testing.expectEqual(@as(usize, 1), rs_a.identities.count());
+    const real_a_path = try std.fs.path.join(a, &.{ root, "real_a.txt" });
+    defer a.free(real_a_path);
+    const entry_a = rs_a.get(real_a_path) orelse return error.TestExpectedEqual;
+    try testing.expectEqual(@as(u64, "alpha\n".len), entry_a.byte_size);
+    try testing.expectEqual(std.hash.Wyhash.hash(0, "alpha\n"), entry_a.content_hash);
+    const w_real_a = try std.json.Stringify.valueAlloc(a, .{ .file_path = "real_a.txt", .content = "from-real\n" }, .{});
+    defer a.free(w_real_a);
+    a.free(try @import("write.zig").execute(&ctx_a, w_real_a));
+    const w_link_a = try std.json.Stringify.valueAlloc(a, .{ .file_path = "link_a.txt", .content = "from-link\n" }, .{});
+    defer a.free(w_link_a);
+    a.free(try @import("write.zig").execute(&ctx_a, w_link_a));
+
+    var rs_b = read_state.ReadState.init(a);
+    defer rs_b.deinit();
+    var ctx_b = ToolContext.simple(a);
+    ctx_b.cwd_abs = root;
+    ctx_b.resolve_relative_paths = true;
+    ctx_b.read_state = &rs_b;
+
+    const real_b_path = try std.fs.path.join(a, &.{ root, "real_b.txt" });
+    defer a.free(real_b_path);
+    const st_b_before = try filesystem.statPath(&ctx_b, real_b_path);
+    try rs_b.record(real_b_path, st_b_before.mtime_ns, st_b_before.size);
+
+    const patch_b =
+        "*** Begin Patch\n" ++
+        "*** Update File: link_b.txt\n@@\n-beta\n+BETA-LONGER\n" ++
+        "*** Update File: later.txt\n@@\n-later\n+CHANGED\n" ++
+        "*** End Patch\n";
+    const args_b = try std.json.Stringify.valueAlloc(a, .{ .patch = patch_b }, .{});
+    defer a.free(args_b);
+    fail_landing_index_for_test = 1;
+    try testing.expectError(error.WriteError, execute(&ctx_b, args_b));
+    fail_landing_index_for_test = null;
+
+    try expectFileHolds(tmp.dir, "real_b.txt", "beta\n");
+    var link_buf_b: [64]u8 = undefined;
+    const target_b = link_buf_b[0..try tmp.dir.readLink(testing.io, "link_b.txt", &link_buf_b)];
+    try testing.expectEqualStrings("real_b.txt", target_b);
+    const st_b_after = try filesystem.statPath(&ctx_b, real_b_path);
+    const entry_b = rs_b.get(real_b_path) orelse return error.TestExpectedEqual;
+    try testing.expectEqual(st_b_after.mtime_ns, entry_b.mtime_ns);
+    try testing.expectEqual(@as(u64, "beta\n".len), entry_b.byte_size);
+    try testing.expectEqual(std.hash.Wyhash.hash(0, "beta\n"), entry_b.content_hash);
+    const w_real_b = try std.json.Stringify.valueAlloc(a, .{ .file_path = "real_b.txt", .content = "updated-b\n" }, .{});
+    defer a.free(w_real_b);
+    a.free(try @import("write.zig").execute(&ctx_b, w_real_b));
+}
+
+test "rollback leaves externally modified stale file rejected with StaleFile" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixed_ns: i128 = 1_700_000_000 * std.time.ns_per_s;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale.txt", .data = "v1\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    try setTestMtimeNs(tmp.dir, "stale.txt", fixed_ns);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"stale.txt\"}"));
+    const stale_full = try std.fs.path.join(a, &.{ root, "stale.txt" });
+    defer a.free(stale_full);
+    const before_entry = rs.get(stale_full) orelse return error.TestExpectedEqual;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale.txt", .data = "v2-external\n" });
+
+    const patch =
+        "*** Begin Patch\n" ++
+        "*** Update File: stale.txt\n@@\n-v2-external\n+v3-patch\n" ++
+        "*** Update File: later.txt\n@@\n-later\n+CHANGED\n" ++
+        "*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+
+    const after_entry = rs.get(stale_full) orelse return error.TestExpectedEqual;
+    try testing.expectEqual(before_entry.mtime_ns, after_entry.mtime_ns);
+    try testing.expectEqual(@as(u64, "v1\n".len), after_entry.byte_size);
+    try testing.expectEqual(std.hash.Wyhash.hash(0, "v1\n"), after_entry.content_hash);
+
+    if (@import("builtin").os.tag != .windows) {
+        const w_stale = try std.json.Stringify.valueAlloc(a, .{ .file_path = "stale.txt", .content = "overwrite\n" }, .{});
+        defer a.free(w_stale);
+        if (@import("write.zig").execute(&ctx, w_stale)) |res| {
+            a.free(res);
+            return error.TestExpectedError;
+        } else |err| {
+            try testing.expectEqual(error.StaleFile, err);
+        }
+    }
+}
+
+test "unread file after ApplyPatch allows Edit and rejects Write with PartiallyRead" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "upd.txt", .data = "a\nb\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src.txt", .data = "m1\nm2\n" });
+    const has_case_fold = try foldsCase(tmp.dir);
+    if (has_case_fold) {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "CaseName.txt", .data = "c1\nc2\n" });
+    }
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    const patch = if (has_case_fold)
+        "*** Begin Patch\n" ++
+            "*** Update File: upd.txt\n@@\n-a\n+A\n" ++
+            "*** Update File: src.txt\n*** Move to: dst.txt\n@@\n-m1\n+M1\n" ++
+            "*** Update File: CaseName.txt\n*** Move to: CASENAME.TXT\n@@\n-c1\n+C1\n" ++
+            "*** End Patch\n"
+    else
+        "*** Begin Patch\n" ++
+            "*** Update File: upd.txt\n@@\n-a\n+A\n" ++
+            "*** Update File: src.txt\n*** Move to: dst.txt\n@@\n-m1\n+M1\n" ++
+            "*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    a.free(try execute(&ctx, args));
+
+    const e_upd = try std.json.Stringify.valueAlloc(a, .{ .file_path = "upd.txt", .old_string = "A", .new_string = "A2" }, .{});
+    defer a.free(e_upd);
+    a.free(try @import("edit.zig").execute(&ctx, e_upd));
+    try expectFileHolds(tmp.dir, "upd.txt", "A2\nb\n");
+
+    const upd_full = try std.fs.path.join(a, &.{ root, "upd.txt" });
+    defer a.free(upd_full);
+    const upd_entry = rs.get(upd_full) orelse return error.TestExpectedEqual;
+    try testing.expect(upd_entry.seen == .lines);
+    const w_upd = try std.json.Stringify.valueAlloc(a, .{ .file_path = "upd.txt", .content = "overwrite\n" }, .{});
+    defer a.free(w_upd);
+    try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_upd));
+
+    const e_dst = try std.json.Stringify.valueAlloc(a, .{ .file_path = "dst.txt", .old_string = "M1", .new_string = "M2" }, .{});
+    defer a.free(e_dst);
+    a.free(try @import("edit.zig").execute(&ctx, e_dst));
+    try expectFileHolds(tmp.dir, "dst.txt", "M2\nm2\n");
+
+    const dst_full = try std.fs.path.join(a, &.{ root, "dst.txt" });
+    defer a.free(dst_full);
+    const dst_entry = rs.get(dst_full) orelse return error.TestExpectedEqual;
+    try testing.expect(dst_entry.seen == .lines);
+    const w_dst = try std.json.Stringify.valueAlloc(a, .{ .file_path = "dst.txt", .content = "overwrite\n" }, .{});
+    defer a.free(w_dst);
+    try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_dst));
+
+    if (has_case_fold) {
+        const e_case = try std.json.Stringify.valueAlloc(a, .{ .file_path = "CASENAME.TXT", .old_string = "C1", .new_string = "C2" }, .{});
+        defer a.free(e_case);
+        a.free(try @import("edit.zig").execute(&ctx, e_case));
+        try expectFileHolds(tmp.dir, "CASENAME.TXT", "C2\nc2\n");
+
+        const case_full = try std.fs.path.join(a, &.{ root, "CASENAME.TXT" });
+        defer a.free(case_full);
+        const case_entry = rs.get(case_full) orelse return error.TestExpectedEqual;
+        try testing.expect(case_entry.seen == .lines);
+        const w_case = try std.json.Stringify.valueAlloc(a, .{ .file_path = "CASENAME.TXT", .content = "overwrite\n" }, .{});
+        defer a.free(w_case);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_case));
+    }
+}
+
+test "stale file after ApplyPatch becomes partially read, allows Edit, and rejects Write with PartiallyRead" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_upd.txt", .data = "v1\nline2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_same_hash.txt", .data = "same\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_move_src.txt", .data = "s1\ns2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "same_dst.txt", .data = "identical\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "same_src.txt", .data = "before\n" });
+    const has_case_fold = try foldsCase(tmp.dir);
+    if (has_case_fold) {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "StaleCase.txt", .data = "k1\nk2\n" });
+    }
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"stale_upd.txt\"}"));
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"stale_same_hash.txt\"}"));
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"stale_move_src.txt\"}"));
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"same_dst.txt\"}"));
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_upd.txt", .data = "v2-ext\nline2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_same_hash.txt", .data = "different\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_move_src.txt", .data = "s1-ext\ns2\n" });
+
+    const patch =
+        "*** Begin Patch\n" ++
+        "*** Update File: stale_upd.txt\n@@\n-v2-ext\n+v3\n" ++
+        "*** Update File: stale_same_hash.txt\n@@\n-different\n+same\n" ++
+        "*** Update File: stale_move_src.txt\n*** Move to: stale_move_dst.txt\n@@\n-s1-ext\n+s1-moved\n" ++
+        "*** Update File: same_src.txt\n*** Move to: same_dst.txt\n@@\n-before\n+identical\n" ++
+        "*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    a.free(try execute(&ctx, args));
+
+    for ([_]struct { name: []const u8, old: []const u8, new: []const u8, expected: []const u8 }{
+        .{ .name = "stale_upd.txt", .old = "v3", .new = "v4", .expected = "v4\nline2\n" },
+        .{ .name = "stale_same_hash.txt", .old = "same", .new = "edited", .expected = "edited\n" },
+        .{ .name = "stale_move_dst.txt", .old = "s1-moved", .new = "s1-edited", .expected = "s1-edited\ns2\n" },
+    }) |item| {
+        const full = try std.fs.path.join(a, &.{ root, item.name });
+        defer a.free(full);
+        const entry = rs.get(full) orelse return error.TestExpectedEqual;
+        try testing.expect(entry.seen == .lines);
+
+        const w_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = item.name, .content = "overwrite\n" }, .{});
+        defer a.free(w_args);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_args));
+
+        const e_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = item.name, .old_string = item.old, .new_string = item.new }, .{});
+        defer a.free(e_args);
+        a.free(try @import("edit.zig").execute(&ctx, e_args));
+        try expectFileHolds(tmp.dir, item.name, item.expected);
+
+        const w_after = try std.json.Stringify.valueAlloc(a, .{ .file_path = item.name, .content = "overwrite2\n" }, .{});
+        defer a.free(w_after);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_after));
+    }
+
+    const same_dst_full = try std.fs.path.join(a, &.{ root, "same_dst.txt" });
+    defer a.free(same_dst_full);
+    const same_dst_entry = rs.get(same_dst_full) orelse return error.TestExpectedEqual;
+    try testing.expect(same_dst_entry.seen == .whole);
+    const w_same_dst = try std.json.Stringify.valueAlloc(a, .{ .file_path = "same_dst.txt", .content = "allowed\n" }, .{});
+    defer a.free(w_same_dst);
+    a.free(try @import("write.zig").execute(&ctx, w_same_dst));
+    try expectFileHolds(tmp.dir, "same_dst.txt", "allowed\n");
+
+    if (has_case_fold) {
+        var rs_case = read_state.ReadState.init(a);
+        defer rs_case.deinit();
+        var ctx_case = ToolContext.simple(a);
+        ctx_case.cwd_abs = root;
+        ctx_case.resolve_relative_paths = true;
+        ctx_case.read_state = &rs_case;
+
+        a.free(try @import("read.zig").execute(&ctx_case, "{\"file_path\":\"StaleCase.txt\"}"));
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "StaleCase.txt", .data = "k2-ext\nk2\n" });
+
+        const case_patch = "*** Begin Patch\n*** Update File: StaleCase.txt\n*** Move to: STALECASE.TXT\n@@\n-k2-ext\n+k3\n*** End Patch\n";
+        const case_args = try std.json.Stringify.valueAlloc(a, .{ .patch = case_patch }, .{});
+        defer a.free(case_args);
+        a.free(try execute(&ctx_case, case_args));
+
+        try testing.expectEqual(@as(usize, 1), rs_case.map.count());
+        const case_full = try std.fs.path.join(a, &.{ root, "STALECASE.TXT" });
+        defer a.free(case_full);
+        const case_entry = rs_case.get(case_full) orelse return error.TestExpectedEqual;
+        try testing.expect(case_entry.seen == .lines);
+
+        const w_case = try std.json.Stringify.valueAlloc(a, .{ .file_path = "STALECASE.TXT", .content = "overwrite\n" }, .{});
+        defer a.free(w_case);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx_case, w_case));
+
+        const e_case = try std.json.Stringify.valueAlloc(a, .{ .file_path = "STALECASE.TXT", .old_string = "k3", .new_string = "k4" }, .{});
+        defer a.free(e_case);
+        a.free(try @import("edit.zig").execute(&ctx_case, e_case));
+        try expectFileHolds(tmp.dir, "STALECASE.TXT", "k4\nk2\n");
+    }
+}
+
+test "alias read before delete and move onto path stays partially read via original alias" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixed_ns: i128 = 1_700_000_000 * std.time.ns_per_s;
+    const has_case_fold = try foldsCase(tmp.dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "foo.txt", .data = "old-read\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "unread.txt", .data = "secret-1\nsecret-2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ext.txt", .data = "ext-read\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "unread2.txt", .data = "hidden-1\nhidden-2\n" });
+    try setTestMtimeNs(tmp.dir, "foo.txt", fixed_ns);
+    try setTestMtimeNs(tmp.dir, "ext.txt", fixed_ns);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    if (has_case_fold) {
+        a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"FOO.TXT\"}"));
+        try testing.expectEqual(@as(usize, 1), rs.identities.count());
+
+        const del_args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: foo.txt\n*** End Patch\n" }, .{});
+        defer a.free(del_args);
+        a.free(try execute(&ctx, del_args));
+        try testing.expectEqual(@as(usize, 0), rs.identities.count());
+
+        const foo_upper_full = try std.fs.path.join(a, &.{ root, "FOO.TXT" });
+        defer a.free(foo_upper_full);
+        const del_entry = rs.get(foo_upper_full) orelse return error.TestExpectedEqual;
+        try testing.expect(del_entry.identity == null);
+        try testing.expectEqual(std.math.minInt(i128), del_entry.mtime_ns);
+
+        const move_args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: unread.txt\n*** Move to: foo.txt\n@@\n-secret-1\n+SECRET-1\n*** End Patch\n" }, .{});
+        defer a.free(move_args);
+        a.free(try execute(&ctx, move_args));
+        try setTestMtimeNs(tmp.dir, "foo.txt", fixed_ns);
+
+        const w_foo = try std.json.Stringify.valueAlloc(a, .{ .file_path = "FOO.TXT", .content = "overwrite\n" }, .{});
+        defer a.free(w_foo);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_foo));
+
+        const e_foo = try std.json.Stringify.valueAlloc(a, .{ .file_path = "FOO.TXT", .old_string = "SECRET-1", .new_string = "EDITED" }, .{});
+        defer a.free(e_foo);
+        a.free(try @import("edit.zig").execute(&ctx, e_foo));
+        try expectFileHolds(tmp.dir, "foo.txt", "EDITED\nsecret-2\n");
+    }
+
+    const ext_alias: []const u8 = if (has_case_fold) "EXT.TXT" else blk: {
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        tmp.dir.symLink(testing.io, "ext.txt", "ext_link.txt", .{}) catch return error.SkipZigTest;
+        break :blk "ext_link.txt";
+    };
+    const r_ext = try std.json.Stringify.valueAlloc(a, .{ .file_path = ext_alias }, .{});
+    defer a.free(r_ext);
+    a.free(try @import("read.zig").execute(&ctx, r_ext));
+    try tmp.dir.deleteFile(testing.io, "ext.txt");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "hold.txt", .data = "hold\n" });
+
+    const move_ext = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: unread2.txt\n*** Move to: ext.txt\n@@\n-hidden-1\n+HIDDEN-1\n*** End Patch\n" }, .{});
+    defer a.free(move_ext);
+    a.free(try execute(&ctx, move_ext));
+    try setTestMtimeNs(tmp.dir, "ext.txt", fixed_ns);
+
+    const w_ext = try std.json.Stringify.valueAlloc(a, .{ .file_path = ext_alias, .content = "overwrite\n" }, .{});
+    defer a.free(w_ext);
+    try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_ext));
+
+    const e_ext = try std.json.Stringify.valueAlloc(a, .{ .file_path = ext_alias, .old_string = "HIDDEN-1", .new_string = "EDITED" }, .{});
+    defer a.free(e_ext);
+    a.free(try @import("edit.zig").execute(&ctx, e_ext));
+    try expectFileHolds(tmp.dir, "ext.txt", "EDITED\nhidden-2\n");
 }

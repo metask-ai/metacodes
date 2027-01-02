@@ -13,6 +13,7 @@ pub const Roots = struct {
     state_dir: []const u8,
     sessions_dir: []const u8,
     product: []const u8,
+    tools: bool = false,
 };
 
 pub const SharedCall = enum { session_occupancy, request_handoff, read_messages, list_sessions, rename_session, set_archived, migrate_sessions };
@@ -22,6 +23,7 @@ pub const Open = struct {
     workspace: []const u8,
     home: []const u8,
     base_url: []const u8,
+    model: []const u8 = "test-model",
     session: SessionChoice,
     sync_gate: bool = false,
 };

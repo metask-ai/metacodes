@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const pfs = @import("platform").fs;
 const mcp_config = @import("config.zig");
 const json_merge = @import("metacodes-base").util.json_merge;
@@ -101,7 +102,7 @@ pub const DocumentError = error{
 pub fn existing(scratch: std.mem.Allocator, text: []const u8, name: []const u8) DocumentError!Existing {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) return .{};
-    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, trimmed, .{}) catch |err|
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, scratch, trimmed, .{}) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidJson;
     if (root != .object) return error.NotAnObject;
     var found: Existing = .{};
@@ -384,4 +385,20 @@ test "change: a document that is not JSON is left as it was" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("{\"jev\": tru", try readBack(arena.allocator(), path));
+}
+
+test "change: a document nested 300 levels deep is left as it was" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "state");
+    const a = testing.allocator;
+    const deep = try json_depth.nested(a, "{\"x\":", 300, "}");
+    defer a.free(deep);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "state/config.json", .data = deep });
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpConfigPath(&tmp, &path_buffer);
+    try testing.expectError(error.InvalidJson, change(a, path, "x", .{ .put = .{ .entry_json = "{}", .replace = true } }));
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try testing.expectEqualStrings(deep, try readBack(arena.allocator(), path));
 }

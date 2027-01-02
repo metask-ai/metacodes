@@ -23,7 +23,7 @@
 //! **PreToolUse**(工具执行前,匹配 matcher 的 hook 被 spawn):
 //!   - stdin 喂 `{"hook_event_name":"PreToolUse","tool_name","tool_input"}`(一行 JSON)
 //!   - 决策:exit 2 → block;stdout `{"decision":"block"|"deny"}` 或 `{"permissionDecision":"deny"}` → block
-//!     (按字段值精确判,不扫全文子串);其它/exit≠0,2 → proceed(非阻塞,进后续权限链;落到 PowerShell 兜底或按 PowerShell 猜测运行时除外,那时 → block);没拿到完整裁决(超时、总预算耗尽、shell 起不来、PowerShell 解析失败、`shell`/`args` 无效、输出超 4KB 被截断、被中止)→ block(Claude Code 超时放行,这里不放行)
+//!     (按字段值精确判,不扫全文子串);其它/exit≠0,2 → proceed(非阻塞,进后续权限链;落到 PowerShell 兜底或按 PowerShell 猜测运行时除外,那时 → block);没拿到完整裁决(超时、总预算耗尽、shell 起不来、PowerShell 解析失败、`shell`/`args` 无效、输出超 1MB 被截断、被中止)→ block(Claude Code 超时放行,这里不放行)
 //!   - 改写:stdout `{"updatedInput":{...}}` → 用它替换工具输入(链式,多 hook 后者覆盖前者)
 //!
 //! **PostToolUse**(工具执行后,仅真跑过的工具):
@@ -48,6 +48,7 @@
 //! 不会报错,只会永不触发,所以要在作者看得见的地方说出来:`/hooks` 列出,启动横幅与 `/doctor` 计数。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const builtin = @import("builtin");
 const platform = @import("platform");
 const process = platform.process;
@@ -417,7 +418,7 @@ pub fn reportUnreadFile(
     path: []const u8,
     content: []const u8,
 ) error{OutOfMemory}!void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, content, .{}) catch |err| switch (err) {
+    var parsed = json_depth.parseFromSlice(std.json.Value, alloc, content, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
@@ -451,7 +452,7 @@ pub fn parseAndMerge(alloc: std.mem.Allocator, layers: []const Layer, diag: ?*Di
     }
     for (layers) |layer| {
         const rep: ?Reporter = if (diag) |d| .{ .diag = d, .source = layer.path } else null;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, layer.content, .{}) catch |err| {
+        var parsed = json_depth.parseFromSlice(std.json.Value, alloc, layer.content, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (rep) |r| try r.add(.invalid_json, "", .{}, "not valid JSON ({s}); none of this file's hooks load", .{@errorName(err)});
             continue;
@@ -817,6 +818,7 @@ pub const LostCause = union(enum) {
     unrunnable,
     strict_exit: struct { code: u8, reason: StrictReason },
     output_cut_off,
+    ended_unexpectedly,
     aborted,
     unreadable,
     out_of_memory,
@@ -860,6 +862,7 @@ pub const LostVerdict = struct {
                 .sh_without_shell => try w.print("has no \"shell\" and its command could not be run in sh (exit {d}); the tool call was blocked. Add \"shell\": \"powershell\" or \"shell\": \"bash\" to the hook.", .{strict.code}),
             },
             .output_cut_off => try w.print("wrote more than {d} bytes, so its verdict was cut off; the tool call was blocked.", .{HOOK_OUTPUT_MAX_BYTES}),
+            .ended_unexpectedly => try w.writeAll("did not run to completion; the tool call was blocked."),
             .aborted => try w.writeAll("was stopped before it gave a verdict; the tool call was blocked."),
             .unreadable => try w.writeAll("output could not be read; the tool call was blocked."),
             .out_of_memory => try w.writeAll("could not run for lack of memory; the tool call was blocked."),
@@ -894,7 +897,7 @@ fn runPreToolUseFullWithBudget(
 
     var stdin_builder: std.Io.Writer.Allocating = .init(alloc);
     defer stdin_builder.deinit();
-    const stdin_json = preStdin(&stdin_builder, tool_name, args) catch return lose(out, first_command, .out_of_memory);
+    const stdin_json = preStdin(alloc, &stdin_builder, tool_name, args) catch return lose(out, first_command, .out_of_memory);
     defer alloc.free(stdin_json);
 
     for (set.pre_tool_use) |entry| {
@@ -940,13 +943,33 @@ fn firstPreCommand(set: *const HookSet, tool_name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn preStdin(builder: *std.Io.Writer.Allocating, tool_name: []const u8, args: []const u8) error{ WriteFailed, OutOfMemory }![]u8 {
+fn preStdin(alloc: std.mem.Allocator, builder: *std.Io.Writer.Allocating, tool_name: []const u8, args: []const u8) error{ WriteFailed, OutOfMemory }![]u8 {
     try builder.writer.writeAll("{\"hook_event_name\":\"PreToolUse\",\"tool_name\":");
     try util_json.writeJsonString(&builder.writer, tool_name);
     try builder.writer.writeAll(",\"tool_input\":");
-    try builder.writer.writeAll(args);
+    try writeJsonValueOrString(&builder.writer, alloc, args);
     try builder.writer.writeByte('}');
     return builder.toOwnedSlice();
+}
+
+fn postStdin(alloc: std.mem.Allocator, builder: *std.Io.Writer.Allocating, tool_name: []const u8, args: []const u8, tool_response: []const u8) error{ WriteFailed, OutOfMemory }![]u8 {
+    try builder.writer.writeAll("{\"hook_event_name\":\"PostToolUse\",\"tool_name\":");
+    try util_json.writeJsonString(&builder.writer, tool_name);
+    try builder.writer.writeAll(",\"tool_input\":");
+    try writeJsonValueOrString(&builder.writer, alloc, args);
+    try builder.writer.writeAll(",\"tool_response\":");
+    try writeJsonValueOrString(&builder.writer, alloc, tool_response);
+    try builder.writer.writeByte('}');
+    return builder.toOwnedSlice();
+}
+
+fn writeJsonValueOrString(w: *std.Io.Writer, alloc: std.mem.Allocator, raw: []const u8) error{ WriteFailed, OutOfMemory }!void {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len > 0 and std.unicode.utf8ValidateSlice(trimmed) and try std.json.validate(alloc, trimmed)) {
+        try w.writeAll(trimmed);
+        return;
+    }
+    try util_json.writeJsonString(w, raw);
 }
 
 fn lose(out: PreHookResult, command: []const u8, cause: LostCause) PreHookResult {
@@ -982,14 +1005,7 @@ pub fn runPostToolUse(
 
     var stdin_builder: std.Io.Writer.Allocating = .init(alloc);
     defer stdin_builder.deinit();
-    stdin_builder.writer.writeAll("{\"hook_event_name\":\"PostToolUse\",\"tool_name\":") catch return null;
-    util_json.writeJsonString(&stdin_builder.writer, tool_name) catch return null;
-    stdin_builder.writer.writeAll(",\"tool_input\":") catch return null;
-    stdin_builder.writer.writeAll(args) catch return null;
-    stdin_builder.writer.writeAll(",\"tool_response\":") catch return null;
-    stdin_builder.writer.writeAll(tool_response) catch return null;
-    stdin_builder.writer.writeByte('}') catch return null;
-    const stdin_json = stdin_builder.toOwnedSlice() catch return null;
+    const stdin_json = postStdin(alloc, &stdin_builder, tool_name, args, tool_response) catch return null;
     defer alloc.free(stdin_json);
 
     const budget = Budget.startFor(set.post_tool_use, tool_name);
@@ -1014,8 +1030,7 @@ pub fn runPostToolUse(
             }
         }
     }
-    if (acc.items.len == 0) return null;
-    return acc.toOwnedSlice(alloc) catch null;
+    return finalizeAdditionalContext(alloc, &acc);
 }
 
 /// 生命周期 hook 通用 runner(Stop / PreCompact / PostCompact —— 无 tool matcher,全触发)。
@@ -1051,8 +1066,7 @@ pub fn runLifecycleHooks(
             }
         }
     }
-    if (acc.items.len == 0) return null;
-    return acc.toOwnedSlice(alloc) catch null;
+    return finalizeAdditionalContext(alloc, &acc);
 }
 
 /// 单 hook 的完整结果:block 决策 + updatedInput(owned)+ additionalContext(owned)。
@@ -1086,7 +1100,32 @@ const HookRun = union(enum) {
     }
 };
 
-const HOOK_OUTPUT_MAX_BYTES: usize = 4096;
+const HOOK_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
+const MAX_ADDITIONAL_CONTEXT_BYTES: usize = 16 * 1024;
+
+fn capAdditionalContext(alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    if (std.unicode.utf8ValidateSlice(text)) {
+        return capValidUtf8AdditionalContext(alloc, text);
+    }
+    var repaired_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer repaired_writer.deinit();
+    util_json.writeUtf8Repaired(&repaired_writer.writer, text) catch return error.OutOfMemory;
+    const repaired = try repaired_writer.toOwnedSlice();
+    defer alloc.free(repaired);
+    return capValidUtf8AdditionalContext(alloc, repaired);
+}
+
+fn capValidUtf8AdditionalContext(alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    if (text.len <= MAX_ADDITIONAL_CONTEXT_BYTES) return alloc.dupe(u8, text);
+    const kept = utf8Prefix(text, MAX_ADDITIONAL_CONTEXT_BYTES);
+    const omitted = text.len - kept.len;
+    return std.fmt.allocPrint(alloc, "{s}\n...[additionalContext truncated: omitted {d} of {d} bytes (16 KiB limit)]", .{ kept, omitted, text.len });
+}
+
+fn finalizeAdditionalContext(alloc: std.mem.Allocator, acc: *std.ArrayList(u8)) ?[]u8 {
+    if (acc.items.len == 0) return null;
+    return capAdditionalContext(alloc, acc.items) catch null;
+}
 const STARTED_MARK = "\x1e";
 
 const POWERSHELL_EXIT_TAIL =
@@ -1298,9 +1337,6 @@ fn runOneHookFull(alloc: std.mem.Allocator, hook: HookCommand, stdin_json: []con
     };
     defer built.deinit();
     const marked = built.marked;
-    // 走可移植 platform/process.capture(POSIX fork / Windows CreateProcessW+git-bash):喂 stdin
-    // JSON、捕 stdout(≤4KB)、继承 env(hook 需 $HOME/$PATH)。**timeout_partial 安全语义**:慢但已
-    // 产 block 决策的 hook 超时也保留其部分输出判决,避免 fail-open 漏判(Linus/PM 红线)。
     const r = process.capture(built.argv, alloc, .{
         .stdin_data = stdin_json,
         // Stop 的 exit-2 理由走 stderr(Claude Code 语义);其它事件不需要,保持丢弃。
@@ -1330,12 +1366,12 @@ fn runOneHookFull(alloc: std.mem.Allocator, hook: HookCommand, stdin_json: []con
     defer alloc.free(r.stdout);
     defer alloc.free(r.stderr);
     if (r.timed_out) log.warn("hook", "hook 超时被杀(保留部分输出判决): {s}", .{cmd});
-    if (built.powershell and !r.timed_out and !startedMarkSeen(r.stdout)) {
+    const ended_unexpectedly = unexpectedHookExit(builtin.os.tag, r.exit_code);
+    if (built.powershell and !r.timed_out and r.capture_complete and !ended_unexpectedly and !startedMarkSeen(r.stdout)) {
         log.warn("hook", "PowerShell could not parse the hook: {s}", .{cmd});
         return .{ .failed = .not_parsed };
     }
     const stdout = if (marked) afterStartedMark(r.stdout) else r.stdout;
-    // 超时/被 kill(exit_code 负)→ 非 exit-2,走 stdout 决策;正常退出取实 exit code(exit 2 = block)。
     const exit_code: u8 = if (r.timed_out) 1 else if (r.exit_code >= 0 and r.exit_code <= 255) @intCast(r.exit_code) else 1;
 
     var result = OneHookResult{ .exit_code = exit_code, .strict = strict };
@@ -1375,7 +1411,12 @@ fn runOneHookFull(alloc: std.mem.Allocator, hook: HookCommand, stdin_json: []con
     }
     if (r.timed_out) return .{ .cut_short = .{ .partial = result, .cause = timeoutCause(limit, marked, r.timeout_stage) } };
     if (!r.capture_complete) return .{ .cut_short = .{ .partial = result, .cause = .output_cut_off } };
+    if (ended_unexpectedly) return .{ .cut_short = .{ .partial = result, .cause = .ended_unexpectedly } };
     return .{ .answered = result };
+}
+
+fn unexpectedHookExit(os_tag: std.Target.Os.Tag, exit_code: i32) bool {
+    return if (os_tag == .windows) process.ntStatusCrashCode(os_tag, exit_code) != null else exit_code < 0;
 }
 
 fn timeoutCause(limit: HookLimit, marked: bool, stage: ?process.TimeoutStage) LostCause {
@@ -1635,19 +1676,111 @@ test "runPreToolUseFull: a hook stopped by an abort blocks" {
     defer if (r.modified_input) |mi| alloc.free(mi);
     try testing.expect(r.decision() == .block);
     try expectLost(r, .aborted);
+    try noticeContains(r.outcome.lost, "was stopped before it gave a verdict; the tool call was blocked.");
+}
+
+test "runPreToolUse: a hook ended by a signal leaves the call blocked" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const lost = try expectPreLost(.{ .command = "kill -KILL $$" }, .ended_unexpectedly);
+    try noticeContains(lost, "did not run to completion; the tool call was blocked.");
+}
+
+test "runPreToolUse: a partial denial from a hook ended by a signal remains a denial" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const hook: HookCommand = .{ .command = "printf '{\"decision\":\"block\",\"reason\":\"keep denied\"}'; kill -KILL $$" };
+    try expectPre(hook, .block);
+    const run = runOne(testing.allocator, hook);
+    switch (run) {
+        .cut_short => |cut| {
+            defer cut.partial.deinit(testing.allocator);
+            try testing.expectEqual(HookDecision.block, cut.partial.decision);
+            try testing.expectEqual(std.meta.Tag(LostCause).ended_unexpectedly, std.meta.activeTag(cut.cause));
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "runPreToolUse: ordinary nonzero exits keep their decisions" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try expectPre(.{ .command = "exit 1" }, .proceed);
+    try expectPre(.{ .command = "exit 3" }, .proceed);
+    try expectPre(.{ .command = "exit 2" }, .block);
+}
+
+test "runPreToolUse: incomplete output from a signal-ended hook blocks" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const lost = try expectPreLost(.{ .command = "printf '{\"deci'; kill -KILL $$" }, .ended_unexpectedly);
+    try noticeContains(lost, "did not run to completion; the tool call was blocked.");
+}
+
+test "runPreToolUse: a shell-reported signal status keeps its ordinary exit decision" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try expectPre(.{ .command = "sh -c 'kill -KILL $$'; exit $?" }, .proceed);
+}
+
+test "runStopHooks: a hook ended by a signal does not block the stop" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const commands = [_]HookCommand{.{ .command = "kill -KILL $$" }};
+    const entries = [_]HookEntry{.{ .matcher = "*", .commands = &commands }};
+    var result = runStopHooks(&entries, testing.allocator, "{}", null);
+    defer result.deinit(testing.allocator);
+    try testing.expect(!result.blocked);
+    try testing.expect(result.reason == null);
+}
+
+test "runStopHooks: a partial denial from a signal-ended hook keeps its reason" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const commands = [_]HookCommand{.{ .command = "printf '{\"decision\":\"block\",\"reason\":\"keep denied\"}'; kill -KILL $$" }};
+    const entries = [_]HookEntry{.{ .matcher = "*", .commands = &commands }};
+    var result = runStopHooks(&entries, testing.allocator, "{}", null);
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.blocked);
+    try testing.expectEqualStrings("keep denied", result.reason.?);
+}
+
+test "nonblocking hook events keep partial output after a signal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const commands = [_]HookCommand{.{ .command = "printf '{\"additionalContext\":\"kept\"}'; kill -KILL $$" }};
+    const entries = [_]HookEntry{.{ .matcher = "*", .commands = &commands }};
+    const set = HookSet{ .pre_tool_use = &.{}, .post_tool_use = &entries, .allocator = testing.allocator };
+    const post = runPostToolUse(&set, testing.allocator, "Bash", "{}", "{}", null);
+    defer if (post) |value| testing.allocator.free(value);
+    try testing.expectEqualStrings("kept", post.?);
+    for ([_][]const u8{ "PreCompact", "PostCompact" }) |event_name| {
+        const output = runLifecycleHooks(&entries, testing.allocator, event_name, "{}");
+        defer if (output) |value| testing.allocator.free(value);
+        try testing.expectEqualStrings("kept", output.?);
+    }
+}
+
+test "unexpectedHookExit recognizes signal and Windows error status only" {
+    try testing.expect(unexpectedHookExit(.macos, -9));
+    try testing.expect(unexpectedHookExit(.linux, -15));
+    try testing.expect(!unexpectedHookExit(.macos, 1));
+    try testing.expect(!unexpectedHookExit(.macos, 3));
+    try testing.expect(!unexpectedHookExit(.macos, 2));
+    try testing.expect(unexpectedHookExit(.windows, @bitCast(@as(u32, 0xC0000005))));
+    try testing.expect(unexpectedHookExit(.windows, @bitCast(@as(u32, 0xC000013A))));
+    try testing.expect(!unexpectedHookExit(.windows, -1));
+    try testing.expect(!unexpectedHookExit(.windows, -196608));
+    try testing.expect(!unexpectedHookExit(.windows, 256));
+    try testing.expect(!unexpectedHookExit(.windows, 259));
+    try testing.expect(!unexpectedHookExit(.windows, @bitCast(@as(u32, 0x80000001))));
 }
 
 test "runPreToolUse: a verdict past the captured output limit blocks" {
     const alloc = testing.allocator;
     const cmds = [_]HookCommand{.{ .command = switch (defaultHookShellKind()) {
-        .powershell => "Write-Output ('x' * 5000); Write-Output '{\"decision\":\"block\"}'",
+        .powershell => "Write-Output ('x' * 1050000); Write-Output '{\"decision\":\"block\"}'",
         .cmd => return error.SkipZigTest,
-        else => "head -c 5000 /dev/zero | tr '\\000' x; echo '{\"decision\":\"block\"}'",
+        else => "head -c 1050000 /dev/zero | tr '\\000' x; echo '{\"decision\":\"block\"}'",
     } }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .block);
-    try expectLost(preAtExit(&set, alloc, null), .output_cut_off);
+    const result = preAtExit(&set, alloc, null);
+    try expectLost(result, .output_cut_off);
+    try noticeContains(result.outcome.lost, "so its verdict was cut off; the tool call was blocked.");
 }
 
 test "runPreToolUse: a verdict written in pieces with pauses before the exit still blocks" {
@@ -1769,12 +1902,10 @@ test "decision=approve 含 block 字样不误判 block(字段值精确,非子串
 
 test "大 stdout 不死锁(截断+killpg,poll 有界)" {
     const alloc = testing.allocator;
-    // hook 吐 100KB(超 4KB buf + 64KB pipe 缓冲):旧版读满退出后 waitpid 与"子进程阻塞 write"死锁;
-    // 新版截断→killpg→waitpid 有界。能返回(不 hang)即证无死锁;截断的输出不算完整裁决,按 block。
     const cmds = [_]HookCommand{.{ .command = switch (defaultHookShellKind()) {
-        .powershell => "Write-Output ('X' * 100000); exit 0",
+        .powershell => "Write-Output ('X' * 1100000); exit 0",
         .cmd => return error.SkipZigTest,
-        else => "yes X | head -c 100000; exit 0",
+        else => "yes X | head -c 1100000; exit 0",
     } }};
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
@@ -1978,6 +2109,23 @@ test "diagnostics: invalid JSON names the file and keeps the other layers" {
     const problem = diag.find(.invalid_json).?;
     try testing.expectEqualStrings("/p/.claude/settings.json", problem.source);
     try testing.expectEqualStrings("", problem.location);
+    try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0].command);
+    try testing.expect(!set.hasPre());
+}
+
+test "diagnostics: a settings file nested 300 levels deep loads none of its hooks and keeps the other layers" {
+    const alloc = testing.allocator;
+    var diag = Diagnostics.init(alloc);
+    defer diag.deinit();
+    const deep = try json_depth.nested(alloc, "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"command\":\"pre.sh\"}]}]},\"x\":", 300, "}");
+    defer alloc.free(deep);
+    const layers = [_]Layer{
+        .{ .path = "/p/.claude/settings.json", .content = deep },
+        .{ .path = "/u/.claude/settings.json", .content = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"mem.sh\"}]}]}}" },
+    };
+    var set = try parseAndMerge(alloc, &layers, &diag);
+    defer set.deinit();
+    try testing.expectEqualStrings("/p/.claude/settings.json", diag.find(.invalid_json).?.source);
     try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0].command);
     try testing.expect(!set.hasPre());
 }
@@ -2621,4 +2769,212 @@ test "chooseLaunch: on Windows a relative backslash path to a script keeps only 
         try testing.expect(strictVerdictLost(chosen.strict.?, 1));
         try testing.expect(strictVerdictLost(chosen.strict.?, 127));
     }
+}
+
+test "runPostToolUse: plain text Read, Grep and MCP results reach stdin as valid JSON" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const cap_path = try std.fs.path.join(alloc, &.{ root, "stdin.json" });
+    defer alloc.free(cap_path);
+    const cmd = try std.fmt.allocPrint(alloc, "cat > '{s}'; echo '{{\"additionalContext\":\"captured\"}}'", .{cap_path});
+    defer alloc.free(cmd);
+    const cmds = [_]HookCommand{.{ .command = cmd }};
+    const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
+    const set = HookSet{ .pre_tool_use = &.{}, .post_tool_use = &entries, .allocator = alloc };
+
+    const Case = struct {
+        tool_name: []const u8,
+        args: []const u8,
+        response: []const u8,
+        expect_object: bool,
+        expect_str: ?[]const u8 = null,
+    };
+    const cases = [_]Case{
+        .{
+            .tool_name = "Read",
+            .args = "{\"file_path\":\"src/main.zig\"}",
+            .response = "const s = \"hello\\nworld\";\nline2\t\x00\x01\x1b",
+            .expect_object = false,
+            .expect_str = "const s = \"hello\\nworld\";\nline2\t\x00\x01\x1b",
+        },
+        .{
+            .tool_name = "Read",
+            .args = "{\"file_path\":\"bad.bin\"}",
+            .response = "raw\xff\xfebytes",
+            .expect_object = false,
+            .expect_str = "raw\u{FFFD}\u{FFFD}bytes",
+        },
+        .{
+            .tool_name = "Grep",
+            .args = "{\"pattern\":\"foo\"}",
+            .response = "src/a.zig:10:const x = \"foo\";\nsrc/b.zig:20:\treturn x;",
+            .expect_object = false,
+            .expect_str = "src/a.zig:10:const x = \"foo\";\nsrc/b.zig:20:\treturn x;",
+        },
+        .{
+            .tool_name = "mcp__srv__tool",
+            .args = "{\"id\":1}",
+            .response = "{\"content\":[{\"type\":\"text\",\"text\":\"truncated",
+            .expect_object = false,
+            .expect_str = "{\"content\":[{\"type\":\"text\",\"text\":\"truncated",
+        },
+        .{
+            .tool_name = "mcp__srv__tool",
+            .args = "{\"id\":2}",
+            .response = "{\"ok\":true,\"items\":[1,2]}",
+            .expect_object = true,
+        },
+        .{
+            .tool_name = "Read",
+            .args = "not-json-args",
+            .response = "",
+            .expect_object = false,
+            .expect_str = "",
+        },
+    };
+
+    for (cases) |case| {
+        const ctx = runPostToolUse(&set, alloc, case.tool_name, case.args, case.response, null);
+        defer if (ctx) |c| alloc.free(c);
+        try testing.expect(ctx != null);
+        try testing.expectEqualStrings("captured", ctx.?);
+
+        const raw = try tmp.dir.readFileAlloc(testing.io, "stdin.json", alloc, .limited(1024 * 1024));
+        defer alloc.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value == .object);
+        try testing.expectEqualStrings("PostToolUse", parsed.value.object.get("hook_event_name").?.string);
+        try testing.expectEqualStrings(case.tool_name, parsed.value.object.get("tool_name").?.string);
+        const resp = parsed.value.object.get("tool_response").?;
+        if (case.expect_object) {
+            try testing.expect(resp == .object);
+            try testing.expect(resp.object.get("ok").?.bool);
+        } else {
+            try testing.expect(resp == .string);
+            try testing.expectEqualStrings(case.expect_str.?, resp.string);
+        }
+    }
+}
+
+test "hooks: output larger than 4 KiB completes without being killed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+
+    const pre_block_cmds = [_]HookCommand{.{ .command = "cat >/dev/null; head -c 16384 /dev/zero | tr '\\000' x; echo '{\"decision\":\"block\"}'; exit 0" }};
+    const pre_block_entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &pre_block_cmds }};
+    const pre_block_set = HookSet{ .pre_tool_use = &pre_block_entries, .allocator = alloc };
+    const pre_block_res = preAtExit(&pre_block_set, alloc, null);
+    defer if (pre_block_res.modified_input) |mi| alloc.free(mi);
+    try testing.expect(pre_block_res.outcome == .block);
+
+    const pre_update_cmds = [_]HookCommand{.{ .command = "cat >/dev/null; printf '{\"updatedInput\":{\"content\":\"'; head -c 16384 /dev/zero | tr '\\000' a; printf '\"}}'; exit 0" }};
+    const pre_update_entries = [_]HookEntry{.{ .matcher = "Write", .commands = &pre_update_cmds }};
+    const pre_update_set = HookSet{ .pre_tool_use = &pre_update_entries, .allocator = alloc };
+    const pre_update_res = runPreToolUseFullWithBudget(&pre_update_set, alloc, "Write", "{}", null, .until_exit);
+    defer if (pre_update_res.modified_input) |mi| alloc.free(mi);
+    try testing.expect(pre_update_res.outcome == .proceed);
+    try testing.expect(pre_update_res.modified_input != null);
+    try testing.expect(pre_update_res.modified_input.?.len > 16384);
+
+    const post_cmds = [_]HookCommand{.{ .command = "cat >/dev/null; printf '{\"additionalContext\":\"'; head -c 16384 /dev/zero | tr '\\000' b; printf '\"}'; exit 0" }};
+    const post_entries = [_]HookEntry{.{ .matcher = "*", .commands = &post_cmds }};
+    const post_set = HookSet{ .pre_tool_use = &.{}, .post_tool_use = &post_entries, .allocator = alloc };
+    const post_ctx = runPostToolUse(&post_set, alloc, "Read", "{}", "\"ok\"", null);
+    defer if (post_ctx) |c| alloc.free(c);
+    try testing.expect(post_ctx != null);
+    try testing.expectEqual(@as(usize, 16384), post_ctx.?.len);
+
+    const stop_cmds = [_]HookCommand{.{ .command = "cat >/dev/null; head -c 16384 /dev/zero | tr '\\000' e >&2; exit 2" }};
+    const stop_entries = [_]HookEntry{.{ .matcher = "*", .commands = &stop_cmds }};
+    var stop_res = runStopHooks(&stop_entries, alloc, "{}", null);
+    defer stop_res.deinit(alloc);
+    try testing.expect(stop_res.blocked);
+    try testing.expect(stop_res.reason != null);
+    try testing.expectEqual(MAX_REASON_BYTES, stop_res.reason.?.len);
+}
+
+test "hooks: output_cut_off takes precedence over signal-ended classification" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+
+    const over_cap_cmds = [_]HookCommand{.{ .command = "cat >/dev/null; yes X | head -c 1100000; exit 0" }};
+    const over_cap_entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &over_cap_cmds }};
+    const over_cap_set = HookSet{ .pre_tool_use = &over_cap_entries, .allocator = alloc };
+    const over_cap_res = preAtExit(&over_cap_set, alloc, null);
+    defer if (over_cap_res.modified_input) |mi| alloc.free(mi);
+    try expectLost(over_cap_res, .output_cut_off);
+    try noticeContains(over_cap_res.outcome.lost, "so its verdict was cut off; the tool call was blocked.");
+
+    const sig_cmds = [_]HookCommand{.{ .command = "cat >/dev/null; kill -TERM $$" }};
+    const sig_entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &sig_cmds }};
+    const sig_set = HookSet{ .pre_tool_use = &sig_entries, .allocator = alloc };
+    const sig_res = preAtExit(&sig_set, alloc, null);
+    defer if (sig_res.modified_input) |mi| alloc.free(mi);
+    try expectLost(sig_res, .ended_unexpectedly);
+    try noticeContains(sig_res.outcome.lost, "did not run to completion; the tool call was blocked.");
+}
+
+test "hooks: additionalContext caps single and accumulated output at 16 KiB on UTF-8 boundaries" {
+    const alloc = testing.allocator;
+
+    const cjk_count: usize = 5500;
+    var cjk_buf: std.ArrayList(u8) = .empty;
+    defer cjk_buf.deinit(alloc);
+    for (0..cjk_count) |_| try cjk_buf.appendSlice(alloc, "中");
+    const capped_cjk = try capAdditionalContext(alloc, cjk_buf.items);
+    defer alloc.free(capped_cjk);
+    try testing.expect(std.unicode.utf8ValidateSlice(capped_cjk));
+    const expected_prefix_len = (MAX_ADDITIONAL_CONTEXT_BYTES / 3) * 3;
+    const expected_omitted = cjk_buf.items.len - expected_prefix_len;
+    const expected_trailer = try std.fmt.allocPrint(alloc, "\n...[additionalContext truncated: omitted {d} of {d} bytes (16 KiB limit)]", .{ expected_omitted, cjk_buf.items.len });
+    defer alloc.free(expected_trailer);
+    try testing.expect(std.mem.endsWith(u8, capped_cjk, expected_trailer));
+    try testing.expectEqual(expected_prefix_len + expected_trailer.len, capped_cjk.len);
+
+    if (builtin.os.tag == .windows) return;
+    const single_cmd = "cat >/dev/null; printf '{\"additionalContext\":\"'; head -c 16384 /dev/zero | tr '\\000' k; printf '\"}'; exit 0";
+    const multi_cmds = [_]HookCommand{
+        .{ .command = single_cmd },
+        .{ .command = single_cmd },
+        .{ .command = single_cmd },
+        .{ .command = single_cmd },
+    };
+    const multi_entries = [_]HookEntry{.{ .matcher = "*", .commands = &multi_cmds }};
+    const multi_set = HookSet{ .pre_tool_use = &.{}, .post_tool_use = &multi_entries, .allocator = alloc };
+    const combined = runPostToolUse(&multi_set, alloc, "Read", "{}", "\"ok\"", null);
+    defer if (combined) |c| alloc.free(c);
+    try testing.expect(combined != null);
+    const total_raw: usize = 4 * 16384 + 3;
+    const multi_trailer = try std.fmt.allocPrint(alloc, "\n...[additionalContext truncated: omitted {d} of {d} bytes (16 KiB limit)]", .{ total_raw - MAX_ADDITIONAL_CONTEXT_BYTES, total_raw });
+    defer alloc.free(multi_trailer);
+    try testing.expect(std.mem.endsWith(u8, combined.?, multi_trailer));
+    try testing.expectEqual(MAX_ADDITIONAL_CONTEXT_BYTES + multi_trailer.len, combined.?.len);
+}
+
+test "hooks: malformed UTF-8 in additionalContext is repaired before enforcing the 16 KiB cap" {
+    const alloc = testing.allocator;
+
+    const short_bad = [_]u8{0xff} ** 100;
+    const short_capped = try capAdditionalContext(alloc, &short_bad);
+    defer alloc.free(short_capped);
+    try testing.expect(std.unicode.utf8ValidateSlice(short_capped));
+    try testing.expectEqual(@as(usize, 300), short_capped.len);
+    try testing.expect(std.mem.indexOf(u8, short_capped, "additionalContext truncated") == null);
+
+    const long_bad = [_]u8{0xff} ** 17000;
+    const long_capped = try capAdditionalContext(alloc, &long_bad);
+    defer alloc.free(long_capped);
+    try testing.expect(std.unicode.utf8ValidateSlice(long_capped));
+    const expected_prefix_len = (MAX_ADDITIONAL_CONTEXT_BYTES / 3) * 3;
+    const repaired_len = long_bad.len * 3;
+    const expected_omitted = repaired_len - expected_prefix_len;
+    const expected_trailer = try std.fmt.allocPrint(alloc, "\n...[additionalContext truncated: omitted {d} of {d} bytes (16 KiB limit)]", .{ expected_omitted, repaired_len });
+    defer alloc.free(expected_trailer);
+    try testing.expect(std.mem.endsWith(u8, long_capped, expected_trailer));
+    try testing.expectEqual(expected_prefix_len + expected_trailer.len, long_capped.len);
 }

@@ -1203,6 +1203,7 @@ test "L2 CLI shared sessions_dir across two isolated state_dirs: turns from both
     );
     try std.testing.expectEqual(@as(i32, 0), turn_b.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.raw, "key-product-b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.body(), "hello from product A") != null);
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.body(), "continue from product B") != null);
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(2).?.body(), "cli-shared-session-artifact-494") != null);
     try std.testing.expect(!pathExists(state_b_session_dir));
@@ -1623,4 +1624,36 @@ test "L2 CLI session_migrate: two processes that resume one earlier session at o
         try std.testing.expectEqual(@as(usize, if (code == 0) 1 else 0), std.mem.count(u8, written, cli.prompt));
         if (code == 1) try std.testing.expect(std.mem.indexOf(u8, cli.told.items, "cannot resume session") != null);
     }
+}
+
+test "L2 CLI headless -p --resume stays restricted to the current folder even when another folder has folder.json" {
+    var case: CliProcessCase = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    const scratch = case.arena_state.allocator();
+
+    const other_work = try std.fs.path.join(scratch, &.{ case.root, "other-folder" });
+    try core.util_fs.mkdirParents(other_work);
+    const sid_other = "b202b202b202b202b2020001";
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":2000,\"message_count\":1,\"title_guess\":\"only in other folder\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const saved = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"only in other folder\"}]}\n";
+    _ = try seedCliSessionFiles(scratch, case.state, other_work, sid_other, meta, saved);
+    core.transcript.ensureFolderRecord(scratch, .{ .path = case.state }, other_work);
+
+    var server = try harness.MockServer.startCassette(&.{REPLY_ONE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(scratch);
+
+    const res = try case.run(&.{
+        "--resume",
+        "only in other folder",
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+        "-p",
+        "continue",
+    });
+    try std.testing.expect(res.exit_code != 0);
+    try std.testing.expect(server.requestAt(0) == null);
 }

@@ -1049,15 +1049,16 @@ fn sha256Hex(bytes: []const u8) [64]u8 {
 }
 
 fn disabled() bool {
-    return std.c.getenv("METACODES_NO_AUTO_RECALL") != null;
+    return platform_paths.envIsPresent("METACODES_NO_AUTO_RECALL");
 }
 
 fn absFloor() f64 {
-    if (std.c.getenv("METACODES_RECALL_FLOOR")) |v| {
-        const s = std.mem.span(v);
-        return std.fmt.parseFloat(f64, s) catch DEFAULT_ABS_FLOOR;
-    }
-    return DEFAULT_ABS_FLOOR;
+    var buf: [64]u8 = undefined;
+    const s = switch (platform_paths.envRaw("METACODES_RECALL_FLOOR", &buf)) {
+        .value => |v| v,
+        else => return DEFAULT_ABS_FLOOR,
+    };
+    return std.fmt.parseFloat(f64, s) catch DEFAULT_ABS_FLOOR;
 }
 
 /// 末条 user 消息的首个 text block。倒扫跳过纯 tool_result 的 user 消息(无 .text block)。

@@ -3,7 +3,11 @@ const std = @import("std");
 pub const EnvLookup = *const fn (name: [*:0]const u8) ?[]const u8;
 
 pub fn processEnv(name: [*:0]const u8) ?[]const u8 {
-    return if (std.c.getenv(name)) |raw| std.mem.span(raw) else null;
+    return switch (@import("platform").paths.envInterned(std.mem.span(name))) {
+        .value => |value| value,
+        .unset => null,
+        .table_full => |last| last,
+    };
 }
 
 fn nonEmpty(value: ?[]const u8) bool {

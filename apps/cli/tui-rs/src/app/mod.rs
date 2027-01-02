@@ -21,6 +21,7 @@ pub mod oversize;
 pub mod preview;
 pub mod pricing;
 pub mod reports;
+pub mod retired_model;
 pub mod run;
 pub mod sessions;
 pub mod settings;
@@ -36,6 +37,7 @@ pub mod viewer;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -226,6 +228,7 @@ pub struct Generating {
 pub enum Work {
     Turn,
     Compaction,
+    Shell,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -362,10 +365,31 @@ pub enum Event {
         active_match: bool,
         result: Result<String, String>,
     },
+    FolderSwitched {
+        folder_label: String,
+        target: crate::kernel::OpenTarget,
+        result: Result<Box<SwitchedFolder>, String>,
+    },
     KernelReply {
         ask: calls::Ask,
         result: Result<crate::kernel::Reply, String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchedFolder {
+    pub start_model_source: Option<crate::route::start::StartModelSource>,
+    pub has_endpoint_override: bool,
+    pub info: SessionInfo,
+    pub messages: Vec<SavedMessage>,
+    pub deferred_target: Option<crate::kernel::OpenTarget>,
+    pub permission_places: settings::PermissionPlaces,
+    pub route: Option<crate::route::RouteSummary>,
+    pub offer_in_use: Option<String>,
+    pub failure_route: Option<next_step::Route>,
+    pub offers_json: Option<String>,
+    pub skills_bound: Option<Result<String, String>>,
+    pub goal_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,6 +428,7 @@ pub enum Effect {
     RunFinished,
     InterviewFinished,
     CompactFinished,
+    ShellFinished,
     AfterFrame(Box<Effect>),
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
@@ -415,6 +440,15 @@ pub enum Effect {
     Abort,
     Answer(UiResponse),
     NewSession,
+    ListAllSessions {
+        seq: u64,
+        query: crate::kernel::SessionListQuery,
+    },
+    SwitchFolder {
+        folder: String,
+        folder_label: String,
+        target: crate::kernel::OpenTarget,
+    },
     PollEvents,
     KernelAdvance,
     RefreshTasks,
@@ -467,41 +501,35 @@ pub struct WaitStatus {
 pub fn format_short_duration(ms: u64) -> String {
     let total_secs = ms / 1000;
     if total_secs < 60 {
-        return format!("{total_secs}s");
+        return crate::l10n::wait_dur_secs(&total_secs);
     }
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     if mins < 60 {
         if secs == 0 {
-            return format!("{mins}m");
+            return crate::l10n::wait_dur_mins(&mins);
         }
-        return format!("{mins}m {secs}s");
+        return crate::l10n::wait_dur_mins_secs(&mins, &secs);
     }
     let hours = mins / 60;
     let rem_mins = mins % 60;
     if rem_mins == 0 {
-        format!("{hours}h")
+        crate::l10n::wait_dur_hours(&hours)
     } else {
-        format!("{hours}h {rem_mins}m")
+        crate::l10n::wait_dur_hours_mins(&hours, &rem_mins)
     }
 }
 
 fn format_prose_duration(ms: u64) -> String {
     if ms >= 60_000 {
         let mins = (ms + 30_000) / 60_000;
-        if mins == 1 {
-            "1 minute".to_string()
-        } else {
-            format!("{mins} minutes")
-        }
+        crate::l10n::wait_prose_minutes(mins)
     } else {
         let secs = ((ms + 500) / 1_000).max(1);
         if secs >= 60 {
-            "1 minute".to_string()
-        } else if secs == 1 {
-            "1 second".to_string()
+            crate::l10n::wait_prose_minutes(1)
         } else {
-            format!("{secs} seconds")
+            crate::l10n::wait_prose_seconds(secs)
         }
     }
 }
@@ -510,32 +538,24 @@ fn bad_network_stop_notice(error: &ModelError) -> Option<String> {
     let headline = match error.category.as_str() {
         "connection" => {
             let duration = format_prose_duration(error.elapsed_ms);
-            format!(
-                "Could not reach the model service for {duration}. Check your network, then send again."
-            )
+            crate::l10n::stop_bad_net_connection(&duration)
         }
         "timeout" if error.code.as_deref() == Some("response_head_timeout") => {
-            let attempts = error.attempts.unwrap_or(1).max(1);
-            let tries = if attempts == 1 {
-                "1 try".to_string()
-            } else {
-                format!("{attempts} tries")
-            };
+            let attempts = u64::from(error.attempts.unwrap_or(1).max(1));
+            let tries = crate::l10n::wait_prose_tries(attempts);
             let duration = format_prose_duration(error.elapsed_ms);
-            format!(
-                "The model service did not respond ({tries}, {duration}). Try again later or switch models with /model."
-            )
+            crate::l10n::stop_bad_net_head_timeout(&tries, &duration)
         }
-        "unexpected_html" => {
-            "Received a web page instead of a model reply. You may need to sign in to this Wi-Fi, or a proxy is in the way."
-                .to_string()
-        }
+        "unexpected_html" => crate::l10n::stop_bad_net_html().to_string(),
         _ => return None,
     };
     Some(if error.message.is_empty() {
         headline
     } else {
-        format!("{headline}\n  {}", error.message)
+        format!(
+            "{headline}\n{}",
+            crate::l10n::api_error_origin(&error.message)
+        )
     })
 }
 
@@ -632,6 +652,7 @@ pub struct UiState {
     pub auto_title_polled_at: Option<Instant>,
     pub auto_title_ever_armed: bool,
     pub pending_resume: Option<(u64, crate::kernel::OpenTarget)>,
+    pub pending_folder_switch: Option<(u64, String, String, crate::kernel::OpenTarget)>,
     pub session_epoch: u64,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
@@ -641,6 +662,11 @@ pub struct UiState {
     pub pending_effort: Option<PendingEffort>,
     pub stale_kernel_offer: Option<String>,
     queued_switch_pending: bool,
+    pub start_model_source: Option<crate::route::start::StartModelSource>,
+    pub has_endpoint_override: bool,
+    pub user_switched_model: bool,
+    pub pending_retired_switch: Option<retired_model::PendingSwitch>,
+    pub retired_notices_shown: HashSet<String>,
     pub deferred_goal_after_run: Option<bool>,
     pub pending_skill_changes: Vec<(String, skills::SkillState)>,
     pub credential_label: Option<String>,
@@ -656,9 +682,11 @@ pub struct UiState {
     pub kitty: bool,
     pub ctrl_enter_works: bool,
     pub additional_dirs: Vec<String>,
+    pub cli_additional_dirs: Vec<String>,
     pub theme: crate::view::theme::Theme,
     pub mouse: bool,
     pub right_click_pastes: bool,
+    pub local_windows_clipboard: bool,
     pub selection: Option<terminal::SelectionState>,
     pub copied: Option<crate::term::clipboard::CopyNotice>,
     pub pending_mode: Option<String>,
@@ -764,6 +792,7 @@ impl UiState {
             auto_title_polled_at: None,
             auto_title_ever_armed: false,
             pending_resume: None,
+            pending_folder_switch: None,
             session_epoch: 0,
             effort: None,
             effort_levels: None,
@@ -773,6 +802,11 @@ impl UiState {
             pending_effort: None,
             stale_kernel_offer: None,
             queued_switch_pending: false,
+            start_model_source: None,
+            has_endpoint_override: false,
+            user_switched_model: false,
+            pending_retired_switch: None,
+            retired_notices_shown: HashSet::new(),
             deferred_goal_after_run: None,
             pending_skill_changes: Vec::new(),
             credential_label: None,
@@ -788,9 +822,11 @@ impl UiState {
             kitty: false,
             ctrl_enter_works: true,
             additional_dirs: Vec::new(),
+            cli_additional_dirs: Vec::new(),
             theme: crate::view::theme::Theme::default(),
             mouse: false,
             right_click_pastes: false,
+            local_windows_clipboard: false,
             selection: None,
             copied: None,
             pending_mode: None,
@@ -927,6 +963,10 @@ impl UiState {
         matches!(&self.phase, Phase::Generating(g) if g.work == Work::Compaction)
     }
 
+    pub fn is_running_shell(&self) -> bool {
+        matches!(&self.phase, Phase::Generating(g) if g.work == Work::Shell)
+    }
+
     pub fn awaiting_post_switch_effort(&self) -> bool {
         !self.is_generating() && self.pending_effort.is_some()
     }
@@ -941,8 +981,8 @@ impl UiState {
         }
         match self.press {
             Some(p) if self.press_active(p.kind) => match p.kind {
-                PressKind::ExitCtrlC => Some("Press Ctrl-C again to exit"),
-                PressKind::ExitCtrlD => Some("Press Ctrl-D again to exit"),
+                PressKind::ExitCtrlC => Some(crate::l10n::exit_ctrl_c()),
+                PressKind::ExitCtrlD => Some(crate::l10n::exit_ctrl_d()),
                 PressKind::ClearInput => None,
             },
             _ => None,
@@ -952,7 +992,7 @@ impl UiState {
     pub fn above_box_notice(&self) -> Option<Notice> {
         let width = usize::from(self.width);
         if self.press_active(PressKind::ClearInput) {
-            Some(Notice::dim("Esc again to clear", width))
+            Some(Notice::dim(crate::l10n::hint_clear_esc(), width))
         } else if let Some(notice) = self.copied.filter(|_| !self.is_generating()) {
             Some(Notice {
                 text: Cow::Owned(fit_notice(notice.forms(), width)),
@@ -963,7 +1003,7 @@ impl UiState {
                 },
             })
         } else if self.paste_hint && !self.is_generating() {
-            Some(Notice::dim("Ctrl+Y to paste deleted text", width))
+            Some(Notice::dim(crate::l10n::hint_paste_y(), width))
         } else {
             let (key, reason) = self.newline.before_first_message()?;
             Some(Notice {
@@ -1031,6 +1071,22 @@ impl UiState {
         });
     }
 
+    pub fn start_shell(&mut self) {
+        self.wait_status = None;
+        self.last_wait_seq = 0;
+        self.phase = Phase::Generating(Generating {
+            work: Work::Shell,
+            started: self.clock,
+            verb: SHELL_VERB,
+            waiting: Some(SHELL_VERB),
+            thinking: None,
+            current_tool: None,
+            activity_reach: 0,
+            tools: Vec::new(),
+            stopping: None,
+        });
+    }
+
     fn activity_reach_now(&self) -> usize {
         self.transcript.display_lines(self.width) + usize::from(view::activity_rows(self))
     }
@@ -1077,7 +1133,9 @@ impl UiState {
     }
 
     pub fn is_steerable(&self, text: &str) -> bool {
-        !self.is_compacting() && steerable(text, |name| registered(self, name))
+        !self.is_compacting()
+            && !self.is_running_shell()
+            && steerable(text, |name| registered(self, name))
     }
 
     fn collapse_thinking(&mut self) {
@@ -1087,8 +1145,10 @@ impl UiState {
         };
         let ms = clock.duration_since(thinking.started).as_millis() as u64;
         let secs = ((ms + 500) / 1000).max(1);
-        self.transcript
-            .push(CellKind::Thinking, &format!("✻ Thought for {secs}s"));
+        self.transcript.push(
+            CellKind::Thinking,
+            &crate::l10n::thinking_thought_for(&secs),
+        );
     }
 
     pub fn echo_user(&mut self, text: &str) {
@@ -1160,7 +1220,7 @@ impl UiState {
             return OverlaySignature::Skills;
         }
         if let Some(picker) = &self.resume_picker {
-            return OverlaySignature::Resume {
+            return OverlaySignature::Resume(Box::new(ResumeSignature {
                 len: picker.sessions.len(),
                 query: picker.query.clone(),
                 sel: picker.sel,
@@ -1168,10 +1228,11 @@ impl UiState {
                 sort: picker.sort,
                 show_archived: picker.show_archived,
                 renaming: picker.renaming.clone(),
+                confirm_folder: picker.confirm_folder.clone(),
                 notice: picker.notice.clone(),
                 unlisted: picker.unlisted.clone(),
                 start: self.start.clone(),
-            };
+            }));
         }
         if self.teamwork.as_ref().is_some_and(|p| p.shows_dialog()) {
             return OverlaySignature::Teamwork;
@@ -1232,6 +1293,21 @@ impl UiState {
 }
 
 #[derive(PartialEq, Eq)]
+struct ResumeSignature {
+    len: usize,
+    query: String,
+    sel: usize,
+    source: sessions::SourceTab,
+    sort: sessions::SortOrder,
+    show_archived: bool,
+    renaming: Option<sessions::RenameDraft>,
+    confirm_folder: Option<sessions::FolderSwitchConfirm>,
+    notice: Option<String>,
+    unlisted: Option<String>,
+    start: load_failure::Start,
+}
+
+#[derive(PartialEq, Eq)]
 enum OverlaySignature {
     None,
     Card(Vec<String>),
@@ -1253,18 +1329,7 @@ enum OverlaySignature {
         offers: usize,
     },
     Skills,
-    Resume {
-        len: usize,
-        query: String,
-        sel: usize,
-        source: sessions::SourceTab,
-        sort: sessions::SortOrder,
-        show_archived: bool,
-        renaming: Option<sessions::RenameDraft>,
-        notice: Option<String>,
-        unlisted: Option<String>,
-        start: load_failure::Start,
-    },
+    Resume(Box<ResumeSignature>),
     Teamwork,
     Picker {
         status: model_picker::Status,
@@ -1383,6 +1448,8 @@ fn changes_metask_sign_in(ask: &calls::Ask) -> bool {
 }
 
 fn metask_sign_in_changed(state: &mut UiState) -> Vec<Effect> {
+    retired_model::cancel_pending(state);
+    state.retired_notices_shown.clear();
     state.gateway_list.sign_in_changed();
     state.offers_refreshed_at = None;
     state.offers_wait_shown = false;
@@ -1407,7 +1474,7 @@ fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     state.offers_wait_shown = true;
     state
         .transcript
-        .push(CellKind::ResultDim, WAITING_FOR_OFFERS);
+        .push(CellKind::ResultDim, crate::l10n::model_waiting_offers());
     state.transcript.scroll_to_bottom();
     let mut held: Vec<Effect> = fx
         .into_iter()
@@ -1423,9 +1490,21 @@ fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     held
 }
 
+fn is_paste_shortcut(state: &UiState, key: &KeyEvent) -> bool {
+    state.local_windows_clipboard
+        && key.kind != KeyEventKind::Release
+        && key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('v' | 'V'))
+        && state.viewer.is_none()
+        && state.help_dialog.is_none()
+        && state.metask_kept.is_none()
+        && state.switcher.view == agents::AgentView::Closed
+}
+
 fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     match event {
         Event::Key(key) => {
+            let paste_shortcut = is_paste_shortcut(state, &key);
             let key = crate::composer::normalize_key(key);
             let cleared = if key.kind != KeyEventKind::Release {
                 state.copied = None;
@@ -1436,6 +1515,14 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             } else {
                 false
             };
+            if paste_shortcut {
+                let mut fx = settle_burst(state, now);
+                fx.push(Effect::PasteClipboard);
+                if cleared {
+                    fx.push(Effect::Redraw);
+                }
+                return fx;
+            }
             state.key_repeat = key.kind == KeyEventKind::Repeat;
             let mut fx = dispatch_key(state, key, now);
             state.key_repeat = false;
@@ -1781,6 +1868,137 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             active_match,
             result,
         } => sessions::renamed(state, active_match, result),
+        Event::FolderSwitched {
+            folder_label,
+            target,
+            result,
+        } => match result {
+            Ok(switched) => {
+                let switched = *switched;
+                let notices = switched.info.notices.clone();
+                state.forget_route();
+                state.gateway_list = gateway_list::GatewayList::default();
+                state.offers_refreshed_at = None;
+                state.retired_notices_shown.clear();
+                state.cron_poll = false;
+                state.cron_checked = None;
+                state.wakeup_stop_owed = false;
+                state.wait_status = None;
+                state.last_wait_seq = 0;
+                state.model_error = None;
+                state.live_cards.clear();
+                state.run_draft = None;
+                state.listing = None;
+                state.metask_refused = false;
+                state.help_dialog = None;
+                state.search = None;
+                state.info = switched.info;
+                state.permission_places = switched.permission_places;
+                state.session_rules = crate::kernel::PermissionRules::default();
+                state.rules_dirty = false;
+                state.pending_mode = None;
+                state.pending_cron.clear();
+                state.deferred_goal_after_run = None;
+                state.queued_commit = None;
+                state.pending_effort = None;
+                state.stale_kernel_offer = None;
+                state.mcp = mcp::Watch::default();
+                state.teamwork = None;
+                state.teamwork_board = None;
+                state.viewer = None;
+                state.skills_dialog = None;
+                state.picker = None;
+                state.skill_catalog = None;
+                state.skills_unbound = None;
+                state.skill_rows.clear();
+                state.skill_count = None;
+                state.additional_dirs = state.cli_additional_dirs.clone();
+                state.start_model_source = switched.start_model_source;
+                state.has_endpoint_override = switched.has_endpoint_override;
+                state.user_switched_model = false;
+                state.pending_retired_switch = None;
+                state.offers_awaited = gateway_list::Awaited::Nothing;
+                state.offers_wait_shown = false;
+                state.offer_in_use = switched.offer_in_use;
+                state.failure_route = switched.failure_route;
+                if let Some(route) = switched.route {
+                    state.route_provider = Some(route.provider_name);
+                    state.route_endpoint = Some(route.endpoint);
+                    state.credential_label = Some(route.origin.label().to_string());
+                    state.metask_sign_in =
+                        route.origin == crate::route::credentials::Origin::MetaskSignIn;
+                    state.effort = route.effort.clone();
+                    let key = model_picker::ModelKey::new(route.provider, route.model);
+                    if let Some(effort) = &route.effort {
+                        state.remembered_efforts.insert(key.clone(), effort.clone());
+                    }
+                    state.route_model = Some(key);
+                } else {
+                    state.route_provider = None;
+                    state.route_endpoint = None;
+                    state.credential_label = None;
+                    state.metask_sign_in = false;
+                    state.effort = None;
+                    state.route_model = None;
+                }
+                if let Some(json) = switched.offers_json {
+                    reports::adopt_offers(state, &json);
+                }
+                let mut fx = if state.start_model_source.is_some() {
+                    startup_effects(state)
+                } else {
+                    Vec::new()
+                };
+                if let Some(bound) = switched.skills_bound {
+                    fx.extend(skills::bound(state, bound));
+                }
+                if let Some(deferred) = switched.deferred_target {
+                    let dropped = sessions::reset(state, deferred.untitled);
+                    attach::reset_for_folder_switch(state, None);
+                    for notice in notices {
+                        state.transcript.push(CellKind::ResultWarn, &notice);
+                    }
+                    sessions::note_dropped(state, dropped);
+                    fx.extend(attach::start_up(state, deferred));
+                    return fx;
+                }
+                attach::reset_for_folder_switch(state, None);
+                fx.extend(sessions::resumed(
+                    state,
+                    &target.line,
+                    &switched.messages,
+                    target.untitled,
+                ));
+                state.share.on_screen = Some(target.id.clone());
+                for notice in notices {
+                    state.transcript.push(CellKind::ResultWarn, &notice);
+                }
+                if let Some(json) = switched.goal_json {
+                    state.goal_status = goal::decode(&json).map(|g| g.status);
+                }
+                if target.title.is_some() {
+                    state.session_title = target.title;
+                } else {
+                    fx.push(Effect::Kernel(calls::Ask::SessionTitle {
+                        epoch: state.session_epoch,
+                        id: Some(target.id),
+                    }));
+                }
+                fx
+            }
+            Err(err) => {
+                if state.start.choosing() {
+                    state.start = load_failure::Start::Settled;
+                }
+                state.transcript.push(
+                    CellKind::ResultDanger,
+                    &crate::l10n::resume_switch_failed(&folder_label, &err),
+                );
+                give_back_queued(state);
+                state.transcript.scroll_to_bottom();
+                vec![Effect::Redraw]
+            }
+        },
         Event::AllowRulePersisted(result) => {
             if let Ok(path) = result {
                 state
@@ -1807,10 +2025,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 }
                 Err(err) => {
                     state.pending_mode = None;
-                    state.transcript.push(
-                        CellKind::ResultWarn,
-                        &format!("Permission mode not changed: {err}"),
-                    );
+                    state
+                        .transcript
+                        .push(CellKind::ResultWarn, &crate::l10n::mode_not_changed(&err));
                     state.transcript.scroll_to_bottom();
                 }
             }
@@ -1847,20 +2064,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             vec![Effect::Redraw]
         }
-        Event::ShellDone(result) => {
-            let mut fx = vec![Effect::Redraw];
-            fx.extend(attach::content_changed(state));
-            match result {
-                Ok(json) => state.push_result(&shell_output_text(&json)),
-                Err(err) => {
-                    state
-                        .transcript
-                        .push(CellKind::Error, &format!("! error: {err}"));
-                }
-            }
-            state.transcript.scroll_to_bottom();
-            fx
-        }
+        Event::ShellDone(result) => shell_ended(state, result),
         Event::TaskList(json) => {
             if let Ok(entries) = parse_task_list(&json) {
                 set_tasks(state, entries);
@@ -1958,9 +2162,10 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
     match msg {
         KernelMsg::Event(event) => dispatch_core_event(state, event),
         KernelMsg::UiRequest(request) => {
+            state.wait_status = None;
             state.collapse_thinking();
             let always = state.permission_places.always_comes_back();
-            state.dialog = Some(Dialog::new(request, always));
+            state.dialog = Some(Dialog::new(request, always).with_workspace(&state.info.cwd));
             state.gate = gate::Gate::new(state.answer_timing);
             state.gate.shown(state.clock);
             vec![Effect::Redraw]
@@ -1973,12 +2178,14 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             fx
         }
         KernelMsg::Compacted(outcome) => compaction_ended(state, outcome),
+        KernelMsg::ShellDone(result) => shell_ended(state, result),
         KernelMsg::OffersRefreshed { ask, listed } => {
             if !state.offers_awaited.take_answer(ask) {
                 return Vec::new();
             }
             offers_refreshed(state, listed)
         }
+        KernelMsg::AllSessionsListed { seq, listed } => sessions::all_listed(state, seq, listed),
         KernelMsg::OpenRouterListed(result) => openrouter::listed(state, result),
         KernelMsg::McpWait(on) => {
             let Some(g) = state.generating_mut() else {
@@ -2003,7 +2210,8 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::Warning(text) => {
-            let warning = Cell::new(CellKind::Warning, &lines::inert(&text));
+            let shown = crate::l10n::unsaved_compaction_warning(&text).unwrap_or(text);
+            let warning = Cell::new(CellKind::Warning, &lines::inert(&shown));
             attach::repeat_after_loading(state, &warning);
             state.transcript.push_cell(warning);
             vec![Effect::Redraw]
@@ -2192,15 +2400,15 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             state.usage.add(&usage)
         }
         CoreEvent::ModelError(error) => {
+            state.wait_status = None;
             state.model_error = Some(error);
         }
         CoreEvent::RetryNotice(r) => {
             state.discarded_segment = false;
             if r.retracted_visible_output {
-                state.transcript.push(
-                    CellKind::Notice,
-                    "The reply above was cut off. Starting it again.",
-                );
+                state
+                    .transcript
+                    .push(CellKind::Notice, crate::l10n::retry_cut_off_restarting());
             } else {
                 return Vec::new();
             }
@@ -2230,10 +2438,9 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
                 state.wait_status = None;
                 if notice.leave_recovery_note {
                     let outage = format_short_duration(notice.outage_elapsed_ms);
-                    state.transcript.push(
-                        CellKind::Notice,
-                        &format!("Offline for {outage}, then continued."),
-                    );
+                    state
+                        .transcript
+                        .push(CellKind::Notice, &crate::l10n::wait_recovered(&outage));
                 }
             }
         }
@@ -2241,21 +2448,26 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             return Vec::new();
         }
         CoreEvent::Notification(n) => {
+            let shown = crate::l10n::notification(&n.message).unwrap_or_else(|| n.message.clone());
             state
                 .transcript
-                .push(CellKind::Warning, &lines::inert(&n.message));
+                .push(CellKind::Warning, &lines::inert(&shown));
+        }
+        CoreEvent::RequestOverridesUnsent(unsent) => {
+            if unsent.message.is_empty() {
+                return Vec::new();
+            }
+            let shown = crate::l10n::unsent_overrides_notice(&unsent.message)
+                .unwrap_or_else(|| unsent.message.clone());
+            state
+                .transcript
+                .push(CellKind::Warning, &lines::inert(&shown));
         }
         CoreEvent::AutoCompact(c) => {
             let text = if c.cause.starts_with("context_window_exceeded") {
-                format!(
-                    "[context-window recovery ({}): dropped {} oldest messages, kept {}]",
-                    c.cause, c.dropped, c.kept
-                )
+                crate::l10n::context_recovered(&c.cause, &c.dropped, &c.kept)
             } else {
-                format!(
-                    "[auto-compacted {} old messages, kept last {}; cause={}]",
-                    c.dropped, c.kept, c.cause
-                )
+                crate::l10n::context_auto_compacted(&c.dropped, &c.kept, &c.cause)
             };
             state.transcript.push(CellKind::Warning, &text);
         }
@@ -2263,28 +2475,24 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             state.context_tokens = w.current_tokens;
             state.transcript.push(
                 CellKind::Warning,
-                &format!(
-                    "[context warning: {}/{} tokens, auto-compact at {}, blocking at {}]",
-                    w.current_tokens,
-                    w.warning_threshold,
-                    w.auto_compact_threshold,
-                    w.blocking_limit
+                &crate::l10n::context_warning(
+                    &w.current_tokens,
+                    &w.warning_threshold,
+                    &w.auto_compact_threshold,
+                    &w.blocking_limit,
                 ),
             );
         }
         CoreEvent::EnvironmentFault(f) => {
             let detail: String = f.detail.chars().take(400).collect();
             let tail = if f.count >= f.limit {
-                " — stopping this run; fix the environment, then continue."
+                crate::l10n::env_fault_stopping()
             } else {
                 ""
             };
             state.transcript.push(
                 CellKind::Warning,
-                &format!(
-                    "⚠ environment fault {}/{} [{} · {}]: {detail}{tail}",
-                    f.count, f.limit, f.tool, f.code
-                ),
+                &crate::l10n::env_fault_line(&f.count, &f.limit, &f.tool, &f.code, &detail, &tail),
             );
         }
         CoreEvent::InputAdopted(adopted) => {
@@ -2342,9 +2550,29 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
 pub const API_ERROR_NEXT: &str =
     "Retry with /retry, or switch models or compact the context first.";
 
+fn api_error_headline(category: &str) -> &'static str {
+    match category {
+        "authentication" => crate::l10n::api_error_authentication(),
+        "permission" => crate::l10n::api_error_permission(),
+        "payment_required" => crate::l10n::api_error_payment_required(),
+        "not_found" => crate::l10n::api_error_not_found(),
+        "invalid_request" => crate::l10n::api_error_invalid_request(),
+        "context_window" => crate::l10n::api_error_context_window(),
+        "rate_limited" => crate::l10n::api_error_rate_limited(),
+        "overloaded" => crate::l10n::api_error_overloaded(),
+        "server_error" => crate::l10n::api_error_server_error(),
+        "timeout" => crate::l10n::api_error_timeout(),
+        "connection" => crate::l10n::api_error_connection(),
+        "stream_interrupted" => crate::l10n::api_error_stream_interrupted(),
+        "output_limit" => crate::l10n::api_error_output_limit(),
+        _ => crate::l10n::api_error_unknown(),
+    }
+}
+
 fn api_error_next(state: &UiState) -> String {
+    let fallback = || crate::l10n::api_error_next().to_string();
     let (Some(error), Some(route)) = (&state.model_error, &state.failure_route) else {
-        return API_ERROR_NEXT.to_string();
+        return fallback();
     };
     let env_path = state
         .state_root
@@ -2362,7 +2590,7 @@ fn api_error_next(state: &UiState) -> String {
         &env_path,
         error.retry_after_ms,
     )
-    .unwrap_or_else(|| API_ERROR_NEXT.to_string())
+    .unwrap_or_else(fallback)
 }
 
 fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
@@ -2370,29 +2598,32 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
         Some(stop) => stop,
         None => {
             return match end.outcome {
-                RunOutcome::Failed => Some((
-                    CellKind::Error,
-                    format!(
-                        "Error: {}",
-                        end.error.clone().unwrap_or_else(|| "RunFailed".to_string())
-                    ),
+                RunOutcome::Failed => {
+                    let raw = end.error.clone().unwrap_or_else(|| "RunFailed".to_string());
+                    let shown = crate::l10n::run_error(&raw).unwrap_or(raw);
+                    Some((CellKind::Error, crate::l10n::stop_error(&shown)))
+                }
+                RunOutcome::Aborted => Some((
+                    CellKind::Notice,
+                    crate::l10n::stop_interrupted().to_string(),
                 )),
-                RunOutcome::Aborted => Some((CellKind::Notice, INTERRUPTED.to_string())),
                 RunOutcome::Completed => None,
             };
         }
     };
     match stop {
         StopReason::EndTurn | StopReason::Backgrounded => None,
-        StopReason::Aborted => Some((CellKind::Notice, INTERRUPTED.to_string())),
+        StopReason::Aborted => Some((
+            CellKind::Notice,
+            crate::l10n::stop_interrupted().to_string(),
+        )),
         StopReason::MaxTurns => Some((
             CellKind::Warning,
-            format!(
-                "Stopped after {} turns ({} tool calls); the task may be unfinished.\nType your next step to continue, or change direction.",
-                end.turns, end.tool_calls
-            ),
+            crate::l10n::stop_max_turns(&end.turns, &end.tool_calls),
         )),
-        StopReason::ToolLoop => Some((CellKind::Warning, TOOL_LOOP_STOPPED.to_string())),
+        StopReason::ToolLoop => {
+            Some((CellKind::Warning, crate::l10n::stop_tool_loop().to_string()))
+        }
         StopReason::ApiError => {
             if let Some(left_out) = oversize::left_out(state) {
                 let message = state
@@ -2409,32 +2640,53 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
             Some((
                 CellKind::Error,
                 match state.model_error.as_ref().filter(|e| !e.message.is_empty()) {
-                    Some(e) => format!(
-                        "API request failed; the turn stopped.\n  {}\n{next}",
-                        e.message
-                    ),
-                    None => format!(
-                        "API request failed (retries exhausted, server error, or context too long); the turn stopped.\n{next}"
-                    ),
+                    Some(e) => {
+                        let headline = if crate::l10n::current() == crate::l10n::Lang::ZhCn {
+                            api_error_headline(&e.category)
+                        } else {
+                            crate::l10n::api_error_unknown()
+                        };
+                        format!(
+                            "{headline}\n{}\n{next}",
+                            crate::l10n::api_error_origin(&e.message)
+                        )
+                    }
+                    None => format!("{}\n{next}", crate::l10n::api_error_fallback()),
                 },
             ))
         }
-        StopReason::ToolError => Some((
-            CellKind::Error,
-            "A tool failed in a way that cannot be retried; the turn stopped. See the error above."
-                .to_string(),
-        )),
+        StopReason::ToolError => {
+            Some((CellKind::Error, crate::l10n::stop_tool_error().to_string()))
+        }
         StopReason::Budget => Some((
             CellKind::Warning,
-            format!(
-                "Cost budget reached after {} input and {} output tokens this session; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
-                state.usage.input_tokens, state.usage.output_tokens
-            ),
+            crate::l10n::stop_budget(&budget_tokens(&state.usage)),
         )),
-        StopReason::CheckpointBudgetExhausted | StopReason::CheckpointResourceLimit => {
-            Some((CellKind::Error, format!("Error: {}", stop.name())))
-        }
+        StopReason::CheckpointResourceLimit => Some((
+            CellKind::Error,
+            "Stopped: the session exceeded its checkpoint size limit. Run /compact or start a new session.".to_string(),
+        )),
+        StopReason::CheckpointBudgetExhausted => Some((
+            CellKind::Error,
+            "Stopped: the session exceeded its checkpoint budget. Run /compact or start a new session.".to_string(),
+        )),
     }
+}
+
+fn budget_tokens(usage: &Usage) -> String {
+    if usage.cache_read_input_tokens == 0 && usage.cache_creation_input_tokens == 0 {
+        return format!(
+            "{} input and {} output",
+            usage.input_tokens, usage.output_tokens
+        );
+    }
+    format!(
+        "{} input, {} output, {} cache-read and {} cache-write",
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens
+    )
 }
 
 pub const TOOL_LOOP_STOPPED: &str = "Stopped: the last tool rounds kept failing or brought back nothing new (see above).\nChange direction or give it a new lead, then type your next step.";
@@ -2564,12 +2816,21 @@ fn deferred_until_idle(state: &mut UiState) -> Vec<Effect> {
     let mut fx = Vec::new();
     if let Some(commit) = state.queued_commit.take() {
         state.queued_switch_pending = true;
+        state.pending_retired_switch = None;
         fx.push(Effect::SelectOffer(commit));
         if let Some(pending) = state.pending_effort.take() {
             state.pending_effort = Some(PendingEffort::AfterSwitch(pending.into_raw()));
         }
     } else {
         state.queued_switch_pending = false;
+        if retired_model::login_dialog_open(state) {
+            state.pending_retired_switch = None;
+        } else if !state.user_switched_model
+            && let Some(pending) = state.pending_retired_switch.take()
+            && retired_model::session_uses(state, &pending.old_model)
+        {
+            fx.push(retired_model::dispatch_rebind(pending));
+        }
     }
     let skill_changes = std::mem::take(&mut state.pending_skill_changes);
     if !skill_changes.is_empty() {
@@ -2597,6 +2858,8 @@ fn compaction_ended(
     let mut fx = vec![Effect::CompactFinished, Effect::RedrawNow];
     fx.extend(attach::content_changed(state));
     if state.is_compacting() {
+        state.wait_status = None;
+        state.last_wait_seq = 0;
         state.phase = Phase::Input;
     }
     let aborted = matches!(
@@ -2619,6 +2882,35 @@ fn compaction_ended(
         fx.extend(applied);
     } else if takes_queued(state) {
         fx.extend(submit_next_queued(state));
+    }
+    fx
+}
+
+fn shell_ended(state: &mut UiState, result: Result<String, String>) -> Vec<Effect> {
+    let mut fx = vec![Effect::ShellFinished, Effect::RedrawNow];
+    fx.extend(attach::content_changed(state));
+    if state.is_running_shell() {
+        state.phase = Phase::Input;
+    }
+    let interrupted = result.as_ref().is_ok_and(|json| shell_interrupted(json));
+    match result {
+        Ok(json) => state.push_result(&shell_output_text(&json)),
+        Err(err) => {
+            state
+                .transcript
+                .push(CellKind::Error, &format!("! error: {err}"));
+        }
+    }
+    state.transcript.scroll_to_bottom();
+    if state.is_generating() {
+        return fx;
+    }
+    fx.extend(deferred_until_idle(state));
+    if interrupted {
+        cancel_held_commands(state);
+    }
+    if let Some(applied) = apply_queued_effort(state) {
+        fx.extend(applied);
     }
     fx
 }
@@ -2712,10 +3004,10 @@ const HELD_COMMAND_SHOWN: usize = 60;
 
 fn command_label(text: &str) -> String {
     let line = commands::trim_line(text).lines().next().unwrap_or("");
-    if line.chars().count() <= HELD_COMMAND_SHOWN {
+    let head = crate::text::truncate_to_width(line, HELD_COMMAND_SHOWN);
+    if head.len() == line.len() {
         return line.to_string();
     }
-    let head: String = line.chars().take(HELD_COMMAND_SHOWN).collect();
     format!("{head}…")
 }
 
@@ -2726,7 +3018,11 @@ pub fn during_reply(state: &UiState, line: &str) -> Option<DuringReply> {
 fn hold_command(state: &mut UiState, text: String) -> Vec<Effect> {
     let local = state.next_local;
     state.next_local += 1;
-    let note = format!("{} {HELD_COMMAND_NOTE}", command_label(&text));
+    let note = format!(
+        "{} {}",
+        command_label(&text),
+        crate::l10n::hint_held_command()
+    );
     state.push_history(&text);
     state.paste_hint = false;
     state.queued.push(Queued {
@@ -2749,7 +3045,11 @@ pub fn hold_confirmed_resume(
 ) -> Vec<Effect> {
     let local = state.next_local;
     state.next_local += 1;
-    let note = format!("{} {HELD_COMMAND_NOTE}", command_label(&resume.line));
+    let note = format!(
+        "{} {}",
+        command_label(&resume.line),
+        crate::l10n::hint_held_command()
+    );
     state.queued.push(Queued {
         local,
         text: resume.line.clone(),
@@ -2757,6 +3057,33 @@ pub fn hold_confirmed_resume(
         input_id: None,
     });
     state.pending_resume = Some((local, resume));
+    state.pending_folder_switch = None;
+    state.transcript.push(CellKind::Notice, &note);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
+}
+
+pub fn hold_confirmed_folder_switch(
+    state: &mut UiState,
+    folder: String,
+    folder_label: String,
+    target: crate::kernel::OpenTarget,
+) -> Vec<Effect> {
+    let local = state.next_local;
+    state.next_local += 1;
+    let note = format!(
+        "{} {}",
+        command_label(&target.line),
+        crate::l10n::hint_held_command()
+    );
+    state.queued.push(Queued {
+        local,
+        text: target.line.clone(),
+        sent: false,
+        input_id: None,
+    });
+    state.pending_resume = None;
+    state.pending_folder_switch = Some((local, folder, folder_label, target));
     state.transcript.push(CellKind::Notice, &note);
     state.transcript.scroll_to_bottom();
     vec![Effect::Redraw]
@@ -2773,6 +3100,11 @@ fn cancel_held_commands(state: &mut UiState) {
     {
         state.pending_resume = None;
     }
+    if let Some((local, _, _, _)) = &state.pending_folder_switch
+        && held.iter().any(|q| q.local == *local)
+    {
+        state.pending_folder_switch = None;
+    }
     for q in held {
         state
             .transcript
@@ -2781,13 +3113,14 @@ fn cancel_held_commands(state: &mut UiState) {
 }
 
 pub fn cancelled_note(text: &str) -> String {
-    format!("{} was cancelled", command_label(text))
+    crate::l10n::stop_cancelled_command(&command_label(text))
 }
 
 pub fn give_back_queued(state: &mut UiState) {
     let queued = std::mem::take(&mut state.queued);
     if !queued.is_empty() {
         state.pending_resume = None;
+        state.pending_folder_switch = None;
         give_back(state, queued);
     }
 }
@@ -2837,6 +3170,23 @@ fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
         state.queued.remove(0);
         if let Some((_, resume)) = state.pending_resume.take() {
             return sessions::resume(state, resume);
+        }
+    }
+    if state
+        .pending_folder_switch
+        .as_ref()
+        .is_some_and(|(local, _, _, _)| *local == first_local)
+    {
+        state.queued.remove(0);
+        if let Some((_, folder, folder_label, target)) = state.pending_folder_switch.take() {
+            return vec![
+                Effect::SwitchFolder {
+                    folder,
+                    folder_label,
+                    target,
+                },
+                Effect::Redraw,
+            ];
         }
     }
     let Some(first) = state.queued.first() else {
@@ -2899,7 +3249,6 @@ pub fn strip_host_context(text: &str) -> &str {
     }
 }
 
-const REPLAYED_THOUGHT: &str = "✻ Thought";
 const SHELL_RECORD_PREFIX: &str = "[shell] $ ";
 
 fn shell_record(text: &str) -> Option<(&str, &str)> {
@@ -3005,7 +3354,9 @@ fn replay_from(state: &mut UiState, messages: &[SavedMessage], start: usize, see
                             state.transcript.push(CellKind::Assistant, &text.join("\n"));
                             text.clear();
                         }
-                        state.transcript.push(CellKind::Thinking, REPLAYED_THOUGHT);
+                        state
+                            .transcript
+                            .push(CellKind::Thinking, crate::l10n::thinking_thought());
                         thought = true;
                     }
                     _ => {}
@@ -3243,6 +3594,7 @@ fn submit_input(
         let mut echo = String::new();
         crate::transcript::tool_card::append_printable(&mut echo, &text);
         state.echo_user(&echo);
+        state.start_shell();
         return vec![Effect::RunShell(command), Effect::RedrawNow];
     }
     if let Some(fx) = skills::dispatch(state, &text) {
@@ -3290,6 +3642,7 @@ pub const BUSY: &str = "Busy";
 
 pub const MCP_WAIT_VERB: &str = "Connecting to MCP servers";
 pub const COMPACTING_VERB: &str = "Compacting conversation";
+pub const SHELL_VERB: &str = "Running shell command";
 
 pub const LEAN_WAIT_VERB: &str = "Preparing the Lean component…";
 
@@ -3387,7 +3740,7 @@ pub fn shell_output_text(json: &str) -> String {
             .to_string()
     };
     let flag = |name: &str| inner.get(name) == Some(&serde_json::Value::Bool(true));
-    if flag("interrupted") {
+    if outer.get("interrupted") == Some(&serde_json::Value::Bool(true)) || flag("interrupted") {
         return SHELL_INTERRUPTED.to_string();
     }
     let backgrounded = flag("auto_backgrounded");
@@ -3419,6 +3772,21 @@ pub fn shell_output_text(json: &str) -> String {
 }
 
 const SHELL_INTERRUPTED: &str = "Interrupted";
+
+fn shell_interrupted(json: &str) -> bool {
+    let outer: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    if outer.get("interrupted") == Some(&serde_json::Value::Bool(true)) {
+        return true;
+    }
+    let inner: serde_json::Value = match outer.get("result") {
+        Some(serde_json::Value::String(s)) => {
+            serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+        }
+        Some(v) => v.clone(),
+        None => outer,
+    };
+    inner.get("interrupted") == Some(&serde_json::Value::Bool(true))
+}
 
 pub fn steerable(text: &str, registered: impl FnOnce(&str) -> bool) -> bool {
     let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
@@ -3482,17 +3850,23 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
 fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
     state.offers_awaited = gateway_list::Awaited::Nothing;
     state.offers_wait_shown = false;
-    state.offers_refreshed_at = state.gateway_list.answered(&listed).then_some(state.clock);
+    let fresh_complete = state.gateway_list.answered(&listed);
+    state.offers_refreshed_at = fresh_complete.then_some(state.clock);
     let mut reconcile = Vec::new();
+    let mut retired_fx = Vec::new();
     if let Ok(json) = &listed {
         reports::adopt_offers(state, json);
         reconcile = reports::reconcile_current_offer(state);
+        if fresh_complete {
+            retired_fx = retired_model::on_offers_refreshed(state, json);
+        }
     }
     let mut fx = vec![Effect::Redraw];
     if state.picker.is_some() {
         fx.insert(0, Effect::LoadOffers);
     }
     fx.extend(reconcile);
+    fx.extend(retired_fx);
     fx
 }
 
@@ -3525,15 +3899,16 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
                     state.close_segment();
                     state
                         .transcript
-                        .push(CellKind::Notice, &format!("Kept model as {name}"));
+                        .push(CellKind::Notice, &crate::l10n::model_kept(&name));
                     state.transcript.scroll_to_bottom();
                 }
             }
             vec![Effect::Redraw]
         }
         model_picker::Outcome::Commit(commit) => {
-            if attach::refuses_commit(state) {
-                return vec![Effect::Redraw];
+            retired_model::cancel_pending(state);
+            if !state.share.accepts_work() {
+                state.picker = None;
             }
             vec![Effect::SelectOffer(commit), Effect::Redraw]
         }
@@ -3563,6 +3938,7 @@ fn model_selected(
     state.queued_switch_pending = false;
     match result {
         Ok(route) => {
+            retired_model::cancel_pending(state);
             state.stale_kernel_offer = None;
             let picker_key = state.picker.as_ref().and_then(|p| {
                 p.offers
@@ -3616,13 +3992,10 @@ fn model_selected(
                         .find(|(id, v)| id == "reasoning_effort" && !v.is_empty())
                         .map(|(_, v)| reports::effort_label(state, v))
                 })
-                .map(|label| format!(" · reasoning {label}"))
+                .map(|label| crate::l10n::model_reasoning_suffix(&label))
                 .unwrap_or_default();
-            let text = format!(
-                "switched to {} {}{level}",
-                commit.display_name,
-                commit.scope.phrase()
-            );
+            let text =
+                crate::l10n::model_switched(&commit.display_name, &commit.scope.phrase(), &level);
             state.transcript.push(CellKind::Notice, &text);
             state.transcript.scroll_to_bottom();
             if let Some(PendingEffort::AfterSwitch(raw)) = state
@@ -3633,11 +4006,12 @@ fn model_selected(
             }
         }
         Err(why) if why.starts_with("Busy") && state.is_generating() => {
+            retired_model::cancel_pending(state);
             state.picker = None;
             state.close_segment();
             state.transcript.push(
                 CellKind::Notice,
-                &format!("→ {} once this reply finishes", commit.display_name),
+                &crate::l10n::model_switch_queued(&commit.display_name),
             );
             state.transcript.scroll_to_bottom();
             state.queued_commit = Some(commit);
@@ -3652,18 +4026,13 @@ fn model_selected(
         Err(why) => {
             match &mut state.picker {
                 Some(picker) => {
-                    picker.notice = Some(format!(
-                        "previous route still active · switch failed: {why}"
-                    ));
+                    picker.notice = Some(crate::l10n::model_switch_failed_picker(&why));
                 }
                 None => {
                     state.close_segment();
                     state.transcript.push(
                         CellKind::ResultDanger,
-                        &format!(
-                            "switch to {} failed ({why}); the previous route is still active",
-                            commit.display_name
-                        ),
+                        &crate::l10n::model_switch_failed(&commit.display_name, &why),
                     );
                     state.transcript.scroll_to_bottom();
                 }
@@ -3719,22 +4088,32 @@ fn selected_agent(state: &UiState) -> Option<&AgentJob> {
 }
 
 fn view_agent(state: &mut UiState) -> Vec<Effect> {
+    if state.share.on && !state.share.accepts_work() {
+        return attach::refuse_action(state);
+    }
     let Some(id) = selected_agent(state).map(|a| a.id.clone()) else {
+        state.switcher.view = agents::AgentView::Viewing;
         return vec![Effect::Redraw];
     };
+    state.switcher.view = agents::AgentView::Viewing;
     state.switcher.commit_viewing(id.clone());
     vec![Effect::FetchAgentOutput(id), Effect::Redraw]
 }
 
-fn stop_agent(state: &UiState) -> Vec<Effect> {
+fn stop_agent(state: &mut UiState) -> Vec<Effect> {
     match selected_agent(state).filter(|a| a.running()) {
-        Some(a) => vec![
-            Effect::StopAgent {
-                id: a.id.clone(),
-                desc: a.desc.clone(),
-            },
-            Effect::Redraw,
-        ],
+        Some(a) => {
+            if state.share.on && !state.share.accepts_work() {
+                return attach::refuse_action(state);
+            }
+            vec![
+                Effect::StopAgent {
+                    id: a.id.clone(),
+                    desc: a.desc.clone(),
+                },
+                Effect::Redraw,
+            ]
+        }
         None => Vec::new(),
     }
 }
@@ -3765,7 +4144,6 @@ fn agent_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                         state.switcher.close();
                         vec![Effect::Redraw]
                     } else {
-                        state.switcher.view = AgentView::Viewing;
                         view_agent(state)
                     }
                 }
@@ -3947,9 +4325,7 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if key.kind == KeyEventKind::Release {
         return Vec::new();
     }
-    if pasted_escape(state, &key, now) {
-        return Vec::new();
-    }
+    let key = pasted_escape_as_text(state, key, now);
     let key = pasted_tab_as_text(state, key, now);
     let plain_char = matches!(key.code, KeyCode::Char(_))
         && !key
@@ -3964,12 +4340,22 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     fx
 }
 
-fn pasted_escape(state: &UiState, key: &KeyEvent, now: Instant) -> bool {
-    key.code == KeyCode::Esc
-        && key.modifiers == KeyModifiers::NONE
-        && state.dialog.is_none()
-        && state.viewer.is_none()
-        && state.composer.burst_continues_at(now)
+fn pasted_escape_as_text(state: &mut UiState, key: KeyEvent, now: Instant) -> KeyEvent {
+    if key.code != KeyCode::Esc
+        || key.modifiers != KeyModifiers::NONE
+        || state.dialog.is_some()
+        || state.viewer.is_some()
+    {
+        return key;
+    }
+    if state.composer.escape_is_pasted_at(now) {
+        return KeyEvent {
+            code: KeyCode::Char('\x1b'),
+            ..key
+        };
+    }
+    state.composer.note_escape(now);
+    key
 }
 
 fn pasted_tab_as_text(state: &UiState, key: KeyEvent, now: Instant) -> KeyEvent {
@@ -4107,6 +4493,9 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     if state.ctrl_x {
         state.ctrl_x = false;
         if ctrl && key.code == KeyCode::Char('k') {
+            if state.share.on && !state.share.accepts_work() {
+                return attach::refuse_action(state);
+            }
             return vec![Effect::KillBackground];
         }
         return vec![Effect::Redraw];
@@ -4125,7 +4514,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         return Vec::new();
     }
     if let Some(help) = &mut state.help_dialog {
-        return match help.key(key, state.height as usize) {
+        return match help.key_for(key, state.height as usize, state.width as usize) {
             help::Step::None => Vec::new(),
             help::Step::Redraw => vec![Effect::Redraw],
             help::Step::Done => {
@@ -4133,7 +4522,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
                 state.close_segment();
                 state
                     .transcript
-                    .push(CellKind::ResultDim, crate::view::help::DISMISSED);
+                    .push(CellKind::ResultDim, crate::l10n::help_dismissed());
                 state.transcript.scroll_to_bottom();
                 vec![Effect::Redraw]
             }
@@ -4491,6 +4880,22 @@ impl UiState {
         self.composer.set_text(text);
         self.composer.set_shell_raw(false);
         self.normalize_shell();
+    }
+
+    pub fn set_draft_restored(&mut self, text: &str) {
+        self.shell_mode = false;
+        if let Some(body) = text.strip_prefix('!')
+            && self.dialog.is_none()
+        {
+            self.composer
+                .set_text_with_pastes(body, &self.session_pastes);
+            self.composer.set_shell_raw(true);
+            self.shell_mode = true;
+            return;
+        }
+        self.composer
+            .set_text_with_pastes(text, &self.session_pastes);
+        self.composer.set_shell_raw(false);
     }
 
     fn normalize_shell(&mut self) {

@@ -101,7 +101,9 @@ metacodes runner --version [--verbose | --json]
 The options are the print-mode options of `metacodes`
 ([API.md](API.md#cli-surface)), parsed by the same parser: among them
 `--provider`, `--model`, `--permission`, `--preview=<feature>`, `--no-theme`,
-`--json` and `--stream-json`. `--check-providers` and `--dump-prompt` work as
+`--timeout <seconds>`, `--json` and `--stream-json`. The `--timeout` timer
+starts after MCP servers finish connecting; MCP server startup uses its own
+connection timeout. `--check-providers` and `--dump-prompt` work as
 they do in `metacodes`. A process-mode teammate (`--teammate …`), which a session started with
 `--teammate-mode process` spawns from its own executable, is supported too.
 
@@ -171,7 +173,8 @@ same events `metacodes` prints—including `wait_notice` (`seq`, `active`,
 `leave_recovery_note`, `outage_elapsed_ms`), `retry_notice` (`attempt`, `max`,
 `delay_ms`, `next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`,
 `reason`), and `retry_attempt` (`attempt`, `max`,
-`outage_elapsed_ms`, `reason`)—ending with the single `result` event;
+`outage_elapsed_ms`, `reason`; connection retries and same-turn mid-stream
+re-issues count their attempts separately from `1`)—ending with the single `result` event;
 diagnostics go to stderr. With `-p` or `-p --json` (without `--stream-json`),
 waiting for response headers (20s, then every 1m) or new body content (60s,
 then every 1m) writes plain non-spinning lines (`Still waiting for a response · <elapsed>`

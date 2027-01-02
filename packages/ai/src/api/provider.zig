@@ -198,6 +198,7 @@ pub const RequestAbortRegistry = struct {
         outage_kind: ?WaitNoticeKind = null,
         outage_reason: ?RetryReason = null,
         outage_started_ms: ?u64 = null,
+        retry_started_ms: ?u64 = null,
         backoff_end_ms: u64 = 0,
         attempt: u32 = 1,
         max: u32 = 0,
@@ -537,6 +538,13 @@ pub const RequestAbortRegistry = struct {
         try self.pending_normals.ensureUnusedCapacity(alloc, 1);
         for (self.wait_watches.items) |*w| {
             if (w.key != key) continue;
+            if (w.emitted_active) {
+                const prev_kind = w.last_emitted_kind orelse w.outage_kind orelse .waiting_head;
+                self.enqueueWaitNoticeLocked(w.sink, .{
+                    .active = false,
+                    .kind = prev_kind,
+                }, false);
+            }
             w.* = .{
                 .key = key,
                 .owner_thread = tid,
@@ -605,8 +613,16 @@ pub const RequestAbortRegistry = struct {
                 .connection_dropped
             else
                 .service_busy;
-            if (w.outage_started_ms == null) {
-                w.outage_started_ms = if (kind == .@"unreachable") w.attempt_connect_started_ms else now;
+            const is_network_outage = kind == .@"unreachable" or kind == .connection_dropped;
+            if (w.retry_started_ms == null) {
+                w.retry_started_ms = if (kind == .@"unreachable") w.attempt_connect_started_ms else now;
+            }
+            if (is_network_outage) {
+                if (w.outage_started_ms == null) {
+                    w.outage_started_ms = if (kind == .@"unreachable") w.attempt_connect_started_ms else now;
+                }
+            } else {
+                w.outage_started_ms = null;
             }
             w.outage_kind = kind;
             w.outage_reason = reason;
@@ -614,8 +630,9 @@ pub const RequestAbortRegistry = struct {
             w.backoff_end_ms = now +| delay_ms;
             w.attempt = next_attempt;
             w.max = max;
-            const outage_ms = now -| (w.outage_started_ms orelse now);
-            if (outage_ms >= self.wait_tuning.outage_debounce_ms) {
+            const outage_ms: u64 = if (is_network_outage) now -| (w.outage_started_ms orelse now) else 0;
+            const kind_elapsed_ms: u64 = if (is_network_outage) outage_ms else now -| (w.retry_started_ms orelse now);
+            if (kind_elapsed_ms >= self.wait_tuning.outage_debounce_ms) {
                 w.emitted_active = true;
                 w.last_emitted_kind = kind;
                 w.last_emitted_attempt = next_attempt;
@@ -623,12 +640,21 @@ pub const RequestAbortRegistry = struct {
                 self.enqueueWaitNoticeLocked(w.sink, .{
                     .active = true,
                     .kind = kind,
-                    .elapsed_ms = outage_ms,
+                    .elapsed_ms = kind_elapsed_ms,
                     .remaining_delay_ms = delay_ms,
                     .attempt = next_attempt,
                     .max = max,
                     .reason = reason,
                     .outage_elapsed_ms = outage_ms,
+                }, false);
+            } else if (w.emitted_active) {
+                const prev_kind = w.last_emitted_kind orelse kind;
+                w.emitted_active = false;
+                w.last_emitted_kind = null;
+                w.last_emitted_attempt = 0;
+                self.enqueueWaitNoticeLocked(w.sink, .{
+                    .active = false,
+                    .kind = prev_kind,
                 }, false);
             }
             return;
@@ -669,14 +695,16 @@ pub const RequestAbortRegistry = struct {
                 }, false);
             } else if (w.emitted_active) {
                 if (w.outage_kind) |kind| {
-                    const outage_ms = now -| (w.outage_started_ms orelse now);
+                    const is_network_outage = kind == .@"unreachable" or kind == .connection_dropped;
+                    const outage_ms: u64 = if (is_network_outage) now -| (w.outage_started_ms orelse now) else 0;
+                    const kind_elapsed_ms: u64 = if (is_network_outage) outage_ms else now -| (w.retry_started_ms orelse now);
                     w.last_emitted_kind = kind;
                     w.last_emitted_attempt = attempt;
                     w.last_emit_ms = now;
                     self.enqueueWaitNoticeLocked(w.sink, .{
                         .active = true,
                         .kind = kind,
-                        .elapsed_ms = outage_ms,
+                        .elapsed_ms = kind_elapsed_ms,
                         .remaining_delay_ms = 0,
                         .attempt = attempt,
                         .max = max,
@@ -695,11 +723,15 @@ pub const RequestAbortRegistry = struct {
         const now = self.nowAwakeMs();
         for (self.wait_watches.items) |*w| {
             if (w.key != key) continue;
-            const had_network_outage = w.outage_kind == .@"unreachable" or w.outage_kind == .connection_dropped;
-            const outage_ms: u64 = if (w.outage_started_ms) |started| now -| started else 0;
+            const had_network_outage = (w.outage_kind == .@"unreachable" or w.outage_kind == .connection_dropped) and w.outage_started_ms != null;
+            const outage_ms: u64 = if (had_network_outage) now -| (w.outage_started_ms orelse now) else 0;
             const leave_note = had_network_outage and outage_ms >= self.wait_tuning.recovery_note_ms;
-            if (w.emitted_active or leave_note) {
-                const kind = w.last_emitted_kind orelse w.outage_kind orelse .waiting_head;
+            const preserve_body_notice = w.phase == .body and w.emitted_active and w.last_emitted_kind == .waiting_body;
+            if ((!preserve_body_notice and w.emitted_active) or leave_note) {
+                const kind = if (!preserve_body_notice)
+                    (w.last_emitted_kind orelse w.outage_kind orelse .waiting_head)
+                else
+                    (w.outage_kind orelse .waiting_head);
                 self.enqueueWaitNoticeLocked(w.sink, .{
                     .active = false,
                     .kind = kind,
@@ -711,13 +743,18 @@ pub const RequestAbortRegistry = struct {
             w.outage_kind = null;
             w.outage_reason = null;
             w.outage_started_ms = null;
+            w.retry_started_ms = null;
             w.backoff_end_ms = 0;
-            w.emitted_active = false;
-            w.last_emitted_kind = null;
-            w.last_emitted_attempt = 0;
-            w.last_emit_ms = 0;
-            w.phase = .body;
-            w.body_last_progress_ms = now;
+            if (!preserve_body_notice) {
+                w.emitted_active = false;
+                w.last_emitted_kind = null;
+                w.last_emitted_attempt = 0;
+                w.last_emit_ms = 0;
+            }
+            if (w.phase != .body) {
+                w.phase = .body;
+                w.body_last_progress_ms = now;
+            }
             return;
         }
     }
@@ -785,7 +822,7 @@ pub const RequestAbortRegistry = struct {
 
     fn tickWaitWatchesLocked(self: *RequestAbortRegistry, now: u64) void {
         for (self.wait_watches.items) |*w| {
-            if (w.head_timeout_attempt > 0) {
+            if (w.phase != .body and w.head_timeout_attempt > 0) {
                 const elapsed = now -| w.head_started_ms;
                 const rem = if (w.phase == .backoff) w.backoff_end_ms -| now else 0;
                 const due = !w.emitted_active or
@@ -809,9 +846,11 @@ pub const RequestAbortRegistry = struct {
                 }
                 continue;
             }
-            if (w.outage_kind) |kind| {
-                const outage_ms = now -| (w.outage_started_ms orelse now);
-                if (outage_ms < self.wait_tuning.outage_debounce_ms) continue;
+            if (w.phase != .body) if (w.outage_kind) |kind| {
+                const is_network_outage = kind == .@"unreachable" or kind == .connection_dropped;
+                const outage_ms: u64 = if (is_network_outage) now -| (w.outage_started_ms orelse now) else 0;
+                const kind_elapsed_ms: u64 = if (is_network_outage) outage_ms else now -| (w.retry_started_ms orelse now);
+                if (kind_elapsed_ms < self.wait_tuning.outage_debounce_ms) continue;
                 const rem = if (w.phase == .backoff) w.backoff_end_ms -| now else 0;
                 const due = !w.emitted_active or
                     w.last_emitted_kind != kind or
@@ -825,7 +864,7 @@ pub const RequestAbortRegistry = struct {
                     self.enqueueWaitNoticeLocked(w.sink, .{
                         .active = true,
                         .kind = kind,
-                        .elapsed_ms = outage_ms,
+                        .elapsed_ms = kind_elapsed_ms,
                         .remaining_delay_ms = rem,
                         .attempt = w.attempt,
                         .max = w.max,
@@ -834,7 +873,7 @@ pub const RequestAbortRegistry = struct {
                     }, false);
                 }
                 continue;
-            }
+            };
             switch (w.phase) {
                 .connecting_head => {
                     const elapsed = now -| w.head_started_ms;
@@ -986,6 +1025,28 @@ pub const RequestAbortRegistry = struct {
             active.last_activity_ms = now;
             active.last_transport_ms = now;
             active.unsampled_read = false;
+            if (active.wait_key) |wait_key| {
+                const now_awake = self.nowAwakeMs();
+                for (self.wait_watches.items) |*w| {
+                    if (@intFromPtr(w.key) != wait_key) continue;
+                    if (w.phase != .body) {
+                        w.phase = .body;
+                        w.body_last_progress_ms = now_awake;
+                        w.head_timeout_attempt = 0;
+                        if (w.outage_kind == null and w.emitted_active) {
+                            const kind = w.last_emitted_kind orelse .waiting_head;
+                            w.emitted_active = false;
+                            w.last_emitted_kind = null;
+                            w.last_emitted_attempt = 0;
+                            self.enqueueWaitNoticeLocked(w.sink, .{
+                                .active = false,
+                                .kind = kind,
+                            }, false);
+                        }
+                    }
+                    break;
+                }
+            }
             self.ensureMonitorLocked();
             return;
         }

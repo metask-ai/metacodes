@@ -46,7 +46,7 @@ fn program() -> String {
             );
             path.display().to_string()
         }
-        None => BIN.to_string(),
+        None => bin().to_string(),
     }
 }
 

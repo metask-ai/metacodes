@@ -1,0 +1,15 @@
+---
+source: tests/l10n_batch5.rs
+expression: "render(view::login::lines(&choose, 80))"
+---
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  登录
+
+  登录模型服务；登录凭据会保存在这台电脑上，并供之后新建的会话使用。
+
+  请选择模型服务：
+
+  ❯ 1. openrouter       OpenRouter  浏览器登录
+    2. zai-coding-plan  Z.ai        API Key
+
+  ↑/↓ 移动 · Enter 登录 · Esc 取消

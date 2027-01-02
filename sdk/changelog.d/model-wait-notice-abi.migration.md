@@ -1,2 +1,3 @@
 - AgentCore ABI v1 moves from revision 39 to revision 40 (`METASK_AGENTCORE_ABI_REVISION == 40`). Hosts must pin and reload matching revision-40 bundles and SDK bindings; no C table, struct, or status code changes size.
 - Hosts decoding `model_error` should accept the `unexpected_html` category along with the additive `synthetic_message` and `elapsed_ms` fields, and tolerate the additive fields on `retry_notice` (`next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`, `reason`).
+- A Host that sets `CALLBACK_FLAG_EXTENDED_EVENTS` also receives two new event tags, `wait_notice` and `retry_attempt`. Handle them or ignore unknown tags. They are delivered through `on_event` under the same per-Session serialization as every other event, possibly on another thread.

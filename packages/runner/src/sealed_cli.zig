@@ -56,11 +56,8 @@ pub fn run(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io: s
     return 2;
 }
 
-fn envValue(allocator: std.mem.Allocator, name: []const u8) ?[]const u8 {
-    const z = allocator.dupeZ(u8, name) catch return null;
-    defer allocator.free(z);
-    const raw = std.c.getenv(z.ptr) orelse return null;
-    return std.mem.span(raw);
+fn envValue(allocator: std.mem.Allocator, name: []const u8) ?[:0]u8 {
+    return (@import("metacodes-internal").platform.paths.envUtf8(allocator, name) catch return null) orelse null;
 }
 
 fn stdoutWrite(bytes: []const u8) void {
@@ -100,7 +97,12 @@ fn install(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io: s
         std.debug.print("error: no state root; pass --state-dir or set METACODES_HOME\n", .{});
         return 1;
     }
-    const token = envValue(allocator, token_env) orelse "";
+    const token_owned = envValue(allocator, token_env);
+    defer if (token_owned) |value| {
+        @memset(value, 0);
+        allocator.free(value);
+    };
+    const token: []const u8 = token_owned orelse "";
     var client = transport.Client.init(allocator, io, url, token) catch |err| {
         std.debug.print("error: gateway URL rejected ({s})\n", .{@errorName(err)});
         return 1;
@@ -309,12 +311,18 @@ fn bind(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, state_ro
     }
     var secret_buf: [credentials.MAX_SECRET_BYTES]u8 = undefined;
     defer @memset(&secret_buf, 0);
-    const secret: []const u8 = if (from_env) |variable|
-        envValue(allocator, variable) orelse {
+    var secret_owned: ?[:0]u8 = null;
+    defer if (secret_owned) |value| {
+        @memset(value, 0);
+        allocator.free(value);
+    };
+    const secret: []const u8 = if (from_env) |variable| blk: {
+        secret_owned = envValue(allocator, variable) orelse {
             std.debug.print("error: ${s} is not set\n", .{variable});
             return 1;
-        }
-    else blk: {
+        };
+        break :blk secret_owned.?;
+    } else blk: {
         if (@import("metacodes-internal").platform.terminal.isatty(0)) std.debug.print("Secret for {s} ({s}), then Enter: ", .{ ref, manifest.name });
         const n = pfs.read(0, &secret_buf);
         if (n <= 0) {

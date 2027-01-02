@@ -1102,7 +1102,7 @@ fn skills_dialog_cycles_searches_and_saves_overrides() {
         rows.contains("2 skills · enter/space to cycle, / to search, Esc to close"),
         "{rows}"
     );
-    assert!(rows.contains("⌕ Search skills…"), "{rows}");
+    assert!(rows.contains("  Search:\n"), "{rows}");
     assert!(
         rows.contains("❯ ✔ on         tidy · project · < 20 tok"),
         "{rows}"
@@ -1391,6 +1391,60 @@ fn logout_names_the_key_variables_and_unbinds_a_session_left_without_a_key() {
             "This session was using it: no model is set up now (/model, or /login kimi).".into()
         )
     );
+}
+
+#[test]
+fn logout_for_metask_always_dispatches_sign_out_rebind_even_when_nothing_was_stored() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::calls::Ask;
+    use metacodes_tui::app::reports::Purpose;
+    use metacodes_tui::kernel::Reply;
+
+    let is_metask_rebind = |fx: &[Effect]| {
+        fx.iter().any(|e| {
+            matches!(
+                e,
+                Effect::Kernel(Ask::Rebind {
+                    purpose: Purpose::MetaskSignedOut,
+                    ..
+                })
+            )
+        })
+    };
+
+    let mut d = driver("");
+    d.state.current_offer = Some(metacodes_tui::app::model_picker::Offer {
+        offer_id: "o-metask".into(),
+        provider: "metask".into(),
+        model: "test-model".into(),
+        ..Default::default()
+    });
+    d.state.credential_label = Some("Metask".into());
+    let fx = reports::reply(
+        &mut d.state,
+        Purpose::Logout,
+        Ok(Reply::Json(
+            r#"{"provider":"metask","known":true,"removed":{"session":false,"auth_file":false,"key":false},"revocation":"none","default_cleared":false,"api_key_env":false}"#.into(),
+        )),
+    );
+    assert!(is_metask_rebind(&fx), "{fx:?}");
+    assert_eq!(last(&d).1, "No Metask sign-in was stored.");
+    let fx_removed = reports::reply(
+        &mut d.state,
+        Purpose::Logout,
+        Ok(Reply::Json(
+            r#"{"provider":"metask","known":true,"removed":{"session":true,"auth_file":false,"key":false},"revocation":"none","default_cleared":false,"api_key_env":false}"#.into(),
+        )),
+    );
+    assert!(is_metask_rebind(&fx_removed), "{fx_removed:?}");
+    let fx_default = reports::reply(
+        &mut d.state,
+        Purpose::Logout,
+        Ok(Reply::Json(
+            r#"{"provider":"metask","known":true,"removed":{"session":false,"auth_file":false,"key":false},"revocation":"none","default_cleared":true,"api_key_env":false}"#.into(),
+        )),
+    );
+    assert!(is_metask_rebind(&fx_default), "{fx_default:?}");
 }
 
 #[test]

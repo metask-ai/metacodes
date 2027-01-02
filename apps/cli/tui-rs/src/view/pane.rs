@@ -6,6 +6,13 @@ use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 use super::theme;
+use crate::text::rows::Joint;
+use crate::text::rows::cells;
+use crate::text::rows::clusters;
+use crate::text::rows::wrap_words;
+use crate::text::truncate_to_width;
+
+pub use crate::text::rows::wrap_point;
 
 pub const INDENT: &str = "  ";
 pub const POINTER: &str = "❯";
@@ -51,10 +58,61 @@ pub struct Pane {
     pub width: usize,
     pub lines: Vec<Line<'static>>,
     pub linked: bool,
+    pub foot_len: usize,
 }
 
 pub const COPY_HINT: &str = "Ctrl+Y copies the address";
 pub const UNSHOWN_ADDRESS: &str = "(the address has characters that cannot be shown)";
+
+pub fn fit_with_footer(
+    mut lines: Vec<Line<'static>>,
+    head_len: usize,
+    focus: Option<(usize, usize)>,
+    foot_len: usize,
+    rows: u16,
+) -> Vec<Line<'static>> {
+    let limit = (rows as usize).saturating_sub(1).max(1);
+    if lines.len() <= limit || foot_len == 0 || lines.len() <= foot_len {
+        lines.truncate(limit);
+        return lines;
+    }
+    let foot_start = lines.len() - foot_len;
+    let mut foot = lines.split_off(foot_start);
+    let head_len = head_len.min(lines.len());
+    let mut body = lines.split_off(head_len);
+    let head = lines;
+    let (start, end) = match focus {
+        Some((s, e)) => {
+            let s = s.saturating_sub(head_len).min(body.len());
+            let e = e.saturating_sub(head_len).min(body.len()).max(s);
+            (s, e)
+        }
+        None => (0, 0),
+    };
+    let need = end - start;
+    while foot.len() > 1 && limit.saturating_sub(foot.len()) < need {
+        foot.pop();
+    }
+    let room = limit.saturating_sub(foot.len());
+    let keep_head = head_len > 0 && room >= head_len + 1 + need;
+    let body_room = if keep_head { room - head_len - 1 } else { room };
+    let win_start = if body.len() <= body_room {
+        0
+    } else if end > body_room {
+        end.saturating_sub(body_room).min(start)
+    } else {
+        0
+    };
+    let win_end = (win_start + body_room).min(body.len());
+    let mut out = Vec::with_capacity(limit);
+    if keep_head {
+        out.extend(head);
+        out.push(Line::raw(""));
+    }
+    out.extend(body.drain(win_start..win_end));
+    out.extend(foot);
+    out
+}
 
 impl Pane {
     pub fn new(cols: usize) -> Self {
@@ -63,6 +121,7 @@ impl Pane {
             width: cols.max(1),
             lines: Vec::new(),
             linked: false,
+            foot_len: 0,
         }
     }
 
@@ -100,10 +159,12 @@ impl Pane {
         let width = self.cols.saturating_sub(INDENT.len() + 1);
         let mut rest = value.trim_matches(' ');
         while !rest.is_empty() {
-            let word_end = rest.find(' ').unwrap_or(rest.len());
-            if rest[..word_end].width() > width {
-                self.lines.push(Line::raw(rest[..word_end].to_string()));
-                rest = rest[word_end..].trim_start_matches(' ');
+            let word = &rest[..rest.find(' ').unwrap_or(rest.len())];
+            if cells(word) > width && clusters(word).iter().all(|c| c.joint != Joint::Free) {
+                for row in wrap_words(word, self.width, self.width) {
+                    self.lines.push(Line::raw(word[row].to_string()));
+                }
+                rest = rest[word.len()..].trim_start_matches(' ');
                 continue;
             }
             let cut = wrap_point(rest, width);
@@ -158,7 +219,14 @@ impl Pane {
         } else {
             hint.to_string()
         };
-        self.line(theme::dim().add_modifier(Modifier::ITALIC), &hint);
+        let style = theme::dim().add_modifier(Modifier::ITALIC);
+        let before = self.lines.len();
+        if self.cols >= 80 {
+            self.line(style, &hint);
+        } else {
+            self.paragraph(style, &hint);
+        }
+        self.foot_len = self.lines.len() - before;
     }
 
     pub fn linked_text(&mut self, style: Style, line: &str) {
@@ -292,31 +360,11 @@ pub fn clipped(value: &str, max_w: usize) -> (String, usize) {
     if max_w == 0 {
         return (String::new(), 0);
     }
-    let cut = wrap_point(value, max_w - 1);
-    let head = &value[..cut];
-    (format!("{head}…"), head.width() + 1)
-}
-
-pub fn wrap_point(s: &str, max_w: usize) -> usize {
-    let mut w = 0;
-    let mut last_space: Option<usize> = None;
-    for (i, ch) in s.char_indices() {
-        let cw = ch.width().unwrap_or(0);
-        if w + cw > max_w {
-            if ch == ' ' && i > 0 {
-                return i;
-            }
-            if let Some(sp) = last_space
-                && sp > 0
-            {
-                return sp + 1;
-            }
-            return if i == 0 { ch.len_utf8() } else { i };
-        }
-        if ch == ' ' {
-            last_space = Some(i);
-        }
-        w += cw;
-    }
-    s.len()
+    let filled = truncate_to_width(value, max_w - 1);
+    let head = if filled.rfind(' ').is_some_and(|space| space > 0) {
+        &value[..wrap_point(value, max_w - 1)]
+    } else {
+        filled
+    };
+    (format!("{head}…"), cells(head) + 1)
 }

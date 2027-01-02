@@ -4,6 +4,7 @@ pub mod commands;
 pub mod composer;
 pub mod entry;
 pub mod kernel;
+pub mod l10n;
 pub mod path_style;
 pub mod permission_mode;
 pub mod route;

@@ -1241,9 +1241,9 @@ fn openSealedProvider(
         return error.SealedExecutionUnsupported;
     }
     const token_env = if (pin.pin.token_env.len != 0) pin.pin.token_env else sealed_pin.DEFAULT_TOKEN_ENV;
-    const token_z = try ctx.allocator.dupeZ(u8, token_env);
-    defer ctx.allocator.free(token_z);
-    const token: []const u8 = if (std.c.getenv(token_z.ptr)) |raw| std.mem.span(raw) else "";
+    const token_owned = try @import("platform").paths.envUtf8(ctx.allocator, token_env);
+    defer if (token_owned) |value| ctx.allocator.free(value);
+    const token: []const u8 = token_owned orelse "";
     const builtin = @import("builtin");
     return sealed_provider.SealedSkillProvider.create(ctx.allocator, self.io, .{
         .pin = pin,
@@ -1265,8 +1265,12 @@ fn openSealedProvider(
 }
 
 fn sealedCostCapFromEnv() i64 {
-    const raw = std.c.getenv("METACODES_SEALED_MAX_COST_MICROS") orelse return sealed_provider.DEFAULT_MAX_COST_MICROS;
-    const value = std.fmt.parseInt(i64, std.mem.span(raw), 10) catch return sealed_provider.DEFAULT_MAX_COST_MICROS;
+    var buf: [64]u8 = undefined;
+    const raw = switch (@import("platform").paths.envRaw("METACODES_SEALED_MAX_COST_MICROS", &buf)) {
+        .value => |v| v,
+        else => return sealed_provider.DEFAULT_MAX_COST_MICROS,
+    };
+    const value = std.fmt.parseInt(i64, raw, 10) catch return sealed_provider.DEFAULT_MAX_COST_MICROS;
     return if (value >= 0) value else sealed_provider.DEFAULT_MAX_COST_MICROS;
 }
 

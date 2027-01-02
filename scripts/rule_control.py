@@ -840,10 +840,16 @@ def observe_execution_ontology_feedback(repo: Path) -> Observation:
         )
 
     execute_slots = zig_function_slice(sources["tool_exec"], "executeSlots") or ""
-    dispatches_batches = re.search(
+    execute_slots_observed = (
+        zig_function_slice(sources["tool_exec"], "executeSlotsObserved") or ""
+    )
+    dispatch_pattern = (
         r"try\s+kernel\.executor\.dispatchBatches\(\s*slots,\s*dispatch,\s*"
-        r"SlotDispatch\.mode,\s*SlotDispatch\.executeBatch,\s*true\s*\)",
-        execute_slots,
+        r"SlotDispatch\.mode,\s*SlotDispatch\.executeBatch,\s*true\s*\)"
+    )
+    dispatches_batches = re.search(dispatch_pattern, execute_slots) or (
+        "executeSlotsObserved(" in execute_slots
+        and re.search(dispatch_pattern, execute_slots_observed)
     )
     execute_batch = zig_function_slice(sources["tool_exec"], "executeBatch") or ""
     observe_success = zig_function_slice(

@@ -467,7 +467,7 @@ fn run_end_notices_match_the_zig_wording() {
         (
             RunEnd::stopped(StopReason::CheckpointBudgetExhausted, 1, 0),
             CellKind::Error,
-            "Error: CheckpointBudgetExhausted",
+            "Stopped: the session exceeded its checkpoint budget. Run /compact or start a new session.",
         ),
     ];
     for (run_end, kind, text) in cases {
@@ -568,6 +568,7 @@ fn urgent_frames_skip_the_merge_window() {
         quit: false,
         jobs: Vec::new(),
         after_frame: Vec::new(),
+        ..Pending::default()
     };
     let soon = Duration::from_millis(2);
     let later = Duration::from_millis(20);

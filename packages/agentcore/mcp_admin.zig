@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
@@ -343,7 +344,10 @@ pub fn editConfiguration(request_json: []const u8, failure: *Failure) Error![]u8
         .add => {
             const entry = request.entry orelse return invalid(failure, .missing_entry, &.{});
             if (entry != .object) return invalid(failure, .missing_entry, &.{});
-            const entry_json = std.json.Stringify.valueAlloc(arena, entry, .{}) catch return auth.outOfMemory(failure);
+            const entry_json = json_depth.writeAlloc(arena, entry, .{}) catch |err| switch (err) {
+                error.JsonNestingTooDeep => return invalid(failure, .invalid_entry, &.{ .{ .key = "name", .value = request.name }, .{ .key = "problem", .value = "entry JSON is nested too deeply" } }),
+                error.OutOfMemory => return auth.outOfMemory(failure),
+            };
             const reading = readEntry(arena, path, request.name, entry_json) catch return auth.outOfMemory(failure);
             if (reading.server == null and !reading.disabled) {
                 const problem: ?[]const u8 = if (reading.problems.len > 0) (std.mem.join(arena, "; ", reading.problems) catch return auth.outOfMemory(failure)) else null;
@@ -699,4 +703,14 @@ fn reject(failure: *Failure, code: u32, message: []const u8, kind: RefusalKind, 
 
 fn invalid(failure: *Failure, kind: RefusalKind, fields: []const provider.Field) Error {
     return reject(failure, wire.STATUS_INVALID_ARGUMENT, @tagName(kind), kind, fields);
+}
+
+test "editConfiguration refuses a request with a 300-level entry" {
+    const a = std.testing.allocator;
+    const req = try json_depth.nested(a, "{\"action\":\"add\",\"name\":\"srv\",\"entry\":{\"command\":\"echo\",\"x\":", 300, "}}");
+    defer a.free(req);
+    var failure: Failure = .{ .status = 0, .message = "" };
+    try std.testing.expectError(error.Refused, editConfiguration(req, &failure));
+    defer if (failure.result) |bytes| allocator.free(bytes);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, failure.status);
 }

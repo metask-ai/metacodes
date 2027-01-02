@@ -27,7 +27,8 @@ pub const StartError = error{ UnsupportedAbi, RuntimeRefused };
 
 pub fn ownServiceExecutable(buf: []u8) []const u8 {
     const own = @import("platform").paths.selfExeRealPath(buf) orelse return "";
-    return if (@import("metacodes-base").util.product_executable.isProductExecutable(own)) own else "";
+    if (@import("metacodes-base").app.invocation.isKgServiceCapable() or @import("metacodes-base").util.product_executable.isProductExecutable(own)) return own;
+    return "";
 }
 
 const max_builtin_tools = 128;
@@ -45,7 +46,11 @@ pub fn start(input: Input) StartError!void {
     g_spawn_lock = .{ .lock = api.runtime().lockProcessSpawn(), .unlock = api.runtime().unlockProcessSpawn() };
     process.shareSpawnLock(&g_spawn_lock);
     var modules_buf: [512]u8 = undefined;
-    const log_spec = if (std.c.getenv("METACODES_LOG")) |spec| std.mem.span(spec) else "";
+    var log_buf: [512]u8 = undefined;
+    const log_spec = switch (@import("platform").paths.envRaw("METACODES_LOG", &log_buf)) {
+        .value => |spec| spec,
+        else => "",
+    };
     const log_levels = logLevels(input.verbose, log_spec, &modules_buf);
     const settings: sdk.types.RuntimeSettingsV1 = .{
         .struct_size = @sizeOf(sdk.types.RuntimeSettingsV1),

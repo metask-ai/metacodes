@@ -938,8 +938,8 @@ test "Grep 搭车:裸标识符前置 FindSymbol 定义块;正则不触发(需 zl
     // documentSymbol 永远拿不到 → 搭车不触发。这是记录在案的子系统缺口,不是本用例的
     // 断言错了,所以按平台跳过而不是红掉。
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var zbuf: [std.fs.max_path_bytes]u8 = undefined;
-    if (lsp_servers.which("zls", &zbuf) == null) return error.SkipZigTest; // 未装 zls → skip
+    var zbuf: [@import("platform").exe_lookup.max_exe_path_bytes]u8 = undefined;
+    if (lsp_servers.resolveBinary("zls", &zbuf) != .launchable) return error.SkipZigTest;
 
     // per-pid 唯一目录 + fake .git 过 workspace gate。
     var dbuf: [256]u8 = undefined;

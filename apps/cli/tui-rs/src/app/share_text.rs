@@ -41,8 +41,19 @@ pub const TURN_AT_RISK: &str = "Warning: this turn may not have been saved in th
 pub const HANDOFF_IN_PROGRESS: &str =
     "session is being handed over to another app; try again in a few seconds";
 pub const TITLE_PREFIX: &str = "[read-only] ";
+pub const PENDING_MODEL_PREFIX: &str = "Model queued: ";
+pub const OPENING_WAIT_NOTICE: &str = "Session is still opening. Try again once it opens.";
+pub const TAKEOVER_WAIT_NOTICE: &str = "Continue this session first, then try again.";
 pub const DRAFT_MAX: usize = 60;
 pub const NAME_MAX: usize = 32;
+
+pub fn model_after_takeover(name: &str) -> String {
+    format!("{PENDING_MODEL_PREFIX}{name} will apply after you continue this session.")
+}
+
+pub fn model_after_open(name: &str) -> String {
+    format!("{PENDING_MODEL_PREFIX}{name} will apply once the session opens.")
+}
 
 pub fn app_name(raw: &str) -> Option<String> {
     let clean = crate::term::title::sanitize(raw);
@@ -219,7 +230,7 @@ pub fn handing_over(app: &App) -> String {
 
 pub fn load_failed(why: &str) -> String {
     let why = super::load_failure::in_words(why);
-    format!("The session was released. Press r to try again. ({why})")
+    format!("Could not load the session. Press r to try again. ({why})")
 }
 
 pub fn denied(told: &str) -> String {
@@ -405,6 +416,66 @@ pub fn unsaved_detail(category: &str) -> String {
         "Other apps will not see it. ({})",
         super::sessions::shown(category)
     )
+}
+
+const ENGINE_PREFIXES: [&str; 9] = [
+    "CoreError: ",
+    "InvalidState: ",
+    "InvalidArgument: ",
+    "InternalError: ",
+    "LogicalSessionConflict: ",
+    "core error: ",
+    "invalid state: ",
+    "invalid argument: ",
+    "internal error: ",
+];
+
+pub(super) fn strip_engine_prefixes(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim();
+        let next = ENGINE_PREFIXES
+            .iter()
+            .find_map(|prefix| trimmed.strip_prefix(prefix));
+        match next {
+            Some(rest) => text = rest,
+            None => return trimmed,
+        }
+    }
+}
+
+pub(super) fn is_internal_token(text: &str) -> bool {
+    text.is_empty()
+        || (!text.contains(' ')
+            && text.bytes().any(|b| b.is_ascii_uppercase())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')))
+}
+
+pub(super) fn readable_part(mut text: &str) -> Option<&str> {
+    loop {
+        text = text.trim().trim_end_matches('.');
+        if is_internal_token(text) {
+            return None;
+        }
+        match text.rsplit_once(": ") {
+            Some((head, tail)) if is_internal_token(tail.trim()) => text = head,
+            _ => return Some(text),
+        }
+    }
+}
+
+pub fn release_failed(why: &str) -> String {
+    if let Some(problem) = super::load_failure::Problem::of(why) {
+        return format!("Not released: {}.", problem.says().trim_end_matches('.'));
+    }
+    let cleaned = super::load_failure::in_words(why);
+    match readable_part(strip_engine_prefixes(&cleaned)) {
+        Some(readable) => format!("Not released: {readable}."),
+        None => {
+            "Not released: could not hand over this session; try again in a moment.".to_string()
+        }
+    }
 }
 
 pub fn release_refused(refusal: Option<Refusal>) -> String {

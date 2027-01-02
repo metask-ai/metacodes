@@ -36,6 +36,7 @@ const connection_gate = @import("connection_gate.zig");
 const ResponseStatus = @import("http_status.zig").ResponseStatus;
 const http_status = @import("http_status.zig");
 const http_connection = @import("http_connection.zig");
+const http_proxy = @import("http_proxy.zig");
 const no_redirects = http_status.no_redirects;
 const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
@@ -299,13 +300,18 @@ pub const BedrockClient = struct {
         // Owned here until a stream takes it: every failed attempt leaves it
         // for the next one.
         const placeholder_ids = try report.placeholder_ids.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(placeholder_ids);
+        var placeholder_ids_owned = true;
+        errdefer if (placeholder_ids_owned) self.allocator.free(placeholder_ids);
         model_error.noteReplayed(report.replayed());
         while (true) {
             var retry_hint = client_mod.RetryHint{};
             if (self.doStream(model, body, abort, placeholder_ids, &retry_hint)) |opened| {
+                placeholder_ids_owned = false;
                 var handle = opened;
+                errdefer handle.deinit();
                 handle.signed_thinking_sent = report.signed_thinking_sent;
+                const stream: *BedrockStream = @ptrCast(@alignCast(handle.ctx));
+                try stream.checkHtmlPortal();
                 return handle;
             } else |err| {
                 const policy = retry orelse return err;
@@ -362,7 +368,13 @@ pub const BedrockClient = struct {
         };
         defer secure.free(self.allocator, auth.value);
         self.observe_io.bind(&self.http_client);
-        req_ptr.* = http_connection.openRequestWithTimeout(&self.http_client, .POST, uri, .{
+        var proxy_diag: http_proxy.Diagnostic = .{};
+        const proxied = http_proxy.openClient(&self.http_client, uri, &proxy_diag) catch |err| {
+            return client_mod.requestProxyFailure("bedrock", rid, err, proxy_diag.variable);
+        };
+        errdefer http_proxy.releaseClient(proxied);
+        const transport = if (proxied) |p| &p.client else &self.http_client;
+        req_ptr.* = http_connection.openTransportRequestWithTimeout(transport, .POST, uri, .{
             .keep_alive = false,
             .redirect_behavior = no_redirects,
             // The body is read raw (`response.reader`), so ask for it
@@ -375,13 +387,13 @@ pub const BedrockClient = struct {
                 .{ .name = "accept", .value = "application/vnd.amazon.eventstream" },
                 .{ .name = auth.name, .value = auth.value },
             },
-        }, abort, client_mod.effectiveConnectTimeoutMs(self.stream_idle_timeout_ms, self.connect_timeout_ms)) catch |raw_err| {
+        }, abort, client_mod.effectiveConnectTimeoutMs(self.stream_idle_timeout_ms, self.connect_timeout_ms), proxied != null) catch |raw_err| {
             if (raw_err == error.Aborted or client_mod.cancelled(abort)) {
                 log.warnId("bedrock", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
                 return error.Aborted;
             }
             // errdefer destroys req_ptr; req_ptr.* was never initialized.
-            return client_mod.requestSetupFailure("bedrock", rid, raw_err);
+            return client_mod.requestSetupFailureVia("bedrock", rid, proxied, raw_err);
         };
         // Ask the server to keep the connection open; `keep_alive = false`
         // still closes it once the answer is read (#573).
@@ -446,11 +458,11 @@ pub const BedrockClient = struct {
         self.abort_registry.setIdleLimit(req_ptr, client_mod.bodyIdleLimitMs(self.stream_body_idle_timeout_ms, self.stream_idle_timeout_ms, self.maxTokensFor(model)), .sse);
         const content_kind = html_portal.classifyContentType(response.head.content_type, .bedrock);
         const heap = try self.allocator.create(BedrockStream);
-        errdefer self.allocator.destroy(heap);
         heap.* = .{
             .allocator = self.allocator,
             .image_placeholder_ids = image_placeholder_ids,
             .request = req_ptr,
+            .proxied_client = proxied,
             .response = response,
             .http_status = status.code,
             .content_kind = content_kind,
@@ -459,7 +471,6 @@ pub const BedrockClient = struct {
             .id = rid,
             .credential = client_mod.credentialPrint(auth.value),
         };
-        try heap.checkHtmlPortal();
         return heap.handle();
     }
 };
@@ -733,6 +744,7 @@ const ReasoningBlock = struct {
 const BedrockStream = struct {
     allocator: std.mem.Allocator,
     request: *http.Client.Request,
+    proxied_client: ?*http_proxy.ProxiedClient = null,
     response: http.Client.Response,
     transfer_buf: [8192]u8 = undefined,
     reader: ?*std.Io.Reader = null,
@@ -817,6 +829,7 @@ const BedrockStream = struct {
         if (self.abort_registry) |registry| registry.unregister(self.request);
         self.request.deinit();
         self.allocator.destroy(self.request);
+        http_proxy.releaseClient(self.proxied_client);
     }
 
     fn stalledVerdict(self: *BedrockStream) ?provider_mod.RequestAbortRegistry.Stall {
@@ -957,13 +970,24 @@ const BedrockStream = struct {
                     break;
                 };
             } else if (objectField(delta, "reasoningContent")) |reasoning| {
+                const text_opt = stringField(reasoning, "text");
+                const signature_opt = stringField(reasoning, "signature");
+                const redacted_opt = stringField(reasoning, "redactedContent");
+                const has_text = if (text_opt) |t| t.len > 0 else false;
+                const has_signature = if (signature_opt) |s| s.len > 0 else false;
+                const has_redacted = redacted_opt != null;
+                if (self.reasoningIndex(index)) |existing_i| {
+                    if (reasoningNeedsSplit(&self.reasoning.items[existing_i], has_text, has_signature, has_redacted)) {
+                        try self.finishReasoning(existing_i);
+                    }
+                }
                 const block = try self.reasoningBlock(index);
-                if (stringField(reasoning, "text")) |text| {
+                if (text_opt) |text| {
                     try block.text.appendSlice(self.allocator, text);
                     if (text.len > 0) try self.pushCopy(.thinking, text);
                 }
-                if (stringField(reasoning, "signature")) |signature| try block.signature.appendSlice(self.allocator, signature);
-                if (stringField(reasoning, "redactedContent")) |redacted| {
+                if (signature_opt) |signature| try block.signature.appendSlice(self.allocator, signature);
+                if (redacted_opt) |redacted| {
                     // Copy first: a failed copy leaves the old bytes owned once.
                     const owned = try self.allocator.dupe(u8, redacted);
                     if (block.redacted) |old| self.allocator.free(old);
@@ -1007,8 +1031,13 @@ const BedrockStream = struct {
         }
     }
 
+    fn reasoningIndex(self: *const BedrockStream, index: u64) ?usize {
+        for (self.reasoning.items, 0..) |r, i| if (r.index == index) return i;
+        return null;
+    }
+
     fn reasoningBlock(self: *BedrockStream, index: u64) !*ReasoningBlock {
-        for (self.reasoning.items) |*r| if (r.index == index) return r;
+        if (self.reasoningIndex(index)) |i| return &self.reasoning.items[i];
         // Reasoning that starts after the answer did is not at the head of
         // the message: it, and everything after it, stays out of the replay.
         if (self.content_started and !self.reasoning_cut) {
@@ -1087,6 +1116,14 @@ const BedrockStream = struct {
         return failure;
     }
 };
+
+fn reasoningNeedsSplit(block: *const ReasoningBlock, has_text: bool, has_signature: bool, has_redacted: bool) bool {
+    const has_content = block.text.items.len > 0 or block.signature.items.len > 0 or block.redacted != null;
+    if (has_redacted and has_content) return true;
+    if (has_text and (block.signature.items.len > 0 or block.redacted != null)) return true;
+    if (has_signature and block.redacted != null) return true;
+    return false;
+}
 
 fn freeReasoningBlock(allocator: std.mem.Allocator, r: *ReasoningBlock) void {
     r.text.deinit(allocator);
@@ -1361,7 +1398,7 @@ test "BedrockClient: aborting during stalled DNS resolution returns Aborted prom
 
     var io_rt = platform.signal.threadedIo(a, .{});
     defer io_rt.deinit();
-    var client = BedrockClient.init(a, io_rt.io(), "sk-loopback-test-only", "us.anthropic.claude-sonnet-4-6", "http://stalled.invalid");
+    var client = BedrockClient.init(a, io_rt.io(), "sk-loopback-test-only", "us.anthropic.claude-sonnet-4-6", "http://stalled.localhost");
     defer client.deinit();
 
     var err_capture: model_error.Capture = .{};
@@ -1405,4 +1442,126 @@ test "BedrockClient: aborting during stalled DNS resolution returns Aborted prom
         if (waited_ms >= 10_000) return error.TestUnexpectedResult;
         try io_rt.io().sleep(.fromMilliseconds(5), .awake);
     }
+}
+
+fn testStreamReasoningItems(allocator: std.mem.Allocator, events: []const [2][]const u8) ![][]u8 {
+    var stream: BedrockStream = .{
+        .allocator = allocator,
+        .request = undefined,
+        .response = undefined,
+        .id = log.genRequestId(),
+        .credential = null,
+    };
+    defer {
+        for (stream.queue.items) |ev| freeEvent(allocator, ev);
+        stream.queue.deinit(allocator);
+        for (stream.tools.items) |*t| {
+            allocator.free(t.id);
+            allocator.free(t.name);
+            t.input.deinit(allocator);
+        }
+        stream.tools.deinit(allocator);
+        for (stream.reasoning.items) |*r| freeReasoningBlock(allocator, r);
+        stream.reasoning.deinit(allocator);
+    }
+    for (events) |event| {
+        const frame = try event_stream.encodeEvent(allocator, event[0], event[1]);
+        defer allocator.free(frame);
+        try stream.handleFrame(frame);
+    }
+    var items: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (items.items) |item| allocator.free(item);
+        items.deinit(allocator);
+    }
+    for (stream.queue.items) |ev| {
+        if (ev == .reasoning_item) {
+            try items.append(allocator, try allocator.dupe(u8, ev.reasoning_item));
+        }
+    }
+    return items.toOwnedSlice(allocator);
+}
+
+fn freeTestReasoningItems(allocator: std.mem.Allocator, items: [][]u8) void {
+    for (items) |item| allocator.free(item);
+    allocator.free(items);
+}
+
+test "BedrockStream: consecutive signed reasoning blocks on the same index stay separate" {
+    const a = testing.allocator;
+    const items = try testStreamReasoningItems(a, &.{
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"first\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-1\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"second\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-2\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+    });
+    defer freeTestReasoningItems(a, items);
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expect(std.mem.startsWith(u8, items[0], REASONING_ITEM_PREFIX));
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
+    try testing.expect(std.mem.startsWith(u8, items[1], REASONING_ITEM_PREFIX));
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"second\",\"signature\":\"SIG-2\"}}}", items[1][REASONING_ITEM_PREFIX.len..]);
+}
+
+test "BedrockStream: signed reasoning blocks separated by contentBlockStop stay separate" {
+    const a = testing.allocator;
+    const items = try testStreamReasoningItems(a, &.{
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"first\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-1\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"second\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-2\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+    });
+    defer freeTestReasoningItems(a, items);
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"second\",\"signature\":\"SIG-2\"}}}", items[1][REASONING_ITEM_PREFIX.len..]);
+}
+
+test "BedrockStream: signed reasoning blocks on distinct indexes stay separate" {
+    const a = testing.allocator;
+    const items = try testStreamReasoningItems(a, &.{
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"first\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-1\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":1,\"delta\":{\"reasoningContent\":{\"text\":\"second\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":1,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-2\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":1}" },
+    });
+    defer freeTestReasoningItems(a, items);
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"second\",\"signature\":\"SIG-2\"}}}", items[1][REASONING_ITEM_PREFIX.len..]);
+}
+
+test "BedrockStream: redacted reasoning after a signed block on the same index keeps both" {
+    const a = testing.allocator;
+    const items = try testStreamReasoningItems(a, &.{
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"first\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-1\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"redactedContent\":\"RED-1\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+    });
+    defer freeTestReasoningItems(a, items);
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
+    try testing.expectEqualStrings("{\"redactedContent\":\"RED-1\"}}", items[1][REASONING_ITEM_PREFIX.len..]);
+}
+
+test "BedrockStream: multi-chunk signature stays on the first block before the next block starts" {
+    const a = testing.allocator;
+    const items = try testStreamReasoningItems(a, &.{
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"first\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"1\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"second\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-2\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+    });
+    defer freeTestReasoningItems(a, items);
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"second\",\"signature\":\"SIG-2\"}}}", items[1][REASONING_ITEM_PREFIX.len..]);
 }

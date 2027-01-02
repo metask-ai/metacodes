@@ -408,11 +408,13 @@ fn verifiedConclusion(ctx: *const ToolContext, kg: *KgClient, node_id: u64, conc
     const id = std.fmt.bufPrint(&idbuf, "kg-{d}", .{node_id}) catch unreachable;
     const passed = (try requirePassedVerification(ctx, id, text)) orelse return ctx.allocator.dupe(u8, conclusion);
     defer passed.verification.deinit();
+    const sanitized_output = try task_verification.sanitizeOutput(ctx.allocator, passed.output);
+    defer ctx.allocator.free(sanitized_output);
     return std.fmt.allocPrint(ctx.allocator, "{s}\ncriteria: {s}\ncommand: {s}\nexit code: 0\noutput: {s}", .{
         conclusion,
         passed.verification.value.criteria,
         passed.verification.value.command,
-        passed.output,
+        sanitized_output,
     });
 }
 
@@ -993,7 +995,11 @@ const KgTaskEdit = struct {
         if (!self.changesGraph()) return;
         const lifecycle = kg.taskStatus(node_id) catch return error.TaskNotFound;
         if (lifecycle == .completed or lifecycle == .failed) {
-            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Task kg-{d} is already {s}; its subject, description, verification and dependencies can no longer change.", .{ node_id, @tagName(lifecycle) });
+            if (ctx.preview.task_verification) {
+                common.setErrorDetail(ctx.error_detail, ctx.allocator, "Task kg-{d} is already {s}; its subject, description, verification and dependencies can no longer change.", .{ node_id, @tagName(lifecycle) });
+            } else {
+                common.setErrorDetail(ctx.error_detail, ctx.allocator, "Task kg-{d} is already {s}; its subject, description and dependencies can no longer change.", .{ node_id, @tagName(lifecycle) });
+            }
             return error.TaskAlreadyClosed;
         }
         for ([_][]const u64{ self.blocks, self.blocked_by }) |dependencies| {
@@ -1023,7 +1029,11 @@ const KgTaskEdit = struct {
             subject;
         const text = try taskTextWith(arena, body, self.verification, stored.encoded);
         kg.updateTaskText(node_id, text) catch |e| {
-            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Updating the text of kg-{d} failed ({s}): {s}. Nothing was changed. Status and dependencies can still be updated without subject, description and verification; to change those, create a new task and close this one.", .{ node_id, @errorName(e), kg.detail() });
+            if (ctx.preview.task_verification) {
+                common.setErrorDetail(ctx.error_detail, ctx.allocator, "Updating the text of kg-{d} failed ({s}): {s}. Nothing was changed. Status and dependencies can still be updated without subject, description and verification; to change those, create a new task and close this one.", .{ node_id, @errorName(e), kg.detail() });
+            } else {
+                common.setErrorDetail(ctx.error_detail, ctx.allocator, "Updating the text of kg-{d} failed ({s}): {s}. Nothing was changed. Status and dependencies can still be updated without subject and description; to change those, create a new task and close this one.", .{ node_id, @errorName(e), kg.detail() });
+            }
             return error.KgUpdateFailed;
         };
         self.description = std.mem.trimStart(u8, text[subject.len..], "\n");
@@ -1088,16 +1098,20 @@ fn updateKgTask(ctx: *const ToolContext, node_id_str: []const u8, args: []const 
     if (status) |value| {
         if (!std.mem.eql(u8, value, "failed") and TaskStatus.fromString(value) == null) return error.InvalidStatus;
     } else if (!edit.changesAnything()) {
-        common.setErrorDetail(ctx.error_detail, ctx.allocator, "Give a status (pending, in_progress, completed, failed or deleted) or a field to change (subject, description, verification, activeForm, addBlocks, addBlockedBy). owner is set by claiming the task.", .{});
+        if (ctx.preview.task_verification) {
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Give a status (pending, in_progress, completed, failed or deleted) or a field to change (subject, description, verification, activeForm, addBlocks, addBlockedBy). owner is set by claiming the task.", .{});
+        } else {
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Give a status (pending, in_progress, completed, failed or deleted) or a field to change (subject, description, activeForm, addBlocks, addBlockedBy). owner is set by claiming the task.", .{});
+        }
         return error.InvalidStatus;
     }
 
     try edit.applyToGraph(ctx, kg, node_id);
+    if (!closing) edit.applyToMirror(ctx, node_id);
     const response = if (status) |value|
         try setKgTaskStatus(ctx, kg, node_id, value, args)
     else
         try ctx.allocator.dupe(u8, "{\"ok\":true,\"updated\":true}");
-    if (!closing) edit.applyToMirror(ctx, node_id);
     if (status == null) noteTasksChanged(ctx);
     return if (edit.owner == null) response else try reportOwnerNotApplied(ctx, response);
 }

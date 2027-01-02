@@ -150,15 +150,27 @@ pub fn occupancy(core_runtime: *AgentRuntime, outbox: *Outbox, request_json: []c
     const arena = arena_state.allocator();
     const request = try provider.parse(OccupancyRequest, arena, request_json, failure);
     if (request.session_ids.len > MAX_SESSIONS) return provider.invalid(failure, "too_many_sessions", &.{});
-    const cwd = try saved.canonicalCwd(arena, request.cwd, failure);
+    _ = try saved.lexicalCwd(arena, request.cwd, failure);
     const root = try saved.stateRoot(failure);
+    var valid_ids: std.ArrayList(SessionId) = .empty;
+    var all_valid = request.session_ids.len > 0;
+    for (request.session_ids) |text| {
+        if (publicId(text)) |id| {
+            valid_ids.append(arena, id) catch return auth.outOfMemory(failure);
+        } else {
+            all_valid = false;
+            break;
+        }
+    }
+    const lookup_ids: []const SessionId = if (all_valid) valid_ids.items else &.{};
+    const hashes = try saved.resolveLookupHashes(arena, root, request.cwd, lookup_ids, .existing_or_deleted, failure);
     const own_requests = outbox.snapshot();
     var out = Writer.init();
     defer out.deinit();
     out.raw("{\"sessions\":[") catch return auth.outOfMemory(failure);
     for (request.session_ids, 0..) |text, index| {
         if (index != 0) out.raw(",") catch return auth.outOfMemory(failure);
-        writeSession(&out, arena, core_runtime, own_requests.slice(), root, cwd.raw, text) catch return auth.outOfMemory(failure);
+        writeSession(&out, arena, core_runtime, own_requests.slice(), root, hashes, text) catch return auth.outOfMemory(failure);
     }
     out.raw("]}") catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
@@ -170,15 +182,15 @@ fn writeSession(
     core_runtime: *AgentRuntime,
     own_requests: []const RequestId,
     root: transcript.StateRoot,
-    cwd: []const u8,
+    hashes: transcript.CwdHashes,
     text: []const u8,
 ) !void {
     try out.raw("{\"session_id\":");
     try out.string(text);
     const id = publicId(text) orelse return out.raw(",\"exists\":false,\"deleted\":false}");
-    const found = try transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, saved.legacyRoot(), cwd, id) orelse {
+    const found = try transcript.resolveExistingSessionDirForHashes(arena, root, saved.legacyRoot(), hashes, id) orelse {
         try out.raw(",\"exists\":false,\"deleted\":");
-        try out.boolean(try transcript.isDeletionComplete(arena, root, cwd, id));
+        try out.boolean(try transcript.isDeletionCompleteForHashes(arena, root, hashes, id));
         return out.raw("}");
     };
     const seen = Seen.of(core_runtime, found.path, id);
@@ -236,12 +248,14 @@ pub fn requestHandoff(core_runtime: *AgentRuntime, outbox: *Outbox, request_json
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(HandoffRequest, arena, request_json, failure);
-    const cwd = try saved.canonicalCwd(arena, request.cwd, failure);
+    _ = try saved.lexicalCwd(arena, request.cwd, failure);
     const root = try saved.stateRoot(failure);
-    const id = publicId(request.session_id) orelse return saved.sessionNotFound(failure, request.session_id);
-    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, saved.legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
+    const id = publicId(request.session_id) orelse {
+        _ = try saved.canonicalCwd(arena, request.cwd, failure);
         return saved.sessionNotFound(failure, request.session_id);
-    const dir = found.path;
+    };
+    const lookup = try saved.resolveSessionLexicalFirst(arena, root, request.cwd, id, failure);
+    const dir = lookup.found.path;
     switch (request.action) {
         .cancel => {
             const sent = RequestId.fromSlice(request.request_id orelse "") orelse

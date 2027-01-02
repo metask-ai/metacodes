@@ -15,7 +15,9 @@ fn defaultOpener(os_tag: std.Target.Os.Tag) []const u8 {
 }
 
 pub fn open(allocator: std.mem.Allocator, url: []const u8) !void {
-    const opener = if (std.c.getenv("BROWSER")) |b| std.mem.span(b) else defaultOpener(builtin.os.tag);
+    const opener_owned = try paths.envUtf8(allocator, "BROWSER");
+    defer if (opener_owned) |value| allocator.free(value);
+    const opener = opener_owned orelse defaultOpener(builtin.os.tag);
     const env_path = "/usr/bin/env";
     const env_z = try allocator.dupeZ(u8, env_path);
     defer allocator.free(env_z);

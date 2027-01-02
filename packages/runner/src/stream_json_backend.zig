@@ -88,6 +88,7 @@ const PendingTail = struct {
 pub const StreamJsonBackend = struct {
     allocator: std.mem.Allocator,
     sink: Sink,
+    abort: ?*const @import("metacodes-internal").util.abort.AbortSignal = null,
     mutex: Mutex = .{},
     /// 上一个 text/thinking 增量末尾没凑齐的多字节字符(见文件头"UTF-8 纪律")。
     pending: ?PendingTail = null,
@@ -173,10 +174,16 @@ pub const StreamJsonBackend = struct {
                 "{{\"type\":\"turn_end\",\"turn\":{d},\"tool_calls\":{d}}}\n",
                 .{ d.turn, d.tool_calls },
             ),
-            .diag_run_end => |d| try w.print(
-                "{{\"type\":\"run_end\",\"turns\":{d},\"tool_calls\":{d},\"stop_reason\":\"{s}\"}}\n",
-                .{ d.turns, d.tool_calls, d.stop_reason_name },
-            ),
+            .diag_run_end => |d| {
+                const stop_reason_name = if (std.mem.eql(u8, d.stop_reason_name, "aborted"))
+                    if (self.abort) |sig| if (sig.reason() == .timeout) "timeout" else d.stop_reason_name else d.stop_reason_name
+                else
+                    d.stop_reason_name;
+                try w.print(
+                    "{{\"type\":\"run_end\",\"turns\":{d},\"tool_calls\":{d},\"stop_reason\":\"{s}\"}}\n",
+                    .{ d.turns, d.tool_calls, stop_reason_name },
+                );
+            },
             .context_warning => |c| try w.print(
                 "{{\"type\":\"context_warning\",\"current_tokens\":{d},\"auto_compact_threshold\":{d}}}\n",
                 .{ c.current_tokens, c.auto_compact_threshold },
@@ -191,6 +198,11 @@ pub const StreamJsonBackend = struct {
             // 消费者:按 `index` 把 `text` 行归段,收到本行后按 `disposition` 处置
             // (`discarded` → 丢弃该段已缓冲字节;`final`+`continued` 同 `group` 拼成答案)。
             // 增量 type,按本文件头的前向兼容约定,老消费者按 type 过滤即可无视。
+            .notification => |n| {
+                try w.writeAll("{\"type\":\"notification\",\"message\":");
+                try util_json.writeJsonString(w, n.message);
+                try w.writeAll("}\n");
+            },
             .output_segment_begin => |seg| try w.print(
                 "{{\"type\":\"output_segment_begin\",\"index\":{d},\"turn\":{d},\"group\":{d}}}\n",
                 .{ seg.index, seg.turn, seg.group },
@@ -801,6 +813,23 @@ test "incompleteUtf8Tail: 只悬挂合法但不完整的序列前缀" {
             );
         }
     }
+}
+
+test "StreamJsonBackend: notification emits properly escaped JSON line" {
+    const a = std.testing.allocator;
+    var cap = CaptureSink{ .allocator = a };
+    defer cap.buf.deinit(a);
+    var sjb = StreamJsonBackend.init(a, cap.sink());
+    const be = sjb.backend();
+    const message = "image limit: omitted \"a\\b\"\nline2\t\x01";
+    be.emit(be.ctx, .single, .{ .notification = .{ .message = message } });
+    try expectStrictNdjson(a, cap.buf.items);
+    const trimmed = std.mem.trimEnd(u8, cap.buf.items, "\n");
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, trimmed, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("notification", obj.get("type").?.string);
+    try std.testing.expectEqualStrings(message, obj.get("message").?.string);
 }
 
 test "StreamJsonBackend: wait_notice, retry_notice, retry_attempt serialize as strict NDJSON without corrupting pending UTF-8" {

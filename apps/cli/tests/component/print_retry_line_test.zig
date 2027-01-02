@@ -783,3 +783,128 @@ test "L2 headless.run -p --json --stream-json emits wait_notice NDJSON lines for
     try testing.expect(inactive >= 1);
     try testing.expect(saw_result);
 }
+
+test "L2 headless.resumeSuspended --resume-response --json --stream-json emits stream events and single final result" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var env: InProcEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena_state.allocator();
+    const sid: [:0]const u8 = "0123456789abcdef01234571";
+    const answer_json: [:0]const u8 = "{\"answers\":{\"Favorite color?\":\"Blue\"}}";
+
+    const state_z = try env.makeStateDir("resume-stream-wait");
+    {
+        var ask_server = try harness.MockServer.startCassette(&.{ASK_SSE}, 0);
+        defer ask_server.stop();
+        var io_rt = psignal.threadedIo(std.heap.c_allocator, .{});
+        defer io_rt.deinit();
+        const app = try initHeadlessApp(a, std.heap.c_allocator, io_rt.io(), state_z, ask_server, &.{ "--suspendable", "--session", sid.ptr, "-p", "ask" });
+        defer app.deinit();
+        var cap = try StdioCapture.begin(a, env.root, "suspend-stream-wait");
+        defer cap.restore();
+        const code = try runner.headless.run(app, std.heap.c_allocator, "ask", null, false, null);
+        cap.restore();
+        try testing.expectEqual(@as(u8, 2), code);
+    }
+
+    var slow_server = try harness.MockServer.startCassetteDelayedBurst(&.{DONE_SSE}, 0, DONE_SSE_PREFIX.len, 1100);
+    defer slow_server.stop();
+    slow_server.gateResponseAt(0);
+
+    const out = blk: {
+        var io_rt = psignal.threadedIo(std.heap.c_allocator, .{});
+        defer io_rt.deinit();
+        const app = try initHeadlessApp(
+            a,
+            std.heap.c_allocator,
+            io_rt.io(),
+            state_z,
+            slow_server,
+            &.{ "--resume-response", answer_json.ptr, "--session", sid.ptr, "--json", "--stream-json" },
+        );
+        defer app.deinit();
+        app.api_client.abort_registry.wait_tuning = .{
+            .head_notice_ms = 80,
+            .body_notice_ms = 80,
+            .repeat_interval_ms = 180,
+            .outage_debounce_ms = 2_000,
+            .recovery_note_ms = 30_000,
+        };
+        var cap = try StdioCapture.begin(a, env.root, "resume-stream-wait");
+        defer cap.restore();
+        var waiter_ctx = HeadGateWaiter{
+            .server = slow_server,
+            .watch_path = cap.out_path,
+            .needle = "\"kind\":\"waiting_head\"",
+            .min_count = 2,
+        };
+        const waiter = try std.Thread.spawn(.{}, HeadGateWaiter.run, .{&waiter_ctx});
+        const run_res = runner.headless.resumeSuspended(app, std.heap.c_allocator, answer_json, true);
+        waiter_ctx.finish(waiter);
+        const code = try run_res;
+        const captured = try cap.readAll(a);
+        try testing.expectEqual(@as(u8, 0), code);
+        break :blk captured;
+    };
+
+    const err_counts = try countWaitStderrLines(out.stderr);
+    try testing.expectEqual(@as(usize, 0), err_counts.head);
+    try testing.expectEqual(@as(usize, 0), err_counts.body);
+
+    var head_active: usize = 0;
+    var body_active: usize = 0;
+    var inactive: usize = 0;
+    var saw_turn_begin = false;
+    var saw_text = false;
+    var saw_run_end = false;
+    var result_count: usize = 0;
+    var last_type: []const u8 = "";
+    var last_seq: i64 = 0;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.stdout, "\n"), '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const kind = (obj.get("type") orelse return error.MissingField).string;
+        last_type = try a.dupe(u8, kind);
+        if (std.mem.eql(u8, kind, "turn_begin")) {
+            saw_turn_begin = true;
+        } else if (std.mem.eql(u8, kind, "wait_notice")) {
+            const seq = (obj.get("seq") orelse return error.MissingField).integer;
+            try testing.expect(seq > last_seq);
+            last_seq = seq;
+            const active = (obj.get("active") orelse return error.MissingField).bool;
+            const wk = (obj.get("kind") orelse return error.MissingField).string;
+            if (active) {
+                if (std.mem.eql(u8, wk, "waiting_head")) head_active += 1;
+                if (std.mem.eql(u8, wk, "waiting_body")) body_active += 1;
+            } else {
+                inactive += 1;
+            }
+        } else if (std.mem.eql(u8, kind, "text")) {
+            if (std.mem.indexOf(u8, (obj.get("text") orelse return error.MissingField).string, "resumed-reply-marker") != null) {
+                saw_text = true;
+            }
+        } else if (std.mem.eql(u8, kind, "run_end")) {
+            saw_run_end = true;
+        } else if (std.mem.eql(u8, kind, "result")) {
+            result_count += 1;
+            try testing.expectEqualStrings("end_turn", (obj.get("stop_reason") orelse return error.MissingField).string);
+            try testing.expectEqualStrings("resumed-reply-marker", (obj.get("text") orelse return error.MissingField).string);
+        }
+    }
+    errdefer std.debug.print(
+        "resume-stream head={d} body={d} inactive={d} result_count={d} last={s} reqs={d}\nstdout:\n{s}\nstderr:\n{s}\n",
+        .{ head_active, body_active, inactive, result_count, last_type, slow_server.requestCount(), out.stdout, out.stderr },
+    );
+    try testing.expect(saw_turn_begin);
+    try testing.expect(head_active >= 2);
+    try testing.expect(body_active >= 2);
+    try testing.expect(inactive >= 1);
+    try testing.expect(saw_text);
+    try testing.expect(saw_run_end);
+    try testing.expectEqual(@as(usize, 1), result_count);
+    try testing.expectEqualStrings("result", last_type);
+}

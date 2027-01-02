@@ -29,6 +29,7 @@ pub const Outputs = struct {
     test_ids_check_cmd: *std.Build.Step.Run,
     exit_console_restore_test_cmd: *std.Build.Step.Run,
     windows_path_env_test_cmd: *std.Build.Step.Run,
+    tui_l10n_test_cmd: *std.Build.Step.Run,
 };
 
 pub fn add(b: *std.Build, inputs: Inputs) Outputs {
@@ -229,6 +230,17 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     spawn_serial_step.dependOn(&addTestRunArtifact(b, spawn_serial_unit).step);
     spawn_serial_step.dependOn(spawn_serial_wired);
     units_test_step.dependOn(spawn_serial_step);
+    const git_env_unit = addRecordedTest(b, .{
+        .name = "test-git-env-unit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build/test_git_env.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const git_env_step = b.step("test:git-env", "Test stripping external Git repository and shim variables from test runs");
+    git_env_step.dependOn(&addTestRunArtifact(b, git_env_unit).step);
+    units_test_step.dependOn(git_env_step);
     const test_ids_check_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "scripts/test_ids.py",
@@ -323,6 +335,16 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const windows_path_env_test_step = b.step("test:windows-path-env", "Test that path environment variables are read through platform.paths");
     windows_path_env_test_step.dependOn(&windows_path_env_test_cmd.step);
     units_test_step.dependOn(&windows_path_env_test_cmd.step);
+    const tui_l10n_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_tui_l10n_discipline",
+        "-v",
+    });
+    const tui_l10n_test_step = b.step("test:tui-l10n", "Test that the terminal interface's message tables agree and moved text stays in them");
+    tui_l10n_test_step.dependOn(&tui_l10n_test_cmd.step);
+    units_test_step.dependOn(&tui_l10n_test_cmd.step);
     const install_ps1_json_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "-m",
@@ -348,6 +370,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .test_ids_check_cmd = test_ids_check_cmd,
         .exit_console_restore_test_cmd = exit_console_restore_test_cmd,
         .windows_path_env_test_cmd = windows_path_env_test_cmd,
+        .tui_l10n_test_cmd = tui_l10n_test_cmd,
     };
 }
 

@@ -482,6 +482,35 @@
       }
     ]
   },
+  "transcript_list_sessions_all": {
+    "project_dir": "/home/me/.metask/sessions/projects/9f2c4e1a0b3d5c7e",
+    "sessions": [
+      {
+        "session_id": "0196b2c0a1f2000000000001",
+        "display_label": "fix the flaky test",
+        "title": "fix the flaky test",
+        "title_guess": "fix the flaky test",
+        "auto_title": "",
+        "custom_title": "",
+        "title_source": "guess",
+        "model": "claude-sonnet-4-5",
+        "created_at_ms": 1767225600000,
+        "last_modified_ns": 1767225600000000000,
+        "message_count": 4,
+        "byte_size": 4096,
+        "archived": false,
+        "format_version": 1,
+        "writer_product": "metacodes",
+        "creator_product": "metacodes",
+        "kernel_version": "0.18.2-dev",
+        "folder": "/work/repo",
+        "folder_source": "recorded",
+        "in_current_folder": true
+      }
+    ],
+    "truncated": false,
+    "unreadable_folders": 0
+  },
   "transcript_resolve_session_id": {
     "session_id": "0196b2c0a1f2000000000001",
     "display_label": "fix the flaky test",
@@ -698,6 +727,11 @@
   "session_handoff_not_ready": {
     "ready": false,
     "reason": "background_job"
+  },
+  "session_handoff_not_ready_unsaved": {
+    "ready": false,
+    "reason": "background_job",
+    "turn_unsaved": true
   },
   "session_handoff_confirm_synced": {
     "synced": true,

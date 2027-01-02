@@ -30,7 +30,7 @@
 //!     inline_data part,issue #10;图像 **tool_result**(Read 工具)也已做——Gemini 3 系发
 //!     官方 multimodal functionResponse,旧世代发同级 inline_data part,见
 //!     serializeGeminiContent;图像输出/其它媒体仍未做。)
-//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明了 gemini 方言时,`--max-tokens` 和 run policy 的 max_tokens override 作为 `maxOutputTokens` 外发原值并作请求预算;没声明的路由不接这个覆盖值。Host 声明和 8192 默认只进本地预算,从不外发;context window 取 Host 声明,再按 ModelContext 解析,未命中以 1M 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
+//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明了 gemini 方言时,`--max-tokens` 和 run policy 的 max_tokens override 作为 `maxOutputTokens` 外发原值并作请求预算;未显式指定且无 Host 声明时,catalog 的输出上限,或已核实内置 profile 的输出上限(后者只在请求地址是该厂商的官方端点时)按 `min(limit, window / 2)` 外发并作请求预算。没声明的路由、非官方端点上的内置型号、未知模型和 Host 声明只进本地预算,从不外发;context window 按 Host 声明 > ModelContext > catalog > 已核实内置 profile > 1M 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
 //!
 //! 取舍登记:keep_alive=false(每请求新连接)——牺牲真后端连接池(省 TLS 握手)换稳定性;
 //! 流式请求被长流独占,池化收益本就小,且当前 per-job client 用法几乎不复用连接。
@@ -42,6 +42,7 @@ const connection_gate = @import("connection_gate.zig");
 const ResponseStatus = @import("http_status.zig").ResponseStatus;
 const http_status = @import("http_status.zig");
 const http_connection = @import("http_connection.zig");
+const http_proxy = @import("http_proxy.zig");
 const no_redirects = http_status.no_redirects;
 const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
@@ -66,6 +67,7 @@ const error_class = @import("error_class.zig");
 const secure = @import("metacodes-base").util.secure;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const model_context_mod = @import("model_context.zig");
+const model_limits_mod = @import("model_limits.zig");
 
 const StreamEvent = api_stream.StreamEvent;
 const StreamHandle = api_stream.StreamHandle;
@@ -294,20 +296,40 @@ pub const GeminiClient = struct {
         return cast(ctx).outputBudgetFor(model).tokens;
     }
     pub fn outputBudgetFor(self: *const GeminiClient, model: []const u8) request_overrides.OutputBudget {
-        return .resolve(
-            request_overrides.geminiOutputLimitField(self.declared_dialect.vendorFor(self.model, model)),
+        const vendor = self.declared_dialect.vendorFor(self.model, model);
+        const field = request_overrides.geminiOutputLimitField(vendor);
+        const builtin = self.builtinLimitsFor(model, vendor);
+        const window = self.windowForWithBuiltin(model, builtin);
+        return model_limits_mod.resolveOutputBudget(
+            field,
             self.max_tokens_override,
-            self.host_capabilities.maxTokensFor(model),
+            self.host_capabilities,
+            if (self.catalog) |*catalog| catalog else null,
+            builtin,
+            window,
             self.max_tokens,
+            model,
+        );
+    }
+    fn builtinLimitsFor(self: *const GeminiClient, model: []const u8, vendor: ?dialect_mod.Vendor) model_limits_mod.KnownLimits {
+        return model_limits_mod.builtinProfileLimits(vendor, self.declared_dialect.request_profile, .gemini_generate_content, model, self.base_url);
+    }
+    fn windowForWithBuiltin(self: *const GeminiClient, model: []const u8, builtin: model_limits_mod.KnownLimits) context_pressure.Window {
+        return model_limits_mod.resolveWindow(
+            self.host_capabilities,
+            self.model_context,
+            if (self.catalog) |*catalog| catalog else null,
+            builtin,
+            self.context_window,
+            model,
         );
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         return cast(ctx).windowFor(model).tokens();
     }
     fn windowFor(self: *const GeminiClient, model: []const u8) context_pressure.Window {
-        if (self.host_capabilities.maxInputTokensFor(model)) |declared| return .{ .host_declared = declared };
-        if (self.model_context) |mc| if (mc.windowFor(model)) |w| return .{ .estimated = w };
-        return .{ .estimated = self.context_window };
+        const vendor = self.declared_dialect.vendorFor(self.model, model);
+        return self.windowForWithBuiltin(model, self.builtinLimitsFor(model, vendor));
     }
     fn pOutputReserveFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
@@ -410,10 +432,16 @@ pub const GeminiClient = struct {
         // Owned here until a stream takes it: every failed attempt leaves it
         // for the next one.
         const placeholder_ids = try report.placeholder_ids.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(placeholder_ids);
+        var placeholder_ids_owned = true;
+        errdefer if (placeholder_ids_owned) self.allocator.free(placeholder_ids);
         while (true) {
             var retry_hint = client_mod.RetryHint{};
-            if (self.doStream(model, body, abort, placeholder_ids, generation_tokens, &retry_hint)) |handle| {
+            if (self.doStream(model, body, abort, placeholder_ids, generation_tokens, &retry_hint)) |opened| {
+                placeholder_ids_owned = false;
+                var handle = opened;
+                errdefer handle.deinit();
+                const stream: *GeminiStream = @ptrCast(@alignCast(handle.ctx));
+                try stream.checkHtmlPortal();
                 return handle;
             } else |err| {
                 const policy = retry orelse return err;
@@ -427,8 +455,7 @@ pub const GeminiClient = struct {
     fn doStream(self: *GeminiClient, model: []const u8, body: []const u8, abort: ?*const AbortSignal, image_placeholder_ids: []const []const u8, generation_tokens: u32, retry_hint: *client_mod.RetryHint) !StreamHandle {
         const rid = log.genRequestId();
         model_error.noteSend(body);
-        // {base}/v1beta/models/{model}:streamGenerateContent?alt=sse
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/v1beta/models/{s}:streamGenerateContent?alt=sse", .{ self.base_url, model });
+        const url = try streamGenerateContentUrl(self.allocator, self.base_url, model);
         defer self.allocator.free(url);
         log.infoId("gemini", rid, "POST {s} body_bytes={d} cache_mode={s}", .{ url, body.len, cache.modeFor(.gemini).label() });
         const uri = std.Uri.parse(url) catch return error.InvalidUrl;
@@ -446,7 +473,13 @@ pub const GeminiClient = struct {
         };
         defer secure.free(self.allocator, auth.value);
         self.observe_io.bind(&self.http_client);
-        req_ptr.* = http_connection.openRequestWithTimeout(&self.http_client, .POST, uri, .{
+        var proxy_diag: http_proxy.Diagnostic = .{};
+        const proxied = http_proxy.openClient(&self.http_client, uri, &proxy_diag) catch |err| {
+            return client_mod.requestProxyFailure("gemini", rid, err, proxy_diag.variable);
+        };
+        errdefer http_proxy.releaseClient(proxied);
+        const transport = if (proxied) |p| &p.client else &self.http_client;
+        req_ptr.* = http_connection.openTransportRequestWithTimeout(transport, .POST, uri, .{
             // 每请求独立连接:不复用 pooled 连接，避免"干净 EOF→连接入池→复用已弃连接
             // →HttpConnectionClosing"；process-wide connection_gate 负责限制握手洪峰。
             .keep_alive = false,
@@ -461,13 +494,13 @@ pub const GeminiClient = struct {
                 .{ .name = "content-type", .value = "application/json" },
                 .{ .name = auth.name, .value = auth.value },
             },
-        }, abort, client_mod.effectiveConnectTimeoutMs(self.stream_idle_timeout_ms, self.connect_timeout_ms)) catch |raw_err| {
+        }, abort, client_mod.effectiveConnectTimeoutMs(self.stream_idle_timeout_ms, self.connect_timeout_ms), proxied != null) catch |raw_err| {
             if (raw_err == error.Aborted or client_mod.cancelled(abort)) {
                 log.warnId("gemini", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
                 return error.Aborted;
             }
             // errdefer destroy(req_ptr);req_ptr.* 未初始化, 无需 deinit
-            return client_mod.requestSetupFailure("gemini", rid, raw_err);
+            return client_mod.requestSetupFailureVia("gemini", rid, proxied, raw_err);
         };
         // Ask the server to keep the connection open; `keep_alive = false`
         // still closes it once the answer is read (#573).
@@ -542,13 +575,13 @@ pub const GeminiClient = struct {
         // (create(GeminiStream) OOM),必须 deinit 它(否则泄漏 socket fd + 连接状态,非纯字节)。
         // errdefer LIFO:此 deinit 先跑、顶部 destroy 后跑 = 正确的 deinit()→destroy() 顺序。
         const heap = try self.allocator.create(GeminiStream);
-        errdefer self.allocator.destroy(heap);
         // create 成功 → 所有权转移给 GeminiStream(其 deinit 负责 req_ptr.deinit()+destroy);
         // 正常返回,两个 errdefer 都不触发。
         heap.* = .{
             .allocator = self.allocator,
             .image_placeholder_ids = image_placeholder_ids,
             .request = req_ptr,
+            .proxied_client = proxied,
             .response = response,
             .http_status = status.code,
             .content_kind = content_kind,
@@ -558,7 +591,6 @@ pub const GeminiClient = struct {
             .credential = client_mod.credentialPrint(auth.value),
             .signatures = &self.thought_signatures,
         };
-        try heap.checkHtmlPortal();
         return heap.handle();
     }
 };
@@ -567,6 +599,7 @@ pub const GeminiClient = struct {
 const GeminiStream = struct {
     allocator: std.mem.Allocator,
     request: *http.Client.Request,
+    proxied_client: ?*http_proxy.ProxiedClient = null,
     response: http.Client.Response,
     transfer_buf: [8192]u8 = undefined,
     line_overflow: std.ArrayList(u8) = .empty,
@@ -635,6 +668,7 @@ const GeminiStream = struct {
         if (self.abort_registry) |registry| registry.unregister(self.request);
         self.request.deinit();
         self.allocator.destroy(self.request);
+        http_proxy.releaseClient(self.proxied_client);
     }
 
     /// 注册表对这条请求的 stall 判定(null = 没被监视线程 shutdown 过,读错误另有原因)。
@@ -658,6 +692,8 @@ const GeminiStream = struct {
     fn ensureReader(self: *GeminiStream) anyerror!*std.Io.Reader {
         if (self.reader) |existing| return existing;
         const raw = http_connection.bodyReader(&self.response, &self.transfer_buf);
+        // 字节级续命:每次 recv 到字节就 touch(见 liveness_reader.zig)。
+        // 传输层字节只记"最近字节"时间戳;进展按非保活行续(下方)。
         const base_reader = if (self.abort_registry) |registry| blk: {
             self.liveness = liveness_reader.LivenessReader.init(raw, registry, self.request, &self.liveness_buf, .transport_only);
             break :blk &self.liveness.interface;
@@ -2029,7 +2065,7 @@ test "GeminiClient: aborting during stalled DNS resolution returns Aborted promp
 
     var io_rt = platform.signal.threadedIo(a, .{});
     defer io_rt.deinit();
-    var client = GeminiClient.init(a, io_rt.io(), "test-key", "gemini-2.5-flash", "http://stalled.invalid");
+    var client = GeminiClient.init(a, io_rt.io(), "test-key", "gemini-2.5-flash", "http://stalled.localhost");
     defer client.deinit();
 
     var err_capture: model_error.Capture = .{};
@@ -2308,4 +2344,73 @@ test "Gemini finishMessage and blockReasonMessage reach the recorded failure" {
     });
     try replayGeminiAbnormal(a, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"Blocked.\"}}\n\n", "SAFETY", "Blocked.");
     try replayGeminiAbnormal(a, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n", "SAFETY", "The model stopped before completing an answer (SAFETY).");
+}
+
+fn normalizedBaseUrl(base_url: []const u8) []const u8 {
+    var trimmed = std.mem.trimEnd(u8, base_url, "/");
+    const suffix = "/v1beta";
+    if (trimmed.len >= suffix.len and std.ascii.eqlIgnoreCase(trimmed[trimmed.len - suffix.len ..], suffix)) {
+        trimmed = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - suffix.len], "/");
+    }
+    return trimmed;
+}
+
+fn streamGenerateContentUrl(allocator: std.mem.Allocator, base_url: []const u8, model: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/v1beta/models/{s}:streamGenerateContent?alt=sse", .{ normalizedBaseUrl(base_url), model });
+}
+
+test "streamGenerateContentUrl strips trailing slashes and duplicate /v1beta" {
+    const a = std.testing.allocator;
+    const Case = struct { base: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .base = "https://generativelanguage.googleapis.com", .expected = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+        .{ .base = "https://generativelanguage.googleapis.com/", .expected = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+        .{ .base = "https://proxy.example/v1beta", .expected = "https://proxy.example/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+        .{ .base = "https://proxy.example/v1beta/", .expected = "https://proxy.example/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+        .{ .base = "https://proxy.example/prefix/V1BETA/", .expected = "https://proxy.example/prefix/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+        .{ .base = "https://proxy.example/notv1beta", .expected = "https://proxy.example/notv1beta/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+    }) |case| {
+        const got = try streamGenerateContentUrl(a, case.base, "gemini-2.5-pro");
+        defer a.free(got);
+        try std.testing.expectEqualStrings(case.expected, got);
+    }
+}
+
+test "serializeGeminiRequest synthesizes items for external array schemas and preserves complete schemas" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+    };
+    const missing_props = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        a,
+        "{\"tags\":{\"type\":\"array\"},\"opt\":{\"type\":[\"array\",\"null\"]}}",
+        .{},
+    )).object;
+    const tools = [_]json_mod.ToolDefinition{.{
+        .name = "ext_tool",
+        .description = "external",
+        .input_schema = .{ .type = "object", .properties = missing_props },
+    }};
+    const body = try serializeGeminiRequest(std.testing.allocator, &msgs, null, &tools, null, "gemini-2.5-pro", null, null);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tags\":{\"type\":\"array\",\"items\":{}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"opt\":{\"type\":[\"array\",\"null\"],\"items\":{}}") != null);
+
+    const complete_props = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        a,
+        "{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}",
+        .{},
+    )).object;
+    const complete_tools = [_]json_mod.ToolDefinition{.{
+        .name = "ext_tool",
+        .description = "external",
+        .input_schema = .{ .type = "object", .properties = complete_props },
+    }};
+    const complete_body = try serializeGeminiRequest(std.testing.allocator, &msgs, null, &complete_tools, null, "gemini-2.5-pro", null, null);
+    defer std.testing.allocator.free(complete_body);
+    try std.testing.expect(std.mem.indexOf(u8, complete_body, "\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}") != null);
 }

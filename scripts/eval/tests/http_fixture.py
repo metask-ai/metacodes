@@ -16,6 +16,7 @@ in blocking mode.
 
 from __future__ import annotations
 
+import socketserver
 from http.server import ThreadingHTTPServer
 
 DEFAULT_ACCEPT_TIMEOUT = 0.5
@@ -28,5 +29,8 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     accept_timeout = DEFAULT_ACCEPT_TIMEOUT
 
     def server_bind(self) -> None:
-        super().server_bind()
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
         self.socket.settimeout(self.accept_timeout)

@@ -107,14 +107,117 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 
 Node's `new Runtime()` takes `settings` (`RuntimeConfigV1.settings`) with the
 process-wide `RuntimeSettingsV1` fields `stateDir`, `sessionsDir`, `logLevel`,
-`logModules`, `logFile` and `logStderr`; the first Runtime that gives any of
-them decides them for the process. `sessionsDir` is also taken beside
-`settings`.
+`logModules`, `logFile`, `logStderr`, `modelPrices`, `installLayout`,
+`signalPolicy`, `telemetry`, `kgServiceExecutable` and `writerProduct`.
+Each price entry names a `model` and four rates in USD per million tokens
+as JavaScript numbers (`inputPerMtok`, `outputPerMtok`, `cacheReadPerMtok`
+and `cacheWritePerMtok`). Pass settings on the first Runtime. A later
+Runtime can repeat or omit them. Different settings fail with
+`INVALID_ARGUMENT` and leave the applied values intact. `sessionsDir` is
+also taken beside `settings`. See the [Node settings example](../sdk/node/README.md#state-directory-and-logging).
+
+`new Runtime({ progressUpdates: true })` enables the progress reminder
+after silent tool rounds. The default is `false`. This changes model requests
+and the model's progress notes appear as commentary.
 
 Node's `runtime.session()` takes `savedSessionId`
 (`SessionCreateConfigV1.saved_session_id`) to open a saved session and go on
 with it, and `runtime.readMessages()` reads one
 (`transcript->read_messages`).
+
+Node can move a saved session with
+`await runtime.exportSession({ cwd, session_id, dest_dir })` and
+`await runtime.importSession({ cwd, source: 'metacodes', path, copy_id })`.
+Give import the absolute path to the exported `transcript.jsonl`. It returns
+a new `session_id`. During import, `runtime.importProgress({ copy_id })`
+synchronously reports the copy's state and file and byte counts. Like
+`listSessions()`, these methods preserve the ABI's JSON field names and
+parse numbers as JavaScript `number` values.
+
+Between Runs, `await session.compact()` summarizes older messages above the
+manual threshold. `session.abortCompact()` cancels an in-flight summary.
+`session.updatePermissionRules({ deny: ['Write'] })` replaces all permission
+rules and clears grants while idle. An active Run returns `BUSY`.
+Hosts may supply `bigint` ids with `session.run(text, { runId })`,
+`session.submit(text, inputId)` and `session.compact(operationId)`.
+Run options include `timeContext` (`system`, `utc_offset` or `off`) and
+`utcOffsetMinutes`. Session creation and restore accept `durableBudget` and
+`runJournalMode` (`ephemeral` or `durable_workspace`). The synchronous
+`exportCheckpoint({ limits })`, `exportState({ limits })` and
+`runtime.restoreSession({ checkpoint, limits })` accept checkpoint size and
+count limits. See the [Node examples](../sdk/node/README.md#manual-compaction)
+and [built-in tool selection](../sdk/node/README.md#built-in-tools).
+
+Node hosts can register [streaming tools](../sdk/node/README.md#streaming-host-tools)
+with `new Runtime({ hostStreamTools })`. The handler writes `Uint8Array`
+chunks through `context.sink.write()`. Each write returns the status from
+the ABI callback thread. Return `{ status: 'ok', media: 'text_utf8' }`
+(or use `json` or `binary`) without detail to commit an artifact. The model
+can recover large results with `ReadArtifact`. Errors and cancellation
+discard partial data.
+
+On macOS and Linux, `new Runtime({ processPlugins: [{ root, layer: 'project' }] })`
+waits synchronously for the process handshake. Select namespaced tools
+on the Session, for example `tools: ['acme_dreview__Echo']` for `Echo`
+from `acme.review`. On Windows, a nonempty list fails at creation.
+See [Node process plugins](../sdk/node/README.md#process-plugins).
+
+For [host-scheduled teams](../sdk/node/README.md#host-scheduled-teams), use
+`new Runtime({ enableTeams: true })`. The default is `false`.
+Select `TeamCreate`, `TeamDelete`, `SpawnTeammate` and `SendMessage` only in
+the Session's `tools`. Pass
+`team: { role: 'lead' }` or the member identity to `runtime.session()`
+and supply it again to `runtime.restoreSession()`. A member can rejoin
+the team. A restored lead must call `TeamCreate` again, even with the same
+`teamName`. Reusing the name overwrites the team file and clears the roster.
+
+While idle, `session.describeTeam()` lists members and requests, `takeSpawn()`
+consumes one pending request, `deliverMessage({ to, text })` sends mail,
+`readInbox()` previews it and `pollTeam()` consumes the next model input.
+All five return the ABI's JSON and throw `BUSY` during a Run.
+
+Node hosts can register MCP servers with
+`new Runtime({ mcpServers, mcpCatalogLimits })`. Each server supplies
+`open`, `request`, `requestToolStream`, `notify` and `close` on its
+`connector`. The host owns stdio or Streamable HTTP and streams the full
+`tools/call` JSON-RPC response into the borrowed sink from byte zero.
+`await runtime.refreshMcp()` connects and returns the catalog generation
+as a `bigint`. Check `runtime.describeMcp().issues` for individual server
+failures. To replace all servers, inspect the `disposition` of
+`await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers })`.
+Only `applied` publishes a replacement. `superseded` and `rejected` keep
+the previous catalog. Both operations run on worker threads and
+`runtime.close()` returns `BUSY` while they run.
+
+Pass `mcpSelection: { selectors: [{ serverBindingIdentity, toolName }] }`
+to `runtime.session()` or `runtime.restoreSession()`. A new session selects
+none by default. Selecting before publication fails with `MCP_NOT_REFRESHED`.
+Between Runs, `session.updateMcpSelection({ selectors })` replaces the
+selection synchronously. An active Run retains its own view and rejects
+the update with `BUSY`. For 32-byte identities, callback status codes,
+timeouts and cancellation, see [Node host MCP servers](../sdk/node/README.md#host-mcp-servers)
+and the [MCP ABI](AGENTCORE_BINARY_ABI.md#mcp-runtime-catalog-and-session-view).
+
+In Node, `await runtime.resolveWorkspaceSkillCatalog({ workspaceRoot, workspaceHome })`
+returns `{ catalog, descriptor }`. Pass `skillCatalog: catalog` and
+`skillPolicy: { grantedSkillIds: [skillId], grantedSkillStates: ['on'] }` to
+`runtime.session()` or `runtime.restoreSession()`. While idle, use
+`session.bindSkillPolicy(policy, catalog)` to replace both or omit the
+catalog to change grants only. After binding, `runtime.releaseSkillCatalog(catalog)`
+releases the host's reference. Garbage collection and runtime close also
+release outstanding handles. Use a `skill_id` from `descriptor.skills` with
+`await session.runSkill({ skillId, catalogRevision: descriptor.catalog_revision })`.
+`runtime.setSkillOverrides({ workspace_root, changes })` writes the project's
+local settings and returns the effective `states`. See [Node Skills](../sdk/node/README.md#skills).
+
+`session.setGoal({ objective, tokenBudget: 200000n })` starts a fresh goal.
+`await session.continueGoal()` runs one step toward the active objective.
+Between Runs, `session.getGoal()` reads the goal and its usage,
+`session.updateGoal({ action: 'pause' })` pauses it and
+`session.clearGoal()` removes it. Checkpoints preserve the goal. Budgets
+are `bigint` on input. The returned JSON uses `number` for `token_budget`
+and other numeric fields, which may lose precision above 2^53.
+See [Node Goals](../sdk/node/README.md#goals).
 
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
@@ -216,7 +319,18 @@ for persisted interactive ABI sessions that opt in via `AUTO_TITLE_ON`. `list_se
 `(cwd_hash, effective_source)` group append a local-time suffix computed from
 UTC `created_at_ms` (note: Windows uses the current timezone offset only rather
 than historical DST offsets, so historical sessions across a DST boundary may
-shift by 1 hour in `display_label`).
+shift by 1 hour in `display_label`). `transcript->list_sessions` also accepts `"scope": "all"` (with optional
+`"cwd"`, `"modified_after_ms"`, `"modified_before_ms"`, `"only_archived"`, and
+`"limit"` `1..=1000`, default `1000`) to list saved sessions across all folders
+under the shared sessions root without changing `ABI_REVISION`: each entry adds
+`"folder"`, `"folder_source"` (`"recorded"`, `"metawork_automatic"`, or
+`"unknown"`), and `"in_current_folder"`, and the response adds `"truncated"`
+and `"unreadable_folders"`; `"scope": "project"` (or omitted) requires `"cwd"`,
+rejects `"scope": "all"`-only filter fields, and remains unchanged
+byte-for-byte. `read_messages`, `session_occupancy`, `request_handoff`,
+`rename_session`, `set_archived`, and `delete_session` resolve sessions by the
+lexical `cwd` hash first without opening `cwd` on disk, falling back to
+canonical `cwd` resolution (`invalid_cwd` when unreadable) only on a miss.
 
 AgentCore ABI revision 40 carries `RunContextV1.job_id`, set only on a Host tool
 call made by a background sub-agent, and the Session callback flag
@@ -318,8 +432,12 @@ with `[N events suppressed — output rate too high]`, and a monitor that stays
 over it for 30 s is stopped. The schema gains `timeout_ms` (default 300000,
 1000 to 3600000): at that age the monitor is killed and the model gets one
 notice to re-arm it; `persistent: true` removes the timeout. Its exit gives a
-final notice (`stream ended`, `script failed (exit N)`) instead of the generic
-background-job exit text. Unlike job exit notifications, events carry child
+final notice (`stream ended`, `script failed (exit N)`, or `was ended by SIGTERM`
+for a POSIX signal) instead of the generic
+background-job exit text. A Windows shell crash adds the NTSTATUS shell-crash
+sentence to the final notice, including when the command output is hidden;
+background-job completion notices use the same sentence. Unlike job exit
+notifications, events carry child
 output into a user-role message, so the event text is XML-escaped, kept inside
 `<event>` and labelled as output of the monitored command, not instructions
 from the user. With the feature off, the `Monitor` schema, description and
@@ -488,7 +606,7 @@ normative model; the entry points are:
 | `--response-format <fmt>` | sent on OpenAI Chat Completions and Responses (and as Gemini's `response_mime_type`). Anthropic Messages and Bedrock Converse have no such field: on such a route the request goes without it and the session warns once: `warning: --response-format <fmt> is not sent: <Anthropic Messages or Bedrock Converse> has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).` |
 | `--check-providers` | validate the configuration and print every route it produces, then exit; no credential is resolved and no request URL is built |
 | `METACODES_LOGIN_CALLBACK_TIMEOUT_MS` | how long `metacodes login`'s browser sign-in and `metacodes mcp login` wait for the browser to come back (default 600000, ten minutes; `0` waits without a limit); then they exit 1 and store nothing, and `metacodes login` names the device-code sign-in (#722, #740) |
-| `CLAUDE_CODE_MAX_RETRIES` | maximum total physical attempts for a provider request (the first attempt included; `0` and `1` both make 1 attempt). When unset, requests use independent per-category defaults: up to 3 attempts for a response-head timeout (`METACODES_STREAM_IDLE_TIMEOUT_MS`), a 600000 ms (10 minute) awake-time retry budget (excluding system sleep, starting on the first pre-send failure, resetting once connected, up to 64 attempts at a 10000 ms backoff cap) for pre-send connection/DNS/routing failures, per-attempt 30000 ms connect timeouts (including stalled TLS handshakes), and direct-connection TLS handshake disconnects observed on the same socket (peer reset, write/read network disconnect or timeout, 0-byte EOF, or truncated `0x16` handshake EOF; exact Windows disconnect error names remain to be verified on Windows CI), up to 3 attempts for other TLS handshake failures (`TlsInitializationFailed`, such as certificate/hostname verification errors, TLS `0x15` alerts, plaintext HTTP ports, or non-TLS banners), and up to 10 attempts for `429`, `5xx`, and post-send transient disconnects. When explicitly set to `N`, all retriable categories use at most `max(1, N)` total attempts (no 10-minute budget or 3-attempt head-timeout cap; `TlsInitializationFailed` remains capped at `min(max(1, N), 3)`; pre-send connection failures including TLS handshake disconnects keep the 10000 ms backoff cap). Each mid-stream cut re-issue gets its own allowance of up to `max(1, N)` attempts (or the default category limits when unset). Evaluation-gated runs keep a fixed limit of 3 attempts |
+| `CLAUDE_CODE_MAX_RETRIES` | maximum total physical attempts for a provider request (the first attempt included; `0` and `1` both make 1 attempt). When unset, requests use independent per-category defaults: up to 3 attempts for a response-head timeout (`METACODES_STREAM_IDLE_TIMEOUT_MS`), a 600000 ms (10 minute) awake-time retry budget (excluding system sleep, starting on the first pre-send failure, resetting once connected, up to 64 attempts at a 10000 ms backoff cap) for pre-send connection/DNS/routing failures, per-attempt 30000 ms connect timeouts (including stalled TLS handshakes), and direct-connection TLS handshake disconnects observed on the same socket (peer reset, write/read network disconnect or timeout, 0-byte EOF, or truncated `0x16` handshake EOF, including `NO_PROXY` bypasses; exact Windows disconnect error names remain to be verified on Windows CI), up to 3 attempts for other TLS handshake failures (`TlsInitializationFailed`, such as certificate/hostname verification errors, TLS `0x15` alerts, plaintext HTTP ports, non-TLS banners, or TLS failures inside an HTTPS `CONNECT` proxy tunnel), and up to 10 attempts for `429`, `5xx`, and post-send transient disconnects. When explicitly set to `N`, all retriable categories use at most `max(1, N)` total attempts (no 10-minute budget or 3-attempt head-timeout cap; `TlsInitializationFailed` remains capped at `min(max(1, N), 3)`; pre-send connection failures including TLS handshake disconnects keep the 10000 ms backoff cap). Each mid-stream cut re-issue gets its own allowance of up to `max(1, N)` attempts (or the default category limits when unset). Evaluation-gated runs keep a fixed limit of 3 attempts |
 | `METACODES_STREAM_IDLE_TIMEOUT_MS` | stream liveness, **head phase**: a request whose connection stays open but delivers no byte before the response head for this long (default 120000; 0 disables liveness monitoring and the 30000 ms per-attempt DNS/TCP/TLS connect timeout) is shut down by the client's monitor and retried up to 3 total attempts by default (unless `CLAUDE_CODE_MAX_RETRIES` overrides it). Nothing in a blocked socket read notices an abort flag; this is what turns a silent gateway or proxy into a bounded failure instead of a frozen session. Progress is measured per SSE line, not per parsed event: a tool call's `input_json_delta` frames and unknown events keep the request alive, but keepalive lines (`event: ping`, `data: {"type":"ping"}`, `:` comments) do not — they prove the gateway connection is up, not that the model is producing (2026-09-23: a gateway pinged every 15 s for 55 minutes over an upstream that produced nothing) |
 | `METACODES_STREAM_BODY_IDLE_TIMEOUT_MS` | stream liveness, **body phase** (response head accepted): unset = automatic, `clamp(max_tokens × 100 ms, 600000, 1800000)` — a gateway may generate an entire tool call before writing a byte of it, so the tolerated silence scales with the response the request allows; an explicit value is a flat limit in ms; 0 disables body-phase monitoring. Past the limit the client shuts the connection down, the turn ends with `StreamStalled` and the TUI reports `Response body timeout: no byte for <idle> ms (limit <limit> ms)…` when the connection itself went silent, or `Response body timeout: no model output for <idle> ms, but gateway keepalives kept arriving (last byte <n> ms ago…` when a gateway kept the connection alive over a dead upstream — instead of the generic failure text. A user cancel (Ctrl+C/Esc) that wakes the blocked read is reported as an abort, never as an API error, and the streamed prefix is kept as partial text. A body-phase stall after visible output (text, thinking or a tool call) is not retried automatically in the TUI (the streamed prefix cannot be pretended away); a stall, a stream that ended without a stop report, or a dropped connection before any visible output is re-sent once (an in-stream server error, reported as `API error frame: …` on every wire, is not). Independently of this limit, once an endpoint has been seen to send keepalives mid-stream (three pings or SSE comments, each ending a silence of at least 2 s), a streamed body with no byte at all, keepalives included, for max(4 × the longest such interval, 2 minutes) is judged a dead connection and reported as `Connection dead: no byte for <n> ms, not even a keepalive…`; 0 here disables that rule as well |
 | `metacodes login --provider <id> --oauth-token-json <file>` | import an OAuth token into that provider's own store; refresh, single flight, and rotated-refresh persistence then run themselves |
@@ -501,6 +619,45 @@ normative model; the entry points are:
 | `~/.metacodes/config.json` | `schema_version`, `config_revision`, `auto_title` (root boolean, default `true`), `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets`, `directory_presets` and `global_default` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as `mcp__<id>__<tool>`: sent from the first request when the schemas of the MCP tools startup connects come to at most 27,500 estimated tokens, otherwise deferred (listed under the prompt's `# Deferred tools`, fetched with `ToolSearch select:mcp__<id>__<tool>` and called through `CallTool`), `/mcp` shows every configured server and why any failed, and `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
 | `<session_dir>/runtime-selection.json` | `session_selection`; a session-scoped choice never reaches `config.json` |
 | `packages/ai/src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
+
+### Network proxy
+
+Model requests and the model-list fetch read the standard proxy variables of
+the `metacodes` process. An `http://` endpoint reads, in order, `http_proxy`,
+`HTTP_PROXY`, `all_proxy`, `ALL_PROXY`; an `https://` endpoint reads
+`https_proxy`, `HTTPS_PROXY`, `all_proxy`, `ALL_PROXY`. The first variable that
+holds a usable proxy wins. These requests are model requests (Messages,
+OpenAI-compatible, Gemini and Bedrock endpoints), the model-list and catalog
+fetches, and a web search that runs through the model provider. Login and
+OAuth, MCP over HTTP and SSE, telemetry and feedback do not read these
+variables. `web_fetch`, `metacodes update` and the installer download through
+`curl`, which reads its own proxy variables.
+
+- Only `http://` proxies are used, and a proxy address may omit the scheme.
+  Credentials in the address are sent as basic authentication and are never
+  printed.
+- A variable that names another type (`socks5://`, `socks5h://`, `socks4://`,
+  `https://`) or holds a malformed address is skipped in favour of the next
+  variable. When no variable holds a usable proxy, a skipped unsupported type
+  connects directly, and the first such skip in a process writes one line that
+  names the variable to the log at the `warn` level. The default log level does
+  not show it; `METACODES_LOG=warn` does. A malformed address fails the request
+  with a configuration error that names the first malformed variable.
+- These connect directly without a proxy: `localhost`, `*.localhost`, and
+  literal IP addresses in `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `169.254.0.0/16`, `0.0.0.0`, `::1`, `::`, `fc00::/7`,
+  `fe80::/10`, and IPv4-mapped forms of these. Only literal addresses are
+  checked; a name is never resolved to decide.
+- `no_proxy` and `NO_PROXY` are both read, and a match in either one connects
+  directly. Entries are exact hosts, domain suffixes (`example.com` or
+  `.example.com`), `*`, an optional `:port`, IP literals, or CIDR ranges
+  (`203.0.113.0/24`, `2001:db8::/32`). A trailing dot is ignored, and an IPv6
+  address matches whatever spelling it uses. A malformed CIDR entry is skipped
+  and matches nothing.
+- A proxy that is set but not running fails the request with
+  `Proxy unreachable`, naming the variable. A failed TLS handshake through a
+  proxy keeps the usual TLS retry limit. Neither falls back to a direct
+  connection.
 
 ### Session auto-title
 
@@ -679,6 +836,14 @@ follow either way.
 
 `/config`, `/loop`, `/doctor`, `/alias` and `/providers` are not in `metacodes-tui` (use `/status`, `/goal run`/`/goal stop`, `metacodes doctor`, `/model` and `metacodes providers` instead). `/teamwork` is listed only while the `teamwork` preview
 feature is on.
+
+`/language` switches the full-screen interface language between English and Simplified Chinese:
+
+- `/language` (no arguments) lists `English` and `中文` with the current language.
+- `/language zh` switches to Simplified Chinese and saves `"language": "zh-CN"` in `config.json` without changing other settings.
+- `/language en` switches back to English and saves `"language": "en"`.
+
+Changes take effect on the next frame; already-rendered transcript cells are not rewritten, and piped or `TERM=dumb` line mode remains in English. Requests sent to the model are unchanged regardless of interface language. With Chinese enabled, the main screen, slash command menu, `/status`, `/help`, permission and question dialogs, model picker, tool cards, and model-error category headlines (with the provider's original error text on a separate `原文：` line) are translated. Pages still in English include `/resume`, `/login`, `/permissions`, `/mcp`, `/memory`, `/skills`, `/goal`, `/feedback`, `/agents`, `/hooks`, session-sharing notices, and standalone CLI commands.
 
 The picker lists only routes a commit can apply as they are (#488): a route is
 listed when a credential resolves for it now, by the same resolution a commit
@@ -1073,7 +1238,8 @@ prints the kernel's `state` (one of the doctor states but
 `expected_sha256`, `provenance`, `auto_download` and `archive_pin`, one
 `key: value` line each; `--json` prints one object with those keys plus
 `legacy_env` and `config_error`. It exits 0 whatever the state. `lean install
-[--from <path>]` downloads the Lean archive this build pins, verifies it and
+[--from <path>]` downloads the Lean archive this build pins (writing progress
+lines to stderr while transferring), verifies it and
 installs it; `--from` installs from an unpacked directory or a local archive
 that matches the pin (`.tar.xz` on Linux and macOS, `.zip` on Windows,
 `.tar.gz` only when the build pins it). A build without an archive pin (a
@@ -1194,7 +1360,17 @@ value (`error: missing value for <flag>`). No unknown argument is silently
 ignored, because evaluation harnesses pass treatment configuration through
 this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
-NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
+NDJSON output and optional `--timeout <seconds>` (positive integer seconds,
+also accepted as `--timeout=<seconds>`, headless only — refused with exit 2
+outside `-p/--print`). When `--timeout` elapses from the start of the run,
+the run stops through the same cancellation path as Ctrl+C (aborting in-flight
+model requests, retry backoff waits, running tool subprocesses, background
+sub-agents, and background job waits while saving completed session turns),
+writes `timed out after <N> s` to stderr, reports `"stop_reason":"timeout"`
+with `"timeout_seconds":<N>` and `"error":"timed out after <N> s"` in
+`--json`/`--stream-json` output, and exits with code 1. The `--timeout` timer
+starts after MCP servers finish connecting; MCP server startup uses its own
+connection timeout. Introspection uses `--dump-prompt` and `--dump-plugins`.
 Before each retry of a model request, print mode writes one line to stderr,
 `model request attempt <n>/<max> failed after <s>s: <reason>; retrying in <s>s`;
 when waiting for response headers (after 20s and every 1m thereafter) or for new
@@ -1206,7 +1382,8 @@ With `--stream-json`, stdout additionally emits `wait_notice` (`seq`, `active`,
 `leave_recovery_note`, `outage_elapsed_ms`), `retry_notice` (`attempt`, `max`,
 `delay_ms`, `next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`,
 `reason`), and `retry_attempt` (`attempt`, `max`,
-`outage_elapsed_ms`, `reason`) NDJSON events.
+`outage_elapsed_ms`, `reason`; connection retries and same-turn mid-stream
+re-issues count their attempts separately from `1`) NDJSON events.
 `metacodes runner` (and the AgentCore bundle's standalone `metacodes-runner`)
 takes the same print-mode options and prints the same
 output without the terminal UI; see [HEADLESS_RUNNER.md](HEADLESS_RUNNER.md).
@@ -1239,12 +1416,28 @@ unchanged by these selections and AgentCore Sessions do not implicitly inherit C
 the executable belongs to up to date from CloudBase, the default release base for every
 install; a development install is replaced by the release (doc/UPDATE_DESIGN.md §15).
 `--release-base` names another base for one run and is not recorded.
+- **AgentCore SDK:** whenever the installer runs without an SDK, it receives
+  `--no-sdk` and removes an earlier `<prefix>/sdk/agentcore/` unless a link or
+  running process still uses it. That happens during `metacodes update` when
+  the release carries no SDK, during `scripts/install.sh` when no SDK is
+  supplied (published releases download a matching SDK when the release carries
+  one unless `--no-sdk` is passed; `--dev` requires `--with-sdk` or `--sdk`;
+  local archives require `--sdk`), and during `scripts/install.ps1` when `-Sdk`
+  is absent. Passing `--no-sdk` to `metacodes update` keeps the installed SDK
+  as it is ([GETTING_STARTED.md](GETTING_STARTED.md),
+  [INSTALL_DESIGN.md](INSTALL_DESIGN.md#4-installer)).
 - **Lean component:** a downloaded Lean kernel that matches the new version's
   pin is kept. The new version's is downloaded when the install had a
   downloaded one or any project on the machine has active project rules
   (`metacodes lean status --json` reports `active_rules`), unless
   `--skip-lean` or `lean_kernel.auto_download: false`. The two kernels 0.18.2
-  bundles are removed and do not count as a downloaded one. A failed download
+  bundles are removed and do not count as a downloaded one. After a downgrade
+  (`--allow-downgrade`) succeeds, any leftover Lean component files under
+  `<prefix>/libexec/metacodes/` whose digest does not match the target
+  release's pin (and transient installer leftovers) are removed so older
+  releases do not retain stale Lean binaries (`--check` notes this beforehand
+  without changing disk); a failed downgrade leaves the existing Lean install
+  intact. A failed download
   is a `warning:` line naming `metacodes lean install [--from <archive>]`; the
   update still exits 0. Otherwise no Lean request is made. `metacodes install
   --upgrade` does the same and takes `--skip-lean` too.
@@ -1281,8 +1474,11 @@ root, it also refuses while the old `<prefix>/state` still has files; move that
 state elsewhere or delete it first. On Windows it refuses while its current
 directory is inside the prefix, removes everything but its own executable and
 install record before it exits, and leaves those two, their folders, the prefix
-and the launcher to a cleanup process that starts when the CLI exits and writes
-`removed <prefix>` or `FAILED: ...` to `%TEMP%\metacodes-uninstall-<pid>.log`.
+and the launcher to a cleanup process that waits for the CLI to exit. The
+cleanup may write `started` to `%TEMP%\metacodes-uninstall-<pid>.log`, then
+retries logging a final `removed ...` or `FAILED: ...` line for about 10 seconds
+if the log is temporarily in use. If there is no final line, inspect the
+remaining files: cleanup may have finished but been unable to write the log.
 Exit 0 means removal completed or only that cleanup is left, 1 means refusal or
 failure (a file that could not be removed is named, and the install stays
 removable by running uninstall again), and 2 means a usage error.
@@ -1384,7 +1580,9 @@ removable by running uninstall again), and 2 means a usage error.
   one answer per non-empty line, in order: an
   answer that starts with `y` or `a` (either case) allows once and any other
   denies, writing `[Permission] <tool>: queued answer '<answer>' -> allowed`
-  (or `denied`) to stderr; a question takes an option number, comma-separated
+  (or `denied`) to stderr, followed by the reason in parentheses for a
+  request that writes a stored password to a file or exports a keychain
+  (`credential_to_file`); a question takes an option number, comma-separated
   numbers for one that allows several, or the line as its answer. Once the
   answers run out a permission request is denied and a question takes its
   first option. A file it cannot read is a warning on stderr; without the
@@ -1398,7 +1596,7 @@ removable by running uninstall again), and 2 means a usage error.
   --approve`, and a `/teamwork` proposal waiting for approval is rejected
   with a note. `/exit`, `exit` and the end of the input print
   `Goodbye!` once.
-- **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, `/providers`, `/theme`, `/kg`, `/cost`, `/edit`, or `/memory edit auto`. A `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills. Its colors follow the terminal background; `--no-theme` and `NO_COLOR` turn them off, and a `theme` key in `config.json` is ignored with one startup notice that names the file (with `mono` there, the notice names `--no-theme` and `NO_COLOR=1`). A cost budget stop names the input and output tokens of the session.
+- **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, `/providers`, `/theme`, `/kg`, `/cost`, `/edit`, or `/memory edit auto`. A `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills. Its colors follow the terminal background; `--no-theme` and `NO_COLOR` turn them off, and a `theme` key in `config.json` is ignored (only `mono` and `monochrome` print a startup notice naming the file, `--no-theme`, and `NO_COLOR=1`). A cost budget stop names the input and output tokens of the session.
 - **Input during a reply (`metacodes-tui`):** while a reply is being
   generated the slash menu and `Tab` completion work as they do at the idle
   prompt, and what a typed line does depends on what it is. Plain text
@@ -1436,6 +1634,10 @@ removable by running uninstall again), and 2 means a usage error.
   `Compacting conversation…` with the seconds it has taken, the prompt keeps
   taking input, and a message typed meanwhile is sent once compaction ends.
   Esc stops it and prints `Compaction cancelled; history was not changed.`
+  Shell commands started with `!` run the same way on a worker thread while
+  the line above the prompt reads `Running shell command…`: `Esc` or `Ctrl+C`
+  interrupts the running command immediately and prints `Interrupted`,
+  cancelling held commands while keeping waiting plain messages.
   The second class keeps one choice of each kind until the reply ends: a
   later `/model` choice replaces the earlier one, a later
   `/effort <level>` the earlier level, and a later `/skills` change the
@@ -1928,7 +2130,13 @@ with placeholder text (an image *tool result* that cannot be sent becomes an
 explicit placeholder; see below). The same declaration can carry the model's
 input window and output limit (`Declaration.max_input_tokens` and
 `max_tokens`, or `ModelProfileV1` over the ABI); they outrank
-`models.toml`, the catalog (read on the Messages route only) and the defaults.
+`models.toml`, the catalog (the provider's model listing: the CLI reads it at startup on the Messages route and on the Metask chat route; a custom OpenAI-compatible or Gemini route does not fetch `/v1/models` at startup, so its listing is not used), the built-in
+profile limits and the defaults. The built-in profile limits (window and output
+limit) apply only at that provider's official endpoint; at any other endpoint
+(a `base_url` override, a gateway, a local model, a custom route) they are not
+used, the window falls back to the route's default, and no built-in output limit
+is sent. The output limit a built-in profile declares is sent only when its
+provenance is known.
 On the Messages and Bedrock routes the run policy's
 `request_overrides.max_tokens` outranks the declared output limit. On an
 OpenAI-compatible or Gemini route a declared output limit is only the local
@@ -2018,19 +2226,37 @@ picture itself reaches the provider. Two different units apply: context estimati
 the AgentCore payload cap charge it at `IMAGE_RESULT_BUDGET_BYTES` (6,400
 budget bytes, four bytes per token). The AgentCore durable budget is charged
 the real bytes. Because images bypass the byte budgets, the bytes they put
-on the wire are capped separately: a request's images get what
+on the wire are capped separately: a request's images get what the lesser of
+`agent_loop.Options.provider_request_bytes_cap` and
 `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` (16 MiB, the AgentCore default
 `provider_request_cap_bytes`, under every wired provider's inline-image
 request limit) leaves after the request's other bytes — system prompt, tool
 definitions and conversation text, measured the way the AgentCore budget
 measures them — and 128 KiB of headroom, and never more than
-`agent_loop.Options.image_request_bytes_cap`. Before each request the agent
+`agent_loop.Options.image_request_bytes_cap` (which caps image bytes only and
+does not lower the whole-request cap). Before each request the agent
 loop clears the oldest already-delivered images — both image tool results
 and first-class user `.image` blocks — until the active history fits, and
 the projection spills the largest images of the current turn that would not
 fit, estimated from the last request's other bytes, into artifact envelopes.
-A Host that sets `provider_request_cap_bytes` below 16 MiB is not covered:
-the images are still held to 16 MiB less the rest of the request. A cleared user image is replaced in place
+When earlier delivered images are replaced in place with placeholders and the
+request proceeds, the loop emits a `notification` event reporting how many
+images and bytes were replaced and the image budget (shown in the TUI,
+`--stream-json`, and plain `-p` stderr); if the request is aborted for still
+exceeding a smaller request cap, the abort notification reports the refusal.
+Images are held to the lesser of `provider_request_cap_bytes` and 16 MiB,
+less the non-image request body and 128 KiB of headroom. Only when a Host
+explicitly sets `provider_request_cap_bytes` (`provider_request_bytes_cap`)
+below 16 MiB, and a turn's undelivered new images still exceed the remaining
+image budget on a vision-capable model after all eligible delivered images are
+cleared, are the images that do not fit replaced in place with descriptive text
+placeholders naming their ordinal, byte size, remaining budget, and request cap
+while request slack permits (up to 16 omitted images; additional images use
+compact placeholders), with a `notification` event reporting the omission to
+the user; if the message history still exceeds that cap after clearing images,
+the request is refused with a notification instead of sent. At the default
+16 MiB cap (or larger), undelivered new images are left untouched and sent as
+provided (logging a warning when over cap). A cleared user image is replaced in place
 with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
@@ -2583,7 +2809,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 39 does not carry them.
+AgentCore revision 40 does not carry them.
 
 ### Permission modes at startup
 
@@ -2867,14 +3093,31 @@ is also blocked when the hook gives no complete verdict:
 - its shell or its exec-form program cannot be started;
 - PowerShell cannot parse it, so none of it runs;
 - its `shell` or `args` value is invalid;
-- it writes more than 4 KB to stdout, so a verdict after that is cut off;
+- it writes more than 1 MiB to stdout, so a verdict after that is cut off;
 - the run is stopped while it runs;
+- its process ends by a POSIX signal or with a Windows error status such as
+  `0xC0000005` (an NTSTATUS value of error severity; ordinary negative exit
+  codes such as `-1` do not count);
 - it ran in PowerShell only because neither Git Bash nor the bundled `sh` was
   found (Claude Code applies the same rule when it falls back to PowerShell),
   or, on Windows with no `shell`, it was written for Windows as described
   above, and it exited with a code other than 0 or 2;
 - on Windows with no `shell`, it ran in `sh` and exited with 126 or 127, so its
   command was not found or could not run.
+
+Output captured before a signal or such a status is handled like output
+captured before a timeout: an already printed denial still blocks, while an
+incomplete decision blocks the call. A `Stop` hook that already printed a
+denial keeps its reason under the existing Stop handling.
+
+`additionalContext` returned by `PostToolUse`, `PreCompact`, or `PostCompact`
+hooks (both from a single hook and accumulated across multiple hooks on the
+same event) is repaired with U+FFFD if it contains invalid UTF-8 bytes and then
+capped at 16 KiB (16384 UTF-8 bytes) on a valid UTF-8 codepoint boundary; when
+truncated, the trailer
+`\n...[additionalContext truncated: omitted <omitted> of <total> bytes (16 KiB limit)]`
+is appended, counting repaired UTF-8 bytes. `updatedInput` is not truncated
+and remains bounded only by the 1 MiB hook output capture limit.
 
 This differs from Claude Code, which lets the call through when a hook times
 out. The time limit counts from when the shell starts the hook's command, so
@@ -3018,6 +3261,10 @@ three fields with the same checks (replies `{"ok":true}` or
   answered `400 {"error":"invalid permission_mode (...)"}`, a `model` that is
   not a non-empty string `400 {"error":"invalid model: ..."}`, and nothing is
   queued. `200 {"ok":true}` means queued.
+- A JSON body that nests arrays and objects more than 100 levels deep is
+  answered `400 {"error":"body nests arrays and objects too deeply"}` and
+  nothing is queued. A body that is not JSON stays text however many brackets
+  it holds.
 - Other fields are ignored, except `idempotency_key`: these hosts do not
   de-duplicate yet, so a message carrying one (not `null`) is refused with
   `400 {"error":"idempotency_key not supported: this host does not de-duplicate messages"}`
@@ -3719,6 +3966,24 @@ artifacts (or explicit base64 envelopes) and are never written as JSON text.
 the next request, `output_size_bytes` is the current source size, and the legacy
 `output_total_bytes` field has the cursor value for compatibility. A cursor is
 not a JSON or base64 length.
+
+### JSON nesting limit
+
+JSON that comes from outside the process is refused when it nests arrays and
+objects more than 100 levels deep, before it is parsed into a value. The limit
+stays below the 127 levels serde_json accepts by default, so every value the
+kernel admits can be read by the bundled terminal interface.
+
+- Tool-call arguments deeper than that, including the arguments a PreToolUse
+  hook rewrites them to, are not run. The model gets a tool error named
+  `ArgumentsTooDeep` (code `invalid_args`, recoverable), and the turn goes on.
+- AgentCore Host requests (`request_json`) deeper than that are refused with
+  `STATUS_INVALID_ARGUMENT`. A Host answer to a UI request that deep is read as
+  unreadable, like a malformed one.
+- `POST /message` answers `400`
+  ([Web and daemon messages](#web-and-daemon-messages-post-message-and-get-state)).
+- Settings files and `config.json` that deep are treated like files that do not
+  parse.
 
 ## Prompt-cache contract
 

@@ -418,19 +418,13 @@ const MaxRetriesEnv = struct {
     previous: ?[:0]u8,
 
     fn set(value: [*:0]const u8) !MaxRetriesEnv {
-        const previous = if (std.c.getenv("CLAUDE_CODE_MAX_RETRIES")) |raw|
-            try std.testing.allocator.dupeZ(u8, std.mem.span(raw))
-        else
-            null;
+        const previous = try @import("platform").paths.envUtf8(std.testing.allocator, "CLAUDE_CODE_MAX_RETRIES");
         @import("platform").paths.setEnv("CLAUDE_CODE_MAX_RETRIES", value);
         return .{ .previous = previous };
     }
 
     fn clear() !MaxRetriesEnv {
-        const previous = if (std.c.getenv("CLAUDE_CODE_MAX_RETRIES")) |raw|
-            try std.testing.allocator.dupeZ(u8, std.mem.span(raw))
-        else
-            null;
+        const previous = try @import("platform").paths.envUtf8(std.testing.allocator, "CLAUDE_CODE_MAX_RETRIES");
         @import("platform").paths.unsetEnv("CLAUDE_CODE_MAX_RETRIES");
         return .{ .previous = previous };
     }
@@ -770,8 +764,8 @@ test "L2 K1b: phase-1 DNS and connect failures recover under budget across wires
         defer wire_srv.stop();
         var host_url_buf: [96]u8 = undefined;
         const wire_url = switch (wire) {
-            .anthropic, .openai_chat => try std.fmt.bufPrint(&host_url_buf, "http://recover.invalid:{d}/v1/messages", .{wire_srv.port}),
-            .gemini, .bedrock => try std.fmt.bufPrint(&host_url_buf, "http://recover.invalid:{d}", .{wire_srv.port}),
+            .anthropic, .openai_chat => try std.fmt.bufPrint(&host_url_buf, "http://recover.localhost:{d}/v1/messages", .{wire_srv.port}),
+            .gemini, .bedrock => try std.fmt.bufPrint(&host_url_buf, "http://recover.localhost:{d}", .{wire_srv.port}),
         };
         FlakyDnsLookup.remaining_failures.store(2, .release);
         var notices = RetryNoticeLog{};
@@ -1437,8 +1431,8 @@ test "L2 connect timeout: stalled DNS recovers across all four wires with abort 
             defer wire_srv.stop();
             var host_url_buf: [96]u8 = undefined;
             const wire_url = switch (wire) {
-                .anthropic, .openai_chat => try std.fmt.bufPrint(&host_url_buf, "http://stalled-dns.invalid:{d}/v1/messages", .{wire_srv.port}),
-                .gemini, .bedrock => try std.fmt.bufPrint(&host_url_buf, "http://stalled-dns.invalid:{d}", .{wire_srv.port}),
+                .anthropic, .openai_chat => try std.fmt.bufPrint(&host_url_buf, "http://stalled-dns.localhost:{d}/v1/messages", .{wire_srv.port}),
+                .gemini, .bedrock => try std.fmt.bufPrint(&host_url_buf, "http://stalled-dns.localhost:{d}", .{wire_srv.port}),
             };
             StalledThenLoopbackLookup.reset(1);
             var notices = RetryNoticeLog{};
@@ -1493,7 +1487,7 @@ test "L2 connect timeout: stalled DNS recovers across all four wires with abort 
         var env_guard = try MaxRetriesEnv.set("2");
         defer env_guard.restore();
         StalledThenLoopbackLookup.reset(10);
-        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.invalid:1/v1/messages");
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.localhost:1/v1/messages");
         defer client.deinit();
         client.connect_timeout_ms = 60;
         client.connect_retry_budget_ms = 10_000;
@@ -1512,7 +1506,7 @@ test "L2 connect timeout: stalled DNS recovers across all four wires with abort 
         var env_guard = try MaxRetriesEnv.clear();
         defer env_guard.restore();
         StalledThenLoopbackLookup.reset(10);
-        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.invalid:1/v1/messages");
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.localhost:1/v1/messages");
         defer client.deinit();
         client.connect_timeout_ms = 60;
         client.connect_retry_budget_ms = 10_000;
@@ -1548,7 +1542,7 @@ test "L2 connect timeout: stream_idle_timeout_ms == 0 disables connect timeout a
         var srv = try harness.MockServer.start(quietBody(.anthropic), 0);
         defer srv.stop();
         var host_url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&host_url_buf, "http://slow-dns.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&host_url_buf, "http://slow-dns.localhost:{d}/v1/messages", .{srv.port});
         StalledThenLoopbackLookup.resetDelayed(150);
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
         defer client.deinit();
@@ -1570,7 +1564,7 @@ test "L2 connect timeout: stream_idle_timeout_ms == 0 disables connect timeout a
 
     {
         StalledThenLoopbackLookup.reset(5);
-        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.invalid:1/v1/messages");
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "http://stalled-dns.localhost:1/v1/messages");
         defer client.deinit();
         client.connect_timeout_ms = cc.client_mod.DEFAULT_CONNECT_TIMEOUT_MS;
         client.retry_base_ms = 1;
@@ -1888,7 +1882,7 @@ test "L2 S1 connect budget starts on first connect failure, uses awake clock acr
         var srv = try harness.MockServer.startCassetteSilent(&bodies, 0, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://p6-budget.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://p6-budget.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(1, 6));
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
@@ -1966,7 +1960,7 @@ test "L2 S1 connect budget starts on first connect failure, uses awake clock acr
         var srv = try harness.MockServer.startHttpCassette(&bodies, &statuses);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://s1-reset.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://s1-reset.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(0, 8) | bitRange(9, 8));
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
@@ -2008,7 +2002,7 @@ test "L2 M1 in-stream overload excludes pre-send connect failures and keeps 10-m
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://p3-overload.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://p3-overload.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(0, 12));
 
         var tmp = std.testing.tmpDir(.{});
@@ -2049,7 +2043,7 @@ test "L2 M1 in-stream overload excludes pre-send connect failures and keeps 10-m
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://p4-overload.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://p4-overload.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(1, 11));
 
         var tmp = std.testing.tmpDir(.{});
@@ -2095,7 +2089,7 @@ test "L2 M1 in-stream overload excludes pre-send connect failures and keeps 10-m
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://p4-monotonic.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://p4-monotonic.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(0, 2) | bitRange(3, 1));
 
         var tmp = std.testing.tmpDir(.{});
@@ -2161,7 +2155,7 @@ test "L2 M1 explicit CLAUDE_CODE_MAX_RETRIES and evaluation_gated never exceed t
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://cap-env2.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://cap-env2.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(bitRange(0, 1) | bitRange(2, 1));
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
@@ -2182,7 +2176,7 @@ test "L2 M1 explicit CLAUDE_CODE_MAX_RETRIES and evaluation_gated never exceed t
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://cap-env3.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://cap-env3.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(mask);
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
@@ -2203,7 +2197,7 @@ test "L2 M1 explicit CLAUDE_CODE_MAX_RETRIES and evaluation_gated never exceed t
         var srv = try harness.MockServer.startCassette(&bodies, 0);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://cap-eval.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://cap-eval.localhost:{d}/v1/messages", .{srv.port});
         ScriptedDnsLookup.reset(mask);
 
         var gate = CountingGate{};
@@ -2341,7 +2335,7 @@ test "L2 M1 suspected replay retry after pre-send connect failures keeps overloa
         var srv = try harness.MockServer.startHttpCassette(&bodies, &statuses);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://m1-replay-default.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://m1-replay-default.localhost:{d}/v1/messages", .{srv.port});
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
         defer client.deinit();
@@ -2391,7 +2385,7 @@ test "L2 M1 suspected replay retry after pre-send connect failures keeps overloa
         var srv = try harness.MockServer.startHttpCassette(&bodies, &statuses);
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://m1-replay-env3.invalid:{d}/v1/messages", .{srv.port});
+        const url = try std.fmt.bufPrint(&url_buf, "http://m1-replay-env3.localhost:{d}/v1/messages", .{srv.port});
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
         defer client.deinit();
@@ -3340,5 +3334,286 @@ test "L2 explicit CLAUDE_CODE_MAX_RETRIES caps TLS disconnect at N without enter
         try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
         try std.testing.expectEqual(@as(usize, 2), notices.len);
         try std.testing.expectEqual(cc.client_mod.TLS_SETUP_MAX_ATTEMPTS, notices.maxes[0]);
+    }
+}
+
+const ProxyEnvGuard = struct {
+    const ppaths = @import("platform").paths;
+    const names = [_][*:0]const u8{
+        "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+        "all_proxy",  "ALL_PROXY",  "no_proxy",    "NO_PROXY",
+    };
+    saved: [names.len]?[:0]u8 = .{null} ** names.len,
+
+    fn clearAll() !ProxyEnvGuard {
+        var guard: ProxyEnvGuard = .{};
+        errdefer guard.restore();
+        for (names, 0..) |name, idx| {
+            guard.saved[idx] = try ppaths.envUtf8(std.testing.allocator, std.mem.span(name));
+            ppaths.unsetEnv(name);
+        }
+        return guard;
+    }
+
+    fn restore(self: *ProxyEnvGuard) void {
+        for (names, 0..) |name, idx| {
+            if (self.saved[idx]) |val| {
+                ppaths.setEnv(name, val.ptr);
+                std.testing.allocator.free(val);
+                self.saved[idx] = null;
+            } else {
+                ppaths.unsetEnv(name);
+            }
+        }
+    }
+};
+
+const ConnectTunnelFaultProxy = struct {
+    const pnet = @import("platform").net;
+
+    listener: pnet.Listener,
+    mode: TlsFaultMode,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    connect_count: std.atomic.Value(u32) = .init(0),
+    thread: std.Thread = undefined,
+
+    fn start(allocator: std.mem.Allocator, mode: TlsFaultMode) !*ConnectTunnelFaultProxy {
+        const listener = try pnet.listenLoopback(0, 32);
+        errdefer pnet.closeSocket(listener.sock);
+        const self = try allocator.create(ConnectTunnelFaultProxy);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .listener = listener,
+            .mode = mode,
+        };
+        self.thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
+        return self;
+    }
+
+    fn stop(self: *ConnectTunnelFaultProxy, allocator: std.mem.Allocator) void {
+        self.stop_flag.store(true, .release);
+        pnet.shutdownSocket(self.listener.sock);
+        self.thread.join();
+        pnet.closeSocket(self.listener.sock);
+        allocator.destroy(self);
+    }
+
+    fn connects(self: *const ConnectTunnelFaultProxy) u32 {
+        return self.connect_count.load(.acquire);
+    }
+
+    fn acceptLoop(self: *ConnectTunnelFaultProxy) void {
+        while (!self.stop_flag.load(.acquire)) {
+            if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+            if (self.stop_flag.load(.acquire)) break;
+            const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+            var req_buf: [4096]u8 = undefined;
+            var got: usize = 0;
+            while (got < req_buf.len) {
+                if (!pnet.pollReadable(conn, 2_000)) break;
+                const n = pnet.recv(conn, req_buf[got..]);
+                if (n <= 0) break;
+                got += @intCast(n);
+                if (std.mem.indexOf(u8, req_buf[0..got], "\r\n\r\n") != null) break;
+            }
+            if (!std.mem.startsWith(u8, req_buf[0..got], "CONNECT api.example.test:443 HTTP/1.1\r\n")) {
+                pnet.closeSocket(conn);
+                continue;
+            }
+            _ = self.connect_count.fetchAdd(1, .acq_rel);
+            TlsFaultProxy.sendAll(conn, "HTTP/1.1 200 Connection Established\r\n\r\n");
+            _ = cc.api_http_connection.drainTlsClientHelloForTest(conn);
+            switch (self.mode) {
+                .eof_zero => {
+                    pnet.shutdownSocket(conn);
+                    pnet.closeSocket(conn);
+                },
+                .rst => {
+                    _ = cc.api_http_connection.setSocketLingerZeroForTest(conn);
+                    pnet.closeSocket(conn);
+                },
+                .truncated_handshake => {
+                    const partial = [_]u8{ 0x16, 0x03, 0x03, 0x00, 0x20, 0x02, 0x00, 0x00, 0x1c };
+                    TlsFaultProxy.sendAll(conn, &partial);
+                    pnet.shutdownSocket(conn);
+                    pnet.closeSocket(conn);
+                },
+                else => pnet.closeSocket(conn),
+            }
+        }
+    }
+};
+
+fn namesProxyVarCaseAware(text: []const u8, var_name: []const u8) bool {
+    if (@import("builtin").os.tag == .windows) {
+        return std.ascii.indexOfIgnoreCase(text, var_name) != null;
+    }
+    return std.mem.indexOf(u8, text, var_name) != null;
+}
+
+test "L2 HTTPS CONNECT tunnel disconnect after 200 does not enter direct TLS disconnect observation or connect budget" {
+    const a = std.testing.allocator;
+    var max_env = try MaxRetriesEnv.clear();
+    defer max_env.restore();
+    var proxy_env = try ProxyEnvGuard.clearAll();
+    defer proxy_env.restore();
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    inline for ([_]TlsFaultMode{ .eof_zero, .rst, .truncated_handshake }) |mode| {
+        var tunnel_proxy = try ConnectTunnelFaultProxy.start(a, mode);
+        defer tunnel_proxy.stop(a);
+
+        var proxy_url_buf: [64:0]u8 = undefined;
+        const proxy_url = try std.fmt.bufPrintZ(&proxy_url_buf, "http://127.0.0.1:{d}", .{tunnel_proxy.listener.port});
+        @import("platform").paths.setEnv("HTTPS_PROXY", proxy_url.ptr);
+
+        clearLastError();
+        cc.api_http_connection.clearLastTlsAttemptObsForTest();
+
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "https://api.example.test/v1/messages");
+        defer client.deinit();
+        client.http_client.now = std.Io.Clock.real.now(io);
+        client.connect_retry_budget_ms = 30_000;
+        client.retry_base_ms = 1;
+
+        var notices = RetryNoticeLog{};
+        const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        try std.testing.expectEqual(cc.client_mod.TLS_SETUP_MAX_ATTEMPTS, tunnel_proxy.connects());
+        try std.testing.expectEqual(@as(usize, 2), notices.len);
+        try std.testing.expectEqual(cc.client_mod.TLS_SETUP_MAX_ATTEMPTS, notices.maxes[0]);
+        var err_buf: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        const summary = cc.api_last_error.take(&err_buf) orelse return error.TestExpectedLastError;
+        try std.testing.expect(std.mem.indexOf(u8, summary, "TlsInitializationFailed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, summary, "Proxy unreachable") == null);
+        try std.testing.expect(!cc.api_http_connection.lastTlsAttemptObsForTest().active);
+
+        if (mode == .eof_zero) {
+            cc.api_http_connection.clearLastTlsAttemptObsForTest();
+            try std.testing.expectError(error.RequestFailed, client.fetchModelsListWithin(2_000));
+            try std.testing.expectEqual(cc.client_mod.TLS_SETUP_MAX_ATTEMPTS + 1, tunnel_proxy.connects());
+            try std.testing.expect(!cc.api_http_connection.lastTlsAttemptObsForTest().active);
+        }
+    }
+}
+
+test "L2 unreachable HTTPS_PROXY preserves proxy error classification without entering direct TLS disconnect observation" {
+    const a = std.testing.allocator;
+    var max_env = try MaxRetriesEnv.clear();
+    defer max_env.restore();
+    var proxy_env = try ProxyEnvGuard.clearAll();
+    defer proxy_env.restore();
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    const pnet = @import("platform").net;
+    const probe = try pnet.listenLoopback(0, 1);
+    const dead_port = probe.port;
+    pnet.closeSocket(probe.sock);
+
+    var proxy_url_buf: [64:0]u8 = undefined;
+    const proxy_url = try std.fmt.bufPrintZ(&proxy_url_buf, "http://127.0.0.1:{d}", .{dead_port});
+    @import("platform").paths.setEnv("HTTPS_PROXY", proxy_url.ptr);
+
+    inline for (std.enums.values(AllWires)) |wire| {
+        clearLastError();
+        cc.api_http_connection.clearLastTlsAttemptObsForTest();
+
+        var notices = RetryNoticeLog{};
+        const res = switch (wire) {
+            .anthropic => blk: {
+                var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", "https://api.example.test/v1/messages");
+                defer client.deinit();
+                client.connect_retry_budget_ms = 25;
+                client.retry_base_ms = 10;
+                break :blk try runBadNetTurn(a, client.provider(), &notices, null, .{});
+            },
+            .openai_chat => blk: {
+                var client = cc.api_openai.OpenAIClient.init(a, io, "k", "model", "https://api.example.test/v1/chat/completions");
+                defer client.deinit();
+                client.connect_retry_budget_ms = 25;
+                client.retry_base_ms = 10;
+                break :blk try runBadNetTurn(a, client.provider(), &notices, null, .{});
+            },
+            .gemini => blk: {
+                var client = cc.api_gemini.GeminiClient.init(a, io, "k", "gemini-2.5-flash", "https://api.example.test/v1beta");
+                defer client.deinit();
+                client.connect_retry_budget_ms = 25;
+                client.retry_base_ms = 10;
+                break :blk try runBadNetTurn(a, client.provider(), &notices, null, .{});
+            },
+            .bedrock => blk: {
+                var client = cc.api_bedrock.BedrockClient.init(a, io, "k", "anthropic.claude-3", "https://api.example.test");
+                defer client.deinit();
+                client.connect_retry_budget_ms = 25;
+                client.retry_base_ms = 10;
+                break :blk try runBadNetTurn(a, client.provider(), &notices, null, .{});
+            },
+        };
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        var err_buf: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        const summary = cc.api_last_error.take(&err_buf) orelse return error.TestExpectedLastError;
+        try std.testing.expect(std.mem.indexOf(u8, summary, "Proxy unreachable") != null);
+        try std.testing.expect(namesProxyVarCaseAware(summary, "HTTPS_PROXY"));
+        try std.testing.expect(std.mem.indexOf(u8, summary, "TlsInitializationFailed") == null);
+        try std.testing.expect(!cc.api_http_connection.lastTlsAttemptObsForTest().active);
+    }
+}
+
+test "L2 NO_PROXY direct HTTPS bypass observes TLS handshake disconnects and enters connect retry budget" {
+    const a = std.testing.allocator;
+    var max_env = try MaxRetriesEnv.clear();
+    defer max_env.restore();
+    var proxy_env = try ProxyEnvGuard.clearAll();
+    defer proxy_env.restore();
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    const pnet = @import("platform").net;
+    const probe = try pnet.listenLoopback(0, 1);
+    const dead_port = probe.port;
+    pnet.closeSocket(probe.sock);
+
+    var proxy_url_buf: [64:0]u8 = undefined;
+    const proxy_url = try std.fmt.bufPrintZ(&proxy_url_buf, "http://127.0.0.1:{d}", .{dead_port});
+    @import("platform").paths.setEnv("HTTPS_PROXY", proxy_url.ptr);
+    @import("platform").paths.setEnv("NO_PROXY", "api.example.test");
+
+    try MultiAddrLoopbackLookup.install();
+    defer {
+        MultiAddrLoopbackLookup.remove();
+        waitLookupDrain(io) catch {};
+    }
+
+    inline for ([_]TlsFaultMode{ .eof_zero, .rst, .truncated_handshake }) |mode| {
+        var srv = try harness.MockServer.startCassette(&.{quietBody(.anthropic)}, 0);
+        defer srv.stop();
+        const front = try harness.TlsFront.start(srv.port, .{});
+        defer front.stop();
+        var fault_proxy = try TlsFaultProxy.start(a, mode, 4, front.port);
+        defer fault_proxy.stop(a);
+
+        var url_buf: [96]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://api.example.test:{d}/v1/messages", .{fault_proxy.listener.port});
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        try front.trust(&client.http_client);
+        client.connect_retry_budget_ms = 30_000;
+        client.retry_base_ms = 1;
+
+        cc.api_http_connection.clearLastTlsAttemptObsForTest();
+        var notices = RetryNoticeLog{};
+        const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
+        try waitLookupDrain(io);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        try std.testing.expectEqual(@as(u32, 5), fault_proxy.accepted());
+        try std.testing.expectEqual(@as(usize, 4), notices.len);
+        try std.testing.expectEqual(cc.client_mod.CONNECT_RETRY_MAX_ATTEMPTS, notices.maxes[0]);
+        try std.testing.expect(cc.api_http_connection.lastTlsAttemptObsForTest().active);
     }
 }

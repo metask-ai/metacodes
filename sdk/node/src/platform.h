@@ -16,6 +16,7 @@
 typedef SRWLOCK mutex_t;
 typedef CONDITION_VARIABLE cond_t;
 typedef HMODULE library_t;
+#define MUTEX_INITIALIZER SRWLOCK_INIT
 #define THREAD_RESULT unsigned __stdcall
 #define THREAD_DONE 0
 
@@ -26,7 +27,12 @@ static inline void mutex_unlock(mutex_t *mutex) { ReleaseSRWLockExclusive(mutex)
 static inline void cond_init(cond_t *cond) { InitializeConditionVariable(cond); }
 static inline void cond_destroy(cond_t *cond) { (void)cond; }
 static inline void cond_signal(cond_t *cond) { WakeConditionVariable(cond); }
+static inline void cond_broadcast(cond_t *cond) { WakeAllConditionVariable(cond); }
 static inline void cond_wait(cond_t *cond, mutex_t *mutex) { SleepConditionVariableSRW(cond, mutex, INFINITE, 0); }
+static inline uint64_t monotonic_ms(void) { return GetTickCount64(); }
+static inline void cond_wait_ms(cond_t *cond, mutex_t *mutex, uint32_t ms) {
+    SleepConditionVariableSRW(cond, mutex, ms, 0);
+}
 
 static inline int spawn_detached_thread(unsigned(__stdcall *entry)(void *), void *arg, size_t stack_size) {
     uintptr_t handle = _beginthreadex(NULL, (unsigned)stack_size, entry, arg, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
@@ -60,10 +66,12 @@ static inline void close_library(library_t library) { FreeLibrary(library); }
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <time.h>
 
 typedef pthread_mutex_t mutex_t;
 typedef pthread_cond_t cond_t;
 typedef void *library_t;
+#define MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
 #define THREAD_RESULT void *
 #define THREAD_DONE NULL
 
@@ -71,10 +79,36 @@ static inline void mutex_init(mutex_t *mutex) { pthread_mutex_init(mutex, NULL);
 static inline void mutex_destroy(mutex_t *mutex) { pthread_mutex_destroy(mutex); }
 static inline void mutex_lock(mutex_t *mutex) { pthread_mutex_lock(mutex); }
 static inline void mutex_unlock(mutex_t *mutex) { pthread_mutex_unlock(mutex); }
-static inline void cond_init(cond_t *cond) { pthread_cond_init(cond, NULL); }
+static inline void cond_init(cond_t *cond) {
+#ifdef __APPLE__
+    pthread_cond_init(cond, NULL);
+#else
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+#endif
+}
 static inline void cond_destroy(cond_t *cond) { pthread_cond_destroy(cond); }
 static inline void cond_signal(cond_t *cond) { pthread_cond_signal(cond); }
+static inline void cond_broadcast(cond_t *cond) { pthread_cond_broadcast(cond); }
 static inline void cond_wait(cond_t *cond, mutex_t *mutex) { pthread_cond_wait(cond, mutex); }
+static inline uint64_t monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+static inline void cond_wait_ms(cond_t *cond, mutex_t *mutex, uint32_t ms) {
+#ifdef __APPLE__
+    struct timespec delay = {ms / 1000, (ms % 1000) * 1000000L};
+    pthread_cond_timedwait_relative_np(cond, mutex, &delay);
+#else
+    uint64_t deadline = monotonic_ms() + ms;
+    struct timespec end = {deadline / 1000, (deadline % 1000) * 1000000L};
+    pthread_cond_timedwait(cond, mutex, &end);
+#endif
+}
 
 static inline int spawn_detached_thread(void *(*entry)(void *), void *arg, size_t stack_size) {
     pthread_t thread;

@@ -41,6 +41,7 @@ pub const Options = struct {
     min_backoff_ms: u64 = 5,
     max_backoff_ms: u64 = 100,
     stale_ms: i128 = 10_000,
+    max_wait_ms: ?i64 = null,
 };
 
 /// 持锁句柄。release() 释放。
@@ -90,6 +91,7 @@ pub fn acquire(target_path: []const u8, opts: Options) LockError!Lock {
     var attempt: u32 = 0;
     var backoff: u64 = opts.min_backoff_ms;
     var last_access_denied = false;
+    const deadline: ?i64 = if (opts.max_wait_ms) |limit| util_time.nowMs() + limit else null;
     while (attempt <= opts.retries) : (attempt += 1) {
         if (tryCreate(&lock)) return lock;
         if (pfs.lastErrnoIs(.NOENT) or pfs.lastErrnoIs(.NOTDIR)) return error.NoParentDir;
@@ -112,12 +114,14 @@ pub fn acquire(target_path: []const u8, opts: Options) LockError!Lock {
             backoff - j + @as(u64, @intCast(@mod(util_time.nowNs(), @as(i128, 2 * j + 1))))
         else
             backoff;
-        util_time.sleepMs(jittered);
+        const wait = if (deadline) |at| @min(jittered, std.math.cast(u64, at - util_time.nowMs()) orelse 0) else jittered;
+        if (wait == 0) break;
+        util_time.sleepMs(wait);
         backoff = @min(backoff * 2, opts.max_backoff_ms);
     }
     // 预算耗尽:落一条持锁者取证(pid/锁龄)再报 LockBusy。预算 ≈ stale_ms 的不变式下,
     // 走到这里 = 有活着的持锁者占了全预算 —— 这是异常,值得知道"谁、多久"。
-    {
+    if (opts.max_wait_ms == null) {
         const now_ms: i128 = @divTrunc(util_time.nowWallNs(), 1_000_000);
         const held_ms: ?i128 = readLockWallMs(&lock) orelse lockMtimeMs(&lock);
         const age: i128 = if (held_ms) |hm| now_ms - hm else -1;
@@ -378,6 +382,26 @@ test "二次 acquire 被拒(LockBusy),释放后可再获" {
     l1.release();
     var l2 = try acquire(target, .{ .retries = 0 });
     l2.release();
+}
+
+test "max_wait_ms bounds how long acquire waits for a lock that somebody holds" {
+    var dbuf: [256]u8 = undefined;
+    const dir = try testDir(&dbuf);
+    defer test_fs.testing.rmrfBestEffort(dir);
+    var pbuf: [256]u8 = undefined;
+    const target = try std.fmt.bufPrint(&pbuf, "{s}/inbox.json", .{dir});
+
+    var held = try acquire(target, .{});
+    for ([_]i64{ 0, 60 }) |limit| {
+        const started = util_time.nowMs();
+        try testing.expectError(error.LockBusy, acquire(target, .{ .max_wait_ms = limit }));
+        const waited = util_time.nowMs() - started;
+        errdefer std.debug.print("limit {d} ms, waited {d} ms\n", .{ limit, waited });
+        try testing.expect(waited >= limit and waited < limit + 2_000);
+    }
+    held.release();
+    var free = try acquire(target, .{ .max_wait_ms = 0 });
+    free.release();
 }
 
 test "陈旧锁被抢" {

@@ -111,6 +111,11 @@ manifest agrees with it. A regenerated bundle therefore lands in one commit
 that changes the binaries, the manifest and the table together, and any later
 edit to one of them alone fails the next build.
 
+The builder produces unsigned Windows binaries. Before committing a replacement,
+[sign the Windows x86_64 CLI and daemon](../vendor/windows-signing.md), update
+their two digests in both the manifest and the build table, and rerun attestation.
+Keep the upstream source commit and the unsigned digests in the signing record.
+
 ### Windows arm64
 
 The builder does not produce the `windows-aarch64` pair; it is built by hand

@@ -3,12 +3,15 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import subprocess
 import struct
 import tarfile
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from scripts import verify_release_bundle as vrb
 
@@ -241,6 +244,82 @@ class VerifyReleaseBundleTest(unittest.TestCase):
             _write_zip(win_zip, _lean_members(win_coord, b"MZshort", is_windows=True))
             findings = vrb.verify_lean_archive(win_zip, check_codesign=False)
             self.assertTrue(any("malformed or truncated PE" in f for f in findings), findings)
+
+    def test_windows_authenticode_check_and_pe_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bundle"
+            manifest = vrb._fixture(root)
+            rel = "bin/metacodes.exe"
+            digest = vrb._write(root, rel, _pe())
+            manifest["files"].append({"path": rel, "sha256": digest})
+            manifest["files"].sort(key=lambda entry: entry["path"])
+            self.assertTrue(vrb.is_pe_file(root / rel))
+            self.assertFalse(vrb.is_pe_file(root / "bin/metacodes"))
+
+            with mock.patch.object(vrb.os, "name", "posix"), mock.patch.object(vrb.shutil, "which", return_value=None):
+                vrb.check_windows_authenticode(root, manifest, require=False)
+                with self.assertRaisesRegex(vrb.BundleError, "osslsigncode is not installed"):
+                    vrb.check_windows_authenticode(root, manifest, require=True)
+
+            with (
+                mock.patch.object(vrb.os, "name", "posix"),
+                mock.patch.object(vrb.shutil, "which", return_value="/usr/bin/osslsigncode"),
+                mock.patch.object(vrb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Succeeded", "")),
+            ):
+                vrb.check_windows_authenticode(root, manifest, require=True)
+
+            with (
+                mock.patch.object(vrb.os, "name", "posix"),
+                mock.patch.object(vrb.shutil, "which", return_value="/usr/bin/osslsigncode"),
+                mock.patch.object(vrb.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "No signature found", "")),
+            ):
+                vrb.check_windows_authenticode(root, manifest, require=False)
+                with self.assertRaisesRegex(vrb.BundleError, "invalid Authenticode signature"):
+                    vrb.check_windows_authenticode(root, manifest, require=True)
+
+            with (
+                mock.patch.object(vrb.os, "name", "nt"),
+                mock.patch.object(vrb.shutil, "which", return_value="pwsh.exe"),
+                mock.patch.object(vrb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Valid\n", "")),
+            ):
+                vrb.check_windows_authenticode(root, manifest, require=True)
+
+            with (
+                mock.patch.object(vrb.os, "name", "nt"),
+                mock.patch.object(vrb.shutil, "which", return_value="pwsh.exe"),
+                mock.patch.object(vrb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "HashMismatch\n", "")),
+            ):
+                with self.assertRaisesRegex(vrb.BundleError, "HashMismatch"):
+                    vrb.check_windows_authenticode(root, manifest, require=False)
+
+    def test_build_lean_kernel_signtool_includes_timestamp_flags(self) -> None:
+        script = (vrb.PROJECT_ROOT / "scripts" / "build-lean-kernel.sh").read_text(encoding="utf-8")
+        self.assertIn('"$SIGNTOOL_PATH" sign /f "$SIGNTOOL_CERT" /fd SHA256 /tr "$timestamp_url" /td SHA256 "$output"', script)
+        self.assertIn("SIGNTOOL_TIMESTAMP_URL", script)
+
+    def test_verify_lean_archive_enforces_require_authenticode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinate = "metacodes-lean-kernel-0.2.0-x86_64-windows-gnu"
+            archive = Path(tmp) / f"{coordinate}.zip"
+            _write_zip(archive, _lean_members(coordinate, _pe(), is_windows=True))
+            with mock.patch.object(vrb, "os", wraps=os) as mock_os, mock.patch.object(vrb.shutil, "which", return_value=None):
+                mock_os.name = "posix"
+                self.assertEqual(vrb.verify_lean_archive(archive, require_authenticode=False), [])
+                findings = vrb.verify_lean_archive(archive, require_authenticode=True)
+                self.assertTrue(any("osslsigncode is not installed" in item for item in findings), findings)
+            with (
+                mock.patch.object(vrb, "os", wraps=os) as mock_os,
+                mock.patch.object(vrb.shutil, "which", return_value="/usr/bin/osslsigncode"),
+                mock.patch.object(vrb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Succeeded", "")),
+            ):
+                mock_os.name = "posix"
+                self.assertEqual(vrb.verify_lean_archive(archive, require_authenticode=True), [])
+            with mock.patch.object(vrb, "check_windows_authenticode") as mock_check:
+                self.assertEqual(vrb.verify_lean_archive(archive, check_codesign=False, require_authenticode=False), [])
+                mock_check.assert_not_called()
+                self.assertEqual(vrb.verify_lean_archive(archive, check_codesign=False, require_authenticode=True), [])
+                mock_check.assert_called_once()
+                self.assertIs(mock_check.call_args.kwargs.get("require"), True)
 
 
 if __name__ == "__main__":

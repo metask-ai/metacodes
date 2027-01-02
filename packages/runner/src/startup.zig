@@ -5,6 +5,7 @@ const platform_paths = @import("metacodes-internal").platform.paths;
 const pfs = @import("metacodes-internal").platform.fs;
 const types = @import("metacodes-internal").types;
 const app_mod = @import("app.zig");
+const client_mod = @import("metacodes-internal").client;
 const auth = @import("metacodes-internal").core.auth;
 const openrouter_login = @import("metacodes-internal").api.openrouter_login;
 const openrouter_catalog = @import("metacodes-internal").api.openrouter_catalog;
@@ -91,6 +92,7 @@ pub fn commands(io: std.Io) launch.Commands {
         .install = .{
             .defaults = configuration.installDefaults,
             .pending_setup = configuration.pendingLocalSetup,
+            .has_sign_in = configuration.hasUsableSignIn,
         },
         .mcp = .{ .io = io, .check = configuration.checkMcp },
         .provider_keys = configuration.providerKeys,
@@ -148,15 +150,15 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // The web surface's bind address and token (#252/#253): environment
     // fallbacks and the non-loopback refusal, before anything starts.
     if (resolveWebSurface(&config, .{
-        .bind = if (std.c.getenv("METACODES_WEB_BIND")) |c| std.mem.span(c) else null,
-        .token = if (std.c.getenv("METACODES_WEB_TOKEN")) |c| std.mem.span(c) else null,
+        .bind = try platform_paths.envUtf8(allocator, "METACODES_WEB_BIND"),
+        .token = try platform_paths.envUtf8(allocator, "METACODES_WEB_TOKEN"),
     }, allocator)) |refusal| {
         std.debug.print("error: {s}\n", .{refusal});
         platform_term.exitProcess(2);
     }
     // The learning turn's print-mode environment and its verdict-source rule.
     if (resolveLearningTurn(&config, .{
-        .mode = if (std.c.getenv(learning_turn.MODE_ENV)) |c| std.mem.span(c) else null,
+        .mode = try platform_paths.envUtf8(allocator, learning_turn.MODE_ENV),
         .host_check_armed = host_check.endOfRunArmedFromEnv(),
     }, allocator)) |refusal| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{refusal});
@@ -164,7 +166,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     }
     // The isolated verifier's print-mode environment and its pinned-check rule.
     if (resolveVerifier(&config, .{
-        .mode = if (std.c.getenv(isolated_verifier.MODE_ENV)) |c| std.mem.span(c) else null,
+        .mode = try platform_paths.envUtf8(allocator, isolated_verifier.MODE_ENV),
         .host_check_armed = host_check.endOfRunArmedFromEnv(),
     }, allocator)) |refusal| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{refusal});
@@ -212,7 +214,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             std.debug.print("error: --teammate-key-fd is only for a teammate process\n", .{});
             platform_term.exitProcess(2);
         }
-        if (config.api_key != null or std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) {
+        if (config.api_key != null or platform_paths.envIsPresent(auth.RUNTIME_API_KEY_FD_ENV)) {
             std.debug.print("error: --teammate-key-fd cannot be combined with --api-key or METACODES_API_KEY_FD\n", .{});
             platform_term.exitProcess(2);
         }
@@ -289,14 +291,17 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const command_line_base_url = config.base_url;
     // --- env fallback:base_url / record_dir(CLI flag 优先,env 兜底)---
     if (config.base_url == null) {
-        if (std.c.getenv("METACODES_BASE_URL")) |c| config.base_url = std.mem.span(c);
+        if (switch (platform_paths.envInterned("METACODES_BASE_URL")) {
+            .value => |v| v,
+            .table_full => |last| last,
+            .unset => null,
+        }) |c| config.base_url = c;
     }
     applyAuthPrecedenceEnv(&config);
     if (config.record_dir == null) {
         if (try platform_paths.envOwned(allocator, "METACODES_RECORD_DIR")) |c| config.record_dir = c;
     }
-    if (std.c.getenv("METACODES_LONG_HORIZON_ARM")) |c| {
-        const value = std.mem.span(c);
+    if (try platform_paths.envUtf8(allocator, "METACODES_LONG_HORIZON_ARM")) |value| {
         config.long_horizon_arm = types.LongHorizonArm.parse(value) orelse {
             std.debug.print("error: invalid METACODES_LONG_HORIZON_ARM '{s}'\n", .{value});
             platform_term.exitProcess(2);
@@ -332,7 +337,10 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
 
     var resumed_display_label: ?[]const u8 = null;
     if (config.resume_session) |resume_arg| {
-        const resolved = resolveResumeSession(allocator, config.sessions_root, resume_arg) catch platform_term.exitProcess(1);
+        const term = platform_paths.envUtf8(allocator, "TERM") catch null;
+        defer if (term) |t| allocator.free(t);
+        const can_fullscreen = interactive_tui and platform_term.isatty(0) and !(if (term) |t| std.mem.eql(u8, t, "dumb") else false);
+        const resolved = resolveResumeSession(allocator, config.sessions_root, resume_arg, can_fullscreen) catch platform_term.exitProcess(1);
         config.session_id = resolved.session_id;
         resumed_display_label = resolved.display_label;
     }
@@ -369,7 +377,12 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // A file that simply fed the environment would put its
     // METACODES_PROVIDER in level 1, above a stored default and a sign-in.
     const channel_named = config.provider_channel != null or config.provider_offer != null;
+    const cli_reasoning_effort_explicit = config.reasoning_effort != null;
     const inputs = routing.prepareStartup(allocator, &config, &local_config, .run);
+    const model_named = config.model_explicit;
+    var model_source: routing.ModelSource = if (model_named) .explicit else .unset;
+    var retired_warns: routing.ModelWarnDedupe = .{};
+    var startup_warned_model: ?[]const u8 = null;
     const preset_facts = inputs.presets;
     const local_metask_key = inputs.local_metask_key;
     var startup_facts = startupFacts(allocator, config, &local_config, local_metask_key, &preset_facts);
@@ -380,11 +393,30 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .io = init.io,
         .gpa = init.gpa,
         .session = &startup_metask,
+        .allow_retired_fallback = config.base_url == null and !model_named,
     } else null;
     const stops_unbound = !(config.dump_prompt or config.dump_plugins) and !(interactive_tui and platform_term.isatty(0));
     var stored_list: ?MetaskList = null;
+    var retired_global_replacement: ?routing.RetiredReplacement = null;
+    var retired_global_unreplaced: ?routing.RetiredUnreplaced = null;
     if (startup_facts.stored_default == .unresolved) if (lookUpStoredDefault(allocator, config, metask_search)) |stored| switch (stored.lookup) {
         .found => |list| stored_list = list,
+        .retired_replaced => |rep| {
+            retired_global_replacement = rep;
+            stored_list = rep.list;
+            if (!interactive_tui and retired_warns.first(allocator, rep.old_model)) {
+                std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model or --provider/--model to choose another.\n", .{ rep.old_model, rep.new_model });
+                startup_warned_model = rep.old_model;
+            }
+        },
+        .retired_unreplaced => |unrep| {
+            retired_global_unreplaced = unrep;
+            stored_list = unrep.list;
+            if (!interactive_tui and retired_warns.first(allocator, unrep.old_model)) {
+                std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model or --provider/--model to choose another.\n", .{unrep.old_model});
+                startup_warned_model = unrep.old_model;
+            }
+        },
         .missing => |missing| {
             const unavailable: StoredDefault.Unavailable = .{ .pin = stored.pin, .why = missing.why, .sign_in_again = missing.sign_in_again };
             if (stops_unbound) failUnavailableDefault(allocator, unavailable, stored.config_path, metask_search != null);
@@ -425,6 +457,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 if (!config.model_explicit) if (local_config.get(state_env_mod.model_variable)) |model| {
                     config.model = model;
                     config.model_explicit = true;
+                    model_source = .explicit;
                 };
                 log.info("config", "provider {s} from {s}", .{ chosen.name, local_config.path });
             },
@@ -436,6 +469,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const preset_notice = presetNotice(allocator, config, &preset_facts, startup_order.unknownPresets(startup_facts, startup_decision), local_config.path);
     const preset_outcome = applyDecidedPreset(&config, allocator, &local_config, &preset_facts, startup_decision, metask_search);
     const preset_applied = preset_outcome == .applied;
+    if (preset_applied and model_source == .unset) model_source = .preset;
     const preset_unavailable: ?UnavailablePreset = switch (preset_outcome) {
         .unavailable => |unavailable| unavailable,
         else => null,
@@ -447,16 +481,15 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     }
     if (metask_session_sign_in) {
         config.provider_profile = "metask";
-        // The model and reasoning level the sign-in chose (`auth.json`): the
-        // route below is resolved for that model, and decides it from there.
-        applyStoredLoginSelection(allocator, &config) catch |err| {
+        if (routing.applyStoredLoginSelectionSource(allocator, &config) catch |err| blk: {
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
-        };
+            break :blk false;
+        }) model_source = .stored_login;
     }
     const headless_sign_in_unchosen = unchosen: {
         if (!(stops_unbound and !config.model_explicit and !preset_applied and !metask_legacy_requested and startup_facts.metask_session and
             std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask"))) break :unchosen false;
-        applyStoredLoginSelection(allocator, &config) catch {};
+        if (routing.applyStoredLoginSelectionSource(allocator, &config) catch false) model_source = .stored_login;
         break :unchosen !config.model_explicit;
     };
     const requested_base_url = config.base_url;
@@ -471,12 +504,14 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // Whether level 4 decided the route: a stored Metask default then also
     // takes the browser sign-in's key (`browserSignInKey`).
     var stored_default_applied = false;
+    var metask_start_listing: app_mod.App.MetaskStartListing = .not_needed;
     const start_key = routing.StartKey.at(startup_decision);
     var pending_model: ?provider_ids_mod.Slug = null;
     if (config.provider_profile) |profile_name| {
-        const session_model_waits_for_list = config.model_explicit and teammate_key == null and !metask_legacy_requested and
-            start_key == .from_config and startup_facts.metask_session and std.ascii.eqlIgnoreCase(profile_name, "metask");
-        if (session_model_waits_for_list) {
+        const metask_model_waits_for_list = config.model_explicit and teammate_key == null and
+            start_key == .from_config and std.ascii.eqlIgnoreCase(profile_name, "metask") and
+            (startup_facts.metask_session or metask_legacy_requested);
+        if (metask_model_waits_for_list) {
             pending_model = provider_ids_mod.Slug.lit("metask");
             config.resolved_provider_id = try allocator.dupe(u8, "metask");
         } else switch (routing.applyStartRoute(&config, allocator, profile_name, start_key)) {
@@ -490,16 +525,44 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         // An offer id names its own provider; requiring `--provider` beside it
         // would make a copied offer id unusable on its own.
         applyProviderRoute(&config, allocator, null);
+        model_source = .explicit;
+    } else if (stored_default.consulted() and retired_global_replacement != null) {
+        if (retired_global_replacement) |rep| {
+            config.provider_profile = "metask";
+            config.model = rep.new_model;
+            config.model_explicit = true;
+            if (!cli_reasoning_effort_explicit) config.reasoning_effort = rep.effort;
+            if (config.base_url == null) config.base_url = rep.list.gateway;
+            bindPendingModel(&config, allocator, start_key, .{ .gateway = rep.list.gateway, .body = rep.list.body, .wires = .messages_and_chat });
+            stored_default_applied = true;
+            model_source = .stored_default;
+            metask_start_listing = .{ .live = .{ .body = rep.list.body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = true, .previous_kept = rep.list.previous_kept } };
+        }
+    } else if (stored_default.consulted() and retired_global_unreplaced != null) {
+        if (retired_global_unreplaced) |unrep| {
+            config.provider_profile = "metask";
+            config.model = unrep.old_model;
+            config.model_explicit = true;
+            if (!cli_reasoning_effort_explicit) config.reasoning_effort = unrep.effort;
+            if (config.base_url == null) config.base_url = unrep.list.gateway;
+            bindPendingModel(&config, allocator, start_key, null);
+            stored_default_applied = true;
+            model_source = .stored_default;
+            metask_start_listing = .{ .live = .{ .body = unrep.list.body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = true, .previous_kept = unrep.list.previous_kept } };
+        }
     } else if (stored_default.consulted() and applyStoredSelection(&config, allocator, stored_list)) {
         stored_default_applied = true;
+        model_source = .stored_default;
     } else {
         config.provider_kind = inferProviderKind(config.model);
     }
 
     const saved_selection = stored_default_applied or preset_applied;
     if (stored_default_applied and requested_base_url != null and selectedProfileIsMetask(config)) {
-        config.base_url = routing.providerBaseUrl(allocator, "metask", requested_base_url.?);
-        applyProviderRoute(&config, allocator, "metask");
+        if (requested_base_url) |base_url| {
+            config.base_url = routing.providerBaseUrl(allocator, "metask", base_url);
+            applyProviderRoute(&config, allocator, "metask");
+        }
     } else if (pending_model == null and infer_metask_gateway and startup_metask == null and std.ascii.eqlIgnoreCase(config.resolved_provider_id orelse "", "metask")) {
         const session = try loadStartupMetask(&startup_metask, init.gpa, config.state_root);
         if (session.tokens != null) if (try startupMetaskGateway(allocator, session)) |gateway| {
@@ -511,8 +574,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // --- OpenAI wire 协议:CLI --openai-protocol 优先,env METACODES_OPENAI_PROTOCOL 兜底(同 auth_precedence 约定)。
     // 词表 responses | chat | chat_completions;词表外 fail-closed(不许静默落默认端点)。
     // **绝不从 base_url/model 推断**——协议选择是显式配置。
-    if (std.c.getenv("METACODES_OPENAI_PROTOCOL")) |c| {
-        const value = std.mem.span(c);
+    if (try platform_paths.envUtf8(allocator, "METACODES_OPENAI_PROTOCOL")) |value| {
         const from_env = types.OpenAIProtocol.parse(value) orelse {
             std.debug.print("error: invalid METACODES_OPENAI_PROTOCOL '{s}'\n", .{value});
             platform_term.exitProcess(2);
@@ -757,18 +819,60 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // applying it to another provider's route would silently replace the
     // selected model.
     if (metask_scope and !saved_selection and startup_decision != .directory_unchosen) {
-        applyStoredLoginSelection(allocator, &config) catch |err| {
+        if (routing.applyStoredLoginSelectionSource(allocator, &config) catch |err| blk: {
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
-        };
+            break :blk false;
+        }) model_source = .stored_login;
     }
-    var metask_start_listing: app_mod.App.MetaskStartListing = .not_needed;
     if (pending_model) |provider| if (unbound == null and !introspection_only) {
         const start_secret: ?[]const u8 = if (provider_secret) |secret| secret else if (resolved_credential) |credential| credential.bearer_token else null;
-        const lists_at_start = !config.model_explicit or config.metask_oauth_selected;
+        const lists_at_start = !config.model_explicit or config.metask_oauth_selected or metask_legacy_explicit;
         if (start_secret != null and lists_at_start) {
-            const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, start_secret.?, !config.model_explicit);
+            const start_deadline_ms = if (config.model_explicit) client_mod.STARTUP_PROBE_TIMEOUT_MS else metask_listing.LISTING_DEADLINE_MS;
+            const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, start_secret.?, !config.model_explicit or !config.metask_oauth_selected, start_deadline_ms);
             metask_start_listing = listed.handed;
-            if (headless_sign_in_unchosen) chooseListedDefault(&config, allocator, listed);
+            if (headless_sign_in_unchosen) {
+                chooseListedDefault(&config, allocator, listed);
+                model_source = .listed_default;
+            }
+            const metask_gateway_owned = requested_base_url == null and
+                routing.sessionGatewayMatches(if (startup_metask) |*session| session else null, listed.gateway) and
+                (if (config.base_url) |base| routing.requestGatewayMatches(base, listed.gateway) else true);
+            if (config.metask_oauth_selected and config.model_explicit and metask_gateway_owned) switch (listed.handed) {
+                .live => |live| if (live.complete) {
+                    if (model_source == .stored_login) {
+                        switch (routing.evaluateMetaskModel(allocator, listed.gateway, live.body, listed.wires, config.model, config.reasoning_effort)) {
+                            .listed => {},
+                            .replaced => |rep| {
+                                const old_model = config.model;
+                                config.model = rep.model;
+                                if (!cli_reasoning_effort_explicit) config.reasoning_effort = rep.effort;
+                                if (!interactive_tui and retired_warns.first(allocator, old_model)) {
+                                    std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model or --provider/--model to choose another.\n", .{ old_model, rep.model });
+                                    startup_warned_model = old_model;
+                                }
+                            },
+                            .retired_no_replacement => {
+                                if (!interactive_tui and retired_warns.first(allocator, config.model)) {
+                                    std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model or --provider/--model to choose another.\n", .{config.model});
+                                    startup_warned_model = config.model;
+                                }
+                            },
+                        }
+                    } else if (model_source.isExplicit()) {
+                        switch (routing.evaluateMetaskModel(allocator, listed.gateway, live.body, listed.wires, config.model, null)) {
+                            .listed => {},
+                            .replaced, .retired_no_replacement => {
+                                if (!interactive_tui and retired_warns.first(allocator, config.model)) {
+                                    std.debug.print("warning: model {s} is not in Metask's current model list; continuing with it as requested.\n", .{config.model});
+                                    startup_warned_model = config.model;
+                                }
+                            },
+                        }
+                    }
+                },
+                else => {},
+            };
             switch (listed.handed) {
                 .live => |live| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }),
                 .kept => |body| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }),
@@ -892,6 +996,11 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .command_name = invokedCommand(allocator),
         .command_line_base_url = if (baseUrlFollowsFlag(config.base_url, command_line_base_url)) command_line_base_url else null,
         .handed_key = if (start_key_from_flag and unbound == null) api_key else null,
+        .startup_warned_model = startup_warned_model,
+        .metask_custom_base_url = requested_base_url != null,
+        .check_retired_stored_global = stored_default_applied and !model_named and !interactive_tui and requested_base_url == null and retired_global_replacement == null and retired_global_unreplaced == null and selectedProfileIsMetask(config),
+        .cli_reasoning_effort_explicit = cli_reasoning_effort_explicit,
+        .model_named = model_named,
     };
     const interactive = if (interactive_tui) terminal else null;
     if (interactive) |ui| ui.beforeApp(ui.ctx, gpa, allocator, config.state_root, config.no_theme, quiet_stderr);
@@ -963,14 +1072,14 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         }
         if (config.serve_port) |port| {
             if (app.sandboxPtr() != null) std.debug.print("{s}\n", .{sandbox_settings.not_used_here});
-            platform_term.exitProcess(runService(ui, app, &config, api_key, port));
+            platform_term.exitProcess(runService(ui, app, &config, api_key, port, init_options));
         }
     }
 
     // U8:`--resume-response <json>` → 恢复挂起的 session(read suspend.json→resumeRun),不进 REPL。
     if (config.resume_response) |resp| {
         const code = headless.resumeSuspended(app, gpa, resp, config.json_output) catch |err| blk: {
-            std.debug.print("error: headless resume setup failed: {s}\n", .{@errorName(err)});
+            std.debug.print("error: headless resume setup failed: {s}\n", .{headlessSetupFailure(err)});
             break :blk 1;
         };
         app.deinit(); // 同上:reap MCP/LSP 子进程(恢复运行已结束,quiescent)
@@ -1003,7 +1112,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         }
         var model_failure: ?api_model_error.Detail = null;
         const code = headless.run(app, gpa, p, config.images, config.json_output, &model_failure) catch |err| blk: {
-            std.debug.print("error: headless setup failed: {s}\n", .{@errorName(err)});
+            std.debug.print("error: headless setup failed: {s}\n", .{headlessSetupFailure(err)});
             break :blk 1;
         };
         if (model_failure) |*failure| printNextStep(app, allocator, failure);
@@ -1066,23 +1175,39 @@ fn resumeFailure(app: *app_mod.App, display_label: []const u8, reason: []const u
 fn resumeLoadFailure(err: anyerror) []const u8 {
     if (err == error.WithdrawnDocumentBlock) return "this session contains a PDF document block from the withdrawn " ++
         "first-class document input; it cannot be resumed faithfully by this build";
-    if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry, or copy/fork the session to a new id";
+    if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry";
     if (err == error.MigrationLockBusy) return session_migrate.moving_elsewhere;
     if (err == error.HandoffInProgress) return "session is being handed over to another application; try again in a moment";
     if (err == error.UnsupportedTranscriptFormat) return "saved session uses a newer format version than this build supports; upgrade before continuing";
     if (err == error.MetaTooLarge) return "saved session meta.json exceeds the 1 MiB safety limit and cannot be opened for writing";
     if (err == error.InvalidMeta) return "saved session meta.json is invalid or corrupted and cannot be opened for writing";
+    if (err == error.AccessDenied) return "permission denied while opening the saved session";
+    if (err == error.NoSpace) return "not enough disk space; free some space and try again";
+    if (err == error.NoParentDir) return "the session directory does not exist";
     return @errorName(err);
 }
 
-fn runService(ui: launch.Frontend.Terminal, app: *app_mod.App, config: *const types.Config, api_key: []const u8, port: u16) u8 {
+fn headlessSetupFailure(err: anyerror) []const u8 {
+    if (err == error.NoSpace) return "not enough disk space; free some space and try again";
+    if (err == error.NoParentDir) return "the session directory does not exist";
+    return @errorName(err);
+}
+
+fn runService(ui: launch.Frontend.Terminal, app: *app_mod.App, config: *const types.Config, api_key: []const u8, port: u16, init_options: app_mod.App.InitOptions) u8 {
     const log = @import("metacodes-base").util.log;
     var version_buffer: [version_info.MAX_VERSION_LEN]u8 = undefined;
     const version = version_info.fullVersion(&version_buffer, VERSION, version_info.BuildInfo.fromOptions(build_options));
     const surface = web_surface.fromConfig(config, port, version);
     if (config.serve_port != null and (config.serve_sessions != null or config.uds_path != null)) {
         const initial = config.serve_sessions orelse 1;
-        const pool = app_mod.SessionFactory.takePool(std.heap.c_allocator, .{ .config = config.*, .api_key = api_key }, app, initial > 0) catch |err| {
+        const pool = app_mod.SessionFactory.takePool(std.heap.c_allocator, .{
+            .config = config.*,
+            .api_key = api_key,
+            .metask_custom_base_url = init_options.metask_custom_base_url,
+            .check_retired_stored_global = init_options.check_retired_stored_global,
+            .cli_reasoning_effort_explicit = init_options.cli_reasoning_effort_explicit,
+            .model_named = init_options.model_named,
+        }, app, initial > 0) catch |err| {
             log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
             return 1;
         };
@@ -1147,7 +1272,7 @@ pub fn applyStoredDefault(config: *types.Config, allocator: std.mem.Allocator, m
     return routing.applyStoredDefault(config, allocator, metask, invokedCommand);
 }
 fn metaskKeySource(oauth_first: bool, local_key: bool, login: startup_view.Login) ?startup_view.MetaskKey {
-    if (std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) return .descriptor;
+    if (platform_paths.envIsPresent(auth.RUNTIME_API_KEY_FD_ENV)) return .descriptor;
     if (login.unreadable) return .unreadable;
     if (oauth_first and login.browser) return .browser;
     if (login.shell_key) return .shell;
@@ -1336,7 +1461,6 @@ pub const localSignInKey = routing.localSignInKey;
 pub const nonEmptyEnv = routing.nonEmptyEnv;
 pub const applyStartupOutcome = routing.applyStartupOutcome;
 pub const inferProviderKind = routing.inferProviderKind;
-const applyStoredLoginSelection = routing.applyStoredLoginSelection;
 const resolveMetaskBearer = routing.resolveMetaskBearer;
 pub const checkProviders = routing.checkProviders;
 
@@ -1382,8 +1506,12 @@ fn presetNotice(
 }
 
 fn keepRuntimeKeyFdFromChildren() void {
-    const raw = std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) orelse return;
-    const fd = std.fmt.parseInt(pfs.Fd, std.mem.span(raw), 10) catch return;
+    var fd_buf: [64]u8 = undefined;
+    const raw = switch (platform_paths.envRaw(auth.RUNTIME_API_KEY_FD_ENV, &fd_buf)) {
+        .value => |v| v,
+        else => return,
+    };
+    const fd = std.fmt.parseInt(pfs.Fd, raw, 10) catch return;
     if (fd < 3) return;
     pfs.makeCloseOnExec(fd) catch {};
 }
@@ -1609,10 +1737,21 @@ const ResolvedResume = struct {
     display_label: []const u8,
 };
 
+const pick_in_a_terminal = " Run --resume in a terminal to pick one.";
+
+fn trimPickHint(formatted: []const u8, can_fullscreen: bool) []const u8 {
+    if (can_fullscreen) return formatted;
+    if (std.mem.endsWith(u8, formatted, pick_in_a_terminal)) {
+        return formatted[0 .. formatted.len - pick_in_a_terminal.len];
+    }
+    return formatted;
+}
+
 fn resolveResumeSession(
     allocator: std.mem.Allocator,
     sessions_root_path: []const u8,
     resume_arg: types.ResumeArg,
+    can_fullscreen: bool,
 ) error{ResumeTargetNotFound}!ResolvedResume {
     if (sessions_root_path.len == 0) {
         std.debug.print("error: --resume: there is no state root, so no stored sessions (set METASK_HOME, --sessions-dir, HOME, or --state-dir)\n", .{});
@@ -1645,7 +1784,7 @@ fn resolveResumeSession(
         .one => |cand| cand,
         else => {
             const formatted = (session_query.formatResolveError(allocator, query_text, resolved) catch null) orelse "error: --resume: session resolution failed";
-            std.debug.print("{s}\n", .{formatted});
+            std.debug.print("{s}\n", .{trimPickHint(formatted, can_fullscreen)});
             return error.ResumeTargetNotFound;
         },
     };
@@ -1817,7 +1956,7 @@ fn metaskDefaultModel(channels: []const provider_profile.ChannelDescriptor) ?[]c
 const ListedAtStart = struct {
     handed: app_mod.App.MetaskStartListing,
     gateway: []const u8 = "",
-    wires: provider_host.Host.MetaskWires = .messages,
+    wires: provider_host.Host.MetaskWires = .messages_and_chat,
 };
 
 const listing_not_kept = "METACODES_NO_PROBE is set and no copy is kept on this machine";
@@ -1829,6 +1968,7 @@ fn listMetaskAtStart(
     session: ?*const provider_oauth_mod.Session,
     secret: []const u8,
     honors_no_probe: bool,
+    deadline_ms: u32,
 ) ListedAtStart {
     var messages_buffer: [1024]u8 = undefined;
     const route: metask_listing.Route, const gateway: []const u8, const wires: provider_host.Host.MetaskWires = if (config.metask_oauth_selected) session_route: {
@@ -1846,13 +1986,19 @@ fn listMetaskAtStart(
         const origin = metask_listing.gatewayOrigin(messages_url) orelse
             return .{ .handed = .{ .failed = "the Metask address is not a Messages endpoint" } };
         const gateway = allocator.dupe(u8, origin) catch return .{ .handed = .{ .failed = "out of memory" } };
-        break :key_route .{ .{ .key = .{ .messages_url = messages_url, .api_key = secret } }, gateway, .messages };
+        break :key_route .{ .{ .key = .{ .messages_url = messages_url, .api_key = secret } }, gateway, .messages_and_chat };
     };
     var why: []const u8 = listing_not_kept;
-    if (!honors_no_probe or std.c.getenv("METACODES_NO_PROBE") == null) switch (metask_listing.fetch(allocator, io, route, metask_listing.LISTING_DEADLINE_MS)) {
+    if (!honors_no_probe or !platform_paths.envIsPresent("METACODES_NO_PROBE")) switch (metask_listing.fetch(allocator, io, route, deadline_ms)) {
         .body => |body| if (listingIngests(allocator, gateway, body, wires)) {
+            const previous_kept = metask_listing.kept(allocator, config.state_root, route);
             metask_listing.keep(allocator, config.state_root, route, body);
-            return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs() } }, .gateway = gateway, .wires = wires };
+            return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = true, .previous_kept = previous_kept } }, .gateway = gateway, .wires = wires };
+        } else {
+            why = "its answer was not a model list";
+        },
+        .truncated => |body| if (listingIngests(allocator, gateway, body, wires)) {
+            return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = false, .previous_kept = null } }, .gateway = gateway, .wires = wires };
         } else {
             why = "its answer was not a model list";
         },
@@ -2178,4 +2324,29 @@ test "METACODES_ANSWERS set while the process runs names a file under a non-ASCI
     try loadAnswers(a, null);
     try std.testing.expect(answer_queue.wasLoaded());
     try std.testing.expectEqualStrings("y", answer_queue.pop().?);
+}
+
+test "resume and headless setup failure helpers explain full disk and missing directory" {
+    try std.testing.expect(std.mem.indexOf(u8, resumeLoadFailure(error.NoSpace), "disk space") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumeLoadFailure(error.NoParentDir), "directory does not exist") != null);
+    try std.testing.expect(std.mem.indexOf(u8, headlessSetupFailure(error.NoSpace), "disk space") != null);
+    try std.testing.expect(std.mem.indexOf(u8, headlessSetupFailure(error.NoParentDir), "directory does not exist") != null);
+    try std.testing.expectEqualStrings("OutOfMemory", headlessSetupFailure(error.OutOfMemory));
+}
+
+test "trimPickHint strips terminal picker advice when fullscreen is unavailable" {
+    const raw = "error: --resume: no session matching 'abc' (2 sessions in this directory). Run --resume in a terminal to pick one.";
+    try std.testing.expectEqualStrings(
+        "error: --resume: no session matching 'abc' (2 sessions in this directory).",
+        trimPickHint(raw, false),
+    );
+    try std.testing.expectEqualStrings(raw, trimPickHint(raw, true));
+    const other = "error: --resume: no saved sessions in this directory.";
+    try std.testing.expectEqualStrings(other, trimPickHint(other, false));
+}
+
+test "resumeLoadFailure explains permission denied when opening a saved session" {
+    const msg = resumeLoadFailure(error.AccessDenied);
+    try std.testing.expect(!std.mem.eql(u8, msg, "AccessDenied"));
+    try std.testing.expect(std.mem.indexOf(u8, msg, "permission denied") != null);
 }

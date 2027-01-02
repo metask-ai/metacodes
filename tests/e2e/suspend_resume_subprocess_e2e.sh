@@ -16,7 +16,7 @@ cleanup(){ kill -9 "${mpid:-0}" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 
 cat > "$TMP/mock.py" <<'PY'
-import http.server, sys
+import http.server, socketserver, sys
 ASK=(b'data: {"type":"message_start","message":{"id":"m","role":"assistant","model":"x","usage":{"input_tokens":1,"output_tokens":0}}}\n\n'
  b'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tuask1","name":"AskUserQuestion","input":{}}}\n\n'
  b'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"questions\\":[{\\"question\\":\\"Pick?\\",\\"header\\":\\"H\\",\\"options\\":[{\\"label\\":\\"Aaa\\",\\"description\\":\\"a\\"},{\\"label\\":\\"Bbb\\",\\"description\\":\\"b\\"}]}]}"}}\n\n'
@@ -38,8 +38,14 @@ class H(http.server.BaseHTTPRequestHandler):
         s.send_response(200); s.send_header('Content-Type','text/event-stream'); s.end_headers()
         s.wfile.write(out); s.wfile.flush()
     def log_message(s,*a): pass
-http.server.ThreadingHTTPServer.allow_reuse_address=True
-http.server.ThreadingHTTPServer(("127.0.0.1",int(sys.argv[1])),H).serve_forever()
+class S(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+S(("127.0.0.1",int(sys.argv[1])),H).serve_forever()
 PY
 
 python3 "$TMP/mock.py" $mport & mpid=$!

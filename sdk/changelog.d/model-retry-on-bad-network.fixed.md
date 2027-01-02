@@ -1,0 +1,1 @@
+- A Metask turn that is moved from Messages to Chat Completions after a retry no longer ends with `METASK_AGENTCORE_STOP_ABORTED` when Chat Completions answers with a retriable error: the retry continues the numbering and the attempt limit of the turn. The move itself is not counted as a retry.

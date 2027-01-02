@@ -211,6 +211,210 @@ fn history_file_round_trips_jsonl_reads_plain_lines_and_keeps_the_last_thousand(
     );
 }
 
+#[test]
+fn history_load_skips_invalid_utf8_lines_and_keeps_valid_ones() {
+    use metacodes_tui::composer::history;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    let raw = b"\"first\"\n\xff\xfe\"broken\"\n\"second\"\nplain \x80 bad\n\"third\"\n";
+    std::fs::write(&path, raw).unwrap();
+    assert_eq!(
+        history::load(&path),
+        vec![
+            "first".to_string(),
+            "second".to_string(),
+            "third".to_string()
+        ]
+    );
+}
+
+#[test]
+fn history_merge_and_save_preserves_other_sessions_entries_and_caps_at_max() {
+    use metacodes_tui::composer::history;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    let initial = vec!["base".to_string()];
+    history::save(&path, &initial).unwrap();
+
+    let session_a = vec!["base".to_string(), "from-a".to_string()];
+    let session_b = vec!["base".to_string(), "from-b".to_string()];
+    history::merge_and_save(&path, history::added_since(&initial, &session_a)).unwrap();
+    history::merge_and_save(&path, history::added_since(&initial, &session_b)).unwrap();
+    assert_eq!(
+        history::load(&path),
+        vec![
+            "base".to_string(),
+            "from-a".to_string(),
+            "from-b".to_string()
+        ]
+    );
+
+    let shifted_prev: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
+    let shifted_curr: Vec<String> = (1..=1000).map(|i| i.to_string()).collect();
+    assert_eq!(
+        history::added_since(&shifted_prev, &shifted_curr),
+        &["1000".to_string()]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn history_save_follows_symlinks_and_keeps_owner_only_permissions() {
+    use metacodes_tui::composer::history;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let target_dir = dir.path().join("real");
+    std::fs::create_dir(&target_dir).unwrap();
+    let target = target_dir.join("history-target");
+    let link = dir.path().join("history");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    history::save(&link, &["dangling".to_string()]).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(history::load(&target), vec!["dangling".to_string()]);
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let chain = dir.path().join("history-chain");
+    std::os::unix::fs::symlink(&link, &chain).unwrap();
+    history::merge_and_save(&chain, &["chained".to_string()]).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&chain)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        history::load(&target),
+        vec!["dangling".to_string(), "chained".to_string()]
+    );
+
+    let loop_a = dir.path().join("loop-a");
+    let loop_b = dir.path().join("loop-b");
+    std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+    std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+    let err = history::save(&loop_a, &["x".to_string()]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(history::should_stop_retrying(&err));
+}
+
+#[test]
+fn history_save_refuses_readonly_file_and_marks_error_non_retryable() {
+    use metacodes_tui::composer::history;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    history::save(&path, &["kept".to_string()]).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&path, perms).unwrap();
+
+    let err = history::merge_and_save(&path, &["new".to_string()]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(history::should_stop_retrying(&err));
+    assert_eq!(history::load(&path), vec!["kept".to_string()]);
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o600);
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).unwrap();
+}
+
+#[test]
+fn history_merge_and_save_readonly_does_not_create_lock_file() {
+    use metacodes_tui::composer::history;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    history::save(&path, &["kept".to_string()]).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&path, perms).unwrap();
+
+    let err = history::merge_and_save(&path, &["new".to_string()]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!dir.path().join(".history.lock").exists());
+
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o600);
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).unwrap();
+}
+
+#[test]
+fn history_merge_and_save_times_out_promptly_when_locked_and_retries_later() {
+    use metacodes_tui::composer::history;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    history::save(&path, &["base".to_string()]).unwrap();
+
+    let lock_path = dir.path().join(".history.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let start = std::time::Instant::now();
+    let err = history::merge_and_save(&path, &["pending".to_string()]).unwrap_err();
+    let elapsed = start.elapsed();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!history::should_stop_retrying(&err));
+    assert!(elapsed < std::time::Duration::from_secs(2));
+    assert_eq!(history::load(&path), vec!["base".to_string()]);
+
+    drop(lock_file);
+    history::merge_and_save(&path, &["pending".to_string()]).unwrap();
+    assert_eq!(
+        history::load(&path),
+        vec!["base".to_string(), "pending".to_string()]
+    );
+}
+
+#[test]
+fn history_merge_and_save_proceeds_unlocked_when_locking_is_unsupported() {
+    use metacodes_tui::composer::history;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    history::save(&path, &["existing".to_string()]).unwrap();
+
+    history::merge_and_save_with_lock_fn(&path, &["added".to_string()], || {
+        Err(std::fs::TryLockError::Error(std::io::Error::from(
+            std::io::ErrorKind::Unsupported,
+        )))
+    })
+    .unwrap();
+    assert_eq!(
+        history::load(&path),
+        vec!["existing".to_string(), "added".to_string()]
+    );
+}
+
 fn project() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("src")).unwrap();
@@ -853,7 +1057,7 @@ fn typing_mode_and_a_space_lists_the_five_modes_with_descriptions_shift_tab_thre
             "/mode allow rules only",
         ]
     );
-    assert!(menu.iter().all(|c| !c.desc.is_empty()));
+    assert!(menu.iter().all(|c| !c.desc.english().is_empty()));
 }
 
 #[test]
@@ -1049,16 +1253,35 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+const LANGUAGE_PROBE_ENV: &str = "METACODES_TEST_LANGUAGE_PROBE";
+
 #[test]
 fn every_command_the_menu_and_help_list_runs_and_none_answers_that_it_cannot() {
     use metacodes_tui::commands::REGISTRY;
+    let language_only = std::env::var_os(LANGUAGE_PROBE_ENV).is_some();
     for cmd in metacodes_tui::composer::complete::TABLE {
         let name = cmd.name.strip_prefix('/').unwrap();
+        if language_only && name != "language" {
+            continue;
+        }
+        if !language_only && name == "language" {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "every_command_the_menu_and_help_list_runs_and_none_answers_that_it_cannot",
+                    "--nocapture",
+                ])
+                .env(LANGUAGE_PROBE_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "/language probe failed: {status}");
+            continue;
+        }
         let Some(registered) = REGISTRY.iter().find(|c| c.name == name) else {
             panic!("{} is listed but not registered", cmd.name);
         };
         let mut probes = std::collections::BTreeSet::from([String::new()]);
-        probes.extend(words(cmd.desc));
+        probes.extend(words(cmd.desc.english()));
         probes.extend(words(cmd.hint));
         probes.extend(words(registered.description));
         for args in ["", "zz-unknown"] {
@@ -1514,6 +1737,47 @@ fn an_escape_character_inside_a_burst_of_key_events_never_reaches_the_draft() {
     assert!(d.kernel.inputs.is_empty());
     d.event(key(KeyCode::Enter));
     assert_eq!(d.kernel.inputs, vec!["firstred \nsecond".to_string()]);
+}
+
+#[test]
+fn a_windows_console_paste_whose_escapes_arrive_as_esc_keys_keeps_no_colour_code() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "first \x1b[31mred\x1b[0m\r\x1b[1;32mgreen\x1b[0m line",
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "first red\ngreen line");
+    assert!(d.kernel.inputs.is_empty());
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.inputs, vec!["first red\ngreen line".to_string()]);
+}
+
+#[test]
+fn a_short_windows_console_paste_of_cjk_text_with_esc_keys_keeps_no_colour_code() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "错误：\x1b[31m失败\x1b[0m",
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "错误：失败");
+    assert!(d.kernel.inputs.is_empty());
+}
+
+#[test]
+fn a_windows_console_paste_that_starts_with_an_esc_key_keeps_no_colour_code() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "\x1b[31mred\x1b[0m alert",
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "red alert");
+    assert!(d.kernel.inputs.is_empty());
 }
 
 #[test]
