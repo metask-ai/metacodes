@@ -73,6 +73,7 @@ test {
     _ = @import("component/transcript_roundtrip_test.zig");
     _ = @import("component/session_autotitle_test.zig");
     _ = @import("component/session_migrate_test.zig");
+    _ = @import("component/session_reopen_test.zig");
     _ = @import("component/stream_terminator_test.zig");
     _ = @import("component/stream_retractable_retry_test.zig");
     _ = @import("component/stream_retry_default_test.zig");

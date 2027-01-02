@@ -26,7 +26,8 @@ const pfs = @import("platform").fs;
 const util_time = @import("time.zig");
 const log = @import("log.zig");
 
-const is_windows = @import("builtin").os.tag == .windows;
+const builtin = @import("builtin");
+const is_windows = builtin.os.tag == .windows;
 
 pub const LockError = error{
     LockBusy,
@@ -42,7 +43,113 @@ pub const Options = struct {
     max_backoff_ms: u64 = 100,
     stale_ms: i128 = 10_000,
     max_wait_ms: ?i64 = null,
+    log_max_wait: bool = false,
+
+    pub const outlasts_leftover: Options = .{
+        .retries = 200,
+        .max_wait_ms = 12_000,
+        .log_max_wait = true,
+    };
 };
+
+const Clock = struct {
+    ctx: ?*anyopaque = null,
+    now_ms: *const fn (ctx: ?*anyopaque) i64 = real.nowMs,
+    wall_ms: *const fn (ctx: ?*anyopaque) i128 = real.wallMs,
+    sleep_ms: *const fn (ctx: ?*anyopaque, ms: u64) void = real.sleepMs,
+    jitter_below: *const fn (ctx: ?*anyopaque, bound: u64) u64 = real.jitterBelow,
+
+    const real = struct {
+        fn nowMs(_: ?*anyopaque) i64 {
+            return util_time.nowMs();
+        }
+
+        fn wallMs(_: ?*anyopaque) i128 {
+            return nowWallMs();
+        }
+
+        fn sleepMs(_: ?*anyopaque, ms: u64) void {
+            util_time.sleepMs(ms);
+        }
+
+        fn jitterBelow(_: ?*anyopaque, bound: u64) u64 {
+            return @intCast(@mod(util_time.nowNs(), @as(i128, bound)));
+        }
+    };
+
+    fn nowMs(self: Clock) i64 {
+        return self.now_ms(self.ctx);
+    }
+
+    fn wallMs(self: Clock) i128 {
+        return self.wall_ms(self.ctx);
+    }
+
+    fn sleepMs(self: Clock, ms: u64) void {
+        self.sleep_ms(self.ctx, ms);
+    }
+
+    fn jitterBelow(self: Clock, bound: u64) u64 {
+        return self.jitter_below(self.ctx, bound);
+    }
+};
+
+pub const for_tests = if (builtin.is_test) struct {
+    pub threadlocal var clock: ?Clock = null;
+
+    pub const Content = enum { pid_and_time, nothing };
+
+    pub const FakeClock = struct {
+        wall_ms: i128,
+        waited_ms: i64 = 0,
+        jitter: Jitter = .middle,
+        after_sleep: ?*const fn (self: *FakeClock) void = null,
+        target: []const u8 = "",
+
+        pub const Jitter = enum { least, middle, most };
+
+        pub fn interface(self: *FakeClock) Clock {
+            return .{ .ctx = self, .now_ms = nowMs, .wall_ms = wallMs, .sleep_ms = sleepMs, .jitter_below = jitterBelow };
+        }
+
+        fn of(ctx: ?*anyopaque) *FakeClock {
+            return @ptrCast(@alignCast(ctx.?));
+        }
+
+        fn nowMs(ctx: ?*anyopaque) i64 {
+            return of(ctx).waited_ms;
+        }
+
+        fn wallMs(ctx: ?*anyopaque) i128 {
+            return of(ctx).wall_ms;
+        }
+
+        fn sleepMs(ctx: ?*anyopaque, ms: u64) void {
+            const self = of(ctx);
+            self.waited_ms += @intCast(ms);
+            self.wall_ms += ms;
+            if (self.after_sleep) |act| act(self);
+        }
+
+        fn jitterBelow(ctx: ?*anyopaque, bound: u64) u64 {
+            return switch (of(ctx).jitter) {
+                .least => 0,
+                .middle => bound / 2,
+                .most => bound - 1,
+            };
+        }
+    };
+
+    pub fn leaveLock(target_path: []const u8, taken_ms: i128, content: Content) !void {
+        const io = std.testing.io;
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const file = try std.Io.Dir.cwd().createFile(io, try std.fmt.bufPrint(&path_buf, "{s}.lock", .{target_path}), .{});
+        defer file.close(io);
+        var body_buf: [64]u8 = undefined;
+        if (content == .pid_and_time) try file.writeStreamingAll(io, try std.fmt.bufPrint(&body_buf, "99999 {d}", .{taken_ms}));
+        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(@intCast(taken_ms * std.time.ns_per_ms)) } });
+    }
+} else struct {};
 
 /// 持锁句柄。release() 释放。
 pub const Lock = struct {
@@ -86,12 +193,17 @@ pub const Lock = struct {
 
 /// 对 target_path 加锁(锁文件为 `<target_path>.lock`)。成功返回 Lock,失败 LockBusy。
 pub fn acquire(target_path: []const u8, opts: Options) LockError!Lock {
+    const clock: Clock = if (builtin.is_test) for_tests.clock orelse .{} else .{};
+    return acquireOn(clock, target_path, opts);
+}
+
+fn acquireOn(clock: Clock, target_path: []const u8, opts: Options) LockError!Lock {
     var lock = try lockFor(target_path);
 
     var attempt: u32 = 0;
     var backoff: u64 = opts.min_backoff_ms;
     var last_access_denied = false;
-    const deadline: ?i64 = if (opts.max_wait_ms) |limit| util_time.nowMs() + limit else null;
+    const deadline: ?i64 = if (opts.max_wait_ms) |limit| clock.nowMs() + limit else null;
     while (attempt <= opts.retries) : (attempt += 1) {
         if (tryCreate(&lock)) return lock;
         if (pfs.lastErrnoIs(.NOENT) or pfs.lastErrnoIs(.NOTDIR)) return error.NoParentDir;
@@ -104,25 +216,25 @@ pub fn acquire(target_path: []const u8, opts: Options) LockError!Lock {
         if (pfs.lastErrnoIs(.NAMETOOLONG)) return error.PathTooLong;
         // 创建失败:现任记录陈旧就接管它(持锁时刻的来源分平台,见 observe)。
         if (observe(lock.pathZ())) |seen| {
-            if (nowWallMs() - seen.held_ms > opts.stale_ms and stealObserved(&lock, &seen.record, opts)) return lock;
+            if (clock.wallMs() - seen.held_ms > opts.stale_ms and stealObserved(clock, &lock, &seen.record, opts)) return lock;
         }
         if (attempt == opts.retries) break;
         // 退避加 ±25% 抖动:多个败者同步睡醒会再次同时探测(lock convoy),抖动去相关。
         // 随机源用单调钟低位即可(只求打散,不求密码学)。
         const j = backoff / 4;
         const jittered = if (j > 0)
-            backoff - j + @as(u64, @intCast(@mod(util_time.nowNs(), @as(i128, 2 * j + 1))))
+            backoff - j + clock.jitterBelow(2 * j + 1)
         else
             backoff;
-        const wait = if (deadline) |at| @min(jittered, std.math.cast(u64, at - util_time.nowMs()) orelse 0) else jittered;
+        const wait = if (deadline) |at| @min(jittered, std.math.cast(u64, at - clock.nowMs()) orelse 0) else jittered;
         if (wait == 0) break;
-        util_time.sleepMs(wait);
+        clock.sleepMs(wait);
         backoff = @min(backoff * 2, opts.max_backoff_ms);
     }
     // 预算耗尽:落一条持锁者取证(pid/锁龄)再报 LockBusy。预算 ≈ stale_ms 的不变式下,
     // 走到这里 = 有活着的持锁者占了全预算 —— 这是异常,值得知道"谁、多久"。
-    if (opts.max_wait_ms == null) {
-        const now_ms: i128 = @divTrunc(util_time.nowWallNs(), 1_000_000);
+    if (opts.max_wait_ms == null or opts.log_max_wait) {
+        const now_ms = clock.wallMs();
         const held_ms: ?i128 = readLockWallMs(&lock) orelse lockMtimeMs(&lock);
         const age: i128 = if (held_ms) |hm| now_ms - hm else -1;
         log.warn("file_lock", "acquire 预算耗尽: path={s} holder_pid={d} lock_age_ms={d}", .{
@@ -231,7 +343,7 @@ fn observe(path: [*:0]const u8) ?Observation {
 /// 记录存在时必败,陈旧记录的持锁者按不变式已死。认领者死在 µs 级的认领窗口里会留下一份认领:
 /// 它新鲜时其余抢锁者退让;过了 stale_ms 就换下一代认领,而不是删掉它重建——删与建之间别人同样
 /// 能删掉新认领,又回到双赢家。崩溃只会留下无人问津的认领文件,不影响正确性。
-fn stealObserved(lock: *Lock, observed: *const Record, opts: Options) bool {
+fn stealObserved(clock: Clock, lock: *Lock, observed: *const Record, opts: Options) bool {
     var claim_buf: [std.fs.max_path_bytes:0]u8 = undefined;
     var gen: u8 = 0;
     const claim = while (gen < max_claim_generations) : (gen += 1) {
@@ -248,7 +360,7 @@ fn stealObserved(lock: *Lock, observed: *const Record, opts: Options) bool {
         // 同代认领已存在:新鲜 = 有人正在接管这条记录,退让;刚被收走 = 那人已接管完,退避后看到的
         // 是它的新锁;陈旧 = 认领者死在了窗口里,换下一代。
         const claimant = observe(path.ptr) orelse return false;
-        if (nowWallMs() - claimant.held_ms <= opts.stale_ms) return false;
+        if (clock.wallMs() - claimant.held_ms <= opts.stale_ms) return false;
     } else {
         log.warn("file_lock", "陈旧锁的 {d} 代认领全部陈旧,放弃接管: {s}", .{ max_claim_generations, lock.lock_path[0..lock.lock_path_len] });
         return false;
@@ -488,7 +600,7 @@ test "陈旧锁已被别人接管:迟到的抢锁者不删那把新锁,自己也
     try testing.expect(!fresh.record.eql(&stale.record));
 
     // B 醒来,按早先的观测接着抢:必须放手,A 的新锁原样留在盘上。
-    try testing.expect(!stealObserved(&late, &stale.record, opts));
+    try testing.expect(!stealObserved(.{}, &late, &stale.record, opts));
     const after = observe(holder.pathZ()) orelse return error.TestUnexpectedResult;
     try testing.expect(after.record.eql(&fresh.record));
     var cbuf: [std.fs.max_path_bytes:0]u8 = undefined;
@@ -510,7 +622,7 @@ test "陈旧记录正被别人认领接管:其余抢锁者退让,不碰锁文件
     const claim = claimPath(&cbuf, &late, &stale.record, 0);
     try testing.expect(createRecord(claim.ptr));
 
-    try testing.expect(!stealObserved(&late, &stale.record, .{ .stale_ms = 10_000 }));
+    try testing.expect(!stealObserved(.{}, &late, &stale.record, .{ .stale_ms = 10_000 }));
     const after = observe(late.pathZ()) orelse return error.TestUnexpectedResult;
     try testing.expect(after.record.eql(&stale.record));
     try testing.expect(pfs.exists(claim.ptr));
@@ -551,4 +663,173 @@ test "只读目录立即返回 AccessDenied，不空耗重试成 LockBusy" {
     var pbuf: [256]u8 = undefined;
     const target = try std.fmt.bufPrint(&pbuf, "{s}/transcript.jsonl", .{dir});
     try testing.expectError(error.AccessDenied, acquire(target, .{ .retries = 100, .min_backoff_ms = 5, .max_backoff_ms = 100 }));
+}
+
+const Fake = for_tests.FakeClock;
+
+const Fixture = struct {
+    dir_buf: [256]u8 = undefined,
+    dir: []const u8 = "",
+    target_buf: [300]u8 = undefined,
+    target: []const u8 = "",
+
+    fn init(self: *Fixture) !void {
+        self.dir = try testDir(&self.dir_buf);
+        self.target = try std.fmt.bufPrint(&self.target_buf, "{s}/transcript.jsonl", .{self.dir});
+    }
+
+    fn deinit(self: *Fixture) void {
+        test_fs.testing.rmrfBestEffort(self.dir);
+    }
+
+    fn expectFiles(self: *const Fixture, names: []const []const u8) !void {
+        var dir = try std.Io.Dir.cwd().openDir(testing.io, self.dir, .{ .iterate = true });
+        defer dir.close(testing.io);
+        var found: usize = 0;
+        var entries = dir.iterate();
+        while (try entries.next(testing.io)) |entry| : (found += 1) {
+            for (names) |name| {
+                if (std.mem.eql(u8, name, entry.name)) break;
+            } else {
+                std.debug.print("unexpected file: {s}\n", .{entry.name});
+                return error.TestUnexpectedResult;
+            }
+        }
+        try testing.expectEqual(names.len, found);
+    }
+};
+
+test "a lock left 0.1 s before a session opens is taken over within that one wait" {
+    for ([_]for_tests.Content{ .pid_and_time, .nothing }) |content| for (std.enums.values(Fake.Jitter)) |jitter| {
+        var fixture: Fixture = .{};
+        try fixture.init();
+        defer fixture.deinit();
+        const left_ms = nowWallMs();
+        try for_tests.leaveLock(fixture.target, left_ms, content);
+        var probe = try lockFor(fixture.target);
+        const left = observe(probe.pathZ()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(left_ms, left.held_ms);
+
+        var fake: Fake = .{ .wall_ms = left_ms + 100, .jitter = jitter };
+        errdefer std.debug.print("content {t}, jitter {t}: gave up after {d} ms\n", .{ content, jitter, fake.waited_ms });
+        var lock = try acquireOn(fake.interface(), fixture.target, .outlasts_leftover);
+        try testing.expect(fake.wall_ms - left_ms > 10_000);
+        try testing.expect(fake.waited_ms <= 10_100);
+        const taken = observe(probe.pathZ()) orelse return error.TestUnexpectedResult;
+        try testing.expect(!taken.record.eql(&left.record));
+        try fixture.expectFiles(&.{"transcript.jsonl.lock"});
+        lock.release();
+        try fixture.expectFiles(&.{});
+    };
+}
+
+test "the wait of a session that opens outlasts the age at which a lock counts as left behind, by its tries and by its limit" {
+    const opts: Options = .outlasts_leftover;
+    try testing.expectEqual(@as(i128, 10_000), opts.stale_ms);
+    const needed: i64 = @intCast(opts.stale_ms + 2 * opts.max_backoff_ms);
+
+    var fixture: Fixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const held_ms = nowWallMs();
+    try for_tests.leaveLock(fixture.target, held_ms, .pid_and_time);
+    var tries_only = opts;
+    tries_only.max_wait_ms = null;
+    tries_only.stale_ms = std.math.maxInt(i64);
+    var fake: Fake = .{ .wall_ms = held_ms, .jitter = .least };
+    try testing.expectError(error.LockBusy, acquireOn(fake.interface(), fixture.target, tries_only));
+    errdefer std.debug.print("{d} tries wait at least {d} ms, limit {?d} ms, needed {d} ms\n", .{ opts.retries, fake.waited_ms, opts.max_wait_ms, needed });
+    try testing.expect(fake.waited_ms >= needed);
+    const limit = opts.max_wait_ms orelse return error.TestUnexpectedResult;
+    try testing.expect(limit >= needed);
+    try testing.expect(fake.waited_ms >= limit);
+}
+
+const Renewal = struct {
+    threadlocal var every_ms: i64 = 0;
+    threadlocal var renewed_at: i64 = 0;
+    threadlocal var last_ms: i128 = 0;
+
+    fn start(fake: *Fake, interval: i64) !void {
+        every_ms = interval;
+        renewed_at = fake.waited_ms;
+        last_ms = fake.wall_ms;
+        try for_tests.leaveLock(fake.target, last_ms, .pid_and_time);
+        fake.after_sleep = afterSleep;
+    }
+
+    fn afterSleep(fake: *Fake) void {
+        if (fake.waited_ms - renewed_at < every_ms) return;
+        renewed_at = fake.waited_ms;
+        last_ms = fake.wall_ms;
+        var path_buf: [300:0]u8 = undefined;
+        const path = std.fmt.bufPrintZ(&path_buf, "{s}.lock", .{fake.target}) catch unreachable;
+        pfs.unlinkPath(path.ptr) catch @panic("the held lock is gone");
+        for_tests.leaveLock(fake.target, last_ms, .pid_and_time) catch @panic("the lock could not be taken again");
+    }
+};
+
+test "a lock that changes hands all the time is reported busy at the limit, and the one that is there stays" {
+    for ([_]i64{ 1, 9_800 }) |every_ms| for (std.enums.values(Fake.Jitter)) |jitter| {
+        var fixture: Fixture = .{};
+        try fixture.init();
+        defer fixture.deinit();
+        var fake: Fake = .{ .wall_ms = nowWallMs(), .jitter = jitter, .target = fixture.target };
+        try Renewal.start(&fake, every_ms);
+        errdefer std.debug.print("renewed every {d} ms, jitter {t}: waited {d} ms\n", .{ every_ms, jitter, fake.waited_ms });
+        try testing.expectError(error.LockBusy, acquireOn(fake.interface(), fixture.target, .outlasts_leftover));
+        try testing.expectEqual(@as(i64, 12_000), fake.waited_ms);
+        try testing.expect(Renewal.renewed_at > 0);
+        var probe = try lockFor(fixture.target);
+        const there = observe(probe.pathZ()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Renewal.last_ms, there.held_ms);
+        try fixture.expectFiles(&.{"transcript.jsonl.lock"});
+    };
+}
+
+test "a session that opens names the holder in the log when its wait runs out, a save during a turn does not" {
+    var fixture: Fixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_]struct { opts: Options, logs: bool }{
+        .{ .opts = .outlasts_leftover, .logs = true },
+        .{ .opts = .{ .max_wait_ms = 300 }, .logs = false },
+    }) |case| {
+        const held_ms = nowWallMs();
+        try for_tests.leaveLock(fixture.target, held_ms, .pid_and_time);
+        var fake: Fake = .{ .wall_ms = held_ms, .target = fixture.target };
+        try Renewal.start(&fake, 1);
+        var log_path_buf: [320:0]u8 = undefined;
+        const log_path = try std.fmt.bufPrintZ(&log_path_buf, "{s}/log", .{fixture.dir});
+        const log_file = pfs.open(log_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o600));
+        try testing.expect(log_file >= 0);
+        {
+            const before = log.setLogFileFdForTest(log_file);
+            defer pfs.close(log_file);
+            defer log.restoreForTest(before);
+            log.setLevel(.warn);
+            try testing.expectError(error.LockBusy, acquireOn(fake.interface(), fixture.target, case.opts));
+        }
+        const written = try std.Io.Dir.cwd().readFileAlloc(testing.io, log_path, testing.allocator, .limited(4096));
+        defer testing.allocator.free(written);
+        errdefer std.debug.print("limit {?d} ms, log: {s}\n", .{ case.opts.max_wait_ms, written });
+        try testing.expectEqual(case.logs, std.mem.indexOf(u8, written, "holder_pid=99999") != null);
+    }
+}
+
+test "without the wait of a session that opens, a lock left 0.1 s ago is reported busy before it counts as left behind" {
+    var fixture: Fixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const left_ms = nowWallMs();
+    try for_tests.leaveLock(fixture.target, left_ms, .pid_and_time);
+    for ([_]struct { opts: Options, waits: i64 }{
+        .{ .opts = .{}, .waits = 9_655 },
+        .{ .opts = .{ .max_wait_ms = 300 }, .waits = 300 },
+        .{ .opts = .{ .max_wait_ms = 0 }, .waits = 0 },
+    }) |case| {
+        var fake: Fake = .{ .wall_ms = left_ms + 100 };
+        try testing.expectError(error.LockBusy, acquireOn(fake.interface(), fixture.target, case.opts));
+        try testing.expectEqual(case.waits, fake.waited_ms);
+    }
 }

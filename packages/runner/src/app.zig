@@ -1426,7 +1426,7 @@ pub const App = struct {
         // start. Their tools are registered, and the tool surface built, only
         // once every server has reported (`publishMcpServers` below, or the
         // REPL's first join point).
-        app.beginMcpStartup();
+        if (!app.defersMcpStartupToTeammateWorktree()) app.beginMcpStartup();
         // A failed init frees the App the workers count into: stop them first.
         errdefer app.cancelMcpStartup();
 
@@ -6874,35 +6874,49 @@ pub const App = struct {
         app.root_missing_warned = false;
     }
 
-    pub fn enterTeammateWorktree(app: *App, cwd: ?[]u8, project_dir: ?[]u8) void {
+    fn retireQuiescentWorkspaceString(app: *App, s: []u8) void {
+        app.retired_workspace_strings.append(app.allocator, s) catch app.allocator.free(s);
+    }
+
+    pub fn enterTeammateWorktree(app: *App, cwd: ?[]u8, project_dir: ?[]u8) !void {
+        if (cwd) |target_cwd| {
+            app.rebuildAdditionalDirsFor(platform_paths.homeDir(), target_cwd) catch |err| {
+                @import("metacodes-internal").util.log.warn("permission", "additionalDirectories resolve after entering the teammate worktree failed: {s}", .{@errorName(err)});
+            };
+            if (app.snapshot_cache) |*cache| cache.setDirs(app.additionalDirs());
+            app.permission_ctx.match_ctx.additional_dirs = app.additionalDirs();
+            if (app.sandbox_settings) |*sb| {
+                try sb.settleDenyRead(target_cwd, app.homeDir(), sb.deny_read);
+                try @import("metacodes-internal").sandbox.exec.noteWritable(sb, target_cwd, app.homeDir(), app.additionalDirs());
+            }
+        }
         const old_cwd = app.cwd_abs;
         const old_project_dir = app.project_dir;
-        if (cwd) |owned| app.cwd_abs = owned;
-        if (project_dir) |owned| app.project_dir = owned;
+        if (cwd) |owned| {
+            app.cwd_abs = owned;
+            app.project_dir = project_dir;
+        } else if (project_dir) |owned| {
+            app.project_dir = owned;
+        }
         app.permission_ctx.match_ctx.cwd = app.cwdAbs();
         app.permission_ctx.match_ctx.project_root = app.project_dir orelse app.cwdAbs();
+        app.permission_ctx.match_ctx.additional_dirs = app.additionalDirs();
         if (cwd) |owned| {
             if (app.lsp_service) |svc| {
                 svc.setCwd(owned) catch |err| {
                     @import("metacodes-internal").util.log.warn("lsp", "root update after entering the teammate worktree failed: {s}", .{@errorName(err)});
                 };
             }
-            if (app.buildSystemPrompt(owned)) |sp| {
-                if (app.system_prompt) |old| app.retireWorkspaceString(old);
-                app.system_prompt = sp;
-            } else |err| {
-                @import("metacodes-internal").util.log.warn("workspace", "system prompt rebuild after entering the teammate worktree failed: {s}", .{@errorName(err)});
-            }
-            if (old_cwd) |old| app.retireWorkspaceString(old);
+            if (old_cwd) |old| app.retireQuiescentWorkspaceString(old);
             app.root_missing_warned = false;
         }
         if (cwd != null or project_dir != null) {
-            if (app.buildUserContext()) |rebuilt| {
-                if (app.user_context) |old| app.retireWorkspaceString(old);
-                app.user_context = rebuilt;
-            }
+            app.rebindMcpForWorkingRoot();
+            const rebuilt = app.buildUserContext();
+            if (app.user_context) |old| app.retireQuiescentWorkspaceString(old);
+            app.user_context = rebuilt;
+            if (old_project_dir) |old| app.retireQuiescentWorkspaceString(old);
         }
-        if (project_dir != null) if (old_project_dir) |old| app.retireWorkspaceString(old);
     }
 
     /// L5:把 App 提供给工具的宿主能力(Skill 激活 / Worktree push-pop 与
@@ -6977,6 +6991,10 @@ pub const App = struct {
     /// 重建 additional_dirs_abs:settings 全层 additionalDirectories → 绝对路径 owned 列表。
     /// 解析逻辑在可测 seam settings.resolveAdditionalDirs(L2 组件测试直驱)。
     fn rebuildAdditionalDirs(app: *App, home: ?[]const u8) !void {
+        return app.rebuildAdditionalDirsFor(home, app.cwd_abs orelse "");
+    }
+
+    fn rebuildAdditionalDirsFor(app: *App, home: ?[]const u8, cwd: []const u8) !void {
         app.freeAdditionalDirs();
         if (app.settings == null) return;
         const raw = try app.settings.?.collectAdditionalDirs(app.allocator);
@@ -6986,7 +7004,7 @@ pub const App = struct {
         app.additional_dirs_abs = try settings_mod.resolveAdditionalDirs(
             app.allocator,
             raw,
-            app.cwd_abs orelse "",
+            cwd,
             home orelse "",
         );
     }
@@ -7259,6 +7277,14 @@ pub const App = struct {
     /// timeout. Nothing is registered here: `publishMcpServers` does that on
     /// this thread once every server has reported. Failures are recorded per
     /// server (`mcp_report`, `/mcp`) and never stop the App.
+    fn defersMcpStartupToTeammateWorktree(app: *const App) bool {
+        return @import("builtin").os.tag != .windows and
+            !app.config.dump_prompt and
+            !app.config.dump_plugins and
+            app.config.teammate_name.len > 0 and
+            app.config.teammate_cwd.len > 0;
+    }
+
     fn beginMcpStartup(app: *App) void {
         if (app.config.mcp_connect == .disabled) return;
         const log = @import("metacodes-internal").util.log;
@@ -7267,6 +7293,12 @@ pub const App = struct {
             return;
         };
         arena_state.* = std.heap.ArenaAllocator.init(app.allocator);
+        if (app.mcp_arena) |previous| {
+            app.mcp_hot_arenas.append(app.allocator, previous) catch {
+                previous.deinit();
+                app.allocator.destroy(previous);
+            };
+        }
         app.mcp_arena = arena_state;
         const startup = mcp_startup.Startup.begin(arena_state.allocator(), &app.mcp_status, .{
             .io = app.io,
@@ -7428,6 +7460,62 @@ pub const App = struct {
             app.mcp_retired.append(app.allocator, entry) catch return;
             _ = app.mcp_sessions.orderedRemove(index);
             return;
+        }
+    }
+
+    fn rebindMcpForWorkingRoot(app: *App) void {
+        const log = @import("metacodes-internal").util.log;
+        app.cancelMcpStartup();
+        if (app.mcp_hot) |startup| {
+            startup.cancelAndJoin();
+            app.mcp_hot = null;
+        }
+        for (app.mcp_relists.items) |relist| {
+            relist.cancel.abort(.user_interrupt);
+            relist.destroy();
+        }
+        app.mcp_relists.clearRetainingCapacity();
+        while (app.mcp_sessions.pop()) |owned_entry| {
+            var entry = owned_entry;
+            _ = app.dyn_registry.retireMcpServer(entry.name);
+            entry.client.retireShared();
+            app.mcp_retired.append(app.allocator, entry) catch {
+                entry.session.deinit();
+                entry.client.close();
+                app.allocator.destroy(entry.client);
+                app.allocator.free(entry.name);
+            };
+        }
+        app.mcp_session_configs.clearRetainingCapacity();
+        if (app.mcp_watch) |*watch| watch.deinit();
+        app.mcp_watch = null;
+        app.mcp_watch_dirty = false;
+        app.mcp_reload_blocked = false;
+        app.mcp_known_mutex.lock();
+        freeStringKeys(app.allocator, &app.mcp_known);
+        app.mcp_known_mutex.unlock();
+        {
+            var it = app.mcp_logins_tried.keyIterator();
+            while (it.next()) |key| app.allocator.free(key.*);
+            app.mcp_logins_tried.clearRetainingCapacity();
+        }
+        freeStringList(app.allocator, &app.mcp_bad_sources);
+        app.clearMcpEvents();
+        app.mcp_report = .{};
+        app.mcp_unavailable = &.{};
+        app.mcp_status.reset();
+        app.tool_surface = .unbuilt;
+        if (app.config.mcp_connect != .disabled) {
+            app.beginMcpStartup();
+        }
+        if (app.mcpJoinDeferred()) {
+            app.buildToolSurface() catch |err| {
+                log.warn("mcp", "tool surface rebuild after entering the teammate worktree failed: {s}", .{@errorName(err)});
+            };
+        } else {
+            app.publishMcpServers() catch |err| {
+                log.warn("mcp", "server startup after entering the teammate worktree failed: {s}", .{@errorName(err)});
+            };
         }
     }
 
@@ -8187,16 +8275,15 @@ pub const App = struct {
         // 构造 system prompt。显式 display identity 只作用于模型自述/knowledge
         // cutoff；真实 transport model 仍独立驱动 provider、catalog、pricing 与 context。
         // 动态裁剪（对应 cc getUsingYourToolsSection(enabledTools)）。失败仅 log，保持 null。
-        // 环境段 cwd 用进程 cwd(CLI 语义);Session 库消费方用 workspace.root(见 agent_session)。
-        const cli_cwd = @import("metacodes-internal").util.fs.getCwd(app.allocator) catch "";
-        defer if (cli_cwd.len > 0) app.allocator.free(cli_cwd);
+        const cli_cwd = if (app.cwd_abs) |cwd| cwd else (@import("metacodes-internal").util.fs.getCwd(app.allocator) catch "");
+        defer if (app.cwd_abs == null and cli_cwd.len > 0) app.allocator.free(cli_cwd);
         const built = app.buildSystemPrompt(cli_cwd) catch |err| blk: {
             @import("metacodes-internal").util.log.warn("sysprompt", "build failed: {s} (continuing without system prompt)", .{@errorName(err)});
             break :blk null;
         };
         // A prompt an interactive REPL rebuilt before its first join (`/model`,
         // `/skills`) listed no tools; nothing borrows it, no Run has started.
-        if (app.system_prompt) |old| app.retireWorkspaceString(old);
+        if (app.system_prompt) |old| app.retireQuiescentWorkspaceString(old);
         app.system_prompt = built;
     }
 

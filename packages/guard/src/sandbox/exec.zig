@@ -233,7 +233,7 @@ pub fn escapeHatchHonored(sb: *const config_mod.SandboxSettings, args_json: []co
 pub fn noteWritable(sb: *const config_mod.SandboxSettings, cwd: []const u8, home: []const u8, additional_dirs: []const []const u8) error{OutOfMemory}!void {
     if (!sb.enabled or builtin.os.tag == .windows) return;
     const controller_git = @import("metacodes-base").util.controller_git;
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    var arena_state = std.heap.ArenaAllocator.init(sb.allocator orelse std.heap.c_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var dirs: std.ArrayList([]const u8) = .empty;

@@ -39122,6 +39122,86 @@ test "L2 restore same: a transcript equal to the checkpoint keeps its bytes and 
     try std.testing.expectEqual(lineCount(recorded) + 2, lineCount(appended));
 }
 
+test "L2 saved-session: a Host opens a session whose process was killed in the middle of a save 0.1 s before, by its id and from a checkpoint" {
+    const file_lock = @import("metacodes-base").util.file_lock;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try rig.run(session, "first input");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+    const recorded = try rig.read("transcript.jsonl");
+
+    const Way = enum { saved_id, initialize, initialize_syncing };
+    for (std.enums.values(Way)) |way| {
+        const left_ms = std.Io.Timestamp.now(std.testing.io, .real).toMilliseconds();
+        try file_lock.for_tests.leaveLock(try rig.path("transcript.jsonl"), left_ms, .pid_and_time);
+        var fake: file_lock.for_tests.FakeClock = .{ .wall_ms = left_ms + 100 };
+        errdefer std.debug.print("{t}: waited {d} ms: {s}\n", .{ way, fake.waited_ms, rig.diagnostic });
+        {
+            file_lock.for_tests.clock = fake.interface();
+            defer file_lock.for_tests.clock = null;
+            switch (way) {
+                .saved_id => try rig.openSaved(&session),
+                .initialize => try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session)),
+                .initialize_syncing => try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{ .sync_gate = wire.SYNC_GATE_ON }, &session)),
+            }
+        }
+        try std.testing.expect(fake.waited_ms > 9_900 and fake.waited_ms <= 10_100);
+        destroyTranscriptSession(&fixture, &session);
+        try std.testing.expectEqualStrings(recorded, try rig.read("transcript.jsonl"));
+    }
+}
+
+test "L2 saved-session: read_messages reads a session whose process was killed in the middle of a save 0.1 s before, and refuses at 12 s while the lock stays in use" {
+    const file_lock = @import("metacodes-base").util.file_lock;
+    const InUse = struct {
+        fn renew(fake: *file_lock.for_tests.FakeClock) void {
+            file_lock.for_tests.leaveLock(fake.target, fake.wall_ms, .pid_and_time) catch @panic("the lock could not be renewed");
+        }
+    };
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try rig.run(session, "first input");
+    destroyTranscriptSession(&fixture, &session);
+    const recorded = try rig.read("transcript.jsonl");
+
+    const target = try rig.path("transcript.jsonl");
+    const left_ms = std.Io.Timestamp.now(std.testing.io, .real).toMilliseconds();
+    try file_lock.for_tests.leaveLock(target, left_ms, .pid_and_time);
+    var fake: file_lock.for_tests.FakeClock = .{ .wall_ms = left_ms + 100, .target = target };
+    errdefer std.debug.print("waited {d} ms\n", .{fake.waited_ms});
+    file_lock.for_tests.clock = fake.interface();
+    defer file_lock.for_tests.clock = null;
+    try std.testing.expectEqual(@as(i64, 2), try rig.messageTotal());
+    try std.testing.expect(fake.waited_ms > 9_900 and fake.waited_ms <= 10_100);
+    try std.testing.expect(!pathExists(try rig.path("transcript.jsonl.lock")));
+
+    fake = .{ .wall_ms = left_ms, .target = target, .after_sleep = InUse.renew };
+    try file_lock.for_tests.leaveLock(target, left_ms, .pid_and_time);
+    const request = try std.json.Stringify.valueAlloc(fixture.arena(), .{ .cwd = rig.root, .session_id = rig.id }, .{});
+    const refused = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), request), wire.STATUS_CORE_ERROR, "transcript_unreadable");
+    try std.testing.expectEqualStrings("LockBusy", refused.get("cause").?.string);
+    try std.testing.expectEqual(@as(i64, 12_000), fake.waited_ms);
+    try std.testing.expect(pathExists(try rig.path("transcript.jsonl.lock")));
+    try std.testing.expectEqualStrings(recorded, try rig.read("transcript.jsonl"));
+}
+
 test "L2 restore same: a transcript as 0.19.4 saved it, every record but the last marked delivered, equals the checkpoint that carries no mark and stays as it is" {
     const delivered = "\"delivered\":true";
     const undelivered = "\"delivered\":false";

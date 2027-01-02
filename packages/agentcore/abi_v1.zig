@@ -9354,7 +9354,7 @@ fn restoreCheckpointReporting(
                 return error.CheckpointSuperseded;
             },
         };
-        claim = core.transcript.Claim.acquire(allocator, dir) catch |err| return switch (err) {
+        claim = core.transcript.Claim.acquireToOpen(allocator, dir) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.LockBusy => error.LockBusy,
             error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,

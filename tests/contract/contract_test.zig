@@ -704,7 +704,30 @@ fn checkStream(checker: *Checker, a: std.mem.Allocator, expected_dir: []const u8
         std.debug.print("{s}: a tool_result's content_bytes differs from its content\n", .{expected_dir});
         checker.failures += 1;
     }
-    try checker.expect(a, try std.fs.path.join(a, &.{ expected_dir, "stream.jsonl" }), try normalize.apply(a, stream, rules));
+    try checker.expect(a, try std.fs.path.join(a, &.{ expected_dir, "stream.jsonl" }), try normalize.apply(a, try withoutWaitNotices(a, stream), rules));
+}
+
+fn withoutWaitNotices(a: std.mem.Allocator, stream: []const u8) ![]const u8 {
+    var kept: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, stream, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "{\"type\":\"wait_notice\",")) continue;
+        try kept.appendSlice(a, line);
+        if (lines.index != null) try kept.append(a, '\n');
+    }
+    return kept.items;
+}
+
+test "a stream is compared without the wait notices a slow run adds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = "{\"type\":\"retry_notice\",\"attempt\":2}\n";
+    const notice = "{\"type\":\"wait_notice\",\"seq\":1,\"active\":true,\"kind\":\"service_busy\"}\n";
+    const after = "{\"type\":\"text\",\"text\":\"{\\\"type\\\":\\\"wait_notice\\\",\"}\n";
+    try std.testing.expectEqualStrings(before ++ after, try withoutWaitNotices(a, before ++ notice ++ after));
+    try std.testing.expectEqualStrings(before ++ after, try withoutWaitNotices(a, before ++ after));
+    try std.testing.expectEqualStrings("", try withoutWaitNotices(a, ""));
 }
 
 fn toolResultSizesMatch(a: std.mem.Allocator, stream: []const u8) !bool {

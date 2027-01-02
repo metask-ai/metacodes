@@ -1963,6 +1963,90 @@ jobs:
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
         run: python -m unittest scripts.tests.test_verify_kernel_provenance -v
+      - name: Enable 8.3 short names on the Windows test volume
+        if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PACKAGE_TESTS -and (" $($env:PACKAGE_TESTS) " -notlike '* test:guard *')) {
+            Write-Output "Skipping 8.3 short-name setup: PACKAGE_TESTS ($($env:PACKAGE_TESTS)) does not include test:guard"
+            exit 0
+          }
+          $sep = [IO.Path]::DirectorySeparatorChar
+          $workspacePath = (Resolve-Path -LiteralPath '.').ProviderPath
+          $tmpBase = Join-Path $workspacePath '.zig-cache/tmp'
+          New-Item -ItemType Directory -Force -Path $tmpBase | Out-Null
+          $drive = [IO.Path]::GetPathRoot($tmpBase).TrimEnd($sep)
+          if ($drive -notmatch '^[A-Za-z]:$') {
+            Write-Output "::error::Could not resolve a drive-letter volume for test directory $tmpBase (drive=$drive)"
+            exit 1
+          }
+          $workspaceDrive = [IO.Path]::GetPathRoot($workspacePath).TrimEnd($sep)
+          $runnerTempDrive = if ($env:RUNNER_TEMP) { [IO.Path]::GetPathRoot($env:RUNNER_TEMP).TrimEnd($sep) } else { '' }
+          $userTempDrive = [IO.Path]::GetPathRoot([IO.Path]::GetTempPath()).TrimEnd($sep)
+          $systemDrive = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd($sep) } else { 'C:' }
+          $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Output "Windows 8.3 diagnostics: test_dir=$tmpBase test_volume=$drive workspace_volume=$workspaceDrive runner_temp_volume=$runnerTempDrive temp_volume=$userTempDrive system_volume=$systemDrive is_admin=$isAdmin pool_job=$($env:POOL_JOB)"
+          function Test-ShortNameProbe([string]$BaseDir) {
+            $probeDir = Join-Path $BaseDir ("8dot3-probe-" + [Guid]::NewGuid().ToString('N'))
+            $probeGit = Join-Path $probeDir '.git'
+            New-Item -ItemType Directory -Force -Path $probeGit | Out-Null
+            try {
+              $py = 'import ctypes, os, sys; b = ctypes.create_unicode_buffer(1024); n = ctypes.windll.kernel32.GetShortPathNameW(sys.argv[1], b, 1024); print(os.path.basename(b.value) if 0 < n < 1024 else "")'
+              $leaf = (& python -c $py $probeGit 2>&1 | Out-String).Trim()
+              if ($LASTEXITCODE -ne 0) { throw "GetShortPathNameW probe failed: $leaf" }
+              return $leaf
+            } finally {
+              Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          if ($systemDrive -and ($systemDrive.ToUpperInvariant() -ne $drive.ToUpperInvariant())) {
+            $sysOut = (& fsutil.exe 8dot3name query $systemDrive 2>&1 | Out-String).Trim()
+            Write-Output "fsutil 8dot3name query $systemDrive (exit=$LASTEXITCODE): $sysOut"
+          }
+          $queryOut = (& fsutil.exe 8dot3name query $drive 2>&1 | Out-String).Trim()
+          $queryExit = $LASTEXITCODE
+          Write-Output "fsutil 8dot3name query $drive (exit=$queryExit): $queryOut"
+          $initialLeaf = Test-ShortNameProbe $tmpBase
+          $alreadyActive = ($initialLeaf -ne '') -and ($initialLeaf -inotlike '.git')
+          Write-Output "Initial 8.3 probe in ${tmpBase}: .git -> '$initialLeaf' (active=$alreadyActive)"
+          if ($alreadyActive) {
+            Add-Content -Path $env:GITHUB_ENV -Value ("WINDOWS_8DOT3_STEP_START_UTC=" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+            Write-Output "8.3 short-name generation is already active on $drive; leaving volume state unchanged"
+            exit 0
+          }
+          if ($queryExit -ne 0) {
+            Write-Output "::error::8.3 short-name generation is disabled on test volume $drive ($tmpBase) and 'fsutil 8dot3name query $drive' failed with exit code $queryExit (is_admin=$isAdmin). Administrator privileges on NTFS volume $drive are required to query or enable 8.3 short names: $queryOut"
+            exit 1
+          }
+          $matches8dot3 = [regex]::Matches($queryOut, '[:\uFF1A]\s*([0-3])\b')
+          if ($matches8dot3.Count -lt 2) {
+            Write-Output "::error::Could not parse volume and registry states from 'fsutil 8dot3name query $drive': $queryOut"
+            exit 1
+          }
+          $volumeState = [int]$matches8dot3[0].Groups[1].Value
+          $registryState = [int]$matches8dot3[1].Groups[1].Value
+          if ($registryState -ne 2 -and $registryState -ne 0) {
+            Write-Output "::error::8.3 short-name generation cannot be enabled per-volume on $drive because machine-wide registry NtfsDisable8dot3NameCreation is $registryState (volume_state=$volumeState). Refusing to alter machine-wide settings across volumes"
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "WINDOWS_8DOT3_RESTORE=$drive|$volumeState"
+          $setOut = (& fsutil.exe 8dot3name set $drive 0 2>&1 | Out-String).Trim()
+          $setExit = $LASTEXITCODE
+          if ($setExit -ne 0) {
+            Add-Content -Path $env:GITHUB_ENV -Value "WINDOWS_8DOT3_RESTORE="
+            Write-Output "::error::'fsutil 8dot3name set $drive 0' failed with exit code $setExit (is_admin=$isAdmin). Administrator privileges on NTFS volume $drive are required to enable 8.3 short names: $setOut"
+            exit 1
+          }
+          $afterOut = (& fsutil.exe 8dot3name query $drive 2>&1 | Out-String).Trim()
+          Write-Output "fsutil 8dot3name set $drive 0 succeeded ($setOut); query after set (exit=$LASTEXITCODE): $afterOut"
+          $afterLeaf = Test-ShortNameProbe $tmpBase
+          if (($afterLeaf -eq '') -or ($afterLeaf -ilike '.git')) {
+            Write-Output "::error::'fsutil 8dot3name set $drive 0' succeeded, but probe in $tmpBase still did not generate an 8.3 short name (.git -> '$afterLeaf')"
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value ("WINDOWS_8DOT3_STEP_START_UTC=" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+          Write-Output "Verified 8.3 short-name probe on $drive after enabling: .git -> '$afterLeaf' (will restore $drive to $volumeState after tests)"
       # The repository-wide suite on the native Windows host (#53), as its
       # three parts, one per leg: the integration suite waits five minutes for
       # the ReleaseSmall app here, so it gets a runner of its own. Each part
@@ -1977,6 +2061,7 @@ jobs:
         shell: pwsh
         id: windows_units
         env:
+          METACODES_TEST_REQUIRE_WINDOWS_8DOT3: "1"
           METACODES_TEST_RUNNER_TRACE: ${{ runner.temp }}\test-runner-trace
         run: |-
           ./scripts/ci/with-git-bash-anchor.ps1 -TestCommand @'
@@ -1996,10 +2081,80 @@ jobs:
       - name: Offline test suite (affected packages)
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS != ''
         shell: pwsh
+        env:
+          METACODES_TEST_REQUIRE_WINDOWS_8DOT3: "1"
+          METACODES_TEST_RUNNER_TRACE: ${{ runner.temp }}\test-runner-trace
         run: |-
           ./scripts/ci/with-git-bash-anchor.ps1 -TestCommand @'
           zig build %PACKAGE_TESTS% -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
           '@
+      - name: Verify Windows 8.3 short-name test executed
+        if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PACKAGE_TESTS -and (" $($env:PACKAGE_TESTS) " -notlike '* test:guard *')) {
+            Write-Output "Windows 8.3 test verification skipped: PACKAGE_TESTS ($($env:PACKAGE_TESTS)) does not include test:guard"
+            exit 0
+          }
+          if ($env:METACODES_TEST_SELECTION) {
+            foreach ($group in ($env:METACODES_TEST_SELECTION -split '\s+')) {
+              if ($group.StartsWith('guard=')) {
+                $ns = ($group.Substring(6) -split ',') | Where-Object { $_ -eq 'permission' -or $_ -eq 'permission.decision' -or $_.StartsWith('permission.decision.') }
+                if (-not $ns) {
+                  Write-Output "Windows 8.3 test verification skipped: METACODES_TEST_SELECTION ($group) does not select permission.decision"
+                  exit 0
+                }
+              }
+            }
+          }
+          $traceDir = Join-Path $env:RUNNER_TEMP 'test-runner-trace'
+          $cutoff = if ($env:WINDOWS_8DOT3_STEP_START_UTC) { [DateTimeOffset]::FromUnixTimeMilliseconds([long]$env:WINDOWS_8DOT3_STEP_START_UTC).UtcDateTime.AddSeconds(-2) } else { [DateTime]::MinValue }
+          $logs = @(Get-ChildItem -LiteralPath $traceDir -Filter 'guard-test*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -ge $cutoff } | Sort-Object LastWriteTimeUtc -Descending)
+          if ($logs.Count -eq 0) {
+            Write-Output "::error::No guard-test trace log found in $traceDir after test run"
+            exit 1
+          }
+          $needle = '#1558 Windows: a short (8.3) name of a protected file or directory still asks'
+          $verdictLine = $null
+          $chosenLog = $null
+          foreach ($logFile in $logs) {
+            $lines = Get-Content -LiteralPath $logFile.FullName | Where-Object { $_.Contains($needle) -and ($_ -match '^(pass|skip|fail)\t') }
+            if ($lines) {
+              $verdictLine = ($lines | Select-Object -Last 1)
+              $chosenLog = $logFile.Name
+              break
+            }
+          }
+          if (-not $verdictLine) {
+            Write-Output "::error::Test '$needle' was not recorded in $($logs[0].FullName)"
+            exit 1
+          }
+          Write-Output "Windows 8.3 protected-path test trace ($chosenLog): $verdictLine"
+          if (-not $verdictLine.StartsWith("pass`t")) {
+            Write-Output "::error::Expected Windows 8.3 protected-path test to pass (not skip), got: $verdictLine"
+            exit 1
+          }
+      - name: Restore 8.3 short-name state on the Windows test volume
+        if: always() && matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.WINDOWS_8DOT3_RESTORE != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parts = $env:WINDOWS_8DOT3_RESTORE -split '\|', 2
+          if ($parts.Count -ne 2 -or $parts[0] -notmatch '^[A-Za-z]:$' -or $parts[1] -notmatch '^[01]$') {
+            Write-Output "::error::Invalid WINDOWS_8DOT3_RESTORE state '$($env:WINDOWS_8DOT3_RESTORE)'"
+            exit 1
+          }
+          $drive = $parts[0]
+          $originalState = $parts[1]
+          $restoreOut = (& fsutil.exe 8dot3name set $drive $originalState 2>&1 | Out-String).Trim()
+          $restoreExit = $LASTEXITCODE
+          if ($restoreExit -ne 0) {
+            Write-Output "::error::Failed to restore 8.3 short-name state on $drive to $originalState (exit=$restoreExit): $restoreOut"
+            exit 1
+          }
+          $verifyOut = (& fsutil.exe 8dot3name query $drive 2>&1 | Out-String).Trim()
+          Write-Output "Restored 8.3 short-name state on $drive to $originalState ($restoreOut); query after restore (exit=$LASTEXITCODE): $verifyOut"
       - name: Offline test suite (integration)
         if: matrix.integration && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.INTEGRATION != 'false'
         shell: pwsh

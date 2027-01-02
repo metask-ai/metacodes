@@ -40,6 +40,7 @@ pub const stall_gate = @import("metacodes-internal").core.stall_gate;
 pub const types_mod = @import("metacodes-internal").types;
 pub const json_mod = @import("metacodes-internal").json;
 pub const util_abort = @import("metacodes-internal").util.abort;
+pub const util_file_lock = @import("metacodes-internal").util.file_lock;
 pub const util_fs = @import("metacodes-internal").util.fs;
 pub const util_path = @import("metacodes-internal").util.path;
 pub const conversation = @import("metacodes-internal").core.conversation;

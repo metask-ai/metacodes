@@ -2369,6 +2369,58 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("GH_TOKEN", step["env"])
         self.assertNotIn("PUSH_BASE_SHA", step["env"])
 
+    def test_windows_8dot3_short_name_steps_run_only_on_active_units_legs(self) -> None:
+        enable_name = "Enable 8.3 short names on the Windows test volume"
+        verify_name = "Verify Windows 8.3 short-name test executed"
+        restore_name = "Restore 8.3 short-name state on the Windows test volume"
+        step_names = {enable_name, verify_name, restore_name}
+        for job_id in ("windows-gates", "windows-gates-vm"):
+            steps = self.jobs[job_id]["steps"]
+            names = [step.get("name") for step in steps]
+            enable_idx = names.index(enable_name)
+            units_idx = names.index("Offline test suite (units)")
+            packages_idx = names.index("Offline test suite (affected packages)")
+            verify_idx = names.index(verify_name)
+            restore_idx = names.index(restore_name)
+            save_idx = names.index("Save the Zig cache for pull requests")
+            self.assertLess(enable_idx, units_idx, job_id)
+            self.assertLess(packages_idx, verify_idx, job_id)
+            self.assertLess(verify_idx, restore_idx, job_id)
+            self.assertLess(restore_idx, save_idx, job_id)
+            for idx in (units_idx, packages_idx):
+                env = steps[idx].get("env", {})
+                self.assertEqual(env.get("METACODES_TEST_REQUIRE_WINDOWS_8DOT3"), "1", (job_id, names[idx]))
+                self.assertIn("METACODES_TEST_RUNNER_TRACE", env, (job_id, names[idx]))
+            restore_if = steps[restore_idx].get("if", "")
+            self.assertIn("always()", restore_if, job_id)
+            self.assertIn("env.WINDOWS_8DOT3_RESTORE != ''", restore_if, job_id)
+        inactive_outputs = (
+            ("docs", ci_scope.scope_outputs("docs", ci_scope.select("docs")), ""),
+            ("tui", self.selected([("M", RustTuiTest.RUST)]), ""),
+            ("tui_cli_input", self.selected([("M", "apps/cli/tui-rs/l10n/en.json")]), ""),
+            ("script", self.selected([("M", UNBUILT_SCRIPT_SUITE)]), ""),
+            ("fast_path", ci_scope.scope_outputs("full", ci_scope.select("full")), "true"),
+        )
+        for label, outputs, fast in inactive_outputs:
+            for job_id in ("windows-gates", "windows-gates-vm"):
+                for row in self.jobs[job_id]["strategy"]["matrix"]["include"]:
+                    with self.subTest(case=label, job=job_id, leg=row["leg"]):
+                        ran = selected_steps(self.jobs[job_id], row, "Windows", outputs, fast)
+                        self.assertFalse(step_names & ran, ran)
+        active_outputs = (
+            ("full", ci_scope.scope_outputs("full", ci_scope.select("full"))),
+            ("guard", self.selected([("M", "packages/guard/src/permission/decision.zig")])),
+        )
+        for label, outputs in active_outputs:
+            for job_id in ("windows-gates", "windows-gates-vm"):
+                for row in self.jobs[job_id]["strategy"]["matrix"]["include"]:
+                    with self.subTest(case=label, job=job_id, leg=row["leg"]):
+                        ran = selected_steps(self.jobs[job_id], row, "Windows", outputs)
+                        if row.get("units"):
+                            self.assertLessEqual(step_names, ran)
+                        else:
+                            self.assertFalse(step_names & ran, ran)
+
 
 
 class AgentCoreWorkflowTest(unittest.TestCase):

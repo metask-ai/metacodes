@@ -1675,12 +1675,43 @@ test "#1558 a protected directory reached through a symbolic link still asks" {
     try expectDecision1558(.allow, &ctx, .{ .tool = "Write", .args = "{\"file_path\":\"src/a.txt\",\"content\":\"x\"}" });
 }
 
+const require_windows_8dot3_env = "METACODES_TEST_REQUIRE_WINDOWS_8DOT3";
+
+fn checkWindows8Dot3ShortNames(
+    shortened: usize,
+    expected: usize,
+    require_value: ?[]const u8,
+) error{ SkipZigTest, Windows8Dot3ShortNameUnavailable }!void {
+    const required = if (require_value) |value| std.mem.eql(u8, value, "1") else false;
+    if (required) {
+        if (shortened < expected) return error.Windows8Dot3ShortNameUnavailable;
+        return;
+    }
+    if (shortened == 0) return error.SkipZigTest;
+}
+
+test "Windows 8.3 short-name check fails when required and skips otherwise" {
+    try std.testing.expectEqualStrings("METACODES_TEST_REQUIRE_WINDOWS_8DOT3", require_windows_8dot3_env);
+    try std.testing.expectError(error.SkipZigTest, checkWindows8Dot3ShortNames(0, 2, null));
+    try std.testing.expectError(error.SkipZigTest, checkWindows8Dot3ShortNames(0, 2, ""));
+    try std.testing.expectError(error.SkipZigTest, checkWindows8Dot3ShortNames(0, 2, "0"));
+    try checkWindows8Dot3ShortNames(1, 2, null);
+    try checkWindows8Dot3ShortNames(2, 2, null);
+    try std.testing.expectError(error.Windows8Dot3ShortNameUnavailable, checkWindows8Dot3ShortNames(0, 2, "1"));
+    try std.testing.expectError(error.Windows8Dot3ShortNameUnavailable, checkWindows8Dot3ShortNames(1, 2, "1"));
+    try checkWindows8Dot3ShortNames(2, 2, "1");
+}
+
 test "#1558 Windows: a short (8.3) name of a protected file or directory still asks" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const kernel32 = struct {
         extern "kernel32" fn GetShortPathNameW(long_path: [*:0]const u16, short_path: [*]u16, capacity: u32) callconv(.winapi) u32;
+        extern "kernel32" fn GetLastError() callconv(.winapi) u32;
     };
     const a = std.testing.allocator;
+    const require_value = try @import("platform").paths.envOwned(a, require_windows_8dot3_env);
+    defer if (require_value) |value| a.free(value);
+    const require_short_names = if (require_value) |value| std.mem.eql(u8, value, "1") else false;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, ".git");
@@ -1689,18 +1720,35 @@ test "#1558 Windows: a short (8.3) name of a protected file or directory still a
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
     const ctx = Context{ .mode = .accept_edits, .match_ctx = .{ .cwd = root, .project_root = root, .home = root }, .path_check_allocator = a };
+    const names = [_][]const u8{ ".git", ".env" };
     var shortened: usize = 0;
-    for ([_][]const u8{ ".git", ".env" }) |name| {
+    for (names) |name| {
         const long = try std.fs.path.join(a, &.{ root, name });
         defer a.free(long);
         const wide = try std.unicode.wtf8ToWtf16LeAllocZ(a, long);
         defer a.free(wide);
         var short_buf: [1024]u16 = undefined;
         const len = kernel32.GetShortPathNameW(wide.ptr, &short_buf, short_buf.len);
-        if (len == 0 or len >= short_buf.len) continue;
+        if (len == 0 or len >= short_buf.len) {
+            if (require_short_names) {
+                std.debug.print(
+                    "GetShortPathNameW failed for '{s}' (len={d}, GetLastError={d})\n",
+                    .{ long, len, kernel32.GetLastError() },
+                );
+            }
+            continue;
+        }
         const short = try std.unicode.wtf16LeToWtf8Alloc(a, short_buf[0..len]);
         defer a.free(short);
-        if (std.ascii.eqlIgnoreCase(std.fs.path.basename(short), name)) continue;
+        if (std.ascii.eqlIgnoreCase(std.fs.path.basename(short), name)) {
+            if (require_short_names) {
+                std.debug.print(
+                    "GetShortPathNameW returned unshortened path '{s}' for '{s}' (8.3 name creation is disabled on volume)\n",
+                    .{ short, long },
+                );
+            }
+            continue;
+        }
         shortened += 1;
         const target = if (std.mem.eql(u8, name, ".git")) try std.fmt.allocPrint(a, "{s}\\config", .{short}) else try a.dupe(u8, short);
         defer a.free(target);
@@ -1708,7 +1756,16 @@ test "#1558 Windows: a short (8.3) name of a protected file or directory still a
         defer a.free(args);
         try expectDecision1558(.ask, &ctx, .{ .tool = "Write", .args = args });
     }
-    if (shortened == 0) return error.SkipZigTest;
+    checkWindows8Dot3ShortNames(shortened, names.len, require_value) catch |err| switch (err) {
+        error.SkipZigTest => return error.SkipZigTest,
+        error.Windows8Dot3ShortNameUnavailable => {
+            std.debug.print(
+                "Windows 8.3 short names unavailable in '{s}' ({d}/{d} entries shortened) while {s}=1; enable 8dot3name on the test volume\n",
+                .{ root, shortened, names.len, require_windows_8dot3_env },
+            );
+            return error.Windows8Dot3ShortNameUnavailable;
+        },
+    };
 }
 
 test "#1558 a target whose physical path cannot be worked out asks" {
