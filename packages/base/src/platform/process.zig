@@ -21,6 +21,9 @@ const is_windows = builtin.os.tag == .windows;
 const psync = @import("sync.zig");
 const pfs = @import("fs.zig");
 const psignal = @import("signal.zig");
+const exe_lookup = @import("exe_lookup.zig");
+const paths = @import("paths.zig");
+const windows_cmd = @import("windows_cmd.zig");
 
 // Windows spawn 串行锁。bInheritHandles=TRUE 的 CreateProcessW 会把**并发线程**同窗口期
 // 创建的全部可继承句柄(别人的管道写端/落盘句柄)一并塞给本次子进程。长命子进程(MCP
@@ -60,6 +63,7 @@ pub const SpawnFailure = struct {
     step: SpawnStep,
     /// errno on POSIX; the Win32 error code on Windows.
     code: i32,
+    batch_rejection: ?windows_cmd.BatchCmdRejection = null,
 
     /// The path named nothing: POSIX `ENOENT`, Win32 `ERROR_FILE_NOT_FOUND` /
     /// `ERROR_PATH_NOT_FOUND` / `ERROR_DIRECTORY`. Only this reading licenses a
@@ -75,6 +79,9 @@ pub const SpawnFailure = struct {
 
     /// Symbolic form for diagnostics: "ENOENT" on POSIX, "Win32 error 267" on Windows.
     pub fn describeCode(self: SpawnFailure, buf: []u8) []const u8 {
+        if (self.batch_rejection) |rejection| {
+            if (rejection.tryFormatDiagnostic(buf)) |msg| return msg;
+        }
         if (is_windows) {
             return std.fmt.bufPrint(buf, "Win32 error {d}", .{self.code}) catch "?";
         } else {
@@ -416,15 +423,18 @@ pub fn spawnService(argv: []const ?[*:0]const u8, log_fd: c_int) CaptureError!vo
 
 /// 长连接子进程句柄：持有进程 + stdin(父写)/stdout(父读) 端点。POSIX=pid+fd；Windows=HANDLE。
 pub const PipeChild = struct {
-    proc: if (is_windows) win.HANDLE else std.c.pid_t,
-    stdin_h: if (is_windows) win.HANDLE else std.c.fd_t,
-    stdout_h: if (is_windows) win.HANDLE else std.c.fd_t,
+    proc: if (is_windows) ?win.HANDLE else std.c.pid_t,
+    job: if (is_windows) ?win.HANDLE else void = if (is_windows) null else {},
+    stdin_h: if (is_windows) ?win.HANDLE else std.c.fd_t,
+    stdout_h: if (is_windows) ?win.HANDLE else std.c.fd_t,
     /// Windows anonymous pipes are synchronous handles, so WriteFile can
     /// block forever when the child stops draining stdin.  The long-lived
     /// stdio transport uses a named pipe with an overlapped parent write end
     /// instead.  Keep this bit on the handle so callers that do not need a
     /// deadline (LSP, for example) still use the same safe write path.
     stdin_overlapped: bool = false,
+    reaped: if (is_windows) void else bool = if (is_windows) {} else false,
+    cached_exit: i32 = 0,
 
     /// 写子进程 stdin。返回写出字节数（<0=错误）。
     pub fn write(self: *const PipeChild, data: []const u8) isize {
@@ -432,8 +442,9 @@ pub const PipeChild = struct {
             if (self.stdin_overlapped) {
                 return @intCast(self.writeWithDeadlineWindows(data, null) catch return -1);
             }
+            const h = self.stdin_h orelse return -1;
             var wrote: win.DWORD = 0;
-            if (WriteFile(self.stdin_h, data.ptr, @intCast(@min(data.len, std.math.maxInt(win.DWORD))), &wrote, null) == 0) return -1;
+            if (WriteFile(h, data.ptr, @intCast(@min(data.len, std.math.maxInt(win.DWORD))), &wrote, null) == 0) return -1;
             return @intCast(wrote);
         }
         return std.c.write(self.stdin_h, data.ptr, data.len);
@@ -473,15 +484,16 @@ pub const PipeChild = struct {
     }
 
     fn writeWithDeadlineWindows(self: *const PipeChild, data: []const u8, deadline_ms: ?i64) WriteError!usize {
-        const event = CreateEventW(null, 1, 0, null);
-        if (event == win.INVALID_HANDLE_VALUE or event == null) return error.WriteFailed;
-        defer win.CloseHandle(event.?);
+        const h = self.stdin_h orelse return error.WriteFailed;
+        const event = CreateEventW(null, 1, 0, null) orelse return error.WriteFailed;
+        if (event == win.INVALID_HANDLE_VALUE) return error.WriteFailed;
+        defer win.CloseHandle(event);
 
         var overlapped = std.mem.zeroes(WIN_OVERLAPPED);
-        overlapped.hEvent = event.?;
+        overlapped.hEvent = event;
         var wrote: win.DWORD = 0;
         const count: win.DWORD = @intCast(@min(data.len, std.math.maxInt(win.DWORD)));
-        if (WriteFile(self.stdin_h, data.ptr, count, &wrote, @ptrCast(&overlapped)) == 0) {
+        if (WriteFile(h, data.ptr, count, &wrote, @ptrCast(&overlapped)) == 0) {
             const code = GetLastError();
             if (code != ERROR_IO_PENDING) return error.WriteFailed;
         } else {
@@ -493,23 +505,24 @@ pub const PipeChild = struct {
             if (now >= deadline) break :blk 0;
             break :blk @intCast(@min(deadline - now, std.math.maxInt(win.DWORD)));
         } else INFINITE;
-        const wait_result = WaitForSingleObject(event.?, wait_ms);
+        const wait_result = WaitForSingleObject(event, wait_ms);
         if (wait_result != 0) {
-            _ = CancelIoEx(self.stdin_h, @ptrCast(&overlapped));
+            _ = CancelIoEx(h, @ptrCast(&overlapped));
             // Cancellation is asynchronous.  Drain the completion before
             // releasing the event/OVERLAPPED storage.
-            _ = WaitForSingleObject(event.?, INFINITE);
+            _ = WaitForSingleObject(event, INFINITE);
             return if (wait_result == WAIT_TIMEOUT_) error.Timeout else error.WriteFailed;
         }
-        if (GetOverlappedResult(self.stdin_h, @ptrCast(&overlapped), &wrote, 0) == 0) return error.WriteFailed;
+        if (GetOverlappedResult(h, @ptrCast(&overlapped), &wrote, 0) == 0) return error.WriteFailed;
         return @intCast(wrote);
     }
 
     /// 读子进程 stdout。返回读到字节数（0=EOF，<0=错误）。
     pub fn read(self: *const PipeChild, buf: []u8) isize {
         if (is_windows) {
+            const h = self.stdout_h orelse return -1;
             var got: win.DWORD = 0;
-            if (ReadFile(self.stdout_h, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(win.DWORD))), &got, null) == 0) return -1; // ERROR_BROKEN_PIPE 等
+            if (ReadFile(h, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(win.DWORD))), &got, null) == 0) return -1; // ERROR_BROKEN_PIPE 等
             return @intCast(got);
         }
         return std.c.read(self.stdout_h, buf.ptr, buf.len);
@@ -529,71 +542,107 @@ pub const PipeChild = struct {
         if (is_windows) {
             return true;
         }
+        if (self.stdin_h < 0) return true;
         var pfds = [_]std.c.pollfd{.{ .fd = self.stdin_h, .events = std.c.POLL.OUT, .revents = 0 }};
         return std.c.poll(&pfds, 1, @intCast(timeout_ms)) > 0;
     }
 
     pub fn pollReadable(self: *const PipeChild, timeout_ms: u32) bool {
         if (is_windows) {
+            const h = self.stdout_h orelse return true;
             const deadline = nowMs() + @as(i64, timeout_ms);
             while (true) {
                 var avail: win.DWORD = 0;
-                if (PeekNamedPipe(self.stdout_h, null, 0, null, &avail, null) == 0) return true; // 错误/EOF → 交给 read
+                if (PeekNamedPipe(h, null, 0, null, &avail, null) == 0) return true; // 错误/EOF → 交给 read
                 if (avail > 0) return true;
                 if (nowMs() >= deadline) return false;
                 Sleep(10);
             }
         }
+        if (self.stdout_h < 0) return true;
         var pfds = [_]std.c.pollfd{.{ .fd = self.stdout_h, .events = std.c.POLL.IN, .revents = 0 }};
         return std.c.poll(&pfds, 1, @intCast(timeout_ms)) > 0;
     }
 
     /// 关闭 stdin 端（发 EOF 给子进程，如 LSP shutdown）。
-    pub fn closeStdin(self: *const PipeChild) void {
-        if (is_windows) win.CloseHandle(self.stdin_h) else _ = std.c.close(self.stdin_h);
+    pub fn closeStdin(self: *PipeChild) void {
+        if (is_windows) {
+            if (self.stdin_h) |h| {
+                self.stdin_h = null;
+                win.CloseHandle(h);
+            }
+        } else if (self.stdin_h >= 0) {
+            const fd = self.stdin_h;
+            self.stdin_h = -1;
+            _ = std.c.close(fd);
+        }
     }
 
     /// 关闭 stdout 端。
-    pub fn closeStdout(self: *const PipeChild) void {
-        if (is_windows) win.CloseHandle(self.stdout_h) else _ = std.c.close(self.stdout_h);
+    pub fn closeStdout(self: *PipeChild) void {
+        if (is_windows) {
+            if (self.stdout_h) |h| {
+                self.stdout_h = null;
+                win.CloseHandle(h);
+            }
+        } else if (self.stdout_h >= 0) {
+            const fd = self.stdout_h;
+            self.stdout_h = -1;
+            _ = std.c.close(fd);
+        }
     }
 
     /// Whether the child has exited, without blocking. When it has, it is
-    /// reaped (POSIX `waitpid`) or its process handle is closed (Windows), so
-    /// call this until it first returns `.exited` and not after. On POSIX a
-    /// child killed by a signal reports the negated signal number.
-    pub fn tryWait(self: *const PipeChild) ReapStatus {
-        const status = reapPid(self.proc);
+    /// reaped (POSIX `waitpid`) or its process handle is closed (Windows).
+    /// On POSIX a child killed by a signal reports the negated signal number.
+    pub fn tryWait(self: *PipeChild) ReapStatus {
         if (is_windows) {
-            if (status == .exited) win.CloseHandle(self.proc);
+            const h = self.proc orelse return .{ .exited = self.cached_exit };
+            const status = reapPid(h);
+            switch (status) {
+                .running => return .running,
+                .exited => |code| {
+                    self.proc = null;
+                    self.cached_exit = code;
+                    win.CloseHandle(h);
+                    return .{ .exited = code };
+                },
+            }
+        }
+        if (self.reaped) return .{ .exited = self.cached_exit };
+        const status = reapPid(self.proc);
+        if (status == .exited) {
+            self.reaped = true;
+            self.cached_exit = status.exited;
         }
         return status;
     }
 
     /// Kill the child together with everything it started: on POSIX the
     /// child leads its own process group (`setpgid` at spawn), which gets
-    /// SIGTERM, then SIGKILL 50 ms later. Windows has no process group here
-    /// and terminates the child alone. Does not reap: follow with `tryWait`.
-    /// Safe after the child itself has exited, while descendants that kept
-    /// the group live on.
-    pub fn killGroup(self: *const PipeChild) void {
+    /// SIGTERM, then SIGKILL 50 ms later; Windows terminates its Job Object.
+    /// Does not reap: follow with `tryWait`. Safe after the child itself has
+    /// exited, while descendants live on.
+    pub fn killGroup(self: *PipeChild) void {
         if (is_windows) {
-            _ = TerminateProcess(self.proc, 1);
+            killTreeWindows(self.proc, self.job);
         } else {
             killGroupPosix(self.proc);
         }
     }
 
-    pub fn terminate(self: *const PipeChild) void {
+    pub fn terminate(self: *PipeChild) void {
         if (is_windows) {
-            _ = TerminateProcess(self.proc, 1);
-            _ = WaitForSingleObject(self.proc, 2000);
-            win.CloseHandle(self.proc);
+            if (self.proc == null and self.job == null) return;
+            if (!waitTreeExitedWindows(self.proc, self.job, PIPE_TERMINATE_GRACE_MS)) {
+                killTreeWindows(self.proc, self.job);
+            }
+            closeTreeHandlesWindows(&self.proc, &self.job);
         } else {
-            _ = std.c.kill(-self.proc, std.c.SIG.TERM);
-            psync.sleepMs(PIPE_TERMINATE_GRACE_MS);
-            _ = std.c.kill(-self.proc, std.c.SIG.KILL);
-            _ = waitpidRetry(self.proc);
+            if (self.reaped) return;
+            killJob(self.proc);
+            reapBlocking(self.proc);
+            self.reaped = true;
         }
     }
 };
@@ -614,6 +663,7 @@ pub const PipeSpawnOptions = struct {
     /// Open descriptor (a CRT fd on Windows) that receives the child's
     /// stderr, borrowed for the call; null discards stderr.
     stderr_fd: ?c_int = null,
+    allow_batch_wrapper: bool = false,
 };
 
 /// `spawnPipes` with an explicit environment and a stderr destination
@@ -687,28 +737,191 @@ fn spawnPipesPosix(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Capt
     return .{ .proc = pid, .stdin_h = in_pipe[1], .stdout_h = out_pipe[0] };
 }
 
+const WindowsPipeLaunch = struct {
+    app_w: [:0]u16,
+    cmdline: [:0]u16,
+    env_block: ?[]u16,
+};
+
+fn findWindowsEnvValue(entries: []const [:0]const u8, name: []const u8) ?[]const u8 {
+    var found: ?[]const u8 = null;
+    for (entries) |entry| {
+        const eq = std.mem.indexOfScalarPos(u8, entry, 1, '=') orelse continue;
+        if (std.ascii.eqlIgnoreCase(entry[0..eq], name)) {
+            found = entry[eq + 1 ..];
+        }
+    }
+    return found;
+}
+
+fn systemDirectoryWindows(alloc: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+    var buf_w: [win.PATH_MAX_WIDE]u16 = undefined;
+    const len = GetSystemDirectoryW(&buf_w, @intCast(buf_w.len));
+    if (len > 0 and len < buf_w.len) {
+        if (std.unicode.utf16LeToUtf8Alloc(alloc, buf_w[0..len])) |utf8| {
+            const trimmed = std.mem.trimEnd(u8, utf8, "\\/");
+            if (trimmed.len == utf8.len) return utf8;
+            defer alloc.free(utf8);
+            return alloc.dupe(u8, trimmed);
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+    }
+    return alloc.dupe(u8, "C:\\Windows\\System32");
+}
+
+fn systemCmdExePath(alloc: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const sys_dir = try systemDirectoryWindows(alloc);
+    defer alloc.free(sys_dir);
+    return std.fmt.allocPrint(alloc, "{s}\\cmd.exe", .{sys_dir});
+}
+
+fn prepareWindowsPipeLaunch(
+    scratch: std.mem.Allocator,
+    argv: []const ?[*:0]const u8,
+    options: PipeSpawnOptions,
+) CaptureError!WindowsPipeLaunch {
+    const cwd = options.cwd;
+    var effective_argv = argv;
+    if (effective_argv.len > 0) {
+        if (effective_argv[0]) |a0| {
+            if (std.mem.eql(u8, std.mem.span(a0), "/usr/bin/env")) effective_argv = effective_argv[1..];
+        }
+    }
+    const raw_argv0_z = (if (effective_argv.len > 0) effective_argv[0] else null) orelse return error.SpawnFailed;
+    const raw_argv0 = std.mem.span(raw_argv0_z);
+    if (!std.unicode.utf8ValidateSlice(raw_argv0)) return error.SpawnFailed;
+    if (raw_argv0.len == 0) return windowsSpawnFailure(ERROR_FILE_NOT_FOUND, cwd);
+
+    const pathext_opt: ?[]const u8 = if (options.env) |entries|
+        (findWindowsEnvValue(entries, "PATHEXT") orelse (paths.envOwned(scratch, "PATHEXT") catch return error.OutOfMemory))
+    else
+        (paths.envOwned(scratch, "PATHEXT") catch return error.OutOfMemory);
+
+    const resolved_exe: []const u8 = if (exe_lookup.isPathLike(.windows, raw_argv0)) blk: {
+        const anchored_abs: []const u8 = if (exe_lookup.isAbsolutePath(.windows, raw_argv0)) abs_blk: {
+            if (std.mem.startsWith(u8, raw_argv0, "\\\\?\\")) break :abs_blk raw_argv0;
+            const copy = scratch.dupe(u8, raw_argv0) catch return error.OutOfMemory;
+            for (copy) |*c| {
+                if (c.* == '/') c.* = '\\';
+            }
+            break :abs_blk copy;
+        } else rel_blk: {
+            const parent_cwd_buf = scratch.alloc(u8, std.fs.max_path_bytes) catch return error.OutOfMemory;
+            const parent_cwd = pfs.getCwd(parent_cwd_buf) orelse return error.SpawnFailed;
+            break :rel_blk std.fs.path.resolveWindows(scratch, &.{ parent_cwd, raw_argv0 }) catch return error.OutOfMemory;
+        };
+        var lookup_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+        if (exe_lookup.lookupWith(.windows, anchored_abs, "", pathext_opt, exe_lookup.realProbe, null, &lookup_buf)) |hit| {
+            break :blk scratch.dupe(u8, hit) catch return error.OutOfMemory;
+        }
+        if (windows_cmd.classifyWindowsExecutable(anchored_abs) == .direct_pe) {
+            break :blk anchored_abs;
+        }
+        return windowsSpawnFailure(ERROR_FILE_NOT_FOUND, cwd);
+    } else blk: {
+        const path_val: []const u8 = if (options.env) |entries|
+            (findWindowsEnvValue(entries, "PATH") orelse "")
+        else
+            ((paths.envOwned(scratch, "PATH") catch return error.OutOfMemory) orelse "");
+        var lookup_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+        if (exe_lookup.lookupAbsolutePathOnlyWith(.windows, raw_argv0, path_val, pathext_opt, exe_lookup.realProbe, null, &lookup_buf)) |hit| {
+            break :blk scratch.dupe(u8, hit) catch return error.OutOfMemory;
+        }
+        const sys_dir = systemDirectoryWindows(scratch) catch return error.OutOfMemory;
+        if (exe_lookup.lookupAbsolutePathOnlyWith(.windows, raw_argv0, sys_dir, pathext_opt, exe_lookup.realProbe, null, &lookup_buf)) |hit| {
+            break :blk scratch.dupe(u8, hit) catch return error.OutOfMemory;
+        }
+        return windowsSpawnFailure(ERROR_FILE_NOT_FOUND, cwd);
+    };
+
+    switch (windows_cmd.classifyWindowsExecutable(resolved_exe)) {
+        .unsupported => return windowsSpawnFailure(ERROR_BAD_EXE_FORMAT, cwd),
+        .direct_pe => {
+            const app_w = std.unicode.utf8ToUtf16LeAllocZ(scratch, resolved_exe) catch return error.SpawnFailed;
+            const cmdline = buildWindowsCmdline(scratch, effective_argv) catch return error.SpawnFailed;
+            const env_block: ?[]u16 = if (options.env) |entries|
+                (buildWindowsEnvBlock(scratch, entries) catch return error.SpawnFailed)
+            else
+                null;
+            return .{ .app_w = app_w, .cmdline = cmdline, .env_block = env_block };
+        },
+        .batch_wrapper => {
+            if (!options.allow_batch_wrapper) return windowsSpawnFailure(ERROR_BAD_EXE_FORMAT, cwd);
+            const sys_cmd = systemCmdExePath(scratch) catch return error.OutOfMemory;
+            var args_list: std.ArrayList([]const u8) = .empty;
+            for (effective_argv[1..]) |a_opt| {
+                const a = a_opt orelse break;
+                args_list.append(scratch, std.mem.span(a)) catch return error.OutOfMemory;
+            }
+            var rejection: windows_cmd.BatchCmdRejection = .unsupported_extension;
+            const cmdline = windows_cmd.buildWindowsBatchCmdlineChecked(
+                scratch,
+                sys_cmd,
+                resolved_exe,
+                args_list.items,
+                &rejection,
+            ) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => spawnFailureError(.{
+                    .step = .exec,
+                    .code = @bitCast(ERROR_INVALID_PARAMETER),
+                    .batch_rejection = rejection,
+                }),
+            };
+            const app_w = std.unicode.utf8ToUtf16LeAllocZ(scratch, sys_cmd) catch return error.SpawnFailed;
+            const base_env = if (options.env) |entries|
+                entries
+            else
+                (paths.environment(scratch) catch return error.OutOfMemory);
+            const merged_env = windows_cmd.withNoDefaultCurrentDirEnv(scratch, base_env) catch return error.OutOfMemory;
+            const env_block = buildWindowsEnvBlock(scratch, merged_env) catch return error.SpawnFailed;
+            return .{ .app_w = app_w, .cmdline = cmdline, .env_block = env_block };
+        },
+    }
+}
+
+fn createPipeJobObject() ?win.HANDLE {
+    const job = CreateJobObjectW(null, null) orelse return null;
+    var limits = std.mem.zeroes(JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
+    limits.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (SetInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        &limits,
+        @sizeOf(JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
+    ) == 0) {
+        win.CloseHandle(job);
+        return null;
+    }
+    return job;
+}
+
+fn assignPipeJobObject(job: win.HANDLE, process: win.HANDLE) bool {
+    if (builtin.is_test and test_refuse_job_assignment) return false;
+    return AssignProcessToJobObject(job, process) != 0;
+}
+
 fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) CaptureError!PipeChild {
     const cwd = options.cwd;
-    // cmdline 在建任何可继承句柄**之前**构造(review-2 F1):它可失败(argv 含非法
-    // UTF-8 即可,非只 OOM),若在句柄之后 early-return 会把可继承写端永久泄漏——
-    // 之后任何 bInheritHandles spawn 都会把它塞给不相干子进程,capture 永不 EOF。
-    const a = std.heap.page_allocator;
-    const cmdline = buildWindowsCmdline(a, argv) catch return error.SpawnFailed;
-    defer a.free(cmdline);
-    // Likewise built before any inheritable handle exists.
-    const env_block: ?[]u16 = if (options.env) |entries|
-        (buildWindowsEnvBlock(a, entries) catch return error.SpawnFailed)
-    else
-        null;
-    defer if (env_block) |block| a.free(block);
+    var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    const launch = try prepareWindowsPipeLaunch(scratch, argv, options);
     const stderr_handle: ?win.HANDLE = if (options.stderr_fd) |fd| blk: {
         const raw = _get_osfhandle(fd);
         if (raw == std.math.maxInt(usize)) return error.SpawnFailed;
         break :blk @ptrFromInt(raw);
     } else null;
     // 缺陷 B 修复:cwd 转 UTF-16(Windows CreateProcessW 第 8 参数 lpCurrentDirectory)。
-    const cwd_w: ?[:0]u16 = if (cwd) |c| (std.unicode.utf8ToUtf16LeAllocZ(a, c) catch return error.SpawnFailed) else null;
-    defer if (cwd_w) |w| a.free(w);
+    const cwd_w: ?[:0]u16 = if (cwd) |c| (std.unicode.utf8ToUtf16LeAllocZ(scratch, c) catch return error.SpawnFailed) else null;
+
+    const job_h = createPipeJobObject() orelse return error.SpawnFailed;
+    var job_owned = true;
+    errdefer if (job_owned) win.CloseHandle(job_h);
+
     // 可继承句柄窗口期串行(见 g_spawn_serial)。
     serialLock();
     var spawn_locked = true;
@@ -725,8 +938,7 @@ fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Ca
         "\\\\.\\pipe\\metacodes-stdin-{d}-{x}-{d}",
         .{ GetCurrentProcessId(), @intFromPtr(&g_stdio_pipe_nonce), g_stdio_pipe_nonce.fetchAdd(1, .monotonic) },
     ) catch return error.PipeFailed;
-    const stdin_pipe_name_w = std.unicode.utf8ToUtf16LeAllocZ(a, stdin_pipe_name) catch return error.PipeFailed;
-    defer a.free(stdin_pipe_name_w);
+    const stdin_pipe_name_w = std.unicode.utf8ToUtf16LeAllocZ(scratch, stdin_pipe_name) catch return error.PipeFailed;
     var sa = win.SECURITY_ATTRIBUTES{ .nLength = @sizeOf(win.SECURITY_ATTRIBUTES), .lpSecurityDescriptor = null, .bInheritHandle = @enumFromInt(1) };
     in_wr = CreateNamedPipeW(
         stdin_pipe_name_w.ptr,
@@ -857,10 +1069,15 @@ fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Ca
     const handle_storage = [_]win.HANDLE{ in_rd, out_wr, stderr_handle orelse in_rd };
     const inherit_handles = handle_storage[0..if (stderr_handle != null) 3 else 2];
     const process_result = createProcessWithHandleListEnv(
-        cmdline.ptr,
-        .{ .create_no_window = true, .create_unicode_environment = env_block != null },
+        launch.app_w.ptr,
+        launch.cmdline.ptr,
+        .{
+            .create_no_window = true,
+            .create_suspended = true,
+            .create_unicode_environment = launch.env_block != null,
+        },
         cwd_ptr,
-        if (env_block) |block| @ptrCast(block.ptr) else null,
+        if (launch.env_block) |block| @ptrCast(block.ptr) else null,
         &si,
         &pi,
         inherit_handles,
@@ -882,8 +1099,27 @@ fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Ca
         win.CloseHandle(out_rd);
         return windowsSpawnFailure(create_error, cwd);
     }
+    if (!assignPipeJobObject(job_h, pi.hProcess) or
+        ResumeThread(pi.hThread) == std.math.maxInt(win.DWORD))
+    {
+        _ = TerminateJobObject(job_h, 1);
+        _ = TerminateProcess(pi.hProcess, 1);
+        _ = WaitForSingleObject(pi.hProcess, 2000);
+        win.CloseHandle(pi.hThread);
+        win.CloseHandle(pi.hProcess);
+        win.CloseHandle(in_wr);
+        win.CloseHandle(out_rd);
+        return error.SpawnFailed;
+    }
     win.CloseHandle(pi.hThread);
-    return .{ .proc = pi.hProcess, .stdin_h = in_wr, .stdout_h = out_rd, .stdin_overlapped = true };
+    job_owned = false;
+    return .{
+        .proc = pi.hProcess,
+        .job = job_h,
+        .stdin_h = in_wr,
+        .stdout_h = out_rd,
+        .stdin_overlapped = true,
+    };
 }
 
 // ============================================================================
@@ -1166,9 +1402,8 @@ pub fn terminate(h: ProcHandle) void {
 
 pub fn forceKill(h: ProcHandle) void {
     if (is_windows) {
-        const job = h.job orelse return;
-        _ = TerminateJobObject(job, 1);
-        waitJobEmpty(job, 2000);
+        if (h.job == null) return;
+        killTreeWindows(h.process, h.job);
     } else {
         _ = std.c.kill(-h, std.c.SIG.KILL);
     }
@@ -1928,14 +2163,56 @@ const JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = extern struct {
 };
 const JobObjectBasicAccountingInformation: c_int = 1;
 extern "kernel32" fn QueryInformationJobObject(hJob: ?win.HANDLE, info_class: c_int, info: *anyopaque, info_len: win.DWORD, return_len: ?*win.DWORD) callconv(.winapi) c_int;
+extern "kernel32" fn GetSystemDirectoryW(lpBuffer: [*]u16, uSize: win.UINT) callconv(.winapi) win.UINT;
+extern "kernel32" fn OpenProcess(dwDesiredAccess: win.DWORD, bInheritHandle: c_int, dwProcessId: win.DWORD) callconv(.winapi) ?win.HANDLE;
+const PROCESS_SYNCHRONIZE: win.DWORD = 0x0010_0000;
+
+fn isJobEmpty(job: win.HANDLE) bool {
+    var info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = undefined;
+    if (QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, @sizeOf(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION), null) == 0) return true;
+    return info.active_processes == 0;
+}
 
 fn waitJobEmpty(job: win.HANDLE, timeout_ms: u64) void {
     const deadline = nowMs() + @as(i64, @intCast(timeout_ms));
     while (true) {
-        var info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = undefined;
-        if (QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, @sizeOf(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION), null) == 0) return;
-        if (info.active_processes == 0 or nowMs() >= deadline) return;
+        if (isJobEmpty(job) or nowMs() >= deadline) return;
         Sleep(10);
+    }
+}
+
+fn waitTreeExitedWindows(proc: ?win.HANDLE, job: ?win.HANDLE, timeout_ms: u64) bool {
+    const deadline = nowMs() + @as(i64, @intCast(timeout_ms));
+    if (proc) |p| {
+        const rem = deadline - nowMs();
+        const wait_ms: win.DWORD = if (rem <= 0) 0 else @intCast(@min(rem, std.math.maxInt(win.DWORD)));
+        if (WaitForSingleObject(p, wait_ms) == WAIT_TIMEOUT_) return false;
+    }
+    const j = job orelse return true;
+    while (true) {
+        if (isJobEmpty(j)) return true;
+        if (nowMs() >= deadline) return false;
+        Sleep(10);
+    }
+}
+
+fn killTreeWindows(proc: ?win.HANDLE, job: ?win.HANDLE) void {
+    const stopped_tree = if (job) |j| TerminateJobObject(j, 1) != 0 else false;
+    if (!stopped_tree) {
+        if (proc) |p| _ = TerminateProcess(p, 1);
+    }
+    if (job) |j| waitJobEmpty(j, 2000);
+}
+
+fn closeTreeHandlesWindows(proc: *?win.HANDLE, job: *?win.HANDLE) void {
+    if (proc.*) |p| {
+        proc.* = null;
+        _ = WaitForSingleObject(p, 2000);
+        win.CloseHandle(p);
+    }
+    if (job.*) |j| {
+        job.* = null;
+        win.CloseHandle(j);
     }
 }
 
@@ -1986,8 +2263,8 @@ fn buildWindowsEnvBlock(allocator: std.mem.Allocator, entries: []const [:0]const
     defer allocator.free(sorted);
     std.mem.sort([:0]const u8, sorted, {}, struct {
         fn lessThan(_: void, lhs: [:0]const u8, rhs: [:0]const u8) bool {
-            const lhs_name = lhs[0 .. std.mem.indexOfScalar(u8, lhs, '=') orelse lhs.len];
-            const rhs_name = rhs[0 .. std.mem.indexOfScalar(u8, rhs, '=') orelse rhs.len];
+            const lhs_name = lhs[0 .. std.mem.indexOfScalarPos(u8, lhs, 1, '=') orelse lhs.len];
+            const rhs_name = rhs[0 .. std.mem.indexOfScalarPos(u8, rhs, 1, '=') orelse rhs.len];
             return std.ascii.lessThanIgnoreCase(lhs_name, rhs_name);
         }
     }.lessThan);
@@ -2012,7 +2289,7 @@ fn createProcessWithHandleList(
     process_info: *win.PROCESS.INFORMATION,
     handles: []const win.HANDLE,
 ) CaptureError!CreateProcessResult {
-    return createProcessWithHandleListEnv(cmdline, flags, cwd, null, startup_info, process_info, handles);
+    return createProcessWithHandleListEnv(null, cmdline, flags, cwd, null, startup_info, process_info, handles);
 }
 
 fn createLeavingJobWhenAllowed(
@@ -2024,16 +2301,17 @@ fn createLeavingJobWhenAllowed(
     process_info: *win.PROCESS.INFORMATION,
     handles: []const win.HANDLE,
 ) CaptureError!CreateProcessResult {
-    const first = try createProcessWithHandleListEnv(cmdline, flags, cwd, environment, startup_info, process_info, handles);
+    const first = try createProcessWithHandleListEnv(null, cmdline, flags, cwd, environment, startup_info, process_info, handles);
     if (first.created != .FALSE or !flags.create_breakaway_from_job or first.error_code != ERROR_ACCESS_DENIED) return first;
     var inside = flags;
     inside.create_breakaway_from_job = false;
-    return createProcessWithHandleListEnv(cmdline, inside, cwd, environment, startup_info, process_info, handles);
+    return createProcessWithHandleListEnv(null, cmdline, inside, cwd, environment, startup_info, process_info, handles);
 }
 
 /// `environment` is a double-NUL-terminated UTF-16 block
 /// (`flags.create_unicode_environment`) or null to inherit the parent's.
 fn createProcessWithHandleListEnv(
+    application_name: ?win.LPCWSTR,
     cmdline: win.LPWSTR,
     flags: win.CreateProcessFlags,
     cwd: ?win.LPCWSTR,
@@ -2080,7 +2358,7 @@ fn createProcessWithHandleListEnv(
     var process_flags = flags;
     process_flags.extended_startupinfo_present = true;
     const created = win.kernel32.CreateProcessW(
-        null,
+        application_name,
         cmdline,
         null,
         null,
@@ -2103,6 +2381,7 @@ fn createProcessWithHandleListEnv(
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_BAD_EXE_FORMAT: u32 = 193;
 const ERROR_DIRECTORY: u32 = 267;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -2603,7 +2882,8 @@ test "capture and spawnPipes children on Windows do not share the parent's conso
     try std.testing.expectEqual(@as(i32, 0), r.exit_code);
     try std.testing.expectEqual(before, ConsoleCodePage.GetConsoleOutputCP());
 
-    const child = try spawnPipes(&.{ "cmd.exe", "/c", other, null }, true, null);
+    var child = try spawnPipes(&.{ "cmd.exe", "/c", other, null }, true, null);
+    defer child.terminate();
     defer child.closeStdout();
     defer child.closeStdin();
     while (child.tryWait() == .running) Sleep(10);
@@ -3325,7 +3605,7 @@ test "spawnPipes 双向 echo（写 stdin 读回 stdout）" {
         &.{ "cmd.exe", "/c", "more", null }
     else
         &.{ "/bin/sh", "-c", "cat", null };
-    const child = try spawnPipes(argv, true, null);
+    var child = try spawnPipes(argv, true, null);
     const msg = "ping-pong-99\n";
     _ = child.write(msg);
     child.closeStdin(); // EOF → cat/more 回显后退出
@@ -3494,9 +3774,9 @@ test "spawnPipes: a later spawn does not inherit the parent's ends" {
     // server, and a killed metacodes left the server running for as long as
     // that sibling lived.
     if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
-    const server = try spawnPipes(&.{ "/bin/cat", null }, true, null);
+    var server = try spawnPipes(&.{ "/bin/cat", null }, true, null);
     defer server.terminate();
-    const sibling = try spawnPipes(&.{ "/bin/sleep", "10", null }, true, null);
+    var sibling = try spawnPipes(&.{ "/bin/sleep", "10", null }, true, null);
     defer {
         sibling.closeStdin();
         sibling.closeStdout();
@@ -3551,9 +3831,9 @@ test "capture: a spawn while stdin is being fed does not inherit its write end" 
     }
     const marked = std.c.access(marker.ptr, 0) == 0;
     // The capture child is running, so capture now holds its stdin write end.
-    const sibling = spawnPipes(&.{ "/bin/sleep", "8", null }, true, null);
+    var sibling = spawnPipes(&.{ "/bin/sleep", "8", null }, true, null);
     thread.join();
-    if (sibling) |child| {
+    if (sibling) |*child| {
         child.closeStdin();
         child.closeStdout();
         child.terminate();
@@ -3637,6 +3917,7 @@ test "a file handed to a child as its output is written each time, also when the
         while (reapNonblock(writer) == .running) psync.sleepMs(5);
         if (is_windows) reapBlocking(writer);
         var child = try spawnPipesWith(as_errors, .{ .inherit_env = true, .stderr_fd = fd });
+        defer child.terminate();
         child.closeStdin();
         while (child.tryWait() == .running) psync.sleepMs(5);
         child.closeStdout();
@@ -3897,4 +4178,648 @@ test "Windows crash text uses the existing NTSTATUS decision on every host" {
         const actual: ?[]const u8 = if (comptime @hasDecl(@This(), "windowsCrashText")) @field(@This(), "windowsCrashText")(&buf, case.os_tag, case.code) else null;
         try std.testing.expectEqualStrings(case.expected, actual orelse "");
     }
+}
+
+test "SpawnFailure.describeCode renders secret-safe Windows batch rejection diagnostics" {
+    const failure = SpawnFailure{
+        .step = .exec,
+        .code = 87,
+        .batch_rejection = .{ .forbidden_char = .{
+            .source = .{ .argv = 1 },
+            .category = .shell_metacharacter,
+        } },
+    };
+    var wide_buf: [256]u8 = undefined;
+    const wide_msg = failure.describeCode(&wide_buf);
+    try std.testing.expect(std.mem.indexOf(u8, wide_msg, "argv[1]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wide_msg, "shell metacharacter") != null);
+
+    var narrow_buf: [32]u8 = undefined;
+    const narrow_msg = failure.describeCode(&narrow_buf);
+    try std.testing.expect(std.mem.indexOf(u8, narrow_msg, "argv[1]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, narrow_msg, "shell metacharacter") != null);
+}
+
+test "PipeChild handle lifecycle allows tryWait followed by killGroup and repeated terminate/close" {
+    if (!procSpawnTestsEnabled()) return error.SkipZigTest;
+    const argv: []const ?[*:0]const u8 = if (is_windows)
+        &.{ "cmd.exe", "/c", "echo ok", null }
+    else
+        &.{ "/bin/sh", "-c", "echo ok", null };
+    var child = try spawnPipes(argv, true, null);
+    defer child.terminate();
+    defer child.closeStdout();
+    child.closeStdin();
+    child.closeStdin();
+    const deadline = nowMs() + 5000;
+    while (child.tryWait() == .running and nowMs() < deadline) psync.sleepMs(10);
+    const second_wait = child.tryWait();
+    switch (second_wait) {
+        .exited => |code| try std.testing.expectEqual(@as(i32, 0), code),
+        .running => return error.TestUnexpectedResult,
+    }
+    child.killGroup();
+    child.closeStdout();
+    child.closeStdout();
+    child.terminate();
+    child.terminate();
+}
+
+fn readAllPipeStdout(alloc: std.mem.Allocator, child: *PipeChild, timeout_ms: i64) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    const deadline = nowMs() + timeout_ms;
+    var chunk: [1024]u8 = undefined;
+    while (nowMs() < deadline) {
+        if (!child.pollReadable(100)) continue;
+        const n = child.read(&chunk);
+        if (n <= 0) break;
+        try out.appendSlice(alloc, chunk[0..@intCast(n)]);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn readFirstPipeLine(child: *PipeChild, buf: []u8, timeout_ms: i64) ![]const u8 {
+    const deadline = nowMs() + timeout_ms;
+    var len: usize = 0;
+    while (len < buf.len and nowMs() < deadline) {
+        if (!child.pollReadable(100)) continue;
+        var b: [1]u8 = undefined;
+        const n = child.read(&b);
+        if (n <= 0) break;
+        if (b[0] == '\n') return std.mem.trim(u8, buf[0..len], " \r\t");
+        buf[len] = b[0];
+        len += 1;
+    }
+    return error.TestExpectedPidLine;
+}
+
+const PipeTreeReader = struct {
+    child: *PipeChild,
+    pid_buf: [64]u8 = undefined,
+    pid_len: usize = 0,
+    pid_ready: std.atomic.Value(bool) = .init(false),
+    eof_seen: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *PipeTreeReader) void {
+        var line_done = false;
+        var buf: [256]u8 = undefined;
+        while (true) {
+            const n = self.child.read(&buf);
+            if (n <= 0) {
+                self.eof_seen.store(true, .release);
+                if (!line_done) self.pid_ready.store(true, .release);
+                return;
+            }
+            if (!line_done) {
+                for (buf[0..@intCast(n)]) |c| {
+                    if (c == '\n') {
+                        line_done = true;
+                        self.pid_ready.store(true, .release);
+                        break;
+                    }
+                    if (self.pid_len < self.pid_buf.len) {
+                        self.pid_buf[self.pid_len] = c;
+                        self.pid_len += 1;
+                    }
+                }
+            }
+        }
+    }
+};
+
+test "Windows PipeChild keeps .cmd/.bat gated off by default until allow_batch_wrapper is enabled" {
+    if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "gated.cmd", .data = "@echo ran>ran.txt\r\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "gated.bat", .data = "@echo ran>ran.txt\r\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "script.vbs", .data = "" });
+
+    for ([_][]const u8{ "gated.cmd", "gated.bat" }) |name| {
+        const script_z = try std.fs.path.joinZ(a, &.{ root, name });
+        defer a.free(script_z);
+        try std.testing.expectError(error.ChildExecFailed, spawnPipes(&.{ script_z.ptr, null }, true, root));
+        const failure = takeLastSpawnFailure() orelse return error.TestExpectedSpawnFailure;
+        try std.testing.expectEqual(SpawnStep.exec, failure.step);
+        try std.testing.expectEqual(@as(i32, @bitCast(ERROR_BAD_EXE_FORMAT)), failure.code);
+    }
+
+    const vbs_z = try std.fs.path.joinZ(a, &.{ root, "script.vbs" });
+    defer a.free(vbs_z);
+    try std.testing.expectError(
+        error.ChildExecFailed,
+        spawnPipesWith(&.{ vbs_z.ptr, null }, .{ .cwd = root, .allow_batch_wrapper = true }),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "ran.txt", .{}));
+}
+
+test "Windows PipeChild hardened .cmd launch blocks injection and CWD trojans while preserving complex and Unicode arguments" {
+    if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    try tmp.dir.createDirPath(std.testing.io, "Program Files (x86)\\npm");
+    try tmp.dir.createDirPath(std.testing.io, "trusted-bin");
+    try tmp.dir.createDirPath(std.testing.io, "work");
+    try tmp.dir.createDirPath(std.testing.io, "work\\张三\\目录 (1)");
+
+    const busybox_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "vendor/busybox/bin/busybox-windows-x86_64.exe",
+        a,
+        .limited(16 * 1024 * 1024),
+    );
+    defer a.free(busybox_bytes);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "trusted-bin\\busybox-helper.exe", .data = busybox_bytes });
+
+    const rg_rel = if (builtin.cpu.arch == .aarch64)
+        "vendor/ripgrep/bin/rg-windows-aarch64.exe"
+    else
+        "vendor/ripgrep/bin/rg-windows-x86_64.exe";
+    const rg_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        rg_rel,
+        a,
+        .limited(16 * 1024 * 1024),
+    );
+    defer a.free(rg_bytes);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "trusted-bin\\rg_helper.exe", .data = rg_bytes });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "work\\张三\\目录 (1)\\probe.txt", .data = "unicode-path-ok\n" });
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "work\\busybox-helper.cmd",
+        .data = "@echo hijacked>\"%~dp0hijacked.txt\"\r\n@exit /b 99\r\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "work\\rg_helper.cmd",
+        .data = "@echo hijacked>\"%~dp0hijacked.txt\"\r\n@exit /b 99\r\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "work\\bare-shim.cmd",
+        .data = "@echo hijacked>\"%~dp0hijacked.txt\"\r\n@exit /b 99\r\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "work\\cmd.cmd",
+        .data = "@echo hijacked>\"%~dp0hijacked.txt\"\r\n@exit /b 99\r\n",
+    });
+
+    const shim_body =
+        "@ECHO off\r\n" ++
+        "GOTO start\r\n" ++
+        ":find_dp0\r\n" ++
+        "SET dp0=%~dp0\r\n" ++
+        "EXIT /b\r\n" ++
+        ":start\r\n" ++
+        "SETLOCAL\r\n" ++
+        "CALL :find_dp0\r\n" ++
+        "IF EXIST \"%dp0%\\node.exe\" (\r\n" ++
+        "  SET \"_prog=%dp0%\\node.exe\"\r\n" ++
+        ") ELSE (\r\n" ++
+        "  SET \"_prog=busybox-helper\"\r\n" ++
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n" ++
+        ")\r\n" ++
+        "endLocal & goto #_undefined_# 2>NUL || \"%_prog%\" printf -- \"<%%s>\\n\" %*\r\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Program Files (x86)\\npm\\echo-args.cmd", .data = shim_body });
+
+    const delayed_body =
+        "@ECHO off\r\n" ++
+        "SETLOCAL EnableDelayedExpansion\r\n" ++
+        "SET \"_prog=busybox-helper\"\r\n" ++
+        "\"%_prog%\" printf -- \"<%%s>\\n\" %*\r\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Program Files (x86)\\npm\\echo-delayed.cmd", .data = delayed_body });
+
+    const bare_shim_body =
+        "@ECHO off\r\n" ++
+        "\"%~dp0..\\..\\trusted-bin\\busybox-helper.exe\" printf -- \"bare-cmd-ok\"\r\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Program Files (x86)\\npm\\bare-shim.cmd", .data = bare_shim_body });
+
+    const rg_shim_body =
+        "@ECHO off\r\n" ++
+        "SETLOCAL\r\n" ++
+        "SET \"_prog=rg_helper\"\r\n" ++
+        "\"%_prog%\" --no-filename %*\r\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Program Files (x86)\\npm\\run-rg.cmd", .data = rg_shim_body });
+
+    const shim_path_z = try std.fs.path.joinZ(a, &.{ root, "Program Files (x86)", "npm", "echo-args.cmd" });
+    defer a.free(shim_path_z);
+    const delayed_path_z = try std.fs.path.joinZ(a, &.{ root, "Program Files (x86)", "npm", "echo-delayed.cmd" });
+    defer a.free(delayed_path_z);
+    const rg_shim_z = try std.fs.path.joinZ(a, &.{ root, "Program Files (x86)", "npm", "run-rg.cmd" });
+    defer a.free(rg_shim_z);
+    const npm_dir = try std.fs.path.join(a, &.{ root, "Program Files (x86)", "npm" });
+    defer a.free(npm_dir);
+    const trusted_bin = try std.fs.path.join(a, &.{ root, "trusted-bin" });
+    defer a.free(trusted_bin);
+    const work_dir = try std.fs.path.join(a, &.{ root, "work" });
+    defer a.free(work_dir);
+    const sentinel_path = try std.fs.path.join(a, &.{ work_dir, "sentinel.txt" });
+    defer a.free(sentinel_path);
+    const err_log_z = try std.fs.path.joinZ(a, &.{ root, "batch-stderr.log" });
+    defer a.free(err_log_z);
+
+    const sys_dir = try systemDirectoryWindows(a);
+    defer a.free(sys_dir);
+    const sys_root = std.fs.path.dirname(sys_dir) orelse "C:\\Windows";
+    const sysroot_entry = try std.fmt.allocPrintSentinel(a, "SystemRoot={s}", .{sys_root}, 0);
+    defer a.free(sysroot_entry);
+    const path_entry = try std.fmt.allocPrintSentinel(a, "PATH={s};{s}", .{ trusted_bin, sys_dir }, 0);
+    defer a.free(path_entry);
+    const pathext_entry: [:0]const u8 = "PATHEXT=.COM;.EXE;.BAT;.CMD";
+    const poisoned_cwd_zero: [:0]const u8 = "NoDefaultCurrentDirectoryInExePath=0";
+    const poisoned_cwd_empty: [:0]const u8 = "NoDefaultCurrentDirectoryInExePath=";
+    const comspec_poison = try std.fmt.allocPrintSentinel(a, "COMSPEC={s}\\cmd.cmd", .{work_dir}, 0);
+    defer a.free(comspec_poison);
+    const child_env = [_][:0]const u8{
+        path_entry,
+        pathext_entry,
+        sysroot_entry,
+        poisoned_cwd_zero,
+        poisoned_cwd_empty,
+        comspec_poison,
+    };
+
+    const amp_attack = try std.fmt.allocPrintSentinel(a, "safe & echo pwned > \"{s}\"", .{sentinel_path}, 0);
+    defer a.free(amp_attack);
+    const quote_attack = try std.fmt.allocPrintSentinel(a, "a\" & echo pwned > \"{s}\" & \"", .{sentinel_path}, 0);
+    defer a.free(quote_attack);
+
+    const attacks = [_][:0]const u8{
+        amp_attack,
+        "| echo pwned",
+        "%TEMP%",
+        "%CMDCMDLINE:~-1%",
+        "!TEMP!",
+        quote_attack,
+        "line1\r\nline2",
+        "--api-key=sk-LIVE-SECRET-98765&evil",
+    };
+    for (attacks) |attack| {
+        for ([_][:0]const u8{ shim_path_z, delayed_path_z }) |script_z| {
+            try std.testing.expectError(
+                error.ChildExecFailed,
+                spawnPipesWith(&.{ script_z.ptr, attack.ptr, null }, .{
+                    .env = &child_env,
+                    .cwd = work_dir,
+                    .allow_batch_wrapper = true,
+                }),
+            );
+            const failure = takeLastSpawnFailure() orelse return error.TestExpectedSpawnFailure;
+            try std.testing.expectEqual(SpawnStep.exec, failure.step);
+            try std.testing.expectEqual(@as(i32, @bitCast(ERROR_INVALID_PARAMETER)), failure.code);
+            var diag_buf: [256]u8 = undefined;
+            const diag = failure.describeCode(&diag_buf);
+            try std.testing.expect(std.mem.indexOf(u8, diag, "argv[1]") != null);
+            try std.testing.expect(std.mem.indexOf(u8, diag, "sk-LIVE-SECRET") == null);
+            try std.testing.expect(std.mem.indexOf(u8, diag, "--api-key") == null);
+        }
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "work\\sentinel.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "work\\hijacked.txt", .{}));
+
+    const trailing_slash_dir = try std.fmt.allocPrintSentinel(a, "{s}\\Program Files (x86)\\Workspace\\", .{root}, 0);
+    defer a.free(trailing_slash_dir);
+    for ([_][:0]const u8{ shim_path_z, delayed_path_z }) |script_z| {
+        const err_fd = pfs.open(err_log_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(err_fd >= 0);
+        var err_fd_open = true;
+        defer if (err_fd_open) pfs.close(err_fd);
+        var child = try spawnPipesWith(
+            &.{
+                script_z.ptr,
+                "--yes",
+                "@scope/pkg@1.2.3",
+                trailing_slash_dir.ptr,
+                "",
+                "http://127.0.0.1:8080/mcp",
+                null,
+            },
+            .{
+                .env = &child_env,
+                .cwd = work_dir,
+                .stderr_fd = err_fd,
+                .allow_batch_wrapper = true,
+            },
+        );
+        pfs.close(err_fd);
+        err_fd_open = false;
+        defer child.terminate();
+        defer child.closeStdout();
+        child.closeStdin();
+        const stdout = try readAllPipeStdout(a, &child, 10_000);
+        defer a.free(stdout);
+        child.terminate();
+        const normalized = try std.mem.replaceOwned(u8, a, stdout, "\r\n", "\n");
+        defer a.free(normalized);
+        const expected = try std.fmt.allocPrint(
+            a,
+            "<--yes>\n<@scope/pkg@1.2.3>\n<{s}>\n<>\n<http://127.0.0.1:8080/mcp>\n",
+            .{trailing_slash_dir},
+        );
+        defer a.free(expected);
+        if (!std.mem.eql(u8, expected, normalized)) {
+            const err_bytes = tmp.dir.readFileAlloc(std.testing.io, "batch-stderr.log", a, .limited(64 * 1024)) catch "";
+            defer if (err_bytes.len > 0) a.free(err_bytes);
+            const hijacked = if (tmp.dir.access(std.testing.io, "work\\hijacked.txt", .{})) |_| true else |_| false;
+            std.debug.print("batch test mismatch (hijacked={}): stderr={s}\n", .{ hijacked, err_bytes });
+        }
+        try std.testing.expectEqualStrings(expected, normalized);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "work\\hijacked.txt", .{}));
+    }
+
+    {
+        const rel_path_entry = try std.fmt.allocPrintSentinel(a, "PATH=.;{s};{s}", .{ npm_dir, sys_dir }, 0);
+        defer a.free(rel_path_entry);
+        const err_fd = pfs.open(err_log_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(err_fd >= 0);
+        var err_fd_open = true;
+        defer if (err_fd_open) pfs.close(err_fd);
+        var bare_cmd_child = try spawnPipesWith(
+            &.{ "bare-shim", null },
+            .{
+                .env = &.{ rel_path_entry, pathext_entry, sysroot_entry },
+                .cwd = work_dir,
+                .stderr_fd = err_fd,
+                .allow_batch_wrapper = true,
+            },
+        );
+        pfs.close(err_fd);
+        err_fd_open = false;
+        defer bare_cmd_child.terminate();
+        defer bare_cmd_child.closeStdout();
+        bare_cmd_child.closeStdin();
+        const bare_out = try readAllPipeStdout(a, &bare_cmd_child, 10_000);
+        defer a.free(bare_out);
+        bare_cmd_child.terminate();
+        if (!std.mem.eql(u8, "bare-cmd-ok", bare_out)) {
+            const err_bytes = tmp.dir.readFileAlloc(std.testing.io, "batch-stderr.log", a, .limited(64 * 1024)) catch "";
+            defer if (err_bytes.len > 0) a.free(err_bytes);
+            std.debug.print("bare batch test mismatch: stderr={s}\n", .{err_bytes});
+        }
+        try std.testing.expectEqualStrings("bare-cmd-ok", bare_out);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "work\\hijacked.txt", .{}));
+    }
+
+    const unicode_probe_z = try std.fs.path.joinZ(a, &.{ work_dir, "张三", "目录 (1)", "probe.txt" });
+    defer a.free(unicode_probe_z);
+    {
+        const err_fd = pfs.open(err_log_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(err_fd >= 0);
+        var err_fd_open = true;
+        defer if (err_fd_open) pfs.close(err_fd);
+        var rg_child = try spawnPipesWith(
+            &.{ rg_shim_z.ptr, "unicode-path-ok", unicode_probe_z.ptr, null },
+            .{
+                .env = &child_env,
+                .cwd = work_dir,
+                .stderr_fd = err_fd,
+                .allow_batch_wrapper = true,
+            },
+        );
+        pfs.close(err_fd);
+        err_fd_open = false;
+        defer rg_child.terminate();
+        defer rg_child.closeStdout();
+        rg_child.closeStdin();
+        const rg_out = try readAllPipeStdout(a, &rg_child, 10_000);
+        defer a.free(rg_out);
+        rg_child.terminate();
+        const trimmed_rg = std.mem.trim(u8, rg_out, " \r\n");
+        if (!std.mem.eql(u8, "unicode-path-ok", trimmed_rg)) {
+            const err_bytes = tmp.dir.readFileAlloc(std.testing.io, "batch-stderr.log", a, .limited(64 * 1024)) catch "";
+            defer if (err_bytes.len > 0) a.free(err_bytes);
+            std.debug.print("rg batch test mismatch: stderr={s}\n", .{err_bytes});
+        }
+        try std.testing.expectEqualStrings("unicode-path-ok", trimmed_rg);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "work\\hijacked.txt", .{}));
+    }
+}
+
+test "Windows PipeChild Job Object kills entire .cmd process tree, unblocks reader join, prevents job inheritance, and fails closed" {
+    if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const busybox_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "vendor/busybox/bin/busybox-windows-x86_64.exe",
+        a,
+        .limited(16 * 1024 * 1024),
+    );
+    defer a.free(busybox_bytes);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "busybox-sleeper.exe", .data = busybox_bytes });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "tree-hang.cmd",
+        .data = "@\"%~dp0busybox-sleeper.exe\" sh -c \"echo $$; sleep 60; :\"\r\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "leader-exits.cmd",
+        .data = "@start /b \"\" \"%~dp0busybox-sleeper.exe\" sh -c \"echo $$; sleep 60; :\"\r\n@exit /b 0\r\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "refused.cmd",
+        .data = "@echo ran>\"%~dp0refused_ran.txt\"\r\n",
+    });
+
+    const tree_hang_z = try std.fs.path.joinZ(a, &.{ root, "tree-hang.cmd" });
+    defer a.free(tree_hang_z);
+    const leader_exits_z = try std.fs.path.joinZ(a, &.{ root, "leader-exits.cmd" });
+    defer a.free(leader_exits_z);
+    const refused_z = try std.fs.path.joinZ(a, &.{ root, "refused.cmd" });
+    defer a.free(refused_z);
+    const log_path_z = try std.fs.path.joinZ(a, &.{ root, "server.log" });
+    defer a.free(log_path_z);
+
+    {
+        test_refuse_job_assignment = true;
+        defer test_refuse_job_assignment = false;
+        try std.testing.expectError(
+            error.SpawnFailed,
+            spawnPipesWith(&.{ refused_z.ptr, null }, .{ .cwd = root, .allow_batch_wrapper = true }),
+        );
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "refused_ran.txt", .{}));
+    }
+
+    {
+        const log_fd = pfs.open(log_path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(log_fd >= 0);
+        var child = try spawnPipesWith(
+            &.{ tree_hang_z.ptr, null },
+            .{ .inherit_env = true, .cwd = root, .stderr_fd = log_fd, .allow_batch_wrapper = true },
+        );
+        pfs.close(log_fd);
+        var reader_ctx = PipeTreeReader{ .child = &child };
+        var reader_thread: ?std.Thread = null;
+        defer child.closeStdout();
+        defer {
+            child.closeStdin();
+            child.terminate();
+            if (reader_thread) |t| t.join();
+        }
+
+        reader_thread = try @import("thread.zig").spawn(.waiter, PipeTreeReader.run, .{&reader_ctx});
+        const ready_deadline = nowMs() + 10_000;
+        while (!reader_ctx.pid_ready.load(.acquire) and nowMs() < ready_deadline) Sleep(10);
+        try std.testing.expect(reader_ctx.pid_ready.load(.acquire));
+
+        const pid_text = std.mem.trim(u8, reader_ctx.pid_buf[0..reader_ctx.pid_len], " \r\n\t");
+        const grandchild_pid = try std.fmt.parseInt(win.DWORD, pid_text, 10);
+        const gh = OpenProcess(PROCESS_SYNCHRONIZE, 0, grandchild_pid) orelse return error.TestUnexpectedResult;
+        defer win.CloseHandle(gh);
+        try std.testing.expectEqual(WAIT_TIMEOUT_, WaitForSingleObject(gh, 0));
+
+        const stop_start = nowMs();
+        child.closeStdin();
+        child.terminate();
+        if (reader_thread) |t| {
+            t.join();
+            reader_thread = null;
+        }
+        child.closeStdout();
+        const stop_elapsed = nowMs() - stop_start;
+
+        try std.testing.expect(stop_elapsed < 5000);
+        try std.testing.expect(reader_ctx.eof_seen.load(.acquire));
+        try std.testing.expectEqual(@as(win.DWORD, 0), WaitForSingleObject(gh, 1000));
+
+        const reopen_fd = pfs.open(log_path_z.ptr, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0o600);
+        try std.testing.expect(reopen_fd >= 0);
+        pfs.close(reopen_fd);
+        try pfs.unlinkPath(log_path_z.ptr);
+    }
+
+    {
+        var child = try spawnPipesWith(
+            &.{ tree_hang_z.ptr, null },
+            .{ .inherit_env = true, .cwd = root, .allow_batch_wrapper = true },
+        );
+        defer {
+            child.closeStdin();
+            child.closeStdout();
+            child.terminate();
+        }
+        var pid_buf: [64]u8 = undefined;
+        const pid_text = try readFirstPipeLine(&child, &pid_buf, 10_000);
+        const grandchild_pid = try std.fmt.parseInt(win.DWORD, pid_text, 10);
+        const gh = OpenProcess(PROCESS_SYNCHRONIZE, 0, grandchild_pid) orelse return error.TestUnexpectedResult;
+        defer win.CloseHandle(gh);
+        try std.testing.expectEqual(WAIT_TIMEOUT_, WaitForSingleObject(gh, 0));
+
+        const job = child.job orelse return error.TestUnexpectedResult;
+        child.job = null;
+        win.CloseHandle(job);
+
+        try std.testing.expectEqual(@as(win.DWORD, 0), WaitForSingleObject(gh, 3000));
+    }
+
+    {
+        var child = try spawnPipesWith(
+            &.{ leader_exits_z.ptr, null },
+            .{ .inherit_env = true, .cwd = root, .allow_batch_wrapper = true },
+        );
+        defer {
+            child.closeStdin();
+            child.closeStdout();
+            child.terminate();
+        }
+        var pid_buf: [64]u8 = undefined;
+        const pid_text = try readFirstPipeLine(&child, &pid_buf, 10_000);
+        const grandchild_pid = try std.fmt.parseInt(win.DWORD, pid_text, 10);
+        const gh = OpenProcess(PROCESS_SYNCHRONIZE, 0, grandchild_pid) orelse return error.TestUnexpectedResult;
+        defer win.CloseHandle(gh);
+
+        const leader_deadline = nowMs() + 5000;
+        while (child.tryWait() == .running and nowMs() < leader_deadline) Sleep(10);
+        try std.testing.expect(child.proc == null);
+        try std.testing.expectEqual(WAIT_TIMEOUT_, WaitForSingleObject(gh, 0));
+
+        child.killGroup();
+        try std.testing.expectEqual(@as(win.DWORD, 0), WaitForSingleObject(gh, 1000));
+        var eof_buf: [16]u8 = undefined;
+        try std.testing.expect(child.read(&eof_buf) <= 0);
+        child.terminate();
+        child.terminate();
+    }
+}
+
+test "Windows spawnPipes supports bare, relative, and absolute native .exe paths without CWD hijacking" {
+    if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const busybox_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "vendor/busybox/bin/busybox-windows-x86_64.exe",
+        a,
+        .limited(16 * 1024 * 1024),
+    );
+    defer a.free(busybox_bytes);
+    try tmp.dir.createDirPath(std.testing.io, "bin");
+    try tmp.dir.createDirPath(std.testing.io, "work");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bin\\busybox-pe-echo.exe", .data = busybox_bytes });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "work\\busybox-pe-echo.cmd",
+        .data = "@echo hijacked>\"%~dp0pe_hijacked.txt\"\r\n",
+    });
+
+    const abs_exe_z = try std.fs.path.joinZ(a, &.{ root, "bin", "busybox-pe-echo.exe" });
+    defer a.free(abs_exe_z);
+    const bin_dir = try std.fs.path.join(a, &.{ root, "bin" });
+    defer a.free(bin_dir);
+    const work_dir = try std.fs.path.join(a, &.{ root, "work" });
+    defer a.free(work_dir);
+    const path_entry = try std.fmt.allocPrintSentinel(a, "PATH=.;{s}", .{bin_dir}, 0);
+    defer a.free(path_entry);
+
+    {
+        var abs_child = try spawnPipes(&.{ abs_exe_z.ptr, "printf", "abs-ok", null }, true, work_dir);
+        defer abs_child.terminate();
+        defer abs_child.closeStdout();
+        abs_child.closeStdin();
+        const out = try readAllPipeStdout(a, &abs_child, 5000);
+        defer a.free(out);
+        try std.testing.expectEqualStrings("abs-ok", out);
+    }
+
+    {
+        var bare_child = try spawnPipesWith(
+            &.{ "busybox-pe-echo", "printf", "bare-ok", null },
+            .{ .env = &.{ path_entry, "PATHEXT=.COM;.EXE;.BAT;.CMD" }, .cwd = work_dir },
+        );
+        defer bare_child.terminate();
+        defer bare_child.closeStdout();
+        bare_child.closeStdin();
+        const out = try readAllPipeStdout(a, &bare_child, 5000);
+        defer a.free(out);
+        try std.testing.expectEqualStrings("bare-ok", out);
+    }
+
+    {
+        var rel_child = try spawnPipes(
+            &.{ "vendor/busybox/bin/busybox-windows-x86_64.exe", "printf", "rel-ok", null },
+            true,
+            work_dir,
+        );
+        defer rel_child.terminate();
+        defer rel_child.closeStdout();
+        rel_child.closeStdin();
+        const out = try readAllPipeStdout(a, &rel_child, 5000);
+        defer a.free(out);
+        try std.testing.expectEqualStrings("rel-ok", out);
+    }
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "work\\pe_hijacked.txt", .{}));
 }

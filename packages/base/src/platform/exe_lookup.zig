@@ -280,6 +280,80 @@ pub fn lookupWith(
     return null;
 }
 
+fn isWinSep(c: u8) bool {
+    return c == '\\' or c == '/';
+}
+
+fn hasUncServerAndShare(rest: []const u8) bool {
+    if (rest.len == 0 or isWinSep(rest[0])) return false;
+    var i: usize = 0;
+    while (i < rest.len and !isWinSep(rest[i])) : (i += 1) {}
+    if (i == 0 or i >= rest.len) return false;
+    while (i < rest.len and isWinSep(rest[i])) : (i += 1) {}
+    if (i >= rest.len) return false;
+    var share_len: usize = 0;
+    while (i + share_len < rest.len and !isWinSep(rest[i + share_len])) : (share_len += 1) {}
+    return share_len > 0;
+}
+
+pub fn isAbsolutePath(style: Style, path: []const u8) bool {
+    return switch (style) {
+        .posix => path.len > 0 and path[0] == '/',
+        .windows => blk: {
+            if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and isWinSep(path[2])) {
+                break :blk true;
+            }
+            if (path.len >= 2 and isWinSep(path[0]) and isWinSep(path[1])) {
+                if (path.len >= 4 and (path[2] == '?' or path[2] == '.') and isWinSep(path[3])) {
+                    if (path[2] != '?') break :blk false;
+                    const after = path[4..];
+                    if (after.len >= 3 and std.ascii.isAlphabetic(after[0]) and after[1] == ':' and isWinSep(after[2])) {
+                        break :blk true;
+                    }
+                    if (after.len >= 4 and std.ascii.eqlIgnoreCase(after[0..3], "UNC") and isWinSep(after[3])) {
+                        break :blk hasUncServerAndShare(after[4..]);
+                    }
+                    break :blk false;
+                }
+                break :blk hasUncServerAndShare(path[2..]);
+            }
+            break :blk false;
+        },
+    };
+}
+
+pub fn lookupAbsolutePathOnlyWith(
+    style: Style,
+    binary: []const u8,
+    path_env: []const u8,
+    pathext_env: ?[]const u8,
+    probe: Probe,
+    probe_ctx: ?*anyopaque,
+    out_buf: []u8,
+) ?[]const u8 {
+    if (binary.len == 0) return null;
+    var search = Search.init(style, binary, path_env, pathext_env);
+    var buf: [max_exe_path_bytes]u8 = undefined;
+    while (search.next(&buf)) |cand| {
+        if (search.cur_dir) |dir| {
+            if (!isAbsolutePath(style, dir)) continue;
+        }
+        if (!probe(probe_ctx, cand)) continue;
+        if (cand.len > out_buf.len) return null;
+        @memcpy(out_buf[0..cand.len], cand);
+        return out_buf[0..cand.len];
+    }
+    return null;
+}
+
+pub fn lookupAbsolutePathOnly(binary: []const u8, out_buf: []u8) ?[]const u8 {
+    const path_env = paths.envOwned(std.heap.page_allocator, "PATH") catch null;
+    defer if (path_env) |p| std.heap.page_allocator.free(p);
+    const pathext_env = if (is_windows) (paths.envOwned(std.heap.page_allocator, "PATHEXT") catch null) else null;
+    defer if (pathext_env) |p| std.heap.page_allocator.free(p);
+    return lookupAbsolutePathOnlyWith(host_style, binary, path_env orelse "", pathext_env, realProbe, null, out_buf);
+}
+
 /// 生产入口:本机样式 + 真 `PATH`/`PATHEXT` + 真文件系统。
 pub fn lookup(binary: []const u8, out_buf: []u8) ?[]const u8 {
     // `PATH` 未设 → 空串,**不是** early-return:`binary` 本身是路径时根本不看 PATH,
@@ -599,6 +673,99 @@ test "lookup treats an empty PATH as unset" {
     var buf: [max_exe_path_bytes]u8 = undefined;
     try testing.expect(lookup("sh", &buf) == null);
     try testing.expectEqualStrings("/bin/sh", lookup("/bin/sh", &buf) orelse return error.TestUnexpectedResult);
+}
+
+test "isAbsolutePath rejects drive-relative, rooted, and relative segments on Windows and POSIX" {
+    try testing.expect(isAbsolutePath(.posix, "/usr/bin"));
+    try testing.expect(!isAbsolutePath(.posix, ""));
+    try testing.expect(!isAbsolutePath(.posix, "."));
+    try testing.expect(!isAbsolutePath(.posix, "./bin"));
+    try testing.expect(!isAbsolutePath(.posix, "bin"));
+    try testing.expect(!isAbsolutePath(.posix, "C:\\bin"));
+
+    try testing.expect(isAbsolutePath(.windows, "C:\\Program Files\\nodejs"));
+    try testing.expect(isAbsolutePath(.windows, "c:/Program Files/nodejs"));
+    try testing.expect(isAbsolutePath(.windows, "\\\\server\\share\\bin"));
+    try testing.expect(isAbsolutePath(.windows, "//server/share"));
+    try testing.expect(isAbsolutePath(.windows, "\\\\?\\C:\\Tools"));
+    try testing.expect(isAbsolutePath(.windows, "\\\\?\\UNC\\server\\share\\bin"));
+
+    for ([_][]const u8{
+        "",
+        ".",
+        ".\\bin",
+        "bin",
+        "C:rel",
+        "C:",
+        "\\rooted",
+        "/rooted",
+        "\\\\server",
+        "\\\\server\\",
+        "\\\\\\share",
+        "\\\\.\\pipe\\x",
+        "\\\\?\\C:",
+        "\\\\?\\UNC\\server",
+    }) |non_abs| {
+        try testing.expect(!isAbsolutePath(.windows, non_abs));
+    }
+}
+
+test "lookupAbsolutePathOnlyWith skips non-absolute PATH segments without probing them" {
+    const CountingFs = struct {
+        files: []const []const u8,
+        ignore_case: bool = true,
+        probes: usize = 0,
+
+        fn probe(ctx: ?*anyopaque, path: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx orelse return false));
+            self.probes += 1;
+            for (self.files) |f| {
+                const hit = if (self.ignore_case) std.ascii.eqlIgnoreCase(f, path) else std.mem.eql(u8, f, path);
+                if (hit) return true;
+            }
+            return false;
+        }
+    };
+
+    var win_fs = CountingFs{
+        .files = &.{
+            ".\\npx.exe",
+            ".\\bin\\npx.exe",
+            "bin\\npx.exe",
+            "C:rel\\npx.exe",
+            "\\rooted\\npx.exe",
+            "C:\\Program Files (x86)\\nodejs\\npx",
+            "C:\\Program Files (x86)\\nodejs\\npx.cmd",
+        },
+    };
+    var out: [max_exe_path_bytes]u8 = undefined;
+    const found_win = lookupAbsolutePathOnlyWith(
+        .windows,
+        "npx",
+        ".;.\\bin;bin;C:rel;C:;\\rooted;C:\\Program Files (x86)\\nodejs",
+        ".COM;.EXE;.BAT;.CMD",
+        CountingFs.probe,
+        &win_fs,
+        &out,
+    ) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.ascii.eqlIgnoreCase("C:\\Program Files (x86)\\nodejs\\npx.cmd", found_win));
+    try testing.expectEqual(@as(usize, 4), win_fs.probes);
+
+    var posix_fs = CountingFs{
+        .files = &.{ "./zls", "./bin/zls", "bin/zls", "/usr/local/bin/zls" },
+        .ignore_case = false,
+    };
+    const found_posix = lookupAbsolutePathOnlyWith(
+        .posix,
+        "zls",
+        ".:./bin:bin:/usr/local/bin",
+        null,
+        CountingFs.probe,
+        &posix_fs,
+        &out,
+    ) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/usr/local/bin/zls", found_posix);
+    try testing.expectEqual(@as(usize, 1), posix_fs.probes);
 }
 
 extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: u32) callconv(.winapi) u32;

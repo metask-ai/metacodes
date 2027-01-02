@@ -16,6 +16,7 @@ pub const net = @import("net.zig");
 pub const name_lookup = @import("name_lookup.zig");
 pub const dir = @import("dir.zig");
 pub const exe_lookup = @import("exe_lookup.zig");
+pub const windows_cmd = @import("windows_cmd.zig");
 pub const timezone = @import("timezone.zig");
 pub const process_scan = @import("process_scan.zig");
 pub const browser = @import("browser.zig");

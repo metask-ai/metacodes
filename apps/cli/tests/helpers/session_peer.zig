@@ -45,6 +45,7 @@ pub const Peer = struct {
         if (self.running) self.kill() catch |err| std.debug.print("session peer {d} was not stopped: {s}\n", .{ self.pid, @errorName(err) });
         self.child.closeStdin();
         self.child.closeStdout();
+        self.child.terminate();
     }
 
     pub fn lock(self: *Peer, implementation: LockImplementation, dir: []const u8) !LockAttempt {

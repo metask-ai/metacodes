@@ -1175,6 +1175,7 @@ const Cli = struct {
             self.running = false;
             self.child.closeStdin();
             self.child.closeStdout();
+            self.child.terminate();
         }
     };
 
@@ -1195,7 +1196,7 @@ const Cli = struct {
         const child = try process.spawnPipesWith(argv, .{ .env = entries.items, .cwd = try case.path("work"), .stderr_fd = log });
         var service: Service = .{
             .child = child,
-            .pid = if (builtin.os.tag == .windows) GetProcessId(child.proc) else child.proc,
+            .pid = if (builtin.os.tag == .windows) GetProcessId(child.proc orelse return error.SpawnFailed) else child.proc,
             .running = true,
         };
         errdefer service.stop() catch {};
