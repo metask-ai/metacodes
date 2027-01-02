@@ -984,6 +984,8 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     if (response_format_notice) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
     const models_toml_notice: ?[]const u8 = @import("metacodes-internal").api.model_context.legacyNoticeForStateRoot(allocator, config.state_root);
     if (models_toml_notice) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
+    const metask_api_base_url_hint: ?[]const u8 = metaskApiBaseUrlNotice(allocator, requested_base_url);
+    if (metask_api_base_url_hint) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
     const startup_alert: ?[]const u8 = joinNotices(allocator, &.{
         if (preset_unavailable) |unavailable| unavailablePresetAlert(allocator, unavailable) else null,
         switch (stored_default) {
@@ -1028,7 +1030,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             else => null,
         };
     };
-    const startup_notice: ?[]const u8 = joinNotices(allocator, &.{ preset_notice, skipped_default_notice, protocol_notice, response_format_notice, models_toml_notice, shadowed_local_notice, unchosen_local_notice });
+    const startup_notice: ?[]const u8 = joinNotices(allocator, &.{ preset_notice, skipped_default_notice, protocol_notice, response_format_notice, models_toml_notice, metask_api_base_url_hint, shadowed_local_notice, unchosen_local_notice });
 
     // The session runs on the general-purpose allocator, never on the process
     // arena `allocator` above: an arena frees nothing, and a session allocates
@@ -2426,6 +2428,17 @@ test "trimPickHint strips terminal picker advice when fullscreen is unavailable"
     try std.testing.expectEqualStrings(other, trimPickHint(other, false));
 }
 
+const metask_api_base_url_notice =
+    "METASK_API_BASE_URL only identifies a Metask API address for request formatting and does not change where requests or credentials are sent. To route requests to another endpoint, set --base-url or METACODES_BASE_URL.";
+
+fn metaskApiBaseUrlNotice(allocator: std.mem.Allocator, requested_base_url: ?[]const u8) ?[]const u8 {
+    if (requested_base_url != null) return null;
+    const raw = (platform_paths.envUtf8(allocator, "METASK_API_BASE_URL") catch return null) orelse return null;
+    defer allocator.free(raw);
+    if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
+    return metask_api_base_url_notice;
+}
+
 test "resumeLoadFailure explains permission denied when opening a saved session" {
     const msg = resumeLoadFailure(error.AccessDenied);
     try std.testing.expect(!std.mem.eql(u8, msg, "AccessDenied"));
@@ -2438,4 +2451,31 @@ test "metaskFailedListLogMessage distinguishes strict built-in catalog check fro
     try std.testing.expect(std.mem.indexOf(u8, strict_msg, "built-in catalog") != null);
     const non_strict_msg = metaskFailedListLogMessage(false);
     try std.testing.expect(std.mem.indexOf(u8, non_strict_msg, "takes the compiled route") != null);
+}
+
+test "metaskApiBaseUrlNotice warns once only when METASK_API_BASE_URL is set without a target base URL" {
+    const a = std.testing.allocator;
+    const prev = try platform_paths.envUtf8(a, "METASK_API_BASE_URL");
+    defer {
+        platform_paths.setEnvUtf8("METASK_API_BASE_URL", prev) catch {};
+        if (prev) |value| a.free(value);
+    }
+
+    try platform_paths.setEnvUtf8("METASK_API_BASE_URL", null);
+    try std.testing.expect(metaskApiBaseUrlNotice(a, null) == null);
+
+    try platform_paths.setEnvUtf8("METASK_API_BASE_URL", "   ");
+    try std.testing.expect(metaskApiBaseUrlNotice(a, null) == null);
+
+    const secret_url = "https://private-relay.example.invalid/custom/path?token=leak";
+    try platform_paths.setEnvUtf8("METASK_API_BASE_URL", secret_url);
+    const notice = metaskApiBaseUrlNotice(a, null) orelse return error.TestExpectedNotice;
+    try std.testing.expect(std.mem.indexOf(u8, notice, "METASK_API_BASE_URL") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "--base-url") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "METACODES_BASE_URL") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "private-relay.example.invalid") == null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "/custom/path") == null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "leak") == null);
+
+    try std.testing.expect(metaskApiBaseUrlNotice(a, "https://explicit.example/v1") == null);
 }

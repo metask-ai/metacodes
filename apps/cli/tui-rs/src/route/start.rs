@@ -36,6 +36,8 @@ use super::order::unknown_presets;
 
 pub const METASK: &str = "metask";
 pub const BASE_URL_ENV: &str = "METACODES_BASE_URL";
+pub const METASK_API_BASE_URL_ENV: &str = "METASK_API_BASE_URL";
+pub const METASK_API_BASE_URL_NOTICE: &str = "METASK_API_BASE_URL only identifies a Metask API address for request formatting and does not change where requests or credentials are sent. To route requests to another endpoint, set --base-url or METACODES_BASE_URL.";
 pub const METASK_RESPONSES_REFUSED: &str =
     "Metask exposes the OpenAI chat/completions route, not Responses API";
 
@@ -737,6 +739,9 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         .base_url
         .clone()
         .or_else(|| env.non_empty(BASE_URL_ENV).map(str::to_string));
+    if base_url.is_none() && env.non_empty(METASK_API_BASE_URL_ENV).is_some() {
+        notices.push(METASK_API_BASE_URL_NOTICE.to_string());
+    }
     let preset_line = match decision {
         Decision::Preset => preset.found().map(|name| {
             let from = if named_origin_flag {

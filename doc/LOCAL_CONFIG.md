@@ -685,6 +685,15 @@ to whichever provider is selected, the one this file configures included, as
 it does with `--provider`: that provider's key goes to the address the shell
 gives. Unset it when you use the file's provider directly.
 
+`METASK_API_BASE_URL` is separate from request destination: it only tells
+metacodes which already-selected address should be recognized for Metask
+request formatting (dialect recognition). Setting `METASK_API_BASE_URL` alone
+never redirects model listing or chat requests and never changes where
+credentials are sent; to route requests to another address, pass `--base-url`
+or set `METACODES_BASE_URL`. When `METASK_API_BASE_URL` is set without
+`--base-url` or `METACODES_BASE_URL`, startup emits a one-time notice without
+printing credentials or the URL.
+
 A key that is only in your shell environment never selects a provider by
 itself (`OPENAI_API_KEY` exported for another tool does not make metacodes
 use OpenAI). Keys in this file were put there for metacodes, so they do.
