@@ -108,5 +108,7 @@ mod unbound_route;
 mod unsent_overrides;
 #[path = "consolidated/viewer_keys.rs"]
 mod viewer_keys;
+#[path = "consolidated/wait_hints.rs"]
+mod wait_hints;
 #[path = "consolidated/width.rs"]
 mod width;

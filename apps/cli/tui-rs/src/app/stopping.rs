@@ -20,9 +20,9 @@ pub enum ExitKey {
 impl ExitKey {
     fn again(self) -> &'static str {
         match self {
-            ExitKey::CtrlC => "Press Ctrl-C again",
-            ExitKey::CtrlD => "Press Ctrl-D again",
-            ExitKey::Command => "Run /exit again",
+            ExitKey::CtrlC => crate::l10n::stopping_ctrl_c_again(),
+            ExitKey::CtrlD => crate::l10n::stopping_ctrl_d_again(),
+            ExitKey::Command => crate::l10n::stopping_exit_again(),
         }
     }
 }
@@ -42,6 +42,7 @@ pub fn current(state: &UiState) -> Option<Stopping> {
 
 pub fn began(state: &mut UiState) {
     let now = state.clock;
+    state.wait_status = None;
     if let Phase::Generating(g) = &mut state.phase {
         g.stopping.get_or_insert(Stopping {
             since: now,
@@ -99,17 +100,17 @@ pub fn exit_held(state: &UiState) -> bool {
 
 pub fn hint(state: &UiState) -> Option<String> {
     let Some(stopping) = current(state) else {
-        return exit_held(state).then(|| EXIT_HELD.to_string());
+        return exit_held(state).then(|| crate::l10n::stopping_exit_held().to_string());
     };
     if let Some(key) = stopping.forcing {
-        return Some(format!("{UNSAVED_TURN} {} to force quit", key.again()));
+        return Some(crate::l10n::stopping_force_quit(&key.again()));
     }
     let mut text = match waiting_tool(state) {
-        Some(tool) => format!("{STOPPING} {tool} has not responded yet"),
-        None => STOPPING.to_string(),
+        Some(tool) => crate::l10n::stopping_tool_unresponsive(&tool),
+        None => crate::l10n::stopping_in_progress().to_string(),
     };
     if stuck(state) {
-        text.push_str(" · ctrl+c to quit");
+        text.push_str(crate::l10n::stopping_ctrl_c_quit_suffix());
     }
     Some(text)
 }

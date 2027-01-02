@@ -350,6 +350,9 @@ pub fn run(
     var wb_be = wb.backend();
     var notice_be = NotificationStderrBackend{ .inner = &wb_be };
     var notice_ui = notice_be.backend();
+    var wait_sink = StderrWaitBackend{};
+    var wait_be = wait_sink.backend();
+    var wait_tee = tee_backend_mod.TeeBackend{ .primary = &notice_ui, .secondary = &wait_be };
     // --stream-json:实时 NDJSON 事件流(运行中止损/定位)。tee 挂在 usage 记账
     // 的 null writer 之上;下游 eval tee 组合拿到的 `be` 已含流式腿,零感知。
     // c_allocator:emit 可能来自工具线程,App arena 非线程安全(WebUI 同则)。
@@ -357,7 +360,7 @@ pub fn run(
     sjb.abort = &app.abort;
     var sjb_be = sjb.backend();
     var stream_tee = tee_backend_mod.TeeBackend{ .primary = &notice_ui, .secondary = &sjb_be };
-    var be = if (app.config.stream_json) stream_tee.backend() else notice_ui;
+    var be = if (app.config.stream_json) stream_tee.backend() else wait_tee.backend();
     var deadline_timer = DeadlineTimer.init(app, app.config.timeout_seconds);
     try deadline_timer.start();
     defer deadline_timer.stop();
@@ -745,13 +748,100 @@ fn pendingRequestFn(
 }
 var pending_requester_dummy: u8 = 0;
 
+var stderr_mutex: platform_sync.Mutex = .{};
+
 var retry_line_ctx: u8 = 0;
 
 const stderr_retry_observer: agent_loop.RetryObserver = .{ .ctx = @ptrCast(&retry_line_ctx), .notifyFn = &printRetryLine };
 
+fn writeStderrPartsLocked(prefix: []const u8, body: []const u8) void {
+    var stack_buf: [512]u8 = undefined;
+    stderr_mutex.lock();
+    defer stderr_mutex.unlock();
+    const total = prefix.len + body.len + 1;
+    if (total <= stack_buf.len) {
+        @memcpy(stack_buf[0..prefix.len], prefix);
+        @memcpy(stack_buf[prefix.len .. prefix.len + body.len], body);
+        stack_buf[prefix.len + body.len] = '\n';
+        _ = pfs.writeAll(2, stack_buf[0..total]);
+        return;
+    }
+    if (prefix.len > 0) _ = pfs.writeAll(2, prefix);
+    if (body.len > 0) _ = pfs.writeAll(2, body);
+    _ = pfs.writeAll(2, "\n");
+}
+
+fn writeStderrLineLocked(line: []const u8) void {
+    writeStderrPartsLocked("", line);
+}
+
+fn formatShortDuration(buf: []u8, ms: u64) []const u8 {
+    const total_secs = ms / 1000;
+    if (total_secs < 60) {
+        return std.fmt.bufPrint(buf, "{d}s", .{total_secs}) catch buf[0..0];
+    }
+    const mins = total_secs / 60;
+    const secs = total_secs % 60;
+    if (mins < 60) {
+        if (secs == 0) return std.fmt.bufPrint(buf, "{d}m", .{mins}) catch buf[0..0];
+        return std.fmt.bufPrint(buf, "{d}m {d}s", .{ mins, secs }) catch buf[0..0];
+    }
+    const hours = mins / 60;
+    const rem_mins = mins % 60;
+    if (rem_mins == 0) return std.fmt.bufPrint(buf, "{d}h", .{hours}) catch buf[0..0];
+    return std.fmt.bufPrint(buf, "{d}h {d}m", .{ hours, rem_mins }) catch buf[0..0];
+}
+
+fn waitNoticeLine(buf: []u8, ev: ui_backend_mod.CoreEvent) ?[]const u8 {
+    switch (ev) {
+        .wait_notice => |n| {
+            if (!n.active) return null;
+            var dur_buf: [32]u8 = undefined;
+            const dur = formatShortDuration(&dur_buf, n.elapsed_ms);
+            return switch (n.kind) {
+                .waiting_head => std.fmt.bufPrint(buf, "Still waiting for a response \xc2\xb7 {s}", .{dur}) catch null,
+                .waiting_body => std.fmt.bufPrint(buf, "No new content for {s}", .{dur}) catch null,
+                else => null,
+            };
+        },
+        else => return null,
+    }
+}
+
+const StderrWaitBackend = struct {
+    sink_ctx: ?*anyopaque = null,
+    sink_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void = &writeStderrWaitLine,
+
+    fn writeStderrWaitLine(_: ?*anyopaque, line: []const u8) void {
+        writeStderrLineLocked(line);
+    }
+
+    fn backend(self: *StderrWaitBackend) ui_backend_mod.UiBackend {
+        return .{
+            .ctx = @ptrCast(self),
+            .emit = emitThunk,
+            .poll = pollThunk,
+            .supports_async_wait_notice = true,
+        };
+    }
+
+    fn emitThunk(ctx: *anyopaque, _: ui_backend_mod.SessionId, ev: ui_backend_mod.CoreEvent) void {
+        const self: *StderrWaitBackend = @ptrCast(@alignCast(ctx));
+        var buf: [160]u8 = undefined;
+        const line = waitNoticeLine(&buf, ev) orelse return;
+        self.sink_fn(self.sink_ctx, line);
+    }
+
+    fn pollThunk(_: *anyopaque, _: ui_backend_mod.SessionId) ?ui_backend_mod.UiEvent {
+        return null;
+    }
+};
+
 fn printRetryLine(_: *anyopaque, retry: agent_loop.RetryObserver.Retry) void {
     var buf: [256]u8 = undefined;
-    std.debug.print("{s}\n", .{retryLine(&buf, retry)});
+    const line = retryLine(&buf, retry);
+    if (line.len == 0) return;
+    writeStderrLineLocked(line);
 }
 
 fn retryLine(buf: []u8, retry: agent_loop.RetryObserver.Retry) []const u8 {
@@ -962,13 +1052,21 @@ pub fn resumeSuspended(
     var wb = writer_backend.WriterBackend.initNullWithUsage(&app.usage);
     var wb_be = wb.backend();
     var notice_be = NotificationStderrBackend{ .inner = &wb_be };
-    const be = notice_be.backend();
+    var notice_ui = notice_be.backend();
+    var wait_sink = StderrWaitBackend{};
+    var wait_be = wait_sink.backend();
+    var wait_tee = tee_backend_mod.TeeBackend{ .primary = &notice_ui, .secondary = &wait_be };
+    var sjb = stream_json_mod.StreamJsonBackend.init(std.heap.c_allocator, stdoutStreamSink());
+    sjb.abort = &app.abort;
+    var sjb_be = sjb.backend();
+    var stream_tee = tee_backend_mod.TeeBackend{ .primary = &notice_ui, .secondary = &sjb_be };
+    const be = if (app.config.stream_json) stream_tee.backend() else wait_tee.backend();
     var deadline_timer = DeadlineTimer.init(app, app.config.timeout_seconds);
     try deadline_timer.start();
     defer deadline_timer.stop();
     var run_control = openRunControl(app, allocator, dir) orelse {
         deadline_timer.stop();
-        try emitEarlyTimeout(app, allocator, json_output, false);
+        try emitEarlyTimeout(app, allocator, json_output, app.config.stream_json);
         return 1;
     };
     defer run_control.deinit();
@@ -1005,7 +1103,7 @@ pub fn resumeSuspended(
         null,
         null,
         execution_policy,
-        false,
+        app.config.stream_json,
         run_control.observer(),
         run_control.executionBoundary(),
         run_control.formalGate(),
@@ -1038,11 +1136,13 @@ pub fn resumeSuspended(
         allocator,
     ) catch |err| {
         deadline_timer.stop();
+        if (app.config.stream_json) sjb.flush();
         try run_control.finishRun(@errorName(err));
         std.debug.print("error: resuming the run failed ({s})\n", .{@errorName(err)});
         return 1;
     };
     deadline_timer.stop();
+    if (app.config.stream_json) sjb.flush();
     try run_control.finishRun(@tagName(result.stop_reason));
 
     saveTurn(app);
@@ -1068,7 +1168,7 @@ pub fn resumeSuspended(
         app.config.timeout_seconds
     else
         null;
-    if (json_output) {
+    if (json_output or (app.config.stream_json and timed_out_seconds != null)) {
         try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), timed_out_seconds, result, &app.usage, app.activeModel());
     } else {
         writeStdout(final_text);
@@ -1409,9 +1509,9 @@ const NotificationStderrBackend = struct {
         if (ev == .notification) {
             const prefix = notificationPrefix(ev.notification.message);
             if (self.emit_line) |sink| {
-                sink(self.emit_line_ctx.?, prefix, ev.notification.message);
+                if (self.emit_line_ctx) |sink_ctx| sink(sink_ctx, prefix, ev.notification.message);
             } else {
-                std.debug.print("{s}{s}\n", .{ prefix, ev.notification.message });
+                writeStderrPartsLocked(prefix, ev.notification.message);
             }
         }
         self.inner.emitEvent(sess, ev);
@@ -1832,7 +1932,7 @@ const API_ERROR_NOTICE_BUF_LEN = 1280;
 
 pub fn formatApiErrorNotice(buf: []u8, detail: @import("metacodes-internal").api.model_error.Detail) ?[]const u8 {
     const show = switch (detail.category) {
-        .stream_interrupted, .connection => true,
+        .stream_interrupted, .connection, .unexpected_html => true,
         .timeout => detail.http_status == null,
         else => false,
     };
@@ -1900,6 +2000,15 @@ test "formatApiErrorNotice renders readable cause and attempt count for stream d
     model_error.noteHttpFailure(529, "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}");
     capture.finish(&detail);
     try std.testing.expect(formatApiErrorNotice(&buf, detail) == null);
+
+    model_error.noteResponseHead(200, "req_html", null, "");
+    model_error.noteUnexpectedHtml(200);
+    capture.finish(&detail);
+    const html_notice = formatApiErrorNotice(&buf, detail) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        "error: stopped (api_error, unexpected_html, 2 attempts): Received an HTML web page instead of a model response. Check whether Wi-Fi sign-in is required or a proxy intercepted the connection.",
+        html_notice,
+    );
 }
 
 const AbortReason = @import("metacodes-internal").util.abort.Reason;
@@ -2500,4 +2609,149 @@ test "headless openRunControl and ensureRunControlLeanFor suppress refusal error
     }
     try std.testing.expect(open_ctrl_c_cap.lines >= 1);
     try std.testing.expect(std.mem.indexOf(u8, open_ctrl_c_cap.last[0..open_ctrl_c_cap.last_len], "project rule activation refused") != null);
+}
+
+test "headless StderrWaitBackend emits waiting_head and waiting_body lines only and keeps stdout clean" {
+    const a = std.testing.allocator;
+    const UsageTotals = @import("metacodes-internal").core.usage.UsageTotals;
+    const sid = @import("metacodes-internal").core.session_id.SessionId.single;
+
+    const SinkCap = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        fn onLine(ctx: ?*anyopaque, line: []const u8) void {
+            const raw = ctx orelse return;
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.buf.appendSlice(self.alloc, line) catch return;
+            self.buf.append(self.alloc, '\n') catch return;
+        }
+    };
+
+    var usage = UsageTotals{};
+    var wb = writer_backend.WriterBackend.initNullWithUsage(&usage);
+    var wb_be = wb.backend();
+    var cap = SinkCap{ .alloc = a };
+    defer cap.buf.deinit(a);
+    var wait_sink = StderrWaitBackend{ .sink_ctx = @ptrCast(&cap), .sink_fn = SinkCap.onLine };
+    var wait_be = wait_sink.backend();
+    var tee = tee_backend_mod.TeeBackend{ .primary = &wb_be, .secondary = &wait_be };
+    const be = tee.backend();
+
+    try std.testing.expect(be.supports_async_wait_notice);
+
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 1, .active = true, .kind = .waiting_head, .elapsed_ms = 20_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 2, .active = true, .kind = .waiting_head, .elapsed_ms = 80_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 3, .active = true, .kind = .waiting_body, .elapsed_ms = 60_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 4, .active = true, .kind = .waiting_body, .elapsed_ms = 120_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 5, .active = true, .kind = .@"unreachable", .elapsed_ms = 10_000, .outage_elapsed_ms = 10_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 6, .active = true, .kind = .connection_dropped, .elapsed_ms = 3_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 7, .active = true, .kind = .service_busy, .elapsed_ms = 4_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 8, .active = true, .kind = .retrying_head_timeout, .elapsed_ms = 120_000, .attempt = 2, .max = 3 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 9, .active = false, .kind = .waiting_head, .elapsed_ms = 80_000 } });
+    be.emitEvent(sid, .{ .usage = .{ .input_tokens = 11, .output_tokens = 4 } });
+
+    try std.testing.expectEqualStrings(
+        "Still waiting for a response \xc2\xb7 20s\n" ++
+            "Still waiting for a response \xc2\xb7 1m 20s\n" ++
+            "No new content for 1m\n" ++
+            "No new content for 2m\n",
+        cap.buf.items,
+    );
+    try std.testing.expectEqual(@as(u64, 11), usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 4), usage.output_tokens);
+}
+
+test "headless stderr_mutex serializes concurrent wait lines, retry lines, and notifications without tearing" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const sid = @import("metacodes-internal").core.session_id.SessionId.single;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const err_path = try std.fs.path.join(a, &.{ root, "stderr.log" });
+    defer a.free(err_path);
+
+    const fd = pfs.openZ(err_path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o600) catch return error.OpenFailed;
+    defer _ = pfs.close(fd);
+    const saved_stderr = std.c.dup(2);
+    if (saved_stderr < 0) return error.DupFailed;
+    defer {
+        _ = std.c.dup2(saved_stderr, 2);
+        _ = pfs.close(saved_stderr);
+    }
+    if (std.c.dup2(fd, 2) < 0) return error.Dup2Failed;
+
+    const Worker = struct {
+        fn emitWaits(session_id: @import("metacodes-internal").core.session_id.SessionId) void {
+            var sink = StderrWaitBackend{};
+            const be = sink.backend();
+            var i: u64 = 0;
+            while (i < 40) : (i += 1) {
+                if (i % 2 == 0) {
+                    be.emitEvent(session_id, .{ .wait_notice = .{ .seq = i + 1, .active = true, .kind = .waiting_head, .elapsed_ms = 20_000 } });
+                } else {
+                    be.emitEvent(session_id, .{ .wait_notice = .{ .seq = i + 1, .active = true, .kind = .waiting_body, .elapsed_ms = 60_000 } });
+                }
+            }
+        }
+        fn emitRetries() void {
+            var dummy: u8 = 0;
+            var i: usize = 0;
+            while (i < 40) : (i += 1) {
+                printRetryLine(@ptrCast(&dummy), .{
+                    .failed_attempt = 1,
+                    .max_attempts = 3,
+                    .waited_ms = 1_500,
+                    .delay_ms = 2_000,
+                    .failure = "ServiceUnavailable",
+                });
+            }
+        }
+        fn emitNotifications(session_id: @import("metacodes-internal").core.session_id.SessionId) void {
+            var usage = @import("metacodes-internal").core.usage.UsageTotals{};
+            var wb = writer_backend.WriterBackend.initNullWithUsage(&usage);
+            const wb_be = wb.backend();
+            const notice_be = NotificationStderrBackend{ .inner = &wb_be };
+            const be = notice_be.backend();
+            var i: usize = 0;
+            while (i < 20) : (i += 1) {
+                be.emitEvent(session_id, .{ .notification = .{ .message = "route fallback active" } });
+            }
+        }
+    };
+
+    const t1 = try std.Thread.spawn(.{}, Worker.emitWaits, .{sid});
+    const t2 = try std.Thread.spawn(.{}, Worker.emitRetries, .{});
+    const t3 = try std.Thread.spawn(.{}, Worker.emitNotifications, .{sid});
+    t1.join();
+    t2.join();
+    t3.join();
+
+    _ = std.c.dup2(saved_stderr, 2);
+    const captured = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, err_path, a, .limited(256 * 1024));
+    defer a.free(captured);
+
+    var head_count: usize = 0;
+    var body_count: usize = 0;
+    var retry_count: usize = 0;
+    var notice_count: usize = 0;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, captured, "\n"), '\n');
+    while (it.next()) |line| {
+        if (std.mem.eql(u8, line, "Still waiting for a response \xc2\xb7 20s")) {
+            head_count += 1;
+        } else if (std.mem.eql(u8, line, "No new content for 1m")) {
+            body_count += 1;
+        } else if (std.mem.eql(u8, line, "model request attempt 1/3 failed after 1.5s: ServiceUnavailable; retrying in 2.0s")) {
+            retry_count += 1;
+        } else if (std.mem.eql(u8, line, "warning: route fallback active")) {
+            notice_count += 1;
+        } else {
+            return error.TornStderrLine;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 20), head_count);
+    try std.testing.expectEqual(@as(usize, 20), body_count);
+    try std.testing.expectEqual(@as(usize, 40), retry_count);
+    try std.testing.expectEqual(@as(usize, 20), notice_count);
 }

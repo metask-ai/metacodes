@@ -33,7 +33,11 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::NoticeTone;
 use crate::app::Phase;
 use crate::app::UiState;
+use crate::app::WaitStatus;
+use crate::app::format_short_duration;
+use crate::app::stopping;
 use crate::composer::complete;
+use crate::kernel::event::WaitNoticeKind;
 use crate::term::newline::Fallback;
 use crate::term::newline::Newline;
 use crate::term::newline::Reason;
@@ -805,7 +809,110 @@ pub fn format_tokens(n: u64) -> String {
     }
 }
 
+fn wait_status_body(ws: &WaitStatus, frame_width: usize, width: u16, unicode: bool) -> String {
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    match ws.kind {
+        WaitNoticeKind::WaitingHead => {
+            let elapsed = format_short_duration(ws.elapsed_ms);
+            candidates.push(crate::l10n::wait_head_elapsed(&elapsed));
+            candidates.push(crate::l10n::wait_head_short().to_string());
+        }
+        WaitNoticeKind::RetryingHeadTimeout => {
+            let elapsed = format_short_duration(ws.elapsed_ms);
+            if ws.max > 0 {
+                candidates.push(crate::l10n::wait_head_timeout_counted_elapsed(
+                    &elapsed,
+                    &ws.attempt,
+                    &ws.max,
+                ));
+                candidates.push(crate::l10n::wait_head_timeout_counted(&ws.attempt, &ws.max));
+            } else {
+                candidates.push(crate::l10n::wait_head_timeout_elapsed(&elapsed));
+                candidates.push(crate::l10n::wait_head_timeout_trying().to_string());
+            }
+            candidates.push(crate::l10n::wait_head_timeout_short().to_string());
+        }
+        WaitNoticeKind::WaitingBody => {
+            let elapsed = format_short_duration(ws.elapsed_ms);
+            candidates.push(crate::l10n::wait_body_elapsed(&elapsed));
+            candidates.push(crate::l10n::wait_body_short().to_string());
+        }
+        WaitNoticeKind::Unreachable => {
+            let outage = format_short_duration(ws.outage_elapsed_ms);
+            let rem_secs = ws.remaining_delay_ms.div_ceil(1000);
+            if rem_secs > 0 {
+                candidates.push(crate::l10n::wait_unreachable_next(&outage, &rem_secs));
+            }
+            candidates.push(crate::l10n::wait_unreachable_offline(&outage));
+            candidates.push(crate::l10n::wait_unreachable_short().to_string());
+        }
+        WaitNoticeKind::ConnectionDropped => {
+            let rem_secs = ws.remaining_delay_ms.div_ceil(1000);
+            if rem_secs > 0 {
+                candidates.push(crate::l10n::wait_dropped_next(&rem_secs));
+            }
+            candidates.push(crate::l10n::wait_dropped_short().to_string());
+        }
+        WaitNoticeKind::ServiceBusy => {
+            let rem_secs = ws.remaining_delay_ms.div_ceil(1000);
+            if rem_secs > 0 {
+                if ws.max > 0 {
+                    candidates.push(crate::l10n::wait_busy_counted_next(
+                        &rem_secs,
+                        &ws.attempt,
+                        &ws.max,
+                    ));
+                } else {
+                    candidates.push(crate::l10n::wait_busy_next(&rem_secs));
+                }
+            }
+            if ws.max > 0 {
+                candidates.push(crate::l10n::wait_busy_counted(&ws.attempt, &ws.max));
+            }
+            candidates.push(crate::l10n::wait_busy_short().to_string());
+        }
+    }
+    if width == 0 {
+        return candidates.into_iter().next().unwrap_or_default();
+    }
+    let avail = (width as usize).saturating_sub(frame_width + 1);
+    for candidate in &candidates {
+        if cells(candidate) <= avail {
+            return candidate.clone();
+        }
+    }
+    let shortest = candidates.pop().unwrap_or_default();
+    fit_narrow_wait_body(&shortest, avail, unicode)
+}
+
+fn fit_narrow_wait_body(shortest: &str, avail: usize, unicode: bool) -> String {
+    let suffix = crate::l10n::wait_esc_suffix();
+    let esc_only = crate::l10n::wait_esc_only();
+    let ellipsis = if unicode { "…" } else { "..." };
+    let suffix_w = cells(suffix);
+    let ellipsis_w = cells(ellipsis);
+    if let Some(reason) = shortest.strip_suffix(suffix)
+        && avail > suffix_w + ellipsis_w
+    {
+        let head = truncate_to_width(reason, avail - suffix_w - ellipsis_w).trim_end();
+        if !head.is_empty() {
+            return format!("{head}{ellipsis}{suffix}");
+        }
+    }
+    if avail >= suffix_w {
+        return suffix.to_string();
+    }
+    if avail >= cells(esc_only) {
+        return esc_only.to_string();
+    }
+    truncate_to_width(esc_only, avail).to_string()
+}
+
 pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
+    spinner_line_for_width(state, state.width)
+}
+
+fn spinner_line_for_width(state: &UiState, width: u16) -> Option<Line<'static>> {
     let Phase::Generating(g) = &state.phase else {
         return None;
     };
@@ -816,6 +923,15 @@ pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
     } else {
         SPINNER_FRAMES_ASCII[tick % SPINNER_FRAMES_ASCII.len()]
     };
+    if let Some(ws) = state.wait_status.as_ref()
+        && stopping::current(state).is_none()
+    {
+        let body = wait_status_body(ws, cells(frame), width, state.theme.unicode());
+        return Some(Line::from(vec![
+            Span::styled(frame.to_string(), theme::accent()),
+            Span::raw(format!(" {body}")),
+        ]));
+    }
     let verb = match g.waiting {
         Some(wait) => crate::l10n::here(wait),
         None if crate::l10n::current() == crate::l10n::Lang::ZhCn => {
@@ -877,7 +993,7 @@ fn generating_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
             out.push(Line::styled(format!("{lead}{row}"), theme::dim()));
         }
     }
-    if let Some(line) = spinner_line(state) {
+    if let Some(line) = spinner_line_for_width(state, width) {
         out.push(line);
     }
     for card in &state.live_cards {

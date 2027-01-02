@@ -1199,7 +1199,10 @@ pub const Client = struct {
         sr.user_query = user_query;
         return boxHandle(c.allocator, sr);
     }
+    /// 把按值返回的 StreamResponse 堆框 + 包成中立 StreamHandle(地址稳定,next 后不移动)。
     fn boxHandle(allocator: std.mem.Allocator, sr: StreamResponse) !provider_mod.StreamHandle {
+        // 拷贝前断言:sr 的 event_iter 与 reader 未初始化(否则拷贝会把指向旧框 transfer_buf 的
+        // reader 带进新框 → 悬挂)。send 路径返回的 sr 恒未初始化;此 assert 焊死该契约,防未来改坏。
         std.debug.assert(!sr.iter_initialized and sr.reader == null);
         const heap = allocator.create(StreamResponse) catch |err| {
             var cleanup = sr;
@@ -2485,6 +2488,9 @@ pub const StreamResponse = struct {
     fn ensureReader(self: *StreamResponse) !*std.Io.Reader {
         if (self.reader) |existing| return existing;
         const raw_reader = http_connection.bodyReader(&self.stream_result.response, &self.stream_result.transfer_buf);
+        // 字节级续命:每次 recv 到字节就 touch——tool_use 参数的 input_json_delta 串、ping、
+        // unknown 事件都不再是"沉默"。无注册表(纯测试构造)时直接用裸 reader。
+        // 传输层字节只更新"最近字节"时间戳(stall 报告用);进展由下面的钩子按非保活行续。
         const base_reader = if (self.stream_result.abort_registry) |registry| blk: {
             self.liveness = liveness_reader.LivenessReader.init(raw_reader, registry, self.stream_result.request, &self.liveness_buf, .transport_only);
             break :blk &self.liveness.interface;
@@ -2511,6 +2517,9 @@ pub const StreamResponse = struct {
         _ = try self.ensureReader();
     }
 
+    /// 读下一个事件。首次调用时懒初始化 EventIterator——bodyReader / ReplayReader 借用
+    /// self 内部字段的地址，必须在 self 地址稳定后才能初始化(非标准 Content-Type 会在
+    /// boxHandle 落堆后先由 checkHtmlPortal 预建 reader)。
     pub fn next(self: *StreamResponse) !?StreamEvent {
         if (self.done) return null;
 

@@ -4491,11 +4491,11 @@ const TurnDriver = struct {
             // discriminator the second attempt's id collides with the first's
             // — and a later resume's journal validation rejects the duplicate.
             // Fold every same-turn re-issue (context recovery, bounded
-            // mid-stream retry, overload retry and the rejected-image and
-            // rejected-thinking retries)
-            // into the recorded generation; each outer
-            // `continue :request_recovery` advances exactly one of these
-            // counters, so the sum strictly increases per turn.
+            // mid-stream retry, overload retry, and the rejected-image,
+            // rejected-thinking and malformed-call retries) into the recorded
+            // generation; each outer `continue :request_recovery` advances
+            // exactly one of these counters, so the sum strictly increases per
+            // turn.
             const attempt_generation = context_recovery.attempts +
                 @as(usize, stream_turn_retries) +
                 @as(usize, request_stream_retries) +
@@ -4630,6 +4630,9 @@ const TurnDriver = struct {
                         .retry => continue :request_recovery,
                         .budget => return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }),
                         .aborted => return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls }),
+                        // The owner recorded its terminal (a refused
+                        // replacement, or the deferred request abandoned):
+                        // its outcome, not a model failure, explains the stop.
                         .owner_terminal => return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }),
                     },
                     error.ContextWindowExceeded => {
@@ -5082,6 +5085,8 @@ const TurnDriver = struct {
             if (candidate_rejected) {
                 log.warnId("agent", rid, "candidate response rejected by runtime policy at turn {d}", .{turns + 1});
                 output_channel.close(.discarded, assistant_text.items);
+                // Join before freeing: a prefetch thread borrows the tool_use
+                // bytes about to be released.
                 prefetch.joinAll();
                 draft.clear();
                 visible_model_text_bytes = 0;
@@ -5106,7 +5111,12 @@ const TurnDriver = struct {
                     candidate,
                     .{ .discarded = .aborted },
                 );
+                // 保留已流出的 partial assistant text（对齐 TS 原版 `onCancel` 行为）：
+                // 让用户看到已生成的内容；下次用 /retry 能继续。**语义**:可见但未完成 → partial,
+                // 绝不能被上层当成最终结果。
                 output_channel.close(.partial, assistant_text.items);
+                // **先 join 预取线程**:它们 borrow tool_uses 的 id/name/input 字节,必须在下面 free
+                // 之前 join,否则在飞 Read/Grep 读已释放内存(Linus HIGH-1 UAF)。
                 prefetch.joinAll();
                 if (try draft.finishPartialText()) |blocks_slice| {
                     var blocks_owned = true;
@@ -5209,7 +5219,15 @@ const TurnDriver = struct {
                         continue :request_recovery;
                     }
                 }
+                // Mid-stream transient (connection drop, malformed tail):
+                // the partial turn was fully discarded above, so a bounded
+                // re-issue of the same request is safe. Aborts and HTML
+                // portal responses do not re-issue; context-window
+                // exhaustion was handled before.
                 const abort_pending = if (opts.abort) |a| a.isAborted() else false;
+                // The Run's allowance: a host that can take back what it
+                // showed (#452) extends it for a connection that gave no
+                // answer only.
                 const retractable_cap: u8 = if (connection_failure) opts.retractable_stream_retries else 0;
                 const run_retry_cap = @max(opts.max_stream_turn_retries, retractable_cap);
                 const reissue: ?enum { request, overload, run } = if (abort_pending or unexpected_html)
@@ -5265,6 +5283,9 @@ const TurnDriver = struct {
                         stream_cut_nudged = true;
                         try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                     }
+                    // Every attempt this request may make: the first, its
+                    // own re-issue (when this failure qualifies for it or
+                    // it was spent), and what is left of the Run's.
                     const own: u8 = if (request_retry_eligible) STREAM_RETRIES_PER_REQUEST else request_stream_retries;
                     const max_streams: u32 = 1 + @as(u32, own) +
                         @as(u32, run_retry_cap -| run_stream_retries_at_request);
@@ -5341,6 +5362,9 @@ const TurnDriver = struct {
                     candidate,
                     .{ .discarded = .stream_error },
                 );
+                // 非正常协议终止(refusal/content_filtered/pause_turn/context_window_exceeded
+                // /malformed_tool_call/cancelled):已流出字节只是未完成残片 → partial(不进 final
+                // text),绝不 commit 进 Conversation 污染后续轮次,也不触发后置宿主门控(#1731)。
                 output_channel.close(.partial, assistant_text.items);
                 prefetch.joinAll();
                 const partial_bytes = assistant_text.items.len;

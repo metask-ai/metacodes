@@ -281,6 +281,8 @@ fn model_error(category: &str, message: &str) -> ModelError {
         http_status: None,
         request_id: None,
         attempts: None,
+        synthetic_message: false,
+        elapsed_ms: 0,
     }
 }
 

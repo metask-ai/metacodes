@@ -532,7 +532,10 @@ fn kernel_notices_become_warning_cells() {
     );
     assert_eq!(
         last(&d),
-        (CellKind::Notice, "Retrying in 2s… (attempt 3/4)".into())
+        (
+            CellKind::Warning,
+            "⚠ environment fault 3/3 [Bash · spawn_failed]: no sh — stopping this run; fix the environment, then continue.".into()
+        )
     );
 }
 
@@ -1588,7 +1591,7 @@ fn thinking_multi_segment_thinking_only_discarded_and_viewer_full_text() {
         "event {\"output_segment_end\":{\"index\":0,\"turn\":1,\"group\":0,\"disposition\":\"discarded\",\"bytes\":0}}\n",
         "event {\"stream_done\":{}}\n",
         "event {\"thinking_discarded\":{\"index\":0,\"turn\":1,\"group\":0,\"bytes\":25}}\n",
-        "event {\"retry_notice\":{\"attempt\":1,\"max\":4,\"delay_ms\":1500}}\n",
+        "event {\"retry_notice\":{\"attempt\":1,\"max\":4,\"delay_ms\":1500,\"retracted_visible_output\":true}}\n",
         "think a whole thought\n",
         "assistant clean answer\n",
         "end\n",
@@ -1615,7 +1618,7 @@ fn thinking_multi_segment_thinking_only_discarded_and_viewer_full_text() {
     d.advance(2);
     let lines = plain(&d);
     let summaries = summary_rows(&lines);
-    let notice = row_of(&lines, "  ⎿  The reply above broke off");
+    let notice = row_of(&lines, "The reply above was cut off. Starting it again.");
     let answer = row_of(&lines, "⏺ clean answer");
     assert_eq!(summaries.len(), 2, "{lines:#?}");
     assert!(

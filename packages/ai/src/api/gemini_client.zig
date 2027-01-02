@@ -692,6 +692,8 @@ const GeminiStream = struct {
     fn ensureReader(self: *GeminiStream) anyerror!*std.Io.Reader {
         if (self.reader) |existing| return existing;
         const raw = http_connection.bodyReader(&self.response, &self.transfer_buf);
+        // 字节级续命:每次 recv 到字节就 touch(见 liveness_reader.zig)。
+        // 传输层字节只记"最近字节"时间戳;进展按非保活行续(下方)。
         const base_reader = if (self.abort_registry) |registry| blk: {
             self.liveness = liveness_reader.LivenessReader.init(raw, registry, self.request, &self.liveness_buf, .transport_only);
             break :blk &self.liveness.interface;

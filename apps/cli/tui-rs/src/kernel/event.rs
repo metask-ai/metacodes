@@ -119,6 +119,57 @@ pub struct RetryNotice {
     pub attempt: u32,
     pub max: u32,
     pub delay_ms: u64,
+    #[serde(default)]
+    pub next_attempt: u32,
+    #[serde(default)]
+    pub outage_elapsed_ms: u64,
+    #[serde(default)]
+    pub retracted_visible_output: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitNoticeKind {
+    WaitingHead,
+    RetryingHeadTimeout,
+    WaitingBody,
+    Unreachable,
+    ConnectionDropped,
+    ServiceBusy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WaitNotice {
+    #[serde(default)]
+    pub seq: u64,
+    pub active: bool,
+    pub kind: WaitNoticeKind,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub remaining_delay_ms: u64,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub max: u32,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub leave_recovery_note: bool,
+    #[serde(default)]
+    pub outage_elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RetryAttempt {
+    pub attempt: u32,
+    pub max: u32,
+    #[serde(default)]
+    pub outage_elapsed_ms: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -150,6 +201,10 @@ pub struct ModelError {
     pub request_id: Option<String>,
     #[serde(default)]
     pub attempts: Option<u32>,
+    #[serde(default)]
+    pub synthetic_message: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -418,6 +473,8 @@ pub enum CoreEvent {
     ToolResult(ToolResult),
     Usage(Usage),
     RetryNotice(RetryNotice),
+    WaitNotice(WaitNotice),
+    RetryAttempt(RetryAttempt),
     Notification(Notification),
     RunState(RunState),
     ModelError(ModelError),
@@ -463,6 +520,8 @@ impl CoreEvent {
             "tool_result" => CoreEvent::ToolResult(de(data)?),
             "usage" => CoreEvent::Usage(de(data)?),
             "retry_notice" => CoreEvent::RetryNotice(de(data)?),
+            "wait_notice" => CoreEvent::WaitNotice(de(data)?),
+            "retry_attempt" => CoreEvent::RetryAttempt(de(data)?),
             "notification" => CoreEvent::Notification(de(data)?),
             "run_state" => CoreEvent::RunState(de(data)?),
             "model_error" => CoreEvent::ModelError(de(data)?),

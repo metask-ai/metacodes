@@ -1600,6 +1600,8 @@ fn rebuild(state: &mut UiState, mut messages: Vec<SavedMessage>) {
     state.transcript.clear();
     state.tool_cells.clear();
     state.segment_cell = None;
+    state.wait_status = None;
+    state.last_wait_seq = 0;
     state.share.wait_notice_cell = None;
     state.push_banner();
     super::replay(state, &messages);
@@ -2701,6 +2703,8 @@ pub fn reset_for_folder_switch(state: &mut UiState, on_screen: Option<String>) {
     state.share.unreleased = None;
     state.share.pending_model = None;
     state.share.wait_notice_cell = None;
+    state.wait_status = None;
+    state.last_wait_seq = 0;
     state.share.draft = None;
     state.share.card_up = false;
     state.share.card_fresh = false;

@@ -36,6 +36,11 @@ fn started(state: &mut UiState) -> Vec<Effect> {
     state.transcript.clear();
     state.tool_cells.clear();
     state.segment_cell = None;
+    state.continue_cell = None;
+    state.discarded_segment = false;
+    state.wait_status = None;
+    state.last_wait_seq = 0;
+    state.model_error = None;
     state.goal_status = None;
     state.session_title = None;
     state.share.on_screen = None;

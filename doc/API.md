@@ -1373,7 +1373,17 @@ starts after MCP servers finish connecting; MCP server startup uses its own
 connection timeout. Introspection uses `--dump-prompt` and `--dump-plugins`.
 Before each retry of a model request, print mode writes one line to stderr,
 `model request attempt <n>/<max> failed after <s>s: <reason>; retrying in <s>s`;
-stdout and `--json` are unchanged.
+when waiting for response headers (after 20s and every 1m thereafter) or for new
+body content (after 60s and every 1m thereafter) without `--stream-json`, it
+writes plain non-spinning wait lines (`Still waiting for a response · <elapsed>`
+or `No new content for <elapsed>`) to stderr; stdout and `--json` are unchanged.
+With `--stream-json`, stdout additionally emits `wait_notice` (`seq`, `active`,
+`kind`, `elapsed_ms`, `remaining_delay_ms`, `attempt`, `max`, `reason`,
+`leave_recovery_note`, `outage_elapsed_ms`), `retry_notice` (`attempt`, `max`,
+`delay_ms`, `next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`,
+`reason`), and `retry_attempt` (`attempt`, `max`,
+`outage_elapsed_ms`, `reason`; connection retries and same-turn mid-stream
+re-issues count their attempts separately from `1`) NDJSON events.
 `metacodes runner` (and the AgentCore bundle's standalone `metacodes-runner`)
 takes the same print-mode options and prints the same
 output without the terminal UI; see [HEADLESS_RUNNER.md](HEADLESS_RUNNER.md).
