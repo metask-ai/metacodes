@@ -5260,6 +5260,7 @@ fn a_named_model_recalculates_protocol_and_endpoint_and_rejects_incompatible_mod
             unbound.contains("--provider <id> --model not-on-metask"),
             "{unbound}"
         );
+        assert!(!unbound.contains("METACODES_MODEL"), "{unbound}");
         assert_eq!(
             std::fs::read_to_string(&config_path).expect("config after"),
             config_before

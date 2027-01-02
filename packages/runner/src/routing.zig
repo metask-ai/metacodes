@@ -118,7 +118,7 @@ pub fn applyListedStartRoute(
     start_key: StartKey,
     listing: ?StartListing,
 ) StartRoute {
-    return applyListedStartRouteMode(config, allocator, profile_name, start_key, listing, false);
+    return applyListedStartRouteMode(config, allocator, profile_name, start_key, listing, false, false);
 }
 
 pub fn applyListedStartRouteStrict(
@@ -127,8 +127,9 @@ pub fn applyListedStartRouteStrict(
     profile_name: ?[]const u8,
     start_key: StartKey,
     listing: ?StartListing,
+    model_from_env: bool,
 ) StartRoute {
-    return applyListedStartRouteMode(config, allocator, profile_name, start_key, listing, true);
+    return applyListedStartRouteMode(config, allocator, profile_name, start_key, listing, true, model_from_env);
 }
 
 fn applyListedStartRouteMode(
@@ -138,6 +139,7 @@ fn applyListedStartRouteMode(
     start_key: StartKey,
     listing: ?StartListing,
     require_listed_model: bool,
+    model_from_env: bool,
 ) StartRoute {
     const startup = @import("metacodes-internal").provider.startup;
     const host = buildProviderHost(allocator) orelse {
@@ -165,6 +167,7 @@ fn applyListedStartRouteMode(
         .base_url = config.base_url,
         .key_region = key_region,
         .require_listed_model = require_listed_model,
+        .model_from_env = model_from_env,
     }) catch {
         std.debug.print("error: out of memory while resolving the provider route\n", .{});
         platform_term.exitProcess(2);
@@ -392,9 +395,12 @@ pub fn applyStoredDefault(config: *types.Config, allocator: std.mem.Allocator, m
     const stored = lookUpStoredDefault(scratch, config.*, metask, command_name) orelse return applyStoredSelection(config, allocator, null);
     return switch (stored.lookup) {
         .found => |list| applyStoredSelection(config, allocator, list),
-        .retired_overridden => |list| applyStoredSelectionWithModel(config, allocator, list, .from_config, config.base_url, false) != .none,
-        .retired_replaced, .retired_unreplaced => failUnavailableDefault(scratch, .{ .pin = stored.pin, .why = "Metask's model list does not have it" }, stored.config_path, metask != null, command_name),
-        .missing => |missing| failUnavailableDefault(scratch, .{ .pin = stored.pin, .why = missing.why, .sign_in_again = missing.sign_in_again }, stored.config_path, metask != null, command_name),
+        .retired_overridden => |list| switch (applyStoredSelectionWithModel(config, allocator, list, .from_config, config.base_url, false, false)) {
+            .none => false,
+            else => true,
+        },
+        .retired_replaced, .retired_unreplaced => failUnavailableDefault(scratch, .{ .pin = stored.pin, .why = "Metask's model list does not have it" }, stored.config_path, metask != null, null, command_name),
+        .missing => |missing| failUnavailableDefault(scratch, .{ .pin = stored.pin, .why = missing.why, .sign_in_again = missing.sign_in_again }, stored.config_path, metask != null, null, command_name),
     };
 }
 
@@ -640,8 +646,19 @@ pub fn fetchCurrentMetaskList(allocator: std.mem.Allocator, session: *provider_o
     };
 }
 
-pub fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredDefault.Unavailable, config_path: []const u8, metask_session: bool, command_name: configuration.CommandName) noreturn {
+pub fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredDefault.Unavailable, config_path: []const u8, metask_session: bool, env_model: ?[]const u8, command_name: configuration.CommandName) noreturn {
     const command = command_name(allocator);
+    if (env_model) |model| {
+        std.debug.print("error: METACODES_MODEL='{s}' from your shell environment cannot be applied because the default model stored with /model ({s}) cannot be used: {s}.\n", .{ model, unavailable.pin, unavailable.why });
+        if (unavailable.sign_in_again) |sign_in| {
+            std.debug.print("Run `unset METACODES_MODEL` to clear it, sign in again with `{s} login{s}`, pass --provider <id> --model {s} to choose another route, or remove \"global_selection\" from {s}\n", .{ command, sign_in.loginArguments(), model, config_path });
+        } else if (metask_session) {
+            std.debug.print("Run `unset METACODES_MODEL` to clear it, pass --provider <id> --model {s} to choose another route (`{s} --provider metask --model {s}` starts on your Metask sign-in without it), choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ model, command, model, command, config_path });
+        } else {
+            std.debug.print("Run `unset METACODES_MODEL` to clear it, pass --provider <id> --model {s} to choose another route, choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ model, command, config_path });
+        }
+        platform_term.exitProcess(2);
+    }
     std.debug.print("error: the default model stored with /model ({s}) cannot be used: {s}.\n", .{ unavailable.pin, unavailable.why });
     if (unavailable.sign_in_again) |sign_in| {
         std.debug.print("Sign in again with `{s} login{s}`, pass --provider <id> --model <id> to choose another route, or remove \"global_selection\" from {s}\n", .{ command, sign_in.loginArguments(), config_path });
@@ -738,10 +755,13 @@ pub fn applyStoredSelection(config: *types.Config, allocator: std.mem.Allocator,
     return true;
 }
 
-pub const StoredOverrideOutcome = enum {
+pub const StoredOverrideOutcome = union(enum) {
     none,
     bound,
-    pending_metask,
+    pending_metask: struct {
+        stored_model: []const u8,
+        stored_effort: ?types.ReasoningEffort,
+    },
 };
 
 pub fn applyStoredSelectionWithModel(
@@ -751,6 +771,7 @@ pub fn applyStoredSelectionWithModel(
     start_key: StartKey,
     requested_base_url: ?[]const u8,
     metask_waits_for_list: bool,
+    model_from_env: bool,
 ) StoredOverrideOutcome {
     var store = provider_config_store.Store.initHome(allocator, config.state_root) catch return .none;
     defer store.deinit();
@@ -774,13 +795,23 @@ pub fn applyStoredSelectionWithModel(
     if (list) |found| host.ingestMetask(found.gateway, found.body, .messages_and_chat) catch {};
     if (unresolvedIn(allocator, host, selection)) _ = openrouter_catalog.adoptKept(host, allocator, config.state_root);
 
+    const requested_model = config.model;
     const stored_outcome = resolveStoredSelection(allocator, host, selection);
     var stored_route = switch (stored_outcome) {
-        .failure => |failure| failStartupRoute(allocator, failure),
+        .failure => |failure| {
+            if (model_from_env and failure == .unresolved_selection) {
+                const text = failure.message(allocator) catch "provider route resolution failed";
+                std.debug.print("error: METACODES_MODEL='{s}' from your shell environment cannot be applied: {s}; run `unset METACODES_MODEL` to clear it, or pass --provider <id> --model {s}\n", .{ requested_model, text, requested_model });
+                platform_term.exitProcess(2);
+            }
+            failStartupRoute(allocator, failure);
+        },
         .route => |route| route,
     };
     defer stored_route.deinit();
 
+    const stored_effort = selectionReasoningEffort(selection);
+    const stored_model = stored_route.request_model_id;
     const provider = allocator.dupe(u8, stored_route.provider_id.slice()) catch {
         std.debug.print("error: out of memory while resolving the stored provider selection\n", .{});
         platform_term.exitProcess(2);
@@ -807,7 +838,16 @@ pub fn applyStoredSelectionWithModel(
                 std.debug.print("error: out of memory while resolving the stored provider selection\n", .{});
                 platform_term.exitProcess(2);
             };
-            return .pending_metask;
+            if (config.reasoning_effort == null and std.mem.eql(u8, requested_model, stored_model)) {
+                config.reasoning_effort = stored_effort;
+            }
+            return .{ .pending_metask = .{
+                .stored_model = allocator.dupe(u8, stored_model) catch {
+                    std.debug.print("error: out of memory while resolving the stored provider selection\n", .{});
+                    platform_term.exitProcess(2);
+                },
+                .stored_effort = stored_effort,
+            } };
         }
         const resolved = provider_startup.resolve(allocator, &host.registry, .{
             .provider = provider,
@@ -815,11 +855,15 @@ pub fn applyStoredSelectionWithModel(
             .model = config.model,
             .base_url = config.base_url,
             .require_listed_model = true,
+            .model_from_env = model_from_env,
         }) catch {
             std.debug.print("error: out of memory while resolving the provider route\n", .{});
             platform_term.exitProcess(2);
         };
         applyStartupOutcome(config, allocator, resolved);
+        if (config.reasoning_effort == null and (std.mem.eql(u8, requested_model, stored_model) or std.mem.eql(u8, config.model, stored_model))) {
+            config.reasoning_effort = stored_effort;
+        }
         return .bound;
     }
 
@@ -837,11 +881,15 @@ pub fn applyStoredSelectionWithModel(
         .base_url = config.base_url,
         .key_region = key_region,
         .require_listed_model = true,
+        .model_from_env = model_from_env,
     }) catch {
         std.debug.print("error: out of memory while resolving the provider route\n", .{});
         platform_term.exitProcess(2);
     };
     applyStartupOutcome(config, allocator, resolved);
+    if (config.reasoning_effort == null and (std.mem.eql(u8, requested_model, stored_model) or std.mem.eql(u8, config.model, stored_model))) {
+        config.reasoning_effort = stored_effort;
+    }
     return .bound;
 }
 
@@ -1131,6 +1179,7 @@ pub fn startupFactsWithSignIn(allocator: std.mem.Allocator, config: types.Config
 pub const StartupInputs = struct {
     presets: presets_mod.Facts,
     local_metask_key: ?[]const u8,
+    model_from_env: bool = false,
 };
 
 pub fn prepareStartup(arena: std.mem.Allocator, config: *types.Config, local: *const state_env_mod.Loaded, purpose: enum { run, status }) StartupInputs {
@@ -1142,14 +1191,17 @@ pub fn prepareStartup(arena: std.mem.Allocator, config: *types.Config, local: *c
             .unset => null,
         }) |c| config.provider_profile = c;
     }
+    var model_from_env = false;
     if (!config.model_explicit) if (nonEmptyEnv(state_env_mod.model_variable)) |model| {
         config.model = model;
         config.model_explicit = true;
+        model_from_env = true;
     };
     const presets = presetFacts(arena, config.*, local, purpose == .status);
     return .{
         .presets = presets,
         .local_metask_key = localSignInKey(arena, local, &presets),
+        .model_from_env = model_from_env,
     };
 }
 

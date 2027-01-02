@@ -380,6 +380,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const cli_reasoning_effort_explicit = config.reasoning_effort != null;
     const inputs = routing.prepareStartup(allocator, &config, &local_config, .run);
     const model_named = config.model_explicit;
+    const model_from_env = inputs.model_from_env;
     var model_source: routing.ModelSource = if (model_named) .explicit else .unset;
     var retired_warns: routing.ModelWarnDedupe = .{};
     var startup_warned_model: ?[]const u8 = null;
@@ -425,7 +426,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         },
         .missing => |missing| {
             const unavailable: StoredDefault.Unavailable = .{ .pin = stored.pin, .why = missing.why, .sign_in_again = missing.sign_in_again };
-            if (stops_unbound) failUnavailableDefault(allocator, unavailable, stored.config_path, metask_search != null);
+            if (stops_unbound) failUnavailableDefault(allocator, unavailable, stored.config_path, metask_search != null, if (model_from_env) config.model else null);
             startup_facts.stored_default = .{ .unavailable = unavailable };
         },
     };
@@ -514,6 +515,8 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const start_key = routing.StartKey.at(startup_decision);
     var pending_model: ?provider_ids_mod.Slug = null;
     var pending_require_listed_model = false;
+    var pending_stored_model: ?[]const u8 = null;
+    var pending_stored_effort: ?types.ReasoningEffort = null;
     if (config.provider_profile) |profile_name| {
         const metask_model_waits_for_list = config.model_explicit and teammate_key == null and
             start_key == .from_config and std.ascii.eqlIgnoreCase(profile_name, "metask") and
@@ -542,7 +545,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         } else if (config.base_url == null) {
             config.base_url = list.gateway;
         }
-        bindPendingModelMode(&config, allocator, start_key, .{ .gateway = list.gateway, .body = list.body, .wires = .messages_and_chat }, true);
+        bindPendingModelMode(&config, allocator, start_key, .{ .gateway = list.gateway, .body = list.body, .wires = .messages_and_chat }, true, model_from_env);
         stored_default_applied = true;
         model_source = .explicit;
         if (list.live) {
@@ -551,7 +554,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     } else if (stored_default.consulted() and model_named) {
         const metask_waits_for_list = teammate_key == null and start_key == .from_config and
             (startup_facts.metask_session or metask_legacy_requested);
-        switch (routing.applyStoredSelectionWithModel(&config, allocator, stored_list, start_key, requested_base_url, metask_waits_for_list)) {
+        switch (routing.applyStoredSelectionWithModel(&config, allocator, stored_list, start_key, requested_base_url, metask_waits_for_list, model_from_env)) {
             .bound => {
                 stored_default_applied = true;
                 model_source = .explicit;
@@ -559,13 +562,15 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                     metask_start_listing = .{ .live = .{ .body = list.body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = list.complete, .previous_kept = list.previous_kept } };
                 };
             },
-            .pending_metask => {
+            .pending_metask => |pending| {
                 if (infer_metask_gateway) {
                     const session = try loadStartupMetask(&startup_metask, init.gpa, config.state_root);
                     config.base_url = if (try startupMetaskGateway(allocator, session)) |gateway| try allocator.dupe(u8, gateway) else null;
                 }
                 pending_model = provider_ids_mod.Slug.lit("metask");
                 pending_require_listed_model = true;
+                pending_stored_model = pending.stored_model;
+                pending_stored_effort = pending.stored_effort;
                 stored_default_applied = true;
                 model_source = .explicit;
             },
@@ -921,11 +926,11 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 else => {},
             };
             switch (listed.handed) {
-                .live => |live| bindPendingModelMode(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }, pending_require_listed_model),
-                .kept => |body| bindPendingModelMode(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }, pending_require_listed_model),
+                .live => |live| bindPendingModelMode(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }, pending_require_listed_model, model_from_env),
+                .kept => |body| bindPendingModelMode(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }, pending_require_listed_model, model_from_env),
                 .failed => |why| if (config.model_explicit) {
-                    log.info("catalog", "Metask's model list is not available; the chosen model takes the compiled route: {s}", .{why});
-                    bindPendingModelMode(&config, allocator, start_key, null, pending_require_listed_model);
+                    log.info("catalog", "{s}: {s}", .{ metaskFailedListLogMessage(pending_require_listed_model), why });
+                    bindPendingModelMode(&config, allocator, start_key, null, pending_require_listed_model, model_from_env);
                 } else {
                     log.info("catalog", "no model is chosen and Metask's model list is not available: {s}", .{why});
                     if (!may_open_unbound) routing.failStartupRoute(allocator, .{ .model_unchosen = provider });
@@ -934,8 +939,13 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 .not_needed => unreachable,
             }
         } else if (config.model_explicit) {
-            bindPendingModelMode(&config, allocator, start_key, null, pending_require_listed_model);
+            bindPendingModelMode(&config, allocator, start_key, null, pending_require_listed_model, model_from_env);
         }
+        if (unbound == null and config.reasoning_effort == null) if (pending_stored_model) |stored_model| {
+            if (std.mem.eql(u8, config.model, stored_model)) {
+                config.reasoning_effort = pending_stored_effort;
+            }
+        };
         if (unbound == null and teammate_key == null) try applyMetaskWire(&config, allocator);
     };
     if (headless_sign_in_unchosen and !config.model_explicit) routing.failNoModelChosen();
@@ -1405,8 +1415,8 @@ fn loginPreview(arena: std.mem.Allocator, state_dir: []const u8, local: *const s
     };
 }
 
-fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredDefault.Unavailable, config_path: []const u8, metask_session: bool) noreturn {
-    routing.failUnavailableDefault(allocator, unavailable, config_path, metask_session, invokedCommand);
+fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredDefault.Unavailable, config_path: []const u8, metask_session: bool, env_model: ?[]const u8) noreturn {
+    routing.failUnavailableDefault(allocator, unavailable, config_path, metask_session, env_model, invokedCommand);
 }
 fn failUnavailablePreset(allocator: std.mem.Allocator, unavailable: UnavailablePreset) noreturn {
     routing.failUnavailablePreset(allocator, unavailable, invokedCommand);
@@ -1951,13 +1961,20 @@ pub fn resolveProviderScopedCredential(
 pub const providerSignInToken = configuration.providerSignInToken;
 const providerSignInStored = configuration.providerSignInStored;
 
-fn bindPendingModel(config: *types.Config, allocator: std.mem.Allocator, start_key: routing.StartKey, listing: ?routing.StartListing) void {
-    bindPendingModelMode(config, allocator, start_key, listing, false);
+pub fn metaskFailedListLogMessage(require_listed_model: bool) []const u8 {
+    return if (require_listed_model)
+        "Metask's model list is not available; checking the requested model against the built-in catalog"
+    else
+        "Metask's model list is not available; the chosen model takes the compiled route";
 }
 
-fn bindPendingModelMode(config: *types.Config, allocator: std.mem.Allocator, start_key: routing.StartKey, listing: ?routing.StartListing, strict: bool) void {
+fn bindPendingModel(config: *types.Config, allocator: std.mem.Allocator, start_key: routing.StartKey, listing: ?routing.StartListing) void {
+    bindPendingModelMode(config, allocator, start_key, listing, false, false);
+}
+
+fn bindPendingModelMode(config: *types.Config, allocator: std.mem.Allocator, start_key: routing.StartKey, listing: ?routing.StartListing, strict: bool, model_from_env: bool) void {
     const result = if (strict)
-        routing.applyListedStartRouteStrict(config, allocator, config.provider_profile, start_key, listing)
+        routing.applyListedStartRouteStrict(config, allocator, config.provider_profile, start_key, listing, model_from_env)
     else
         routing.applyListedStartRoute(config, allocator, config.provider_profile, start_key, listing);
     switch (result) {
@@ -2409,4 +2426,12 @@ test "resumeLoadFailure explains permission denied when opening a saved session"
     const msg = resumeLoadFailure(error.AccessDenied);
     try std.testing.expect(!std.mem.eql(u8, msg, "AccessDenied"));
     try std.testing.expect(std.mem.indexOf(u8, msg, "permission denied") != null);
+}
+
+test "metaskFailedListLogMessage distinguishes strict built-in catalog check from compiled fallback" {
+    const strict_msg = metaskFailedListLogMessage(true);
+    try std.testing.expect(std.mem.indexOf(u8, strict_msg, "takes the compiled route") == null);
+    try std.testing.expect(std.mem.indexOf(u8, strict_msg, "built-in catalog") != null);
+    const non_strict_msg = metaskFailedListLogMessage(false);
+    try std.testing.expect(std.mem.indexOf(u8, non_strict_msg, "takes the compiled route") != null);
 }

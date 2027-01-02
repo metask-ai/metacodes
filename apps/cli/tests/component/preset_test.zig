@@ -829,3 +829,149 @@ test "stored default: incompatible --model or unavailable default stops -p and s
     try expectContains(off_run.stderr, "global_default");
     try testing.expectEqual(@as(usize, 1), mocks.total());
 }
+
+test "stored default: METACODES_MODEL rejection names the variable and clearing steps while --model does not" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var mocks = try Mocks.start();
+    defer mocks.stop();
+    const cfg_c = try presetConfig(a, &mocks, stored_default_of_c);
+    try case.write("state/config.json", cfg_c);
+
+    const env_bad_model = [_][]const u8{ "PROV_A_TOKEN=sk-a", "PROV_B_TOKEN=sk-b", "PROV_C_TOKEN=sk-c", "METACODES_MODEL=b-model" };
+    const env_p = try case.run(&env_bad_model, &.{ "-p", "hi" });
+    errdefer std.debug.print("env -p exit {d}; stderr:\n{s}\n", .{ env_p.exit_code, env_p.stderr });
+    try testing.expectEqual(@as(i32, 2), env_p.exit_code);
+    try expectContains(env_p.stderr, "METACODES_MODEL");
+    try expectContains(env_p.stderr, "unset METACODES_MODEL");
+    try expectContains(env_p.stderr, "--model <id>");
+    try expectContains(env_p.stderr, "--provider <id> --model b-model");
+    try testing.expectEqual(@as(usize, 0), mocks.total());
+
+    const env_serve = try case.run(&env_bad_model, &.{ "serve", "0" });
+    errdefer std.debug.print("env serve exit {d}; stderr:\n{s}\n", .{ env_serve.exit_code, env_serve.stderr });
+    try testing.expectEqual(@as(i32, 2), env_serve.exit_code);
+    try expectContains(env_serve.stderr, "METACODES_MODEL");
+    try expectContains(env_serve.stderr, "unset METACODES_MODEL");
+    try expectContains(env_serve.stderr, "--provider <id> --model b-model");
+    try testing.expectEqual(@as(usize, 0), mocks.total());
+
+    try expectRequest(try case.run(&env_bad_model, &.{ "-p", "hi", "--model", "c-model" }), mocks.c, 1, "/c/v1/chat/completions", "sk-c", "c-model");
+
+    const flag_p = try case.run(&env_bad_model, &.{ "-p", "hi", "--model", "a-model" });
+    try testing.expectEqual(@as(i32, 2), flag_p.exit_code);
+    try expectContains(flag_p.stderr, "a-model");
+    try expectAbsent(flag_p.stderr, "METACODES_MODEL");
+
+    const flag_serve = try case.run(&env_bad_model, &.{ "serve", "0", "--model", "a-model" });
+    try testing.expectEqual(@as(i32, 2), flag_serve.exit_code);
+    try expectContains(flag_serve.stderr, "a-model");
+    try expectAbsent(flag_serve.stderr, "METACODES_MODEL");
+
+    const dead_cfg = try presetConfig(a, &mocks,
+        \\, "global_selection": {"target": {"kind": "pinned_offer", "offer_id": "offer-00000000000000000000000000000000", "offer_revision": 1}, "scope": "global"}
+    );
+    try case.write("state/config.json", dead_cfg);
+    const dead_env_p = try case.run(&env_bad_model, &.{ "-p", "hi" });
+    errdefer std.debug.print("dead env -p exit {d}; stderr:\n{s}\n", .{ dead_env_p.exit_code, dead_env_p.stderr });
+    try testing.expectEqual(@as(i32, 2), dead_env_p.exit_code);
+    try expectContains(dead_env_p.stderr, "METACODES_MODEL");
+    try expectContains(dead_env_p.stderr, "unset METACODES_MODEL");
+    try expectContains(dead_env_p.stderr, "--provider <id> --model b-model");
+
+    const dead_env_serve = try case.run(&env_bad_model, &.{ "serve", "0" });
+    errdefer std.debug.print("dead env serve exit {d}; stderr:\n{s}\n", .{ dead_env_serve.exit_code, dead_env_serve.stderr });
+    try testing.expectEqual(@as(i32, 2), dead_env_serve.exit_code);
+    try expectContains(dead_env_serve.stderr, "METACODES_MODEL");
+    try expectContains(dead_env_serve.stderr, "unset METACODES_MODEL");
+
+    const dead_flag_p = try case.run(&env_bad_model, &.{ "-p", "hi", "--model", "a-model" });
+    try testing.expectEqual(@as(i32, 2), dead_flag_p.exit_code);
+    try expectAbsent(dead_flag_p.stderr, "METACODES_MODEL");
+}
+
+test "stored default: naming the same model Y keeps stored reasoning_effort while naming X drops it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var mock_a = try harness.MockServer.startCassette(&.{ OPENAI_SSE, OPENAI_SSE, OPENAI_SSE, OPENAI_SSE }, 0);
+    defer mock_a.stop();
+    const orig_a = try originOf(a, mock_a);
+
+    const cfg_base = try std.fmt.allocPrint(a,
+        \\{{"custom_providers": {{
+        \\  "prov-a": {{"display_name": "Prov A", "credential_kinds": ["api_key"],
+        \\    "env_aliases": [{{"name": "PROV_A_TOKEN", "kind": "api_key", "canonical": true}}],
+        \\    "channels": [{{"id": "ch-one", "base_url": "{s}/one/v1", "protocol": "openai_chat"}}],
+        \\    "models": [
+        \\      {{"request_model_id": "a-y", "display_name": "A Y"}},
+        \\      {{"request_model_id": "a-x", "display_name": "A X"}}
+        \\    ]}}
+        \\}}}}
+    , .{orig_a});
+    const host = try core.provider_host.Host.create(a);
+    defer host.destroy();
+    try host.adoptCustomProvidersLenient(cfg_base);
+    var offer_y: ?[]const u8 = null;
+    for (host.kernel.catalogSnapshot().items()) |*offer| {
+        if (offer.provider_id.eqlText("prov-a") and std.mem.eql(u8, offer.request_model_id, "a-y")) {
+            const rendered = offer.offer_id.render();
+            offer_y = try a.dupe(u8, &rendered);
+            break;
+        }
+    }
+    const pinned_id = offer_y orelse return error.OfferNotFound;
+    const cfg_full = try std.fmt.allocPrint(a,
+        \\{s}, "global_selection": {{"target": {{"kind": "pinned_offer", "offer_id": "{s}", "offer_revision": 1}}, "controls": {{"reasoning_effort": {{"text": "high"}}}}, "scope": "global"}}}}
+    , .{ cfg_base[0 .. cfg_base.len - 1], pinned_id });
+    try case.write("state/config.json", cfg_full);
+
+    const env_a = [_][]const u8{"PROV_A_TOKEN=sk-a"};
+    try expectRequest(try case.run(&env_a, &.{ "-p", "hi", "--model", "a-y" }), mock_a, 1, "/one/v1/chat/completions", "sk-a", "a-y");
+    const req_same_flag = mock_a.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"high\"", req_same_flag.jsonField("reasoning_effort") orelse "");
+
+    const env_same = [_][]const u8{ "PROV_A_TOKEN=sk-a", "METACODES_MODEL=a-y" };
+    try expectRequest(try case.run(&env_same, &.{ "-p", "hi" }), mock_a, 2, "/one/v1/chat/completions", "sk-a", "a-y");
+    const req_same_env = mock_a.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"high\"", req_same_env.jsonField("reasoning_effort") orelse "");
+
+    try expectRequest(try case.run(&env_a, &.{ "-p", "hi", "--model", "a-x" }), mock_a, 3, "/one/v1/chat/completions", "sk-a", "a-x");
+    const req_diff = mock_a.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expect(req_diff.jsonField("reasoning_effort") == null);
+
+    try expectRequest(try case.run(&env_a, &.{ "-p", "hi", "--model", "a-y", "--reasoning-effort", "low" }), mock_a, 4, "/one/v1/chat/completions", "sk-a", "a-y");
+    const req_explicit = mock_a.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"low\"", req_explicit.jsonField("reasoning_effort") orelse "");
+}
+
+test "stored default: failed Metask listing under strict override logs built-in catalog check instead of compiled route" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+
+    var gateway = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    const origin = try originOf(a, gateway);
+    gateway.stop();
+    try storeMetaskSession(&case, origin, "at-metask-offline");
+    try case.write("state/config.json",
+        \\{"global_selection": {"target": {"kind": "auto_route", "selector": "claude-sonnet-4-6"}, "scope": "global"}}
+    );
+    const log_path = try std.fs.path.join(a, &.{ case.state, "strict-fail.log" });
+    const env_log = [_][]const u8{
+        "METACODES_LOG=info",
+        try std.fmt.allocPrint(a, "METACODES_LOG_FILE={s}", .{log_path}),
+    };
+    const res = try case.run(&env_log, &.{ "-p", "hi", "--model", "not-in-metask-builtin" });
+    try testing.expectEqual(@as(i32, 2), res.exit_code);
+    const log_text = try case.read("state/strict-fail.log");
+    try expectAbsent(log_text, "takes the compiled route");
+    try expectContains(log_text, "built-in catalog");
+}

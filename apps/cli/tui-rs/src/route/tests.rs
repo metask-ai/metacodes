@@ -2181,3 +2181,179 @@ fn named_model_incompatible_with_stored_default_or_unavailable_default_opens_unb
         Some(Unbound::DirectoryUnchosen { .. })
     ));
 }
+
+#[test]
+fn named_model_from_env_mentions_metacodes_model_and_flag_does_not() {
+    use crate::l10n;
+    use crate::l10n::Lang;
+
+    let env_bad = Case::new()
+        .state_file(
+            ".env",
+            "DEEPSEEK_API_KEY=sk-unit-deepseek-file\nOPENAI_API_KEY=sk-unit-workspace\n",
+        )
+        .stored_default("deepseek", "deepseek-pro")
+        .env("METACODES_MODEL", "gpt-6")
+        .chosen();
+    assert!(env_bad.route.is_none());
+    let env_en = env_bad.reminder_text().unwrap_or_default();
+    assert!(env_en.contains("METACODES_MODEL"), "en:\n{env_en}");
+    assert!(env_en.contains("unset METACODES_MODEL"), "en:\n{env_en}");
+    assert!(env_en.contains("--model <id>"), "en:\n{env_en}");
+    assert!(
+        env_en.contains("--provider <id> --model gpt-6"),
+        "en:\n{env_en}"
+    );
+    let env_short_en = crate::route::short_reason(env_bad.unbound.as_ref().expect("unbound"));
+    assert!(
+        env_short_en.contains("METACODES_MODEL"),
+        "short en: {env_short_en}"
+    );
+    let (env_zh, env_short_zh) = l10n::with(Lang::ZhCn, || {
+        (
+            env_bad.reminder_text().unwrap_or_default(),
+            crate::route::short_reason(env_bad.unbound.as_ref().expect("unbound")),
+        )
+    });
+    assert!(env_zh.contains("METACODES_MODEL"), "zh:\n{env_zh}");
+    assert!(env_zh.contains("unset METACODES_MODEL"), "zh:\n{env_zh}");
+    assert!(env_zh.contains("--model <id>"), "zh:\n{env_zh}");
+    assert!(
+        env_zh.contains("--provider <id> --model gpt-6"),
+        "zh:\n{env_zh}"
+    );
+    assert!(
+        env_short_zh.contains("METACODES_MODEL"),
+        "short zh: {env_short_zh}"
+    );
+
+    let mut flag_bad = Case::new()
+        .state_file(
+            ".env",
+            "DEEPSEEK_API_KEY=sk-unit-deepseek-file\nOPENAI_API_KEY=sk-unit-workspace\n",
+        )
+        .stored_default("deepseek", "deepseek-pro")
+        .env("METACODES_MODEL", "deepseek-flash");
+    flag_bad.flags.model = Some("gpt-6".into());
+    let flag_chosen = flag_bad.chosen();
+    assert!(flag_chosen.route.is_none());
+    let flag_en = flag_chosen.reminder_text().unwrap_or_default();
+    assert!(!flag_en.contains("METACODES_MODEL"), "flag en:\n{flag_en}");
+    let flag_short_en = crate::route::short_reason(flag_chosen.unbound.as_ref().expect("unbound"));
+    assert!(
+        !flag_short_en.contains("METACODES_MODEL"),
+        "flag short en: {flag_short_en}"
+    );
+    let (flag_zh, flag_short_zh) = l10n::with(Lang::ZhCn, || {
+        (
+            flag_chosen.reminder_text().unwrap_or_default(),
+            crate::route::short_reason(flag_chosen.unbound.as_ref().expect("unbound")),
+        )
+    });
+    assert!(!flag_zh.contains("METACODES_MODEL"), "flag zh:\n{flag_zh}");
+    assert!(
+        !flag_short_zh.contains("METACODES_MODEL"),
+        "flag short zh: {flag_short_zh}"
+    );
+
+    let mut dead_env = Case::new()
+        .state_file(
+            "config.json",
+            &json!({
+                "global_selection": {
+                    "target": {"kind": "pinned_offer", "offer_id": "offer-deadbeef", "offer_revision": 1}
+                }
+            })
+            .to_string(),
+        )
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .env("METACODES_MODEL", "deepseek-flash");
+    dead_env.default = json!({"provider": null, "model": null, "effort": null, "resolved": false});
+    let dead_env_chosen = dead_env.chosen();
+    assert!(dead_env_chosen.route.is_none());
+    let dead_en = dead_env_chosen.reminder_text().unwrap_or_default();
+    assert!(dead_en.contains("METACODES_MODEL"), "dead en:\n{dead_en}");
+    assert!(
+        dead_en.contains("unset METACODES_MODEL"),
+        "dead en:\n{dead_en}"
+    );
+    assert!(
+        dead_en.contains("--provider <id> --model deepseek-flash"),
+        "dead en:\n{dead_en}"
+    );
+    let dead_zh = l10n::with(Lang::ZhCn, || {
+        dead_env_chosen.reminder_text().unwrap_or_default()
+    });
+    assert!(dead_zh.contains("METACODES_MODEL"), "dead zh:\n{dead_zh}");
+    assert!(
+        dead_zh.contains("unset METACODES_MODEL"),
+        "dead zh:\n{dead_zh}"
+    );
+
+    let mut dead_flag = Case::new()
+        .state_file(
+            "config.json",
+            &json!({
+                "global_selection": {
+                    "target": {"kind": "pinned_offer", "offer_id": "offer-deadbeef", "offer_revision": 1}
+                }
+            })
+            .to_string(),
+        )
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .env("METACODES_MODEL", "deepseek-pro");
+    dead_flag.default = json!({"provider": null, "model": null, "effort": null, "resolved": false});
+    dead_flag.flags.model = Some("deepseek-flash".into());
+    let dead_flag_chosen = dead_flag.chosen();
+    assert!(dead_flag_chosen.route.is_none());
+    let dead_flag_en = dead_flag_chosen.reminder_text().unwrap_or_default();
+    assert!(
+        !dead_flag_en.contains("METACODES_MODEL"),
+        "dead flag en:\n{dead_flag_en}"
+    );
+}
+
+#[test]
+fn stored_policy_channel_only_takes_single_channel() {
+    let single = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        single.path().join("config.json"),
+        json!({
+            "global_selection": {
+                "target": {
+                    "kind": "auto_route",
+                    "selector": "deepseek-pro",
+                    "policy": { "only_channels": ["cn-openai"] }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write single");
+    assert_eq!(
+        crate::route::start::read_config(single.path())
+            .stored_policy_channel
+            .as_deref(),
+        Some("cn-openai")
+    );
+
+    let multiple = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        multiple.path().join("config.json"),
+        json!({
+            "global_selection": {
+                "target": {
+                    "kind": "auto_route",
+                    "selector": "deepseek-pro",
+                    "policy": { "only_channels": ["cn-openai", "global-openai"] }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write multiple");
+    assert_eq!(
+        crate::route::start::read_config(multiple.path()).stored_policy_channel,
+        None
+    );
+}
