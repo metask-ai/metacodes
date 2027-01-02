@@ -18,7 +18,7 @@ const Mock = struct {
         if (builtin.os.tag == .windows) return null; // POSIX: shebang script
         if (std.c.access(MOCK, 1) != 0) return null;
         const argv = [_]?[*:0]const u8{ MOCK, null };
-        const child = process.spawnPipes(&argv, true, null) catch return null;
+        var child = process.spawnPipes(&argv, true, null) catch return null;
         var buffer: [16]u8 = undefined;
         var length: usize = 0;
         while (length < buffer.len) {

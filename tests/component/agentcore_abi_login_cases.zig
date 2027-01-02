@@ -236,7 +236,7 @@ const McpAuthMock = struct {
     fn start() !McpAuthMock {
         if (std.c.access(MCP_AUTH_MOCK, 1) != 0) return error.McpAuthMockMissing;
         const argv = [_]?[*:0]const u8{ MCP_AUTH_MOCK, null };
-        const child = try process.spawnPipes(&argv, true, null);
+        var child = try process.spawnPipes(&argv, true, null);
         var buffer: [16]u8 = undefined;
         var length: usize = 0;
         while (length < buffer.len) {

@@ -18,7 +18,7 @@
 //!   child; Claude Code authenticates through its own login.
 //! - Process group: the child leads its own group, killed whole on abort,
 //!   timeout or wallclock budget, and swept after a normal exit so no
-//!   descendant outlives the seat (POSIX; Windows kills the CLI alone).
+//!   descendant outlives the seat.
 //! - Sandbox: the CLI runs under the host's sandbox backend
 //!   (`sandbox/exec.zig`: Seatbelt on macOS, bubblewrap on Linux) whose
 //!   write roots are the workspace, the seat directory, the temp roots and
@@ -737,7 +737,8 @@ fn supervise(
     sink: *LineSink,
 ) pprocess.CaptureError!Supervised {
     const started = util_time.nowMs();
-    const child = try pprocess.spawnPipesWith(argv, .{ .env = env, .cwd = cwd, .stderr_fd = stderr_fd });
+    var child = try pprocess.spawnPipesWith(argv, .{ .env = env, .cwd = cwd, .stderr_fd = stderr_fd });
+    defer child.terminate();
     if (!limits.lifeline) child.closeStdin(); // the prompt is in argv; stdin is EOF
     defer if (limits.lifeline) child.closeStdin();
     var stdout_open = true;
@@ -808,7 +809,7 @@ fn supervise(
 }
 
 /// Reap a child just sent SIGKILL (through its group), waiting a bounded time.
-fn reapAfterKill(child: *const pprocess.PipeChild) ?i32 {
+fn reapAfterKill(child: *pprocess.PipeChild) ?i32 {
     var waited: u64 = 0;
     while (waited < 5000) : (waited += 10) {
         switch (child.tryWait()) {

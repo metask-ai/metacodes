@@ -39,7 +39,7 @@ pub const TlsFront = struct {
         var openssl_z: [std.fs.max_path_bytes + 1]u8 = undefined;
         const openssl = try std.fmt.bufPrintZ(&openssl_z, "{s}", .{options.openssl});
         const argv = [_]?[*:0]const u8{ python.ptr, SCRIPT, port_arg.ptr, @tagName(options.ending), openssl.ptr, null };
-        const child = process.spawnPipesWith(&argv, .{ .inherit_env = true, .stderr_fd = 2 }) catch |err| {
+        var child = process.spawnPipesWith(&argv, .{ .inherit_env = true, .stderr_fd = 2 }) catch |err| {
             std.debug.print("TLS front: {s} {s} did not start: {t}\n", .{ python, SCRIPT, err });
             return error.TlsFrontFailed;
         };
@@ -179,7 +179,8 @@ fn readLine(child: *const process.PipeChild, buf: []u8) ?[]const u8 {
     return null;
 }
 
-fn reap(child: *const process.PipeChild) void {
+fn reap(child: *process.PipeChild) void {
+    defer child.terminate();
     child.closeStdin();
     child.closeStdout();
     const deadline = nowMs() + EXIT_WAIT_MS;
