@@ -67,7 +67,7 @@ pub const Host = struct {
 
     pub const VTable = struct {
         adoptSessionIdentity: *const fn (ctx: *anyopaque, session: SessionId) anyerror!void,
-        enterWorktree: *const fn (ctx: *anyopaque, cwd_abs: ?[]u8, project_dir: ?[]u8) void,
+        enterWorktree: *const fn (ctx: *anyopaque, cwd_abs: ?[]u8, project_dir: ?[]u8) anyerror!void,
         stateRoot: *const fn (ctx: *anyopaque) []const u8,
         isAborted: *const fn (ctx: *anyopaque) bool,
         appendUserText: *const fn (ctx: *anyopaque, text: []const u8) anyerror!void,
@@ -155,11 +155,29 @@ pub fn run(host: Host, allocator: std.mem.Allocator, id: Identity) !u8 {
                     log.err("swarm", "teammate process: cannot resolve cwd {s}", .{id.cwd});
                     return 2;
                 };
-                const new_cwd = allocator.dupe(u8, resolved) catch null;
-                const new_root = @import("metacodes-base").util.path.findRepoRoot(allocator, resolved) catch null;
-                host.vtable.enterWorktree(host.ctx, new_cwd, new_root);
+                const new_cwd = allocator.dupe(u8, resolved) catch {
+                    log.err("swarm", "teammate process: out of memory resolving cwd {s}", .{id.cwd});
+                    return 2;
+                };
+                const new_root: ?[]u8 = @import("metacodes-base").util.path.findRepoRoot(allocator, resolved) catch |err| switch (err) {
+                    error.OutOfMemory => {
+                        allocator.free(new_cwd);
+                        log.err("swarm", "teammate process: out of memory resolving repo root {s}", .{id.cwd});
+                        return 2;
+                    },
+                    else => null,
+                };
+                host.vtable.enterWorktree(host.ctx, new_cwd, new_root) catch |err| {
+                    allocator.free(new_cwd);
+                    if (new_root) |root| allocator.free(root);
+                    log.err("swarm", "teammate process: failed to enter worktree {s}: {s}", .{ id.cwd, @errorName(err) });
+                    return 2;
+                };
                 log.info("swarm", "teammate {s} chdir + cwd_abs → {s} (worktree isolation)", .{ name_s, resolved });
             }
+        } else {
+            log.err("swarm", "teammate process: --teammate-cwd exceeds maximum path length ({d} bytes)", .{id.cwd.len});
+            return 2;
         }
     }
 

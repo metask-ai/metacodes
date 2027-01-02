@@ -1578,8 +1578,8 @@ pub const TeammateHost = struct {
         return of(ctx).app.adoptSessionIdentity(session);
     }
 
-    fn enterWorktree(ctx: *anyopaque, cwd_abs: ?[]u8, project_dir: ?[]u8) void {
-        of(ctx).app.enterTeammateWorktree(cwd_abs, project_dir);
+    fn enterWorktree(ctx: *anyopaque, cwd_abs: ?[]u8, project_dir: ?[]u8) anyerror!void {
+        return of(ctx).app.enterTeammateWorktree(cwd_abs, project_dir);
     }
 
     fn stateRoot(ctx: *anyopaque) []const u8 {
@@ -1597,6 +1597,7 @@ pub const TeammateHost = struct {
     fn runTurn(ctx: *anyopaque, turn: swarm_teammate_process.Host.Turn) anyerror!agent_loop.StopReason {
         const self = of(ctx);
         const app = self.app;
+        if (!app.toolSurfaceReady() and app.mcpStartupSettled()) try app.publishMcpServers();
         const backend = self.sink.backend();
         const result = try agent_loop.run(
             &app.conversation,
@@ -1636,6 +1637,10 @@ pub const TeammateHost = struct {
             .state_root = app.stateRoot(),
             .artifact_root = app.sessionDir() orelse "",
             .tool_result_metrics = &app.tool_result_metrics,
+            .mcp_sessions = &app.mcp_sessions.items,
+            .mcp_unavailable = app.mcp_unavailable,
+            .mcp_late = app.mcpLateProbe(),
+            .tool_changes = app.toolChangesHook(),
             // agent_ident 仍是进程自己的 24-hex session id，用于通用
             // agent-loop 身份。TinyKG 租约单独使用 name@team，保证宿主自领与
             // 模型后续 TaskUpdate/TaskStop 共用完全相同的 holder 字符串。

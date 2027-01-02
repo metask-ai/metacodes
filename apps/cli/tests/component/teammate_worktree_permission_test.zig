@@ -171,13 +171,12 @@ const Fixture = struct {
     fn enterWorktree(self: *Fixture) !void {
         const a = std.testing.allocator;
         const new_cwd = try a.dupe(u8, self.worktree);
-        const new_root = a.dupe(u8, self.worktree) catch |err| {
-            a.free(new_cwd);
-            return err;
-        };
+        errdefer a.free(new_cwd);
+        const new_root = try a.dupe(u8, self.worktree);
+        errdefer a.free(new_root);
         try chdirTo(self.worktree);
         const host = self.host.host();
-        host.vtable.enterWorktree(host.ctx, new_cwd, new_root);
+        try host.vtable.enterWorktree(host.ctx, new_cwd, new_root);
     }
 
     fn check(self: *Fixture, path: []const u8) !core.permission.PermissionResult {
