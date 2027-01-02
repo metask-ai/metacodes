@@ -21358,8 +21358,13 @@ test "issue #430: capacity recovery stops with the budget terminal when compacti
     var fixture: AutoCompactFixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
-    // Two large messages and nothing older than the retained suffix.
-    try fixture.seed(2, 96 * 1024, 0);
+    // A large prompt, which no compaction cuts, and nothing older than the
+    // retained suffix.
+    const prompt = try std.testing.allocator.alloc(u8, 192 * 1024);
+    defer std.testing.allocator.free(prompt);
+    @memset(prompt, 'a');
+    try fixture.session.core_session.conversation.appendText(.user, prompt);
+    try fixture.session.core_session.conversation.appendText(.assistant, "noted");
     const initial = try fixture.session.measureDurableUsage();
     var profile = capacityTestProfile(2 * initial.total_bytes + 64 * 1024);
     profile.soft_bytes = profile.hard_bytes - 1;
