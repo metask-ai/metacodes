@@ -91,6 +91,8 @@ const KNOWN_BUNDLED_MODELS_REVISIONS: &[&[u8]] = &[
 pub const MODELS_TOML_NOTICE_MARKER: &str = ".metacodes-models-toml-notice-seen";
 pub const METASK_BASE_URL_NOTICE_MARKER: &str = ".metacodes-metask-base-url-notice-seen";
 
+const MODELS_TOML_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 static MARKER_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn is_known_bundled_models_bytes(bytes: &[u8]) -> bool {
@@ -159,10 +161,8 @@ pub fn should_show_metask_api_base_url_notice(state_root: &Path) -> bool {
 }
 
 fn models_toml_has_explicit_extends(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     for raw in text.split('\n') {
         let line = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
         if line.is_empty() || line.starts_with('#') {
@@ -196,6 +196,9 @@ fn models_toml_has_explicit_extends(bytes: &[u8]) -> bool {
 pub fn models_toml_legacy_notice(state_root: &Path) -> Option<String> {
     let path = state_root.join("models.toml");
     let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() > MODELS_TOML_MAX_BYTES {
+        return None;
+    }
     if is_known_bundled_models_bytes(&bytes) || models_toml_has_explicit_extends(&bytes) {
         return None;
     }
@@ -527,6 +530,19 @@ mod tests {
             "extends = \"none\"\n[models]\n\"custom\" = 64000\n",
         )
         .expect("write none");
+        assert!(models_toml_legacy_notice(dir.path()).is_none());
+        assert!(!dir.path().join(MODELS_TOML_NOTICE_MARKER).exists());
+
+        std::fs::write(
+            dir.path().join("models.toml"),
+            b"extends = \"builtin\"\n[models]\n# \xff\xfe\n\"custom\" = 64000\n",
+        )
+        .expect("write invalid utf-8");
+        assert!(models_toml_legacy_notice(dir.path()).is_none());
+
+        let mut oversized = b"[models]\n".to_vec();
+        oversized.resize(MODELS_TOML_MAX_BYTES + 1, b'#');
+        std::fs::write(dir.path().join("models.toml"), oversized).expect("write oversized");
         assert!(models_toml_legacy_notice(dir.path()).is_none());
         assert!(!dir.path().join(MODELS_TOML_NOTICE_MARKER).exists());
 
