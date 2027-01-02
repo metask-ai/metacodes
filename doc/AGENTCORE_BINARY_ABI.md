@@ -1414,7 +1414,7 @@ transport or setup identifiers (leaving ABI revision 40 unchanged):
 | `tls_handshake_dropped` | `connection` | `retryable` | The encrypted connection disconnected while TLS was being established (socket read/write error, peer close, or proxy `CONNECT` tunnel drop) |
 | `tls_handshake_failed` | `connection` | `unknown` | TLS setup failed without a transport disconnect (network/proxy handshake interference or server X.509 certificate verification failure) |
 | `tls_certificate_failed` | `connection` | `unknown` | Local trusted-certificate bundle loading or positively identified certificate verification failed |
-| `proxy_unreachable` | `connection` | `retryable` | The HTTP proxy configured by `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` could not be reached (proxy URL and credentials redacted) |
+| `proxy_unreachable` | `connection` | `retryable` or `not_retryable` | The HTTP proxy configured by `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` could not be reached (proxy URL and credentials redacted) |
 | `invalid_proxy_url` | `connection` | `not_retryable` | The configured HTTP proxy address has an invalid format (proxy URL and credentials redacted) |
 | `invalid_endpoint_url` | `invalid_request` | `not_retryable` | The endpoint URL syntax or scheme is invalid before sending |
 
