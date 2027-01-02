@@ -182,7 +182,7 @@ const TempTree = struct {
         self.previous_cwd = try core.util_fs.getCwd(allocator);
         errdefer allocator.free(self.previous_cwd);
 
-        const base_tmp = "/private/tmp";
+        const base_tmp = if (builtin.os.tag == .macos) "/private/tmp" else "/tmp";
         self.created = try std.fmt.bufPrint(&self.created_buf, "{s}/mc-tm-roots-{d}-{d}", .{
             base_tmp,
             std.c.getpid(),
