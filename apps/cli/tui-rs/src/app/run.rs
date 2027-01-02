@@ -1491,6 +1491,11 @@ fn apply<K: Kernel>(
             return run_failed(kernel.run_macro(&text));
         }
         Effect::SubmitInput { local, text } => {
+            if state.info.unbound.is_none()
+                && let Some(url) = state.route_endpoint.clone()
+            {
+                super::proxy_notice::note_outbound_url(state, &url);
+            }
             return Some(super::oversize::submitted(
                 local,
                 kernel.submit_input(&text),
@@ -1591,7 +1596,10 @@ fn apply<K: Kernel>(
             let started = kernel.refresh_openrouter(trigger.when());
             return Some(Event::OpenRouterStarted(started));
         }
-        Effect::RefreshOffers => return Some(Event::OffersAsked(kernel.refresh_offers())),
+        Effect::RefreshOffers => {
+            super::calls::prepare_offers_refresh(state, kernel);
+            return Some(Event::OffersAsked(kernel.refresh_offers()));
+        }
         Effect::KillBackground => {
             return Some(Event::BackgroundKilled(kernel.kill_background_jobs()));
         }

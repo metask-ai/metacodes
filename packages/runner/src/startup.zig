@@ -42,6 +42,7 @@ const harnessmm = @import("metacodes-internal").core.harnessmm;
 const models_cache = @import("metacodes-internal").api.models_cache;
 const metask_listing = @import("metacodes-internal").api.metask_listing;
 const metask_oauth = @import("metacodes-internal").api.metask_oauth;
+const http_proxy = @import("metacodes-internal").api.http_proxy;
 const provider_host = @import("metacodes-internal").provider.host;
 const swarm_context = @import("metacodes-internal").swarm.context;
 const swarm_teammate_process = @import("metacodes-internal").swarm.teammate_process;
@@ -334,6 +335,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             std.debug.print("{s}\n", .{recovered_state.?});
         }
     };
+    if (!interactive_tui) http_proxy.setStderrNoticeEnabled(true);
 
     var resumed_display_label: ?[]const u8 = null;
     if (config.resume_session) |resume_arg| {

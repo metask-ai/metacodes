@@ -20,6 +20,7 @@ pub mod openrouter;
 pub mod oversize;
 pub mod preview;
 pub mod pricing;
+pub mod proxy_notice;
 pub mod reports;
 pub mod retired_model;
 pub mod run;
@@ -695,6 +696,8 @@ pub struct UiState {
     pub key_repeat: bool,
     pub session_pastes: Vec<usize>,
     pub share: attach::Share,
+    pub unsupported_proxy_noticed: bool,
+    pub proxy_env_override: Option<Vec<(String, String)>>,
 }
 
 impl UiState {
@@ -835,9 +838,28 @@ impl UiState {
             key_repeat: false,
             session_pastes: Vec::new(),
             share: attach::Share::default(),
+            unsupported_proxy_noticed: false,
+            proxy_env_override: None,
         };
         state.push_banner();
         state
+    }
+
+    pub fn proxy_env_var(&self, name: &str) -> Option<String> {
+        if let Some(vars) = &self.proxy_env_override {
+            return vars
+                .iter()
+                .rev()
+                .find(|(k, _)| {
+                    if cfg!(windows) {
+                        k.eq_ignore_ascii_case(name)
+                    } else {
+                        k == name
+                    }
+                })
+                .map(|(_, v)| v.clone());
+        }
+        std::env::var(name).ok()
     }
 
     pub fn set_unbound(&mut self, reminder: Option<String>) {
@@ -3531,6 +3553,11 @@ fn steer_next_queued(state: &mut UiState) -> Option<Vec<Effect>> {
         &state.session_pastes,
     );
     state.queued[pos].sent = true;
+    if state.info.unbound.is_none()
+        && let Some(url) = state.route_endpoint.clone()
+    {
+        proxy_notice::note_outbound_url(state, &url);
+    }
     Some(vec![
         Effect::SubmitInput {
             local,

@@ -138,6 +138,70 @@ const Case = struct {
         const extra: []const []const u8 = if (json) &.{"--json"} else &.{};
         return self.runWithArgs(server, extra);
     }
+
+    fn runWithProxyEnv(
+        self: *Case,
+        base_url: []const u8,
+        extra_env: []const []const u8,
+        extra_args: []const []const u8,
+    ) !Run {
+        const a = self.arena_state.allocator();
+        self.runs += 1;
+        const state_name = try std.fmt.allocPrint(a, "pstate{d}", .{self.runs});
+        const work_name = try std.fmt.allocPrint(a, "pwork{d}", .{self.runs});
+        try self.tmp.dir.createDirPath(testing.io, state_name);
+        try self.tmp.dir.createDirPath(testing.io, work_name);
+        const state = try std.fs.path.join(a, &.{ self.root, state_name });
+        const work = try std.fs.path.join(a, &.{ self.root, work_name });
+        var argv: std.ArrayList(?[*:0]const u8) = .empty;
+        const env_head = [_][]const u8{
+            "/usr/bin/env",
+            "-i",
+            try std.fmt.allocPrint(a, "HOME={s}", .{self.root}),
+            "PATH=/usr/bin:/bin",
+            "TZ=UTC",
+            "METACODES_KG_AUTOSTART=0",
+            "METACODES_JEV_URL=off",
+            "METACODES_NO_PROBE=1",
+            "METACODES_NO_UPDATE_CHECK=1",
+            "TTY_SKIP_MODEL=1",
+        };
+        for (env_head) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        for (extra_env) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        try argv.append(a, (try a.dupeZ(u8, self.cli)).ptr);
+        if (extra_args.len == 1 and std.mem.eql(u8, extra_args[0], "--help")) {
+            try argv.append(a, (try a.dupeZ(u8, "--help")).ptr);
+        } else {
+            const cli_base = [_][]const u8{
+                "--state-dir",
+                state,
+                "--sessions-dir",
+                state,
+                "--base-url",
+                base_url,
+                "--api-key",
+                "sk-ant-test-local",
+                "--model",
+                "claude-sonnet-4-6",
+                "--no-lsp",
+                "-p",
+                "hi",
+            };
+            for (cli_base) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+            for (extra_args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        }
+        try argv.append(a, null);
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(
+            argv.items,
+            a,
+            null,
+            60_000,
+            null,
+            core.tools_common.MAX_SPAWN_CAPTURE_BYTES,
+            work,
+        );
+        return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
+    }
 };
 
 fn retryLines(a: std.mem.Allocator, stderr: []const u8) ![]const []const u8 {
@@ -907,4 +971,100 @@ test "L2 headless.resumeSuspended --resume-response --json --stream-json emits s
     try testing.expect(saw_run_end);
     try testing.expectEqual(@as(usize, 1), result_count);
     try testing.expectEqualStrings("result", last_type);
+}
+
+fn expectNoProxyLeak(text: []const u8) !void {
+    try testing.expect(std.mem.indexOf(u8, text, "proxyuser") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "proxysecret") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "proxy.example.com") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "1080") == null);
+}
+
+test "L2 metacodes -p warns once on stderr for an unsupported proxy without credentials, keeps stdout unchanged, and stays silent on NO_PROXY or unused proxies" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena_state.allocator();
+
+    const socks_env = "HTTP_PROXY=socks5://proxyuser:proxysecret@proxy.example.com:1080";
+    const tainted_env = "HTTP_PROXY=proxyuser:proxysecret@proxy.example.com://1080";
+    const unused_https_env = "HTTPS_PROXY=socks5://proxyuser:proxysecret@proxy.example.com:1080";
+    const all_socks_env = "ALL_PROXY=socks5://proxyuser:proxysecret@proxy.example.com:1080";
+    const expected_socks_notice = "warning: Unsupported socks5 proxy; connecting directly for this session.";
+    const expected_generic_notice = "warning: Unsupported proxy configuration; connecting directly for this session.";
+
+    const help_out = try case.runWithProxyEnv("http://api.example.test/v1/messages", &.{all_socks_env}, &.{"--help"});
+    try testing.expectEqual(@as(i32, 0), help_out.exit_code);
+    try testing.expect(std.mem.indexOf(u8, help_out.stderr, "Unsupported") == null);
+    try expectNoProxyLeak(help_out.stderr);
+
+    {
+        var loopback_srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+        defer loopback_srv.stop();
+        const loopback_url = try loopback_srv.urlOwned(a);
+        const direct_out = try case.runWithProxyEnv(loopback_url, &.{socks_env}, &.{});
+        try testing.expectEqual(@as(i32, 0), direct_out.exit_code);
+        try testing.expect(std.mem.indexOf(u8, direct_out.stderr, "Unsupported") == null);
+        try expectNoProxyLeak(direct_out.stderr);
+    }
+
+    if (builtin.os.tag == .macos) {
+        for ([_]bool{ false, true }) |json| {
+            const mode_args: []const []const u8 = if (json) &.{"--json"} else &.{};
+            var clean_srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+            defer clean_srv.stop();
+            const clean_url = try std.fmt.allocPrint(a, "http://127.1:{d}/v1/messages", .{clean_srv.port});
+            const clean = try case.runWithProxyEnv(clean_url, &.{}, mode_args);
+            try testing.expectEqual(@as(i32, 0), clean.exit_code);
+
+            var two_req_srv = try harness.MockServer.startHttpCassette(
+                &.{ OVERLOADED_BODY, REPLY_SSE },
+                &.{ UNAVAILABLE, OK },
+            );
+            defer two_req_srv.stop();
+            const target_url = try std.fmt.allocPrint(a, "http://127.1:{d}/v1/messages", .{two_req_srv.port});
+            const socks_out = try case.runWithProxyEnv(target_url, &.{socks_env}, mode_args);
+            errdefer std.debug.print("socks json={any} exit={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ json, socks_out.exit_code, socks_out.stdout, socks_out.stderr });
+            try testing.expectEqual(@as(i32, 0), socks_out.exit_code);
+            try testing.expectEqual(@as(usize, 2), two_req_srv.requestCount());
+            try testing.expectEqualStrings(clean.stdout, socks_out.stdout);
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, socks_out.stderr, expected_socks_notice));
+            try expectNoProxyLeak(socks_out.stderr);
+            try expectNoProxyLeak(socks_out.stdout);
+        }
+
+        var tainted_srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+        defer tainted_srv.stop();
+        const tainted_url = try std.fmt.allocPrint(a, "http://127.1:{d}/v1/messages", .{tainted_srv.port});
+        const tainted_out = try case.runWithProxyEnv(tainted_url, &.{tainted_env}, &.{});
+        try testing.expectEqual(@as(i32, 0), tainted_out.exit_code);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, tainted_out.stderr, expected_generic_notice));
+        try expectNoProxyLeak(tainted_out.stderr);
+
+        var noproxy_srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+        defer noproxy_srv.stop();
+        const noproxy_url = try std.fmt.allocPrint(a, "http://127.1:{d}/v1/messages", .{noproxy_srv.port});
+        const noproxy_out = try case.runWithProxyEnv(noproxy_url, &.{ socks_env, "NO_PROXY=127.1" }, &.{});
+        try testing.expectEqual(@as(i32, 0), noproxy_out.exit_code);
+        try testing.expect(std.mem.indexOf(u8, noproxy_out.stderr, "Unsupported") == null);
+
+        var unused_srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+        defer unused_srv.stop();
+        const unused_url = try std.fmt.allocPrint(a, "http://127.1:{d}/v1/messages", .{unused_srv.port});
+        const unused_out = try case.runWithProxyEnv(unused_url, &.{unused_https_env}, &.{});
+        try testing.expectEqual(@as(i32, 0), unused_out.exit_code);
+        try testing.expect(std.mem.indexOf(u8, unused_out.stderr, "Unsupported") == null);
+    } else {
+        const invalid_target = "http://proxy-notice.invalid:9/v1/messages";
+        const socks_out = try case.runWithProxyEnv(invalid_target, &.{ socks_env, "CLAUDE_CODE_MAX_RETRIES=2" }, &.{});
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, socks_out.stderr, expected_socks_notice));
+        try expectNoProxyLeak(socks_out.stderr);
+
+        const noproxy_out = try case.runWithProxyEnv(invalid_target, &.{ socks_env, "NO_PROXY=proxy-notice.invalid", "CLAUDE_CODE_MAX_RETRIES=1" }, &.{});
+        try testing.expect(std.mem.indexOf(u8, noproxy_out.stderr, "Unsupported") == null);
+
+        const unused_out = try case.runWithProxyEnv(invalid_target, &.{ unused_https_env, "CLAUDE_CODE_MAX_RETRIES=1" }, &.{});
+        try testing.expect(std.mem.indexOf(u8, unused_out.stderr, "Unsupported") == null);
+    }
 }

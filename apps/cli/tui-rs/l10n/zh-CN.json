@@ -385,6 +385,8 @@
   "picker.title": "选择模型",
   "picker.unavailable_title": "（模型列表不可用）",
   "picker.unreadable": "没能读取模型列表",
+  "proxy.unsupported_config_direct": "不支持当前代理配置，这次直接连接。",
+  "proxy.unsupported_direct": "不支持 {scheme} 代理，这次直接连接。",
   "question.cancel": "取消",
   "question.chat": "先聊聊这个问题",
   "question.keys": "Enter 选择 · ↑/↓ 移动 · Esc 取消",

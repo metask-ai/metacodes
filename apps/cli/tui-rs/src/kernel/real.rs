@@ -2722,6 +2722,45 @@ impl Kernel for RealKernel {
         self.config.route.as_ref().map(crate::route::Route::summary)
     }
 
+    fn metask_refresh_endpoint(&self) -> Option<String> {
+        use crate::route::start::METASK;
+        if let Some(route) = self.config.route.as_ref()
+            && route.provider == METASK
+            && !route.base_url.is_empty()
+        {
+            return Some(route.base_url.clone());
+        }
+        let binding = self.binding.as_ref()?;
+        let gateway_from_env = || {
+            std::env::var("METASK_GATEWAY_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if !binding.metask_key_requested
+            && let Some(session) = binding.credentials.metask_session()
+        {
+            return session
+                .gateway
+                .or_else(gateway_from_env)
+                .or_else(|| Some("https://napi.metask.ai".to_string()));
+        }
+        if binding
+            .credentials
+            .metask_key(binding.file_key_counts)
+            .is_some()
+        {
+            return binding
+                .endpoint_override
+                .as_ref()
+                .filter(|(provider, _)| provider == METASK)
+                .map(|(_, url)| url.clone())
+                .or_else(gateway_from_env)
+                .or_else(|| Some("https://napi.metask.ai".to_string()));
+        }
+        None
+    }
+
     fn start_model_source(&self) -> Option<crate::route::start::StartModelSource> {
         self.binding
             .as_ref()

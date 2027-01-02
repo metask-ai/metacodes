@@ -427,6 +427,8 @@
   "picker.title": "Model",
   "picker.unavailable_title": " (catalog unavailable)",
   "picker.unreadable": "the model list could not be read",
+  "proxy.unsupported_config_direct": "Unsupported proxy configuration; connecting directly for this session.",
+  "proxy.unsupported_direct": "Unsupported {scheme} proxy; connecting directly for this session.",
   "question.cancel": "Cancel",
   "question.chat": "Chat about this",
   "question.keys": "Enter to select · ↑/↓ to navigate · Esc to cancel",

@@ -38,14 +38,56 @@ pub const Diagnostic = struct {
 };
 
 var unsupported_notice_claimed = std.atomic.Value(bool).init(false);
+var stderr_notice_enabled = std.atomic.Value(bool).init(false);
+
+pub fn setStderrNoticeEnabled(enabled: bool) void {
+    stderr_notice_enabled.store(enabled, .release);
+}
+
+pub fn resetUnsupportedNoticeForTest() void {
+    unsupported_notice_claimed.store(false, .release);
+}
 
 pub fn claimUnsupportedNotice() bool {
     return unsupported_notice_claimed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null;
 }
 
-fn noteUnsupportedProxy(name: []const u8) void {
+const MAX_SAFE_SCHEME_BYTES: usize = 32;
+
+pub fn extractSafeUnsupportedScheme(raw: []const u8, out: *[MAX_SAFE_SCHEME_BYTES]u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const scheme_end = std.mem.indexOf(u8, trimmed, "://") orelse return null;
+    const prefix = trimmed[0..scheme_end];
+    if (prefix.len == 0 or prefix.len > out.len) return null;
+    if (!std.ascii.isAlphabetic(prefix[0])) return null;
+    for (prefix[1..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return null;
+    }
+    if (std.ascii.eqlIgnoreCase(prefix, "http")) return null;
+    for (prefix, 0..) |c, i| {
+        out[i] = std.ascii.toLower(c);
+    }
+    return out[0..prefix.len];
+}
+
+pub fn formatUnsupportedStderrNotice(scheme: ?[]const u8, buf: []u8) []const u8 {
+    const generic = "warning: Unsupported proxy configuration; connecting directly for this session.\n";
+    const s = scheme orelse return generic;
+    return std.fmt.bufPrint(
+        buf,
+        "warning: Unsupported {s} proxy; connecting directly for this session.\n",
+        .{s},
+    ) catch generic;
+}
+
+fn noteUnsupportedProxy(name: []const u8, scheme: ?[]const u8) void {
     if (claimUnsupportedNotice()) {
         log.warn("proxy", "{s} names a proxy type that is not supported (only http:// is); this request connects directly", .{name});
+        if (stderr_notice_enabled.load(.acquire)) {
+            var buf: [160]u8 = undefined;
+            const line = formatUnsupportedStderrNotice(scheme, &buf);
+            std.debug.print("{s}", .{line});
+        }
     }
 }
 
@@ -250,13 +292,20 @@ pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Err
     };
     var selected: ?struct { name: []const u8, parsed: ParsedProxy } = null;
     var first_invalid: ?[]const u8 = null;
-    var first_unsupported: ?[]const u8 = null;
+    var first_unsupported_name: ?[]const u8 = null;
+    var first_unsupported_scheme_buf: [MAX_SAFE_SCHEME_BYTES]u8 = undefined;
+    var first_unsupported_scheme_len: ?usize = null;
     for (env_names) |name| {
         const raw = (try envValueOwned(normal.allocator, name)) orelse continue;
         defer normal.allocator.free(raw);
         const parsed = parseProxySpec(normal.allocator, raw) catch |err| switch (err) {
             error.UnsupportedProxyScheme => {
-                if (first_unsupported == null) first_unsupported = name;
+                if (first_unsupported_name == null) {
+                    first_unsupported_name = name;
+                    if (extractSafeUnsupportedScheme(raw, &first_unsupported_scheme_buf)) |safe| {
+                        first_unsupported_scheme_len = safe.len;
+                    }
+                }
                 continue;
             },
             error.InvalidProxyUrl => {
@@ -273,7 +322,10 @@ pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Err
             diag.variable = name;
             return error.InvalidProxyUrl;
         }
-        if (first_unsupported) |name| noteUnsupportedProxy(name);
+        if (first_unsupported_name) |name| {
+            const scheme = if (first_unsupported_scheme_len) |n| first_unsupported_scheme_buf[0..n] else null;
+            noteUnsupportedProxy(name, scheme);
+        }
         return null;
     };
     var parsed = chosen.parsed;
@@ -737,6 +789,65 @@ test "openClient goes direct when the only proxy variable is an unsupported type
     var diag: Diagnostic = .{};
     try std.testing.expect((try openFor(&client, "http://api.example.test/v1/messages", &diag)) == null);
     try std.testing.expect((try openFor(&client, "https://api.example.test/v1/messages", &diag)) == null);
+}
+
+test "extractSafeUnsupportedScheme normalizes RFC 3986 schemes and drops credential-tainted or malformed prefixes" {
+    var out: [MAX_SAFE_SCHEME_BYTES]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "socks5",
+        extractSafeUnsupportedScheme("  SOCKS5://proxyuser:proxysecret@proxy.example.com:1080 ", &out).?,
+    );
+    try std.testing.expectEqualStrings(
+        "socks5h",
+        extractSafeUnsupportedScheme("Socks5h://proxy.example.com:1080", &out).?,
+    );
+    try std.testing.expectEqualStrings(
+        "socks4a+tls-1.2",
+        extractSafeUnsupportedScheme("SOCKS4A+TLS-1.2://proxy.example.com:1080", &out).?,
+    );
+    try std.testing.expect(extractSafeUnsupportedScheme("proxyuser:proxysecret@proxy.example.com://1080", &out) == null);
+    try std.testing.expect(extractSafeUnsupportedScheme("http://proxyuser:proxysecret@proxy.example.com:1080", &out) == null);
+    try std.testing.expect(extractSafeUnsupportedScheme("://proxy.example.com:1080", &out) == null);
+    try std.testing.expect(extractSafeUnsupportedScheme("1socks://proxy.example.com:1080", &out) == null);
+    try std.testing.expect(extractSafeUnsupportedScheme("socks_5://proxy.example.com:1080", &out) == null);
+    try std.testing.expect(extractSafeUnsupportedScheme(("a" ** 33) ++ "://proxy.example.com:1080", &out) == null);
+
+    var line_buf: [160]u8 = undefined;
+    const named_line = formatUnsupportedStderrNotice("socks5", &line_buf);
+    try std.testing.expectEqualStrings(
+        "warning: Unsupported socks5 proxy; connecting directly for this session.\n",
+        named_line,
+    );
+    const generic_line = formatUnsupportedStderrNotice(null, &line_buf);
+    try std.testing.expectEqualStrings(
+        "warning: Unsupported proxy configuration; connecting directly for this session.\n",
+        generic_line,
+    );
+
+    clearProxyEnv();
+    defer clearProxyEnv();
+    defer resetUnsupportedNoticeForTest();
+    var io_runtime = platform.signal.threadedIo(std.testing.allocator, .{});
+    defer io_runtime.deinit();
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io_runtime.io() };
+    defer client.deinit();
+    var diag: Diagnostic = .{};
+
+    resetUnsupportedNoticeForTest();
+    platform_paths.setEnv("HTTP_PROXY", "socks5://proxyuser:proxysecret@proxy.example.com:1080");
+    platform_paths.setEnv("NO_PROXY", "api.example.test");
+    try std.testing.expect((try openFor(&client, "http://api.example.test/v1/messages", &diag)) == null);
+    try std.testing.expect(!unsupported_notice_claimed.load(.acquire));
+
+    platform_paths.unsetEnv("NO_PROXY");
+    try std.testing.expect((try openFor(&client, "https://api.example.test/v1/messages", &diag)) == null);
+    try std.testing.expect(!unsupported_notice_claimed.load(.acquire));
+    try std.testing.expect((try openFor(&client, "http://127.0.0.1:8080/v1/messages", &diag)) == null);
+    try std.testing.expect(!unsupported_notice_claimed.load(.acquire));
+
+    try std.testing.expect((try openFor(&client, "http://api.example.test/v1/messages", &diag)) == null);
+    try std.testing.expect(unsupported_notice_claimed.load(.acquire));
+    try std.testing.expect(!claimUnsupportedNotice());
 }
 
 test "an https target uses HTTPS_PROXY while plain http goes direct when ALL_PROXY is socks5" {
