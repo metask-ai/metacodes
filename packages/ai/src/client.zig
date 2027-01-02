@@ -3707,15 +3707,13 @@ test "Client: connect interrupted by a signal finishes on the same connection wi
     _ = std.c.pthread_kill(tid, std.posix.SIG.USR1);
     psync.sleepMs(15);
 
-    var drained: usize = 0;
-    while (drained < filler_count and pnet.pollReadable(listener.sock, 200)) : (drained += 1) {
-        if (pnet.acceptConn(listener.sock)) |accepted_filler| pnet.closeSocket(accepted_filler);
-    }
-
     var served_requests: usize = 0;
-    if (pnet.pollReadable(listener.sock, 500)) {
+    var rounds: usize = 0;
+    while (served_requests == 0 and rounds < 150) : (rounds += 1) {
+        if (!pnet.pollReadable(listener.sock, 100)) continue;
         if (pnet.acceptConn(listener.sock)) |conn| {
             defer pnet.closeSocket(conn);
+            if (!pnet.pollReadable(conn, 1_000)) continue;
             served_requests += 1;
             pnet.setRecvTimeoutMs(conn, 500);
             var req_buf: [2048]u8 = undefined;

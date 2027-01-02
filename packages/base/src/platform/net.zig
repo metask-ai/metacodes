@@ -1588,12 +1588,14 @@ test "connectAddress finishes when a signal without SA_RESTART interrupts connec
         port: u16,
         tid_bits: std.atomic.Value(usize) = .init(0),
         ready: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
         outcome: Error!Socket = error.ConnectFailed,
 
         fn run(self: *@This()) void {
             self.tid_bits.store(@intFromPtr(std.c.pthread_self()), .release);
             self.ready.store(true, .release);
             self.outcome = connectLoopback(self.port);
+            self.done.store(true, .release);
         }
     };
 
@@ -1605,24 +1607,29 @@ test "connectAddress finishes when a signal without SA_RESTART interrupts connec
     _ = std.c.pthread_kill(tid, std.posix.SIG.USR1);
     psync.sleepMs(15);
 
-    var drained: usize = 0;
-    while (drained < filler_count and pollReadable(listener.sock, 200)) : (drained += 1) {
-        if (acceptConn(listener.sock)) |accepted_filler| closeSocket(accepted_filler);
-    }
-
-    var accepted_worker: ?Socket = null;
-    defer if (accepted_worker) |sock| closeSocket(sock);
-    if (pollReadable(listener.sock, 500)) {
-        accepted_worker = acceptConn(listener.sock);
-    }
-    if (accepted_worker) |srv_conn| {
-        _ = send(srv_conn, "ok");
+    var accepted: [fillers.len + 1]Socket = undefined;
+    var accepted_count: usize = 0;
+    defer for (accepted[0..accepted_count]) |sock| closeSocket(sock);
+    var answered = false;
+    var rounds: usize = 0;
+    while (!answered and rounds < 150) : (rounds += 1) {
+        if (accepted_count < accepted.len and pollReadable(listener.sock, 100)) {
+            if (acceptConn(listener.sock)) |conn| {
+                accepted[accepted_count] = conn;
+                accepted_count += 1;
+                _ = send(conn, "ok");
+            }
+        }
+        if (!worker.done.load(.acquire)) continue;
+        const sock = worker.outcome catch break;
+        answered = pollReadable(sock, 10);
     }
 
     thread.join();
     try testing.expect(net_test_signal_hits.load(.acquire) >= 1);
     const client_sock = try worker.outcome;
     defer closeSocket(client_sock);
+    try testing.expect(answered);
     var got: [2]u8 = undefined;
     try testing.expectEqual(@as(isize, 2), recv(client_sock, &got));
     try testing.expectEqualStrings("ok", &got);

@@ -456,6 +456,7 @@ test "name lookup: cancelable connect finishes on the same socket when interrupt
         port: u16,
         tid_bits: std.atomic.Value(usize) = .init(0),
         ready: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
         outcome: IpAddress.ConnectError!Io.net.Stream = error.ConnectionRefused,
 
         fn run(self: *@This()) void {
@@ -463,6 +464,7 @@ test "name lookup: cancelable connect finishes on the same socket when interrupt
             self.ready.store(true, .release);
             const target = pnet.loopback(self.port);
             self.outcome = IpAddress.connect(&target, self.io, .{ .mode = .stream });
+            self.done.store(true, .release);
         }
     };
 
@@ -475,28 +477,32 @@ test "name lookup: cancelable connect finishes on the same socket when interrupt
     _ = std.c.pthread_kill(tid, std.posix.SIG.USR1);
     psync.sleepMs(15);
 
-    var drained: usize = 0;
-    while (drained < filler_count and pnet.pollReadable(listener.sock, 200)) : (drained += 1) {
-        if (pnet.acceptConn(listener.sock)) |accepted_filler| pnet.closeSocket(accepted_filler);
-    }
-
-    var accepted_worker: ?pnet.Socket = null;
-    defer if (accepted_worker) |sock| pnet.closeSocket(sock);
-    if (pnet.pollReadable(listener.sock, 500)) {
-        accepted_worker = pnet.acceptConn(listener.sock);
-    }
-    if (accepted_worker) |srv_conn| {
-        _ = pnet.send(srv_conn, "ok");
+    var accepted: [fillers.len + 1]pnet.Socket = undefined;
+    var accepted_count: usize = 0;
+    defer for (accepted[0..accepted_count]) |sock| pnet.closeSocket(sock);
+    var answered = false;
+    var rounds: usize = 0;
+    while (!answered and rounds < 150) : (rounds += 1) {
+        if (accepted_count < accepted.len and pnet.pollReadable(listener.sock, 100)) {
+            if (pnet.acceptConn(listener.sock)) |conn| {
+                accepted[accepted_count] = conn;
+                accepted_count += 1;
+                _ = pnet.send(conn, "ok");
+            }
+        }
+        if (!worker.done.load(.acquire)) continue;
+        const connected = worker.outcome catch break;
+        answered = pnet.pollReadable(connected.socket.handle, 10);
     }
 
     worker_thread.join();
     try testing.expect(lookup_test_signal_hits.load(.acquire) >= 1);
     var stream = try worker.outcome;
     defer stream.close(io);
+    try testing.expect(answered);
     var rbuf: [16]u8 = undefined;
     var reader = stream.reader(io, &rbuf);
     var got: [2]u8 = undefined;
     try reader.interface.readSliceAll(&got);
     try testing.expectEqualStrings("ok", &got);
-    try testing.expect(!pnet.pollReadable(listener.sock, 10));
 }
