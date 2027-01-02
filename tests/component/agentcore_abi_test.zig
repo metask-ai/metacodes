@@ -45700,3 +45700,447 @@ test "L2 Metask #1571 ChatFallback shares RequestAbortRegistry after unsupported
     try std.testing.expect(probe.text_chunks >= 16);
     try std.testing.expectEqual(@as(usize, 0), probe.waiting_body_notices);
 }
+
+test "L2 serial Bash tools emit start and result per call without false concurrent in_flight (#883)" {
+    const SERIAL_BASH_SSE =
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ser\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_first\",\"name\":\"Bash\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo first > first.txt\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_second\",\"name\":\"Bash\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo second > second.txt\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    const Step = struct {
+        kind: enum { start, result },
+        id: [16]u8 = undefined,
+        id_len: usize = 0,
+        is_error: bool = false,
+
+        fn idSlice(self: *const @This()) []const u8 {
+            return self.id[0..self.id_len];
+        }
+    };
+
+    const SerialProbe = struct {
+        steps: [16]Step = undefined,
+        steps_len: usize = 0,
+        max_in_flight: usize = 0,
+        last_in_flight: usize = 0,
+
+        fn record(self: *@This(), kind: @FieldType(Step, "kind"), id: []const u8, is_error: bool) bool {
+            if (self.steps_len >= self.steps.len or id.len > 16) return false;
+            var step = Step{ .kind = kind, .id_len = id.len, .is_error = is_error };
+            @memcpy(step.id[0..id.len], id);
+            self.steps[self.steps_len] = step;
+            self.steps_len += 1;
+            return true;
+        }
+
+        fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+            const encoded = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+            const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, encoded) catch return wire.EVENT_FATAL;
+            defer parsed.deinit();
+            const known = switch (parsed.value) {
+                .known => |value| value,
+                .unknown => return wire.EVENT_CONTINUE,
+            };
+            switch (known) {
+                .tool_start => |start| {
+                    if (!self.record(.start, start.id, false)) return wire.EVENT_FATAL;
+                },
+                .tool_result => |res| {
+                    if (!self.record(.result, res.id, res.is_error)) return wire.EVENT_FATAL;
+                },
+                .run_state => |state| {
+                    self.last_in_flight = state.in_flight_tools.len;
+                    if (state.in_flight_tools.len > self.max_in_flight) {
+                        self.max_in_flight = state.in_flight_tools.len;
+                    }
+                },
+                else => {},
+            }
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const bodies = [_][]const u8{ SERIAL_BASH_SSE, FINAL_SSE };
+    var provider = try harness.MockServer.startCassette(&bodies, 0);
+    defer provider.stop();
+    const base_url = try provider.urlOwned(a);
+    defer a.free(base_url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(base_url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &builtins;
+    host.allowed_tool_count = builtins.len;
+    var config = sessionCreateConfig(&host, "test-model");
+    var probe = SerialProbe{};
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = SerialProbe.event;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &config, &callbacks, &session, &diagnostic),
+    );
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().runText(session, 1, sdk.bytesView("run two bash commands"), &options, &result, &diagnostic),
+    );
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(probe.max_in_flight <= 1);
+    try std.testing.expectEqual(@as(usize, 0), probe.last_in_flight);
+    try std.testing.expectEqual(@as(usize, 4), probe.steps_len);
+    try std.testing.expectEqual(@as(@FieldType(Step, "kind"), .start), probe.steps[0].kind);
+    try std.testing.expectEqualStrings("tu_first", probe.steps[0].idSlice());
+    try std.testing.expectEqual(@as(@FieldType(Step, "kind"), .result), probe.steps[1].kind);
+    try std.testing.expectEqualStrings("tu_first", probe.steps[1].idSlice());
+    try std.testing.expect(!probe.steps[1].is_error);
+    try std.testing.expectEqual(@as(@FieldType(Step, "kind"), .start), probe.steps[2].kind);
+    try std.testing.expectEqualStrings("tu_second", probe.steps[2].idSlice());
+    try std.testing.expectEqual(@as(@FieldType(Step, "kind"), .result), probe.steps[3].kind);
+    try std.testing.expectEqualStrings("tu_second", probe.steps[3].idSlice());
+    try std.testing.expect(!probe.steps[3].is_error);
+
+    const follow_up = (provider.requestAt(1) orelse return error.NoRequestCaptured).body();
+    const pos_first = std.mem.indexOf(u8, follow_up, "\"tool_use_id\":\"tu_first\"") orelse return error.MissingFirstResult;
+    const pos_second = std.mem.indexOf(u8, follow_up, "\"tool_use_id\":\"tu_second\"") orelse return error.MissingSecondResult;
+    try std.testing.expect(pos_first < pos_second);
+}
+
+test "L2 serial Bash abort pairs every tool_start without launching unstarted sibling (#883)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const ABORT_BASH_SSE =
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ab\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_a\",\"name\":\"Bash\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"sleep 5\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_b\",\"name\":\"Bash\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo ran > untouched.txt\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    const Step = struct {
+        kind: enum { start, result },
+        id: [16]u8 = undefined,
+        id_len: usize = 0,
+        is_error: bool = false,
+        aborted: bool = false,
+
+        fn idSlice(self: *const @This()) []const u8 {
+            return self.id[0..self.id_len];
+        }
+    };
+
+    const AbortProbe = struct {
+        api: sdk.Api,
+        abort_sent: bool = false,
+        steps: [16]Step = undefined,
+        steps_len: usize = 0,
+        max_in_flight: usize = 0,
+        last_in_flight: usize = 0,
+
+        fn event(raw: ?*anyopaque, run_ptr: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+            const run = sdk.validateRunContext(run_ptr) catch return wire.EVENT_FATAL;
+            const encoded = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+            const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, encoded) catch return wire.EVENT_FATAL;
+            defer parsed.deinit();
+            const known = switch (parsed.value) {
+                .known => |value| value,
+                .unknown => return wire.EVENT_CONTINUE,
+            };
+            switch (known) {
+                .tool_start => |start| {
+                    if (self.steps_len >= self.steps.len or start.id.len > 16) return wire.EVENT_FATAL;
+                    var step = Step{ .kind = .start, .id_len = start.id.len };
+                    @memcpy(step.id[0..start.id.len], start.id);
+                    self.steps[self.steps_len] = step;
+                    self.steps_len += 1;
+                    if (!self.abort_sent and std.mem.eql(u8, start.id, "tu_a")) {
+                        self.abort_sent = true;
+                        var diag = std.mem.zeroes(wire.OwnedBytesV1);
+                        defer self.api.bufferRelease()(&diag);
+                        _ = self.api.session().abort()(run.session, run.run_id, wire.ABORT_USER_REQUEST, &diag);
+                    }
+                },
+                .tool_result => |res| {
+                    if (self.steps_len >= self.steps.len or res.id.len > 16) return wire.EVENT_FATAL;
+                    var step = Step{
+                        .kind = .result,
+                        .id_len = res.id.len,
+                        .is_error = res.is_error,
+                        .aborted = std.mem.indexOf(u8, res.content, "\"code\":\"aborted\"") != null,
+                    };
+                    @memcpy(step.id[0..res.id.len], res.id);
+                    self.steps[self.steps_len] = step;
+                    self.steps_len += 1;
+                },
+                .run_state => |state| {
+                    self.last_in_flight = state.in_flight_tools.len;
+                    if (state.in_flight_tools.len > self.max_in_flight) {
+                        self.max_in_flight = state.in_flight_tools.len;
+                    }
+                },
+                else => {},
+            }
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const bodies = [_][]const u8{ ABORT_BASH_SSE, FINAL_SSE };
+    var provider = try harness.MockServer.startCassette(&bodies, 0);
+    defer provider.stop();
+    const base_url = try provider.urlOwned(a);
+    defer a.free(base_url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(base_url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &builtins;
+    host.allowed_tool_count = builtins.len;
+    var config = sessionCreateConfig(&host, "test-model");
+    var probe = AbortProbe{ .api = api };
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = AbortProbe.event;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &config, &callbacks, &session, &diagnostic),
+    );
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().runText(session, 1, sdk.bytesView("abort serial bash"), &options, &result, &diagnostic),
+    );
+    try std.testing.expectEqual(wire.STOP_ABORTED, result.stop_reason_code);
+    try std.testing.expect(probe.max_in_flight <= 1);
+    try std.testing.expectEqual(@as(usize, 0), probe.last_in_flight);
+    try std.testing.expectEqual(@as(usize, 4), probe.steps_len);
+    try std.testing.expectEqual(@as(@FieldType(Step, "kind"), .start), probe.steps[0].kind);
+    try std.testing.expectEqualStrings("tu_a", probe.steps[0].idSlice());
+    try std.testing.expectEqual(@as(@FieldType(Step, "kind"), .result), probe.steps[1].kind);
+    try std.testing.expectEqualStrings("tu_a", probe.steps[1].idSlice());
+    try std.testing.expect(probe.steps[1].is_error and probe.steps[1].aborted);
+    try std.testing.expectEqual(@as(@FieldType(Step, "kind"), .start), probe.steps[2].kind);
+    try std.testing.expectEqualStrings("tu_b", probe.steps[2].idSlice());
+    try std.testing.expectEqual(@as(@FieldType(Step, "kind"), .result), probe.steps[3].kind);
+    try std.testing.expectEqualStrings("tu_b", probe.steps[3].idSlice());
+    try std.testing.expect(probe.steps[3].is_error and probe.steps[3].aborted);
+    var marker_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const marker_path = try std.fmt.bufPrintZ(&marker_buf, "{s}/untouched.txt", .{root});
+    try std.testing.expect(!pfs.exists(marker_path.ptr));
+}
+
+test "L2 serial host fatal error closes started call and never starts later sibling (#883)" {
+    const FATAL_THEN_BASH_SSE =
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_fat\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_fatal\",\"name\":\"HostFatal\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_after\",\"name\":\"Bash\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo never > never.txt\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    const FatalProbe = struct {
+        starts: u32 = 0,
+        results: u32 = 0,
+        saw_after_start: bool = false,
+        saw_fatal_result_error: bool = false,
+
+        fn exec(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            return wire.HOST_FATAL;
+        }
+
+        fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+
+        fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+            const encoded = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+            const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, encoded) catch return wire.EVENT_FATAL;
+            defer parsed.deinit();
+            const known = switch (parsed.value) {
+                .known => |value| value,
+                .unknown => return wire.EVENT_CONTINUE,
+            };
+            switch (known) {
+                .tool_start => |start| {
+                    self.starts += 1;
+                    if (std.mem.eql(u8, start.id, "tu_after")) self.saw_after_start = true;
+                },
+                .tool_result => |res| {
+                    self.results += 1;
+                    if (std.mem.eql(u8, res.id, "tu_fatal") and res.is_error) {
+                        self.saw_fatal_result_error = true;
+                    }
+                },
+                else => {},
+            }
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const bodies = [_][]const u8{ FATAL_THEN_BASH_SSE, FINAL_SSE };
+    var provider = try harness.MockServer.startCassette(&bodies, 0);
+    defer provider.stop();
+    const base_url = try provider.urlOwned(a);
+    defer a.free(base_url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    var probe = FatalProbe{};
+    var host_tool = std.mem.zeroes(wire.HostToolV1);
+    host_tool.struct_size = @sizeOf(wire.HostToolV1);
+    host_tool.ctx = &probe;
+    host_tool.name = sdk.bytesView("HostFatal");
+    host_tool.description = sdk.bytesView("Fatal host tool");
+    host_tool.input_schema_json = sdk.bytesView("{\"type\":\"object\"}");
+    host_tool.execute = FatalProbe.exec;
+    host_tool.release_result = FatalProbe.release;
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    runtime_config.host_tools = @ptrCast(&host_tool);
+    runtime_config.host_tool_count = 1;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    const allowed = [_]wire.BytesViewV1{ sdk.bytesView("HostFatal"), sdk.bytesView("Bash") };
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(base_url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &allowed;
+    host.allowed_tool_count = allowed.len;
+    var config = sessionCreateConfig(&host, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = FatalProbe.event;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &config, &callbacks, &session, &diagnostic),
+    );
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    const status = api.session().runText(session, 1, sdk.bytesView("trigger fatal"), &options, &result, &diagnostic);
+    try std.testing.expect(status != wire.STATUS_OK);
+    try std.testing.expectEqual(@as(u32, 1), probe.starts);
+    try std.testing.expectEqual(@as(u32, 1), probe.results);
+    try std.testing.expect(!probe.saw_after_start);
+    try std.testing.expect(probe.saw_fatal_result_error);
+}

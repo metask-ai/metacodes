@@ -3,8 +3,8 @@
 {"type":"usage","input_tokens":10,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}
 {"type":"output_segment_end","index":0,"turn":1,"group":0,"disposition":"commentary","bytes":0}
 {"type":"tool_start","id":"toolu_01","name":"Write","input":"{\"file_path\":\"new.txt\",\"content\":\"x\\n\"}","input_bytes":39}
-{"type":"tool_start","id":"toolu_02","name":"Bash","input":"{\"command\":\"ls\",\"description\":\"List files\"}","input_bytes":43}
 {"type":"tool_result","id":"toolu_01","name":"Write","is_error":true,"elapsed_ms":<N>,"content_bytes":<N>,"content":"{\"error\":{\"code\":\"permission_denied\",\"category\":\"safety\",\"detail\":\"'Write' was denied without asking: this session has no way to ask for permission and wait for the answer. This is not the user's decision; the user never saw the request.\",\"recoverable\":false}}"}
+{"type":"tool_start","id":"toolu_02","name":"Bash","input":"{\"command\":\"ls\",\"description\":\"List files\"}","input_bytes":43}
 {"type":"tool_result","id":"toolu_02","name":"Bash","is_error":true,"elapsed_ms":<N>,"content_bytes":<N>,"content":"{\"error\":{\"code\":\"permission_denied\",\"category\":\"safety\",\"detail\":\"tool 'Bash' denied by permission rule or permission mode\",\"recoverable\":false}}"}
 {"type":"turn_end","turn":1,"tool_calls":2}
 {"type":"turn_begin","turn":2}

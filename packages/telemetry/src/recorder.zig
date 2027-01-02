@@ -337,9 +337,9 @@ pub const Recorder = struct {
     fn handle(self: *Recorder, ev: CoreEvent) !void {
         const now = self.clock();
         // The pending chat span collects the tool calls that follow it (and
-        // their permission decisions); anything else closes it.
+        // their permission decisions, interleaved tool results, and tool stage); anything else closes it.
         switch (ev) {
-            .tool_start, .policy_decision, .usage => {},
+            .tool_start, .tool_result, .policy_decision, .usage, .diag_tool_stage => {},
             else => self.flushChat(),
         }
         switch (ev) {
@@ -817,13 +817,13 @@ test "otel: a run with one tool turn and a final answer builds the GenAI span tr
     be.emit(be.ctx, .single, .stream_begin);
     be.emit(be.ctx, .single, .{ .diag_turn_begin = .{ .trace_id = tid, .depth = 0, .turn = 3 } });
 
-    // chat, tool, turn 1, chat, turn 2, run: children end before parents.
+    // tool, chat, turn 1, chat, turn 2, run: children end before parents.
     try testing.expectEqual(@as(usize, 6), cap.spans.items.len);
     try testing.expectEqualStrings("invoke_agent metacodes", cap.spans.items[5].name);
     const run = cap.get("invoke_agent metacodes");
     const turn1 = cap.get("turn 1");
     const tool = cap.get("execute_tool Bash");
-    const chat1 = &cap.spans.items[0];
+    const chat1 = &cap.spans.items[1];
     try testing.expectEqualStrings("chat claude-x", chat1.name);
     try testing.expect(run.parent == null);
     try testing.expectEqual(run.id, turn1.parent.?);
@@ -1003,4 +1003,32 @@ test "otel: Recorder.backend preserves async wait_notice capability and ignores 
     try testing.expect(be.supports_async_wait_notice);
     be.emit(be.ctx, .single, .{ .wait_notice = .{ .seq = 1, .active = true, .kind = .waiting_head, .elapsed_ms = 20_000 } });
     be.emit(be.ctx, .single, .{ .wait_notice = .{ .seq = 2, .active = false, .kind = .waiting_head, .elapsed_ms = 20_000 } });
+}
+
+test "otel: serial tool calls interleaved with results all join the chat span output" {
+    const a = testing.allocator;
+    var cap: Capture = .{ .gpa = a };
+    defer cap.deinit();
+    const sinks = [_]Sink{cap.sink()};
+    test_clock_ns = 30 * std.time.ns_per_s;
+    var rec = Recorder.init(a, &sinks, .{ .session_id = "s", .model = "m" }, testClock);
+    defer rec.deinit();
+    const be = rec.backend();
+    const tid: [12]u8 = "000000000000".*;
+
+    be.emit(be.ctx, .single, .{ .diag_turn_begin = .{ .trace_id = tid, .depth = 0, .turn = 1 } });
+    be.emit(be.ctx, .single, .{ .diag_model_request = .{ .trace_id = tid, .depth = 0, .turn = 1, .attempt = 0, .elapsed_ms = 20, .outcome = "success" } });
+    be.emit(be.ctx, .single, .{ .tool_start = .{ .id = "tu_1", .name = "Bash", .input = "{\"command\":\"a\"}" } });
+    advance(15);
+    be.emit(be.ctx, .single, .{ .tool_result = .{ .id = "tu_1", .name = "Bash", .input = "{\"command\":\"a\"}", .content = "ok1", .is_error = false, .elapsed_ms = 15 } });
+    be.emit(be.ctx, .single, .{ .tool_start = .{ .id = "tu_2", .name = "Bash", .input = "{\"command\":\"b\"}" } });
+    advance(25);
+    be.emit(be.ctx, .single, .{ .tool_result = .{ .id = "tu_2", .name = "Bash", .input = "{\"command\":\"b\"}", .content = "ok2", .is_error = false, .elapsed_ms = 25 } });
+    be.emit(be.ctx, .single, .{ .diag_tool_stage = .{ .trace_id = tid, .depth = 0, .turn = 1, .tool_calls = 2, .elapsed_ms = 40 } });
+    be.emit(be.ctx, .single, .{ .diag_turn_end = .{ .trace_id = tid, .depth = 0, .turn = 1, .tool_calls = 2 } });
+    be.emit(be.ctx, .single, .{ .diag_run_end = .{ .trace_id = tid, .depth = 0, .turns = 1, .tool_calls = 2, .stop_reason_name = "end_turn" } });
+
+    const chat = cap.get("chat m");
+    try testing.expect(std.mem.indexOf(u8, chat.attrs_json, "\\\"id\\\":\\\"tu_1\\\"") != null);
+    try testing.expect(std.mem.indexOf(u8, chat.attrs_json, "\\\"id\\\":\\\"tu_2\\\"") != null);
 }
