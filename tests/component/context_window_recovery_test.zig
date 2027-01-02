@@ -528,3 +528,516 @@ test "L2 oversized assistant reply: spills full UTF-8 reply to CAS under compact
     defer a.free(stored_blob);
     try std.testing.expectEqualStrings(huge, stored_blob);
 }
+
+const MidstreamCapture = struct {
+    allocator: std.mem.Allocator,
+    auto_compacts: u32 = 0,
+    last_cause: []const u8 = "",
+    retry_notices: u32 = 0,
+    retracted_notices: u32 = 0,
+    last_retry_reason: cc.ui_event.RetryReason = .connection_failed,
+    thinking_discarded_count: u32 = 0,
+    thinking_discarded_bytes: u64 = 0,
+    dispositions: std.ArrayList(cc.output_semantics.Disposition) = .empty,
+    abort_on_stream_done: ?*cc.util_abort.AbortSignal = null,
+    abort_on_auto_compact: ?*cc.util_abort.AbortSignal = null,
+
+    fn deinit(self: *MidstreamCapture) void {
+        self.dispositions.deinit(self.allocator);
+    }
+
+    fn emit(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_backend.CoreEvent) void {
+        const self: *MidstreamCapture = @ptrCast(@alignCast(ctx));
+        switch (ev) {
+            .auto_compact => |c| {
+                self.auto_compacts += 1;
+                self.last_cause = c.cause;
+                if (self.abort_on_auto_compact) |sig| sig.abort(.user_interrupt);
+            },
+            .retry_notice => |r| {
+                self.retry_notices += 1;
+                if (r.retracted_visible_output) self.retracted_notices += 1;
+                self.last_retry_reason = r.reason;
+            },
+            .thinking_discarded => |d| {
+                self.thinking_discarded_count += 1;
+                self.thinking_discarded_bytes += d.bytes;
+            },
+            .output_segment_end => |e| self.dispositions.append(self.allocator, e.disposition) catch {},
+            .stream_done => {
+                if (self.abort_on_stream_done) |sig| sig.abort(.user_interrupt);
+            },
+            else => {},
+        }
+    }
+
+    fn poll(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_event.UiEvent {
+        return null;
+    }
+
+    fn backend(self: *MidstreamCapture) cc.ui_backend.UiBackend {
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
+    }
+};
+
+const RunSaveHook = @typeInfo(@FieldType(cc.agent_loop.Options, "run_save")).optional.child;
+const RunSaveFn = @typeInfo(@FieldType(RunSaveHook, "saveFn")).pointer.child;
+const RunSavePoint = @typeInfo(RunSaveFn).@"fn".params[2].type.?;
+
+const TranscriptRunSave = struct {
+    writer: *cc.transcript.Writer,
+    saved: usize = 0,
+
+    fn save(raw: *anyopaque, conv: *const Conversation, _: RunSavePoint) void {
+        const self: *TranscriptRunSave = @ptrCast(@alignCast(raw));
+        self.writer.flush(conv);
+        self.saved += 1;
+    }
+
+    fn hook(self: *TranscriptRunSave) RunSaveHook {
+        return .{ .ctx = @ptrCast(self), .saveFn = save };
+    }
+};
+
+fn openaiChatTextSse(comptime text: []const u8) []const u8 {
+    return "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" ++ text ++ "\"},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":6}}\n\n" ++
+        "data: [DONE]\n\n";
+}
+
+fn openaiResponsesTextSse(comptime text: []const u8) []const u8 {
+    return "data: {\"type\":\"response.output_text.delta\",\"delta\":\"" ++ text ++ "\"}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"usage\":{\"input_tokens\":40,\"output_tokens\":6}}}\n\n";
+}
+
+fn seedLongConversationWithSignedReasoning(
+    a: std.mem.Allocator,
+    conv: *Conversation,
+    model: []const u8,
+    signed_json: []const u8,
+) !void {
+    const filler = "f" ** 60_000;
+    try conv.appendText(.user, "ORIGINAL_OPENAI_TASK " ++ filler);
+    try conv.appendText(.assistant, "OLD_REPLY_ONE " ++ filler);
+    try conv.appendText(.user, "FOLLOW_UP_ONE " ++ filler);
+    try conv.appendText(.assistant, "OLD_REPLY_TWO " ++ filler);
+    try conv.appendText(.user, "recent question");
+    const blocks = try a.alloc(cc.message.Block, 2);
+    blocks[0] = .{ .reasoning_item = .{
+        .model = try a.dupe(u8, model),
+        .json = try a.dupe(u8, signed_json),
+    } };
+    blocks[1] = .{ .text = try a.dupe(u8, "recent assistant reply") };
+    try conv.append(.{ .role = .assistant, .blocks = blocks });
+    try conv.appendText(.user, "current request");
+}
+
+test "L2 OpenAI mid-stream context recovery: Chat and Responses compact once, discard partial text/thinking/tools/reasoning from transcript, preserve kept signed reasoning, and emit retraction notice once" {
+    const a = std.testing.allocator;
+    const kept_signed = "{\"type\":\"reasoning\",\"id\":\"rs_kept_1\",\"encrypted_content\":\"KEPT_SIGNED_REASONING_PAYLOAD\"}";
+
+    const Case = struct {
+        protocol: cc.types_mod.OpenAIProtocol,
+        model: []const u8,
+        cut_sse: []const u8,
+        summary_sse: []const u8,
+        final_sse: []const u8,
+        expects_retraction_notice: bool,
+        expected_thinking_discarded: u64,
+    };
+
+    const chat_cut_finish =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"CUT_THINKING_FRAGMENT\",\"content\":\"CUT_TEXT_FRAGMENT\",\"tool_calls\":[{\"index\":0,\"id\":\"call_cut\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"file_path\\\":\\\"CUT_TOOL_ARG\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"model_length\"}],\"usage\":{\"prompt_tokens\":95000,\"completion_tokens\":400}}\n\n" ++
+        "data: [DONE]\n\n";
+
+    const chat_cut_error =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"CUT_THINKING_FRAGMENT\",\"content\":\"CUT_TEXT_FRAGMENT\",\"tool_calls\":[{\"index\":0,\"id\":\"call_cut\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"file_path\\\":\\\"CUT_TOOL_ARG\"}}]}}]}\n\n" ++
+        "data: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"prompt is too long: 95000 tokens > 85000 maximum\"}}\n\n";
+
+    const resp_cut_incomplete =
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_cut_bad\",\"encrypted_content\":\"CUT_REASONING_ENCRYPTED\"}}\n\n" ++
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"CUT_TEXT_FRAGMENT\"}\n\n" ++
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_cut\",\"name\":\"Read\"}}\n\n" ++
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"file_path\\\":\\\"CUT_TOOL_ARG\"}\n\n" ++
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"model_length\"},\"usage\":{\"input_tokens\":95000,\"output_tokens\":400}}}\n\n";
+
+    const resp_cut_failed =
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_cut_bad\",\"encrypted_content\":\"CUT_REASONING_ENCRYPTED\"}}\n\n" ++
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"CUT_TEXT_FRAGMENT\"}\n\n" ++
+        "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Input exceeds the context limit (85000 tokens).\"}}}\n\n";
+
+    const resp_silent_incomplete =
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_input_tokens\"},\"usage\":{\"input_tokens\":95000,\"output_tokens\":0}}}\n\n";
+
+    const cases = [_]Case{
+        .{
+            .protocol = .chat_completions,
+            .model = "deepseek-reasoner",
+            .cut_sse = chat_cut_finish,
+            .summary_sse = openaiChatTextSse("OPENAI_SUMMARY_CHAT"),
+            .final_sse = openaiChatTextSse("recovered answer"),
+            .expects_retraction_notice = true,
+            .expected_thinking_discarded = "CUT_THINKING_FRAGMENT".len,
+        },
+        .{
+            .protocol = .chat_completions,
+            .model = "deepseek-reasoner",
+            .cut_sse = chat_cut_error,
+            .summary_sse = openaiChatTextSse("OPENAI_SUMMARY_CHAT_ERR"),
+            .final_sse = openaiChatTextSse("recovered answer"),
+            .expects_retraction_notice = true,
+            .expected_thinking_discarded = "CUT_THINKING_FRAGMENT".len,
+        },
+        .{
+            .protocol = .responses,
+            .model = "gpt-5",
+            .cut_sse = resp_cut_incomplete,
+            .summary_sse = openaiResponsesTextSse("OPENAI_SUMMARY_RESP"),
+            .final_sse = openaiResponsesTextSse("recovered answer"),
+            .expects_retraction_notice = true,
+            .expected_thinking_discarded = 0,
+        },
+        .{
+            .protocol = .responses,
+            .model = "gpt-5",
+            .cut_sse = resp_cut_failed,
+            .summary_sse = openaiResponsesTextSse("OPENAI_SUMMARY_RESP_ERR"),
+            .final_sse = openaiResponsesTextSse("recovered answer"),
+            .expects_retraction_notice = true,
+            .expected_thinking_discarded = 0,
+        },
+        .{
+            .protocol = .responses,
+            .model = "gpt-5",
+            .cut_sse = resp_silent_incomplete,
+            .summary_sse = openaiResponsesTextSse("OPENAI_SUMMARY_SILENT"),
+            .final_sse = openaiResponsesTextSse("recovered answer"),
+            .expects_retraction_notice = false,
+            .expected_thinking_discarded = 0,
+        },
+    };
+
+    for (cases) |case| {
+        context_caps.resetForTest();
+        defer context_caps.resetForTest();
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const tmp_root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+        const sessions_dir = try std.fmt.allocPrint(a, "{s}/sessions", .{tmp_root});
+        defer a.free(sessions_dir);
+        const work_dir = try std.fmt.allocPrint(a, "{s}/work", .{tmp_root});
+        defer a.free(work_dir);
+        try cc.util_fs.mkdirParents(sessions_dir);
+        try cc.util_fs.mkdirParents(work_dir);
+
+        const bodies = [_][]const u8{ case.cut_sse, case.summary_sse, case.final_sse };
+        var srv = try harness.MockServer.startCassette(&bodies, 0);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+
+        _ = context_caps.learnInputCapWith(url, case.model, 90_000, .server_message, .input_limit);
+
+        var io_runtime = @import("platform").signal.threadedIo(a, .{});
+        defer io_runtime.deinit();
+        var client = cc.api_openai.OpenAIClient.init(a, io_runtime.io(), "test-key", case.model, url);
+        defer client.deinit();
+        client.protocol = case.protocol;
+
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try seedLongConversationWithSignedReasoning(a, &conv, case.model, kept_signed);
+
+        const sid = cc.session_id.SessionId.fromSlice("0123456789abcdef01234567").?;
+        var writer = try cc.transcript.Writer.init(a, work_dir, .{ .path = sessions_dir }, case.model, sid);
+        defer writer.deinit();
+        var run_saver = TranscriptRunSave{ .writer = &writer };
+
+        var ledger = cc.output_semantics.Ledger.init(a);
+        defer ledger.deinit();
+        var cap = MidstreamCapture{ .allocator = a };
+        defer cap.deinit();
+        const backend = cap.backend();
+        const perm = cc.permission.createContext(.bypass_permissions, a);
+
+        const result = try cc.agent_loop.run(
+            &conv,
+            client.provider(),
+            &.{},
+            &perm,
+            .{
+                .max_turns = 2,
+                .colorize = false,
+                .auto_compact_keep_recent = 3,
+                .output_ledger = &ledger,
+                .run_save = run_saver.hook(),
+                .artifact_root = writer.dir,
+            },
+            &backend,
+            a,
+        );
+        writer.flush(&conv);
+
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+        try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+        try std.testing.expectEqualStrings("recovered answer", ledger.finalText().?);
+        try std.testing.expectEqual(@as(u32, 1), cap.auto_compacts);
+        try std.testing.expectEqualStrings("context_window_exceeded_recovery", cap.last_cause);
+        try std.testing.expectEqualSlices(
+            cc.output_semantics.Disposition,
+            &.{ .discarded, .final },
+            cap.dispositions.items,
+        );
+
+        const learned_after = context_caps.lookup(url, case.model) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(learned_after.input_cap <= 90_000);
+
+        if (case.expects_retraction_notice) {
+            try std.testing.expectEqual(@as(u32, 1), cap.retry_notices);
+            try std.testing.expectEqual(@as(u32, 1), cap.retracted_notices);
+            try std.testing.expectEqual(cc.ui_event.RetryReason.stream_interrupted, cap.last_retry_reason);
+        } else {
+            try std.testing.expectEqual(@as(u32, 0), cap.retry_notices);
+            try std.testing.expectEqual(@as(u32, 0), cap.retracted_notices);
+        }
+        try std.testing.expectEqual(
+            @as(u32, if (case.expected_thinking_discarded > 0) 1 else 0),
+            cap.thinking_discarded_count,
+        );
+        try std.testing.expectEqual(case.expected_thinking_discarded, cap.thinking_discarded_bytes);
+
+        try std.testing.expectEqualStrings(kept_signed, conv.messages.items[5].blocks[0].reasoning_item.json);
+        const retry_body = (srv.requestAt(2) orelse return error.NoRequestCaptured).body();
+        if (case.protocol == .responses) {
+            try std.testing.expect(std.mem.indexOf(u8, retry_body, "KEPT_SIGNED_REASONING_PAYLOAD") != null);
+        }
+        if (case.expects_retraction_notice) {
+            try std.testing.expect(std.mem.indexOf(u8, retry_body, cc.agent_loop.RESTART_AFTER_STREAM_CUT) != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, retry_body, cc.agent_loop.RESTART_AFTER_STREAM_CUT) == null);
+        }
+
+        for ([_][]const u8{
+            "CUT_TEXT_FRAGMENT",
+            "CUT_THINKING_FRAGMENT",
+            "CUT_TOOL_ARG",
+            "CUT_REASONING_ENCRYPTED",
+        }) |forbidden| {
+            try std.testing.expect(std.mem.indexOf(u8, retry_body, forbidden) == null);
+            for (conv.messages.items) |m| {
+                for (m.blocks) |b| switch (b) {
+                    .text => |t| try std.testing.expect(std.mem.indexOf(u8, t, forbidden) == null),
+                    .thinking => |t| try std.testing.expect(std.mem.indexOf(u8, t, forbidden) == null),
+                    .tool_use => |tu| try std.testing.expect(std.mem.indexOf(u8, tu.input, forbidden) == null),
+                    .reasoning_item => |ri| try std.testing.expect(std.mem.indexOf(u8, ri.json, forbidden) == null),
+                    else => {},
+                };
+            }
+        }
+
+        const transcript_path = try std.fmt.allocPrint(a, "{s}/transcript.jsonl", .{writer.dir});
+        defer a.free(transcript_path);
+        const transcript_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, a, .limited(4 * 1024 * 1024));
+        defer a.free(transcript_bytes);
+        for ([_][]const u8{
+            "CUT_TEXT_FRAGMENT",
+            "CUT_THINKING_FRAGMENT",
+            "CUT_TOOL_ARG",
+            "CUT_REASONING_ENCRYPTED",
+        }) |forbidden| {
+            try std.testing.expect(std.mem.indexOf(u8, transcript_bytes, forbidden) == null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, transcript_bytes, "recovered answer") != null);
+    }
+}
+
+test "L2 OpenAI mid-stream context recovery: second context overflow after compaction stops immediately at api_error without a second compaction" {
+    const a = std.testing.allocator;
+    const kept_signed = "{\"type\":\"reasoning\",\"id\":\"rs_kept_cb\",\"encrypted_content\":\"KEPT_SIGNED_CB\"}";
+    const cut_sse =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"CUT_ATTEMPT\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"model_length\"}],\"usage\":{\"prompt_tokens\":90000,\"completion_tokens\":20}}\n\n" ++
+        "data: [DONE]\n\n";
+
+    for ([_]bool{ false, true }) |with_control| {
+        context_caps.resetForTest();
+        defer context_caps.resetForTest();
+
+        const bodies = [_][]const u8{ cut_sse, openaiChatTextSse("SUMMARY_ONCE"), cut_sse };
+        var srv = try harness.MockServer.startCassette(&bodies, 0);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+
+        var io_runtime = @import("platform").signal.threadedIo(a, .{});
+        defer io_runtime.deinit();
+        var client = cc.api_openai.OpenAIClient.init(a, io_runtime.io(), "test-key", "gpt-4o", url);
+        defer client.deinit();
+
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try seedLongConversationWithSignedReasoning(a, &conv, "gpt-4o", kept_signed);
+
+        var recorder = cc.compaction_control.Recorder{};
+        var ledger = cc.output_semantics.Ledger.init(a);
+        defer ledger.deinit();
+        var cap = MidstreamCapture{ .allocator = a };
+        defer cap.deinit();
+        const backend = cap.backend();
+        const perm = cc.permission.createContext(.bypass_permissions, a);
+
+        const result = try cc.agent_loop.run(
+            &conv,
+            client.provider(),
+            &.{},
+            &perm,
+            .{
+                .max_turns = 2,
+                .colorize = false,
+                .auto_compact_keep_recent = 3,
+                .output_ledger = &ledger,
+                .compaction_control = if (with_control) recorder.control() else null,
+            },
+            &backend,
+            a,
+        );
+
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, result.stop_reason);
+        try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+        try std.testing.expectEqual(@as(u32, 1), cap.auto_compacts);
+        try std.testing.expectEqual(@as(u32, 1), cap.retracted_notices);
+        try std.testing.expect(ledger.finalText() == null);
+    }
+}
+
+test "L2 OpenAI mid-stream context recovery: user abort before compaction or right after compaction stops immediately with zero extra requests" {
+    const a = std.testing.allocator;
+    const kept_signed = "{\"type\":\"reasoning\",\"id\":\"rs_kept_abort\",\"encrypted_content\":\"KEPT_SIGNED_ABORT\"}";
+    const cut_sse =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"PARTIAL_VISIBLE\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"model_length\"}],\"usage\":{\"prompt_tokens\":90000,\"completion_tokens\":20}}\n\n" ++
+        "data: [DONE]\n\n";
+
+    const BoundaryCounter = struct {
+        provider_before: u32 = 0,
+        fn emit(raw: *anyopaque, event: cc.execution_effect.BoundaryEvent) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .before => |op| if (op == .provider_request) {
+                    self.provider_before += 1;
+                },
+                .after => {},
+            }
+            return true;
+        }
+        fn boundary(self: *@This()) cc.execution_effect.Boundary {
+            return .{ .ctx = @ptrCast(self), .emitFn = emit };
+        }
+    };
+
+    {
+        context_caps.resetForTest();
+        defer context_caps.resetForTest();
+
+        const bodies = [_][]const u8{ cut_sse, openaiChatTextSse("UNEXPECTED_SUMMARY") };
+        var srv = try harness.MockServer.startCassette(&bodies, 0);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+
+        var io_runtime = @import("platform").signal.threadedIo(a, .{});
+        defer io_runtime.deinit();
+        var client = cc.api_openai.OpenAIClient.init(a, io_runtime.io(), "test-key", "gpt-4o", url);
+        defer client.deinit();
+
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try seedLongConversationWithSignedReasoning(a, &conv, "gpt-4o", kept_signed);
+
+        var abort = cc.util_abort.AbortSignal.init();
+        var counter = BoundaryCounter{};
+        var cap = MidstreamCapture{ .allocator = a, .abort_on_stream_done = &abort };
+        defer cap.deinit();
+        const backend = cap.backend();
+        const perm = cc.permission.createContext(.bypass_permissions, a);
+
+        const result = try cc.agent_loop.run(
+            &conv,
+            client.provider(),
+            &.{},
+            &perm,
+            .{
+                .max_turns = 2,
+                .colorize = false,
+                .auto_compact_keep_recent = 3,
+                .abort = &abort,
+                .execution_boundary = counter.boundary(),
+            },
+            &backend,
+            a,
+        );
+
+        try std.testing.expectEqual(cc.agent_loop.StopReason.aborted, result.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        try std.testing.expectEqual(@as(u32, 0), cap.auto_compacts);
+        try std.testing.expectEqual(@as(u32, 1), counter.provider_before);
+        try std.testing.expectEqualSlices(cc.output_semantics.Disposition, &.{.partial}, cap.dispositions.items);
+    }
+
+    {
+        context_caps.resetForTest();
+        defer context_caps.resetForTest();
+
+        const bodies = [_][]const u8{ cut_sse, openaiChatTextSse("SUMMARY_DONE"), openaiChatTextSse("UNEXPECTED_RETRY") };
+        var srv = try harness.MockServer.startCassette(&bodies, 0);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+
+        var io_runtime = @import("platform").signal.threadedIo(a, .{});
+        defer io_runtime.deinit();
+        var client = cc.api_openai.OpenAIClient.init(a, io_runtime.io(), "test-key", "gpt-4o", url);
+        defer client.deinit();
+
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try seedLongConversationWithSignedReasoning(a, &conv, "gpt-4o", kept_signed);
+
+        var abort = cc.util_abort.AbortSignal.init();
+        var counter = BoundaryCounter{};
+        var cap = MidstreamCapture{ .allocator = a, .abort_on_auto_compact = &abort };
+        defer cap.deinit();
+        const backend = cap.backend();
+        const perm = cc.permission.createContext(.bypass_permissions, a);
+
+        const result = try cc.agent_loop.run(
+            &conv,
+            client.provider(),
+            &.{},
+            &perm,
+            .{
+                .max_turns = 2,
+                .colorize = false,
+                .auto_compact_keep_recent = 3,
+                .abort = &abort,
+                .execution_boundary = counter.boundary(),
+            },
+            &backend,
+            a,
+        );
+
+        try std.testing.expectEqual(cc.agent_loop.StopReason.aborted, result.stop_reason);
+        try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+        try std.testing.expectEqual(@as(u32, 1), cap.auto_compacts);
+        try std.testing.expectEqual(@as(u32, 0), cap.retry_notices);
+        try std.testing.expectEqual(@as(u32, 1), counter.provider_before);
+        for (conv.messages.items) |m| {
+            for (m.blocks) |b| if (b == .text) {
+                try std.testing.expect(std.mem.indexOf(u8, b.text, cc.agent_loop.RESTART_AFTER_STREAM_CUT) == null);
+            };
+        }
+    }
+}

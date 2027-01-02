@@ -4290,6 +4290,15 @@ const TurnDriver = struct {
                 turn_stop_reason = .tool_use;
                 break :request_recovery;
             }
+            if (opts.abort) |a| {
+                if (a.isAborted()) {
+                    return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{
+                        .stop_reason = stopReasonForAbort(opts.abort),
+                        .turns = turns,
+                        .tool_calls = total_tool_calls,
+                    });
+                }
+            }
             // A stream may have sent usage before it failed. Reissues must
             // respect the same dollar cap as the next logical turn.
             if (opts.cost_budget_usd) |budget| {
@@ -4640,6 +4649,16 @@ const TurnDriver = struct {
                         .owner_terminal => return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }),
                     },
                     error.ContextWindowExceeded => {
+                        if (opts.abort) |a| {
+                            if (a.isAborted()) {
+                                return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{
+                                    .stop_reason = stopReasonForAbort(opts.abort),
+                                    .turns = turns,
+                                    .tool_calls = total_tool_calls,
+                                });
+                            }
+                        }
+                        wait_watch.stop();
                         if (recoverContextWindowExceeded(.{
                             .conversation = conversation,
                             .provider = provider,
@@ -4757,13 +4776,14 @@ const TurnDriver = struct {
             // Only connection-shaped failures qualify for STREAM_RETRIES_PER_REQUEST.
             var stream_failure: ?anyerror = null;
             var stream_context_window_exceeded = false;
+            turn_stop_reason = .unknown;
             var response_usage = @import("cache_break.zig").ResponseUsage{};
             var ledger_outcome: []const u8 = "failed";
             // The defer is declared after stream.deinit above, so it runs
             // first and can still read the handle's server request id. It is
             // deliberately scoped to this accepted gateway request.
             defer if (opts.metask_ledger_protocol) |protocol| {
-                const report_usage = response_usage.reported and !stream_error and !aborted_during_stream;
+                const report_usage = response_usage.reported and !stream_error and !aborted_during_stream and turn_stop_reason != .context_window_exceeded;
                 const input_tokens: u64 = if (report_usage) response_usage.input_tokens else 0;
                 const output_tokens: u64 = if (report_usage) response_usage.output_tokens else 0;
                 const cache_read_tokens: u64 = if (report_usage) response_usage.cache_read_tokens else 0;
@@ -4977,6 +4997,9 @@ const TurnDriver = struct {
                 }
             }
 
+            turn_stop_reason = stream.stopReason();
+            const context_window_exceeded = stream_context_window_exceeded or turn_stop_reason == .context_window_exceeded;
+
             const provider_metering: execution_effect.Metering = if (response_usage.reported)
                 .{ .known = .{
                     .input_tokens = response_usage.input_tokens,
@@ -4988,7 +5011,7 @@ const TurnDriver = struct {
                 .unknown;
             const provider_outcome: execution_effect.ProviderAttemptOutcome = if (aborted_during_stream)
                 .aborted
-            else if (stream_context_window_exceeded)
+            else if (context_window_exceeded)
                 .context_window_exceeded
             else if (stream_error)
                 .stream_error
@@ -4999,7 +5022,7 @@ const TurnDriver = struct {
                 counters.saw_successful_provider_response = true;
                 if (!response_usage.reported) counters.usage_unknown = true;
             }
-            ledger_outcome = if (aborted_during_stream) "client_disconnect" else if (stream_error) "failed" else "completed";
+            ledger_outcome = if (aborted_during_stream) "client_disconnect" else if (stream_error or context_window_exceeded) "failed" else "completed";
             if (!retry_ui.finishAttempt(provider_outcome, provider_metering))
                 return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
 
@@ -5007,7 +5030,7 @@ const TurnDriver = struct {
             // 两个请求。只在成功收完整条响应后更新 token anchor 和 cache detector；否则
             // preliminary zero usage 会把每个 warm request 误报成 cache break，partial error
             // 也会污染下一轮基线。
-            if (!aborted_during_stream and !stream_error and response_usage.has_metering) {
+            if (!aborted_during_stream and !stream_error and !context_window_exceeded and response_usage.has_metering) {
                 conversation.setUsageAnchor(@intCast(response_usage.promptTokens()));
                 // An accepted prompt is a measurement too: a stated cap below it
                 // was wrong (forget it), an observed bound below it was low (raise it).
@@ -5035,7 +5058,7 @@ const TurnDriver = struct {
                 .elapsed_ms = elapsedSinceNs(model_request_started_ns),
                 .outcome = if (aborted_during_stream)
                     "aborted"
-                else if (stream_context_window_exceeded)
+                else if (context_window_exceeded)
                     "context_window_exceeded"
                 else if (stream_error)
                     "stream_error"
@@ -5044,9 +5067,6 @@ const TurnDriver = struct {
             } });
             // 闭颜色括号 + 尾换行由 backend 决定(colorize ? "\x1b[0m\n" : "\n")。
             backend.emitEvent(sess, .stream_done);
-
-            // 抓本轮 API 报告的 stop_reason(stream.deinit 前读;defer 在 turn 末才执行)
-            turn_stop_reason = stream.stopReason();
 
             log.infoId("agent", rid, "stream finished text_bytes={d} tool_uses={d} aborted={} err={}", .{
                 assistant_text.items.len,
@@ -5109,7 +5129,9 @@ const TurnDriver = struct {
                 ) };
             }
 
-            if (aborted_during_stream) {
+            const aborted_before_context_recovery = context_window_exceeded and
+                (if (opts.abort) |a| a.isAborted() else false);
+            if (aborted_during_stream or aborted_before_context_recovery) {
                 settleCandidate(
                     opts.response_observer,
                     &candidate_open,
@@ -5137,8 +5159,6 @@ const TurnDriver = struct {
 
             // Stream error：不把残缺的 assistant_text / tool_uses commit 到 conversation
             // 否则下一轮会把残片作为 context 导致模型"续写"残片。
-            // context-window-exceeded 若发生在任何 assistant payload 之前，可以安全删老
-            // history 并重开同一 turn；一旦已经流出内容，就不能假装 UI 可回滚。
             if (stream_error) {
                 settleCandidate(
                     opts.response_observer,
@@ -5151,7 +5171,6 @@ const TurnDriver = struct {
                 output_channel.close(.discarded, assistant_text.items);
                 // The segment this attempt's text and thinking belonged to.
                 const discarded_segment = output_channel.last_closed;
-                const can_recover_context_error = stream_context_window_exceeded and !draft.hasSubstantiveOutput();
                 const showed_output = draft.hasVisibleOutput();
                 const retracted_visible_output = draft.text.items.len != 0 or draft.thinking.items.len != 0;
                 // The connection gave no answer at all (isSilentRetryFailure).
@@ -5174,7 +5193,11 @@ const TurnDriver = struct {
                     model_error.restoreHeldFailure();
                     return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls });
                 }
-                if (can_recover_context_error) {
+                if (stream_context_window_exceeded) {
+                    if (tool_executed) {
+                        return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls });
+                    }
+                    wait_watch.stop();
                     if (recoverContextWindowExceeded(.{
                         .conversation = conversation,
                         .provider = provider,
@@ -5204,9 +5227,30 @@ const TurnDriver = struct {
                         .goal_meter = opts.goal_meter,
                         .control = opts.compaction_control,
                         .artifact_root = opts.artifact_root,
+                        .learn_observed_cap = !showed_output and !tool_call_started,
                     })) |stop_reason| {
                         return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns + 1, .tool_calls = total_tool_calls });
                     }
+                    if (showed_output and !stream_cut_nudged) {
+                        stream_cut_nudged = true;
+                        try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
+                    }
+                    if (retracted_visible_output) {
+                        announceRetractedAttempt(
+                            backend,
+                            sess,
+                            discarded_segment,
+                            thinking_bytes,
+                            1,
+                            2,
+                            2,
+                            0,
+                            0,
+                            true,
+                            .stream_interrupted,
+                        );
+                    }
+                    model_error.clearFailure();
                     continue :request_recovery;
                 }
                 const unexpected_html = if (stream_failure) |failure| failure == error.UnexpectedHtmlResponse else false;
@@ -5334,6 +5378,111 @@ const TurnDriver = struct {
             const malformed_unexplained_stop = turn_stop_reason == .unknown and repaired_calls.items.len != 0;
             if (malformed_unexplained_stop) turn_stop_reason = .malformed_tool_call;
             if (turn_stop_reason.isAbnormalTerminal()) {
+                if (turn_stop_reason == .context_window_exceeded and prefetch.entries.items.len == 0) {
+                    wait_watch.stop();
+                    const recovery_numbers: error_class.ContextWindowNumbers = blk: {
+                        const from_frame = stream.contextWindowNumbers();
+                        if (!from_frame.isEmpty()) break :blk from_frame;
+                        const from_provider = provider.lastContextWindowNumbers();
+                        if (!from_provider.isEmpty()) break :blk from_provider;
+                        if (response_usage.has_metering) break :blk .{ .input_actual = response_usage.promptTokens() };
+                        break :blk .{};
+                    };
+                    if (recoverContextWindowExceeded(.{
+                        .conversation = conversation,
+                        .provider = provider,
+                        .system_prompt = effective_system_prompt,
+                        .inject_user_context = opts.inject_user_context,
+                        .synthetic_user_input = synthetic_user_input,
+                        .tool_defs = provider_tool_defs,
+                        .model_override = opts.model_override,
+                        .numbers = recovery_numbers,
+                        .keep_recent = opts.auto_compact_keep_recent,
+                        .backend = backend,
+                        .sess = sess,
+                        .trace_id = trace_id,
+                        .depth = depth,
+                        .state = &context_recovery,
+                        .turn_number = turns + 1,
+                        .context_warning_emitted = &context_warning_emitted,
+                        .allocator = allocator,
+                        .tasks = opts.tasks,
+                        .hookset = permission_ctx.hooks,
+                        .summary_reserve_tokens = &compact_summary_reserve_tokens,
+                        .request_gate = opts.request_gate,
+                        .abort = opts.abort,
+                        .goal_meter = opts.goal_meter,
+                        .control = opts.compaction_control,
+                        .artifact_root = opts.artifact_root,
+                        .learn_observed_cap = false,
+                    })) |stop_reason| {
+                        if (stop_reason != .api_error) {
+                            settleCandidate(
+                                opts.response_observer,
+                                &candidate_open,
+                                candidate,
+                                .{ .discarded = if (stop_reason == .aborted) .aborted else .stream_error },
+                            );
+                            output_channel.close(.partial, assistant_text.items);
+                            prefetch.joinAll();
+                            if (stop_reason == .aborted) {
+                                if (try draft.finishPartialText()) |blocks_slice| {
+                                    var blocks_owned = true;
+                                    errdefer if (blocks_owned) {
+                                        for (blocks_slice) |b| b.deinit(allocator);
+                                        allocator.free(blocks_slice);
+                                    };
+                                    try conversation.append(.{ .role = .assistant, .blocks = blocks_slice });
+                                    blocks_owned = false;
+                                }
+                            } else {
+                                draft.clear();
+                            }
+                            visible_model_text_bytes = 0;
+                            return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{
+                                .stop_reason = stop_reason,
+                                .turns = turns + 1,
+                                .tool_calls = total_tool_calls,
+                            });
+                        }
+                    } else {
+                        settleCandidate(
+                            opts.response_observer,
+                            &candidate_open,
+                            candidate,
+                            .{ .discarded = .stream_error },
+                        );
+                        output_channel.close(.discarded, assistant_text.items);
+                        const discarded_segment = output_channel.last_closed;
+                        const showed_output = draft.hasVisibleOutput();
+                        const retracted_visible_output = draft.text.items.len != 0 or draft.thinking.items.len != 0;
+                        const thinking_bytes: u64 = draft.thinking.items.len;
+                        prefetch.joinAll();
+                        draft.clear();
+                        visible_model_text_bytes = 0;
+                        if (showed_output and !stream_cut_nudged) {
+                            stream_cut_nudged = true;
+                            try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
+                        }
+                        if (retracted_visible_output) {
+                            announceRetractedAttempt(
+                                backend,
+                                sess,
+                                discarded_segment,
+                                thinking_bytes,
+                                1,
+                                2,
+                                2,
+                                0,
+                                0,
+                                true,
+                                .stream_interrupted,
+                            );
+                        }
+                        model_error.clearFailure();
+                        continue :request_recovery;
+                    }
+                }
                 const retry_malformed_call = turn_stop_reason == .malformed_tool_call and
                     !malformed_unexplained_stop and
                     malformed_call_retries < 1 and
@@ -7810,6 +7959,7 @@ const ContextRecoveryState = struct {
     cap: usize,
     /// Compaction retries spent this turn (see CONTEXT_RECOVERY_COMPACT_RETRIES).
     compact_retries: u32 = 0,
+    compacted: bool = false,
 };
 
 /// How many times one turn may answer a rejection with a summary compaction
@@ -7848,6 +7998,7 @@ const RecoveryArgs = struct {
     /// rewrite durable history outside the guarded commit.
     control: ?compaction_control.Control = null,
     artifact_root: []const u8 = "",
+    learn_observed_cap: bool = true,
 };
 
 /// The server rejected the pending request as too large. Turn that into a
@@ -7868,6 +8019,7 @@ const RecoveryArgs = struct {
 /// messages shaved per turn, the prompt cache broken every turn, and the
 /// original task statement dropped with no summary.
 fn recoverContextWindowExceeded(args: RecoveryArgs) ?StopReason {
+    if (args.abort) |a| if (a.isAborted()) return stopReasonForAbort(args.abort);
     const st = args.state;
     st.attempts += 1;
     if (st.attempts > st.cap) {
@@ -7898,7 +8050,10 @@ fn recoverContextWindowExceeded(args: RecoveryArgs) ?StopReason {
         .{ .window = .{ .tokens = window, .output_tokens = assumed_completion } }
     else
         .{ .observed_with = assumed_completion };
-    const learn = context_caps.learnInputCapWith(endpoint, model, input_cap, source, basis);
+    const learn: context_caps.LearnOutcome = if (server_cap != null or args.learn_observed_cap)
+        context_caps.learnInputCapWith(endpoint, model, input_cap, source, basis)
+    else
+        .unchanged;
     const pressure = pressureFor(provider, args.model_override, null, local_estimate);
     log.warn("agent", "context window exceeded turn={d} attempt={d} model={s} server_limit={?d} server_actual={?d} input_cap={d} cap_source={s} learn={s} anchor={?d} local_estimate={d} catalog_effective={d} effective={d} auto_threshold={d}", .{
         args.turn_number,
@@ -7957,8 +8112,12 @@ fn recoverContextWindowExceeded(args: RecoveryArgs) ?StopReason {
             noteUnrecoveredContextWindow(args.abort);
             return .api_error;
         };
+        if (args.abort) |a| if (a.isAborted()) return stopReasonForAbort(args.abort);
         switch (outcome) {
-            .compacted => return null,
+            .compacted => {
+                st.compacted = true;
+                return null;
+            },
             // Cancelled, or the durable-state owner refused the replacement
             // and recorded its own terminal: not a context-window failure.
             .aborted => return stopReasonForAbort(args.abort),
@@ -7974,12 +8133,32 @@ fn recoverContextWindowExceeded(args: RecoveryArgs) ?StopReason {
         }
     }
 
+    if (args.abort) |a| if (a.isAborted()) return stopReasonForAbort(args.abort);
+    if (st.compacted) {
+        log.err("agent", "context-window recovery exhausted turn={d}: request still exceeds window after summary compaction", .{args.turn_number});
+        noteUnrecoveredContextWindow(args.abort);
+        return .api_error;
+    }
+
     // A durable-state owner keeps history behind its guarded commit: no trim.
     // The rejection stands, bounded at one compaction per turn (issue #430).
     if (args.control != null) {
         log.err("agent", "context-window recovery exhausted turn={d}: compaction could not make the request fit and trimming is disabled for durable state", .{args.turn_number});
         noteUnrecoveredContextWindow(args.abort);
         return .api_error;
+    }
+
+    var trailing_host: usize = 0;
+    {
+        const active = conversation.activeMessages();
+        var idx = active.len;
+        while (idx > 0 and active[idx - 1].origin == .host) : (idx -= 1) {
+            trailing_host += 1;
+        }
+        if (active.len <= 1 + trailing_host) {
+            log.err("agent", "context-window recovery impossible turn={d} active_msgs={d}", .{ args.turn_number, active.len });
+            return .api_error;
+        }
     }
 
     // 4. Last resort: shave the oldest pair. Invalidate the anchor first so
@@ -8343,6 +8522,7 @@ fn runAutoCompactControlled(
     // kernel's own reduction of its preview still does (issue #430).
     const in_place_reduction = control == null;
     if (in_place_reduction and !forced and !durable_pressure and request_tokens_before > micro_threshold and request_tokens_before <= auto_threshold) {
+        if (abort) |sig| if (sig.isAborted()) return .aborted;
         var reduced = result_projection.microcompactToolResultsByRecentResults(conversation, conversation_mod.DEFAULT_RECENT_TOOL_RESULTS_TO_KEEP);
         // Clearing deliberately preserves the most recent results, and skips
         // anything whose artifact envelope is its only recovery capability.
@@ -8380,6 +8560,7 @@ fn runAutoCompactControlled(
     defer if (controlled_truncation) |*prep| prep.deinit(allocator);
 
     if (forced or durable_pressure or request_tokens_before >= auto_threshold) {
+        if (abort) |sig| if (sig.isAborted()) return .aborted;
         const eff_keep_recent_for_reply = forcedAutoCompactKeep() orelse keep_recent;
         const per_item_bytes = conversation_mod.toolResultContextBytes(provider.maxInputTokensFor(model_override));
         if (control != null) {
@@ -8413,6 +8594,7 @@ fn runAutoCompactControlled(
     }
 
     if (forced or durable_pressure or request_tokens_before >= auto_threshold) {
+        if (abort) |signal| if (signal.isAborted()) return .aborted;
         if (hookset) |hs| if (hs.hasPreCompact()) {
             const pre_json = buildPreCompactStdin(allocator, trigger_cause, conversation.activeMessages().len, request_tokens_before) catch null;
             if (pre_json) |pj| {
@@ -8450,6 +8632,7 @@ fn runAutoCompactControlled(
                 return blockedByContext(provider, model_override, pressure, outcome, trigger_cause, abort);
             }
             if (durable_pressure and outcome != .compacted) if (control) |c| c.settle(.durable_capacity, .nothing_to_compact);
+            if (abort) |signal| if (signal.isAborted()) return .aborted;
             if (forced or durable_recovery) return outcome;
             return blockedByContext(provider, model_override, pressure, outcome, trigger_cause, abort);
         }
@@ -8683,6 +8866,7 @@ fn runAutoCompactControlled(
                 } });
                 if (report.outcome == .degraded) emitSummaryFallbackNotice(allocator, backend, sess, report.summary_failure);
                 outcome = .compacted;
+                if (signal.isAborted()) return .aborted;
                 request_tokens_before = report.after_tokens;
                 pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
             },
@@ -8690,6 +8874,7 @@ fn runAutoCompactControlled(
     }
 
     if (pressure.isAtBlockingLimit()) {
+        if (abort) |sig| if (sig.isAborted()) return .aborted;
         if (in_place_reduction) {
             var reduced = result_projection.microcompactToolResultsByRecentResults(conversation, 0);
             // Same rationale as the stale-result valve above, and it matters more
@@ -13735,6 +13920,187 @@ test "a call whose arguments arrived cut is not prefetched before the stream say
         const result = try run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .read_state = &reads }, &backend, a);
         try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
         try std.testing.expectEqual(whole, reads.get(path) != null);
+    }
+}
+
+test "mid-stream context overflow recovers before any tool executes and refuses replay once a prefetched tool ran" {
+    context_caps.resetForTest();
+    defer context_caps.resetForTest();
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "prefetched.txt", .data = "prefetched line\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPathFile(std.testing.io, ".", &root_buf)]);
+    const path = try std.fmt.allocPrint(a, "{s}/prefetched.txt", .{root});
+    defer a.free(path);
+    var input_buf: std.ArrayList(u8) = .empty;
+    defer input_buf.deinit(a);
+    try input_buf.appendSlice(a, "{\"file_path\":");
+    try util_json.serializeString(path, &input_buf, a);
+    try input_buf.append(a, '}');
+
+    const PrefetchOverflowFake = struct {
+        allocator: std.mem.Allocator,
+        emit_tool: bool,
+        use_stream_error: bool,
+        tool_input: []const u8,
+        reads: *ReadState,
+        read_path: []const u8,
+        sends: u32 = 0,
+        summary_sends: u32 = 0,
+        attempt: u32 = 0,
+        step: u8 = 0,
+        is_summary: bool = false,
+        rid: log.RequestId = undefined,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self = state(ctx);
+            defer self.step += 1;
+            if (self.is_summary) {
+                return switch (self.step) {
+                    0 => .{ .text = try self.allocator.dupe(u8, "COMPACTED_SUMMARY") },
+                    1 => .{ .done = {} },
+                    else => null,
+                };
+            }
+            if (self.attempt == 1) {
+                if (self.step == 0) {
+                    return .{ .text = try self.allocator.dupe(u8, "PARTIAL_CUT") };
+                }
+                if (self.emit_tool and self.step == 1) {
+                    const id = try self.allocator.dupe(u8, "call_pref");
+                    errdefer self.allocator.free(id);
+                    const name = try self.allocator.dupe(u8, "Read");
+                    errdefer self.allocator.free(name);
+                    return .{ .tool_use_start = .{
+                        .id = id,
+                        .name = name,
+                        .input_json = try self.allocator.dupe(u8, self.tool_input),
+                    } };
+                }
+                if (self.emit_tool) {
+                    var spins: usize = 0;
+                    while (self.reads.get(self.read_path) == null and spins < 1000) : (spins += 1) {
+                        util_time.sleepMs(2);
+                    }
+                }
+                if (self.use_stream_error) return error.ContextWindowExceeded;
+                model_error.noteAbnormalStop(.context_window, "model_length", "");
+                return null;
+            }
+            return switch (self.step) {
+                0 => .{ .text = try self.allocator.dupe(u8, "RECOVERED_OK") },
+                1 => .{ .done = {} },
+                else => null,
+            };
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(ctx: *anyopaque) api_stream.StopReason {
+            const self = state(ctx);
+            if (self.is_summary or self.attempt > 1) return .end_turn;
+            return if (self.use_stream_error) .unknown else .context_window_exceeded;
+        }
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            return state(ctx).rid;
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, system: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            const self = state(ctx);
+            self.sends += 1;
+            self.step = 0;
+            self.rid = log.genRequestId();
+            self.is_summary = if (system) |s| std.mem.eql(u8, s, @import("compact_summary.zig").defaultSystemPrompt()) else false;
+            if (self.is_summary) {
+                self.summary_sends += 1;
+            } else {
+                self.attempt += 1;
+            }
+            return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+        }
+        fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "prefetch-overflow-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = maxTokens, .maxInputTokensFn = maxInputTokens, .reasoningEffortFn = reasoningEffort, .supportsFn = supports };
+        }
+    };
+
+    const defs = try tools_mod.toToolDefinitions(a);
+    defer a.free(defs);
+    const filler = "f" ** 60_000;
+
+    for ([_]bool{ false, true }) |use_stream_error| {
+        for ([_]bool{ false, true }) |emit_tool| {
+            context_caps.resetForTest();
+            var conversation = Conversation.init(a);
+            defer conversation.deinit();
+            try conversation.appendText(.user, "task " ++ filler);
+            try conversation.appendText(.assistant, "reply " ++ filler);
+            try conversation.appendText(.user, "follow " ++ filler);
+            try conversation.appendText(.assistant, "reply2 " ++ filler);
+            try conversation.appendText(.user, "answer now");
+
+            var reads = ReadState.init(a);
+            defer reads.deinit();
+            var fake = PrefetchOverflowFake{
+                .allocator = a,
+                .emit_tool = emit_tool,
+                .use_stream_error = use_stream_error,
+                .tool_input = input_buf.items,
+                .reads = &reads,
+                .read_path = path,
+            };
+            var ledger = output_semantics.Ledger.init(a);
+            defer ledger.deinit();
+            var segments = CandidateSegments{ .allocator = a };
+            defer segments.deinit();
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
+            const perm = permission_mod.createContext(.bypass_permissions, a);
+            const result = try run(&conversation, fake.provider(), defs, &perm, .{
+                .max_turns = 2,
+                .colorize = false,
+                .cwd_abs = root,
+                .home_dir = root,
+                .read_state = &reads,
+                .output_ledger = &ledger,
+                .auto_compact_keep_recent = 1,
+                .max_stream_turn_retries = 2,
+            }, &backend, a);
+
+            if (emit_tool) {
+                try std.testing.expect(reads.get(path) != null);
+                try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+                try std.testing.expectEqual(@as(u32, 1), fake.sends);
+                try std.testing.expectEqual(@as(u32, 0), fake.summary_sends);
+            } else {
+                try std.testing.expect(reads.get(path) == null);
+                try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+                try std.testing.expectEqual(@as(u32, 3), fake.sends);
+                try std.testing.expectEqual(@as(u32, 1), fake.summary_sends);
+                try std.testing.expectEqualStrings("RECOVERED_OK", ledger.finalText().?);
+            }
+        }
     }
 }
 
