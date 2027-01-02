@@ -208,11 +208,86 @@ async function runWorker({ scenario, workspace, baseUrl, phase, sab }) {
   assert.fail(`${scenario} returned before termination`);
 }
 
+const WIN32_THREAD_COUNT_PY = [
+  'import ctypes, sys',
+  'from ctypes import wintypes',
+  'TH32CS_SNAPTHREAD = 0x00000004',
+  'INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value',
+  'class THREADENTRY32(ctypes.Structure):',
+  '    _fields_ = [',
+  "        ('dwSize', wintypes.DWORD),",
+  "        ('cntUsage', wintypes.DWORD),",
+  "        ('th32ThreadID', wintypes.DWORD),",
+  "        ('th32OwnerProcessID', wintypes.DWORD),",
+  "        ('tpBasePri', wintypes.LONG),",
+  "        ('tpDeltaPri', wintypes.LONG),",
+  "        ('dwFlags', wintypes.DWORD),",
+  '    ]',
+  "kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)",
+  'CreateToolhelp32Snapshot = kernel32.CreateToolhelp32Snapshot',
+  'CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]',
+  'CreateToolhelp32Snapshot.restype = wintypes.HANDLE',
+  'Thread32First = kernel32.Thread32First',
+  'Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(THREADENTRY32)]',
+  'Thread32First.restype = wintypes.BOOL',
+  'Thread32Next = kernel32.Thread32Next',
+  'Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(THREADENTRY32)]',
+  'Thread32Next.restype = wintypes.BOOL',
+  'CloseHandle = kernel32.CloseHandle',
+  'CloseHandle.argtypes = [wintypes.HANDLE]',
+  'CloseHandle.restype = wintypes.BOOL',
+  'pid = int(sys.argv[1])',
+  'snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)',
+  'if snap is None or snap == INVALID_HANDLE_VALUE:',
+  '    sys.exit(1)',
+  'try:',
+  '    entry = THREADENTRY32()',
+  '    entry.dwSize = ctypes.sizeof(THREADENTRY32)',
+  '    if not Thread32First(snap, ctypes.byref(entry)):',
+  '        sys.exit(1)',
+  '    count = 0',
+  '    while True:',
+  '        if entry.th32OwnerProcessID == pid:',
+  '            count += 1',
+  '        entry.dwSize = ctypes.sizeof(THREADENTRY32)',
+  '        ctypes.set_last_error(0)',
+  '        if not Thread32Next(snap, ctypes.byref(entry)):',
+  '            if ctypes.get_last_error() not in (0, 18):',
+  '                sys.exit(1)',
+  '            break',
+  '    if count <= 0:',
+  '        sys.exit(1)',
+  '    print(count)',
+  'finally:',
+  '    CloseHandle(snap)',
+].join('\n');
+
+function win32ThreadCount() {
+  try {
+    const out = execFileSync(
+      'python',
+      ['-I', '-B', '-c', WIN32_THREAD_COUNT_PY, String(process.pid)],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000 },
+    ).trim();
+    if (/^[1-9]\d*$/.test(out)) return Number(out);
+    throw new Error(`invalid python thread count: ${JSON.stringify(out)}`);
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'EACCES' || error.status === 9009)) {
+      return Number(
+        execFileSync(
+          'powershell.exe',
+          ['-NoProfile', '-Command', `(Get-Process -Id ${process.pid}).Threads.Count`],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+        ).trim(),
+      );
+    }
+    throw error;
+  }
+}
+
 function threadCount() {
   if (process.platform === 'linux') return fs.readdirSync('/proc/self/task').length;
-  if (process.platform === 'win32') {
-    return Number(execFileSync('powershell.exe', ['-NoProfile', '-Command', `(Get-Process -Id ${process.pid}).Threads.Count`]));
-  }
+  if (process.platform === 'win32') return win32ThreadCount();
   return execFileSync('ps', ['-M', '-p', String(process.pid)], { encoding: 'utf8' }).trim().split('\n').length - 1;
 }
 
