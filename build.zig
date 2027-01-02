@@ -1968,6 +1968,18 @@ pub fn build(b: *std.Build) void {
     addPlatform(b, mock_mcp_abi_mod);
     const mock_mcp_abi_exe = b.addExecutable(.{ .name = "mock_mcp_abi_server", .root_module = mock_mcp_abi_mod });
     const install_mock_mcp_abi = b.addInstallArtifact(mock_mcp_abi_exe, .{});
+    const mock_mcp_spawn_probe_mod = b.createModule(.{
+        .root_source_file = b.path("tests/_harness/mock_mcp_spawn_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, mock_mcp_spawn_probe_mod);
+    const mock_mcp_spawn_probe_exe = b.addExecutable(.{
+        .name = "mock_mcp_spawn_probe",
+        .root_module = mock_mcp_spawn_probe_mod,
+    });
+    const install_mock_mcp_spawn_probe = b.addInstallArtifact(mock_mcp_spawn_probe_exe, .{});
 
     const mock_lsp_mod = b.createModule(.{
         .root_source_file = b.path("tests/_harness/mock_lsp_server.zig"),
@@ -2117,6 +2129,7 @@ pub fn build(b: *std.Build) void {
     const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe, handover_probe, update_unit_probe and tui_stub");
     test_harness_step.dependOn(&install_mock_mcp.step);
     test_harness_step.dependOn(&install_mock_mcp_abi.step);
+    test_harness_step.dependOn(&install_mock_mcp_spawn_probe.step);
     test_harness_step.dependOn(&install_mock_lsp.step);
     test_harness_step.dependOn(&install_replay.step);
     test_harness_step.dependOn(&install_selfexe_probe.step);
@@ -3155,7 +3168,7 @@ pub fn build(b: *std.Build) void {
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
         .cli_bin = b.getInstallPath(.bin, exe.out_filename),
         .runner_bin = b.getInstallPath(.bin, runner_exe.out_filename),
-        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_mock_lsp.step, &install_selfexe_probe.step, &install_handover_probe.step, &install_threaded_io_sigio_probe.step, &install_update_unit_probe.step, &install_tui_stub.step },
+        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_mock_mcp_spawn_probe.step, &install_mock_lsp.step, &install_selfexe_probe.step, &install_handover_probe.step, &install_threaded_io_sigio_probe.step, &install_update_unit_probe.step, &install_tui_stub.step },
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
         .lean_kernels = staged_lean_kernels,

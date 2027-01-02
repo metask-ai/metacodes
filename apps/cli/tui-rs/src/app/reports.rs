@@ -778,7 +778,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
             .and_then(|a| a.iter().find(|x| str_of(x, "name") == name))
             .cloned()
             .unwrap_or(Value::Null);
-        let detail = str_of(&status, "detail").to_string();
+        let detail = crate::l10n::mcp_failure_detail(str_of(&status, "detail"));
         let line = match str_of(&status, "state") {
             "connected" => vec![
                 s("  "),

@@ -4,10 +4,10 @@
 //! - Environment: `config.EnvPolicy.inherit` copies metacodes' environment
 //!   (Claude Code); `.allowlist` copies only Codex's default variables, the CA
 //!   bundle variables and `env_vars`. The entry's `env` is applied last.
-//! - Executable: a bare command is searched on the *child's* `PATH` (and
-//!   `PATHEXT` on Windows), as both Claude Code and Codex do; a relative path
-//!   resolves against the working directory. Resolution happens here, in the
-//!   parent, because the forked child may not allocate.
+//! - Executable: a bare command is searched on the *child's* absolute `PATH`
+//!   entries (and `PATHEXT` on Windows), skipping relative segments; a relative
+//!   path resolves against the working directory. Resolution happens here, in
+//!   the parent, because the forked child may not allocate.
 //! - Working directory: the entry's `cwd` (relative to the session's) or the
 //!   session's working directory.
 
@@ -15,6 +15,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config.zig");
 const exe_lookup = @import("platform").exe_lookup;
+const windows_cmd = @import("platform").windows_cmd;
 
 pub const Launch = struct {
     /// argv[0] is the resolved executable; null-terminated for execve.
@@ -72,17 +73,36 @@ fn resolveExecutable(
     pathext_env: ?[]const u8,
     cwd: []const u8,
 ) Error![]const u8 {
+    return resolveExecutableWith(arena, exe_lookup.host_style, command, path_env, pathext_env, cwd, exe_lookup.realProbe, null);
+}
+
+fn resolveExecutableWith(
+    arena: std.mem.Allocator,
+    style: exe_lookup.Style,
+    command: []const u8,
+    path_env: []const u8,
+    pathext_env: ?[]const u8,
+    cwd: []const u8,
+    probe: exe_lookup.Probe,
+    probe_ctx: ?*anyopaque,
+) Error![]const u8 {
     if (command.len == 0) return error.CommandNotFound;
-    const style = exe_lookup.host_style;
+    if (style == .windows and windows_cmd.classifyWindowsExecutable(command) == .batch_wrapper) {
+        if (windows_cmd.hasExtendedPathPrefix(command) or windows_cmd.hasReservedDeviceBasename(command)) {
+            return arena.dupe(u8, command);
+        }
+    }
     var buffer: [exe_lookup.max_exe_path_bytes]u8 = undefined;
     if (exe_lookup.isPathLike(style, command)) {
-        // `./server`, `bin/server`: relative to the server's working directory.
-        const anchored = if (std.fs.path.isAbsolute(command)) command else try std.fs.path.resolve(arena, &.{ cwd, command });
-        const found = exe_lookup.lookupWith(style, anchored, "", pathext_env, exe_lookup.realProbe, null, &buffer) orelse
+        const anchored = if (style == .windows)
+            (if (exe_lookup.isAbsolutePath(.windows, command)) command else try std.fs.path.resolveWindows(arena, &.{ cwd, command }))
+        else
+            (if (std.fs.path.isAbsolute(command)) command else try std.fs.path.resolve(arena, &.{ cwd, command }));
+        const found = exe_lookup.lookupWith(style, anchored, "", pathext_env, probe, probe_ctx, &buffer) orelse
             return error.CommandNotFound;
         return arena.dupe(u8, found);
     }
-    const found = exe_lookup.lookupWith(style, command, path_env, pathext_env, exe_lookup.realProbe, null, &buffer) orelse
+    const found = exe_lookup.lookupAbsolutePathOnlyWith(style, command, path_env, pathext_env, probe, probe_ctx, &buffer) orelse
         return error.CommandNotFound;
     return arena.dupe(u8, found);
 }
@@ -234,4 +254,92 @@ test "log file names are safe on every platform" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("org_team_srv.v2.log", try logFileName(arena.allocator(), "org/team:srv.v2"));
+}
+
+test "bare MCP commands skip non-absolute PATH segments" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const pfs = @import("platform").fs;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const rel_dir = ".zig-cache/mcp-rel-path-red-green-probe";
+    const rel_dir_z = ".zig-cache/mcp-rel-path-red-green-probe";
+    const rel_bin_z = ".zig-cache/mcp-rel-path-red-green-probe/fake-mcp-rel-only";
+    _ = pfs.mkdir(".zig-cache", 0o755);
+    _ = pfs.mkdir(rel_dir_z, 0o755);
+    defer _ = pfs.rmdir(rel_dir_z);
+    const fd = pfs.open(rel_bin_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o755);
+    if (fd < 0) return error.TestUnexpectedResult;
+    _ = pfs.write(fd, "#!/bin/sh\nexit 0\n");
+    _ = pfs.close(fd);
+    _ = pfs.chmod(rel_bin_z, 0o755);
+    defer pfs.unlinkPath(rel_bin_z) catch {};
+
+    const parent = config.Environment{ .entries = &.{"PATH=" ++ rel_dir} };
+    try testing.expectError(error.CommandNotFound, prepare(arena.allocator(), .{
+        .command = "fake-mcp-rel-only",
+        .args = &.{},
+        .env = &.{},
+        .env_vars = &.{},
+        .cwd = null,
+        .env_policy = .inherit,
+    }, parent, "/"));
+}
+
+test "Windows MCP executable resolution skips relative PATH entries and passes extended-prefix or reserved-device batch scripts to spawn rejection" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const FakeFs = struct {
+        files: []const []const u8,
+        fn probe(ctx: ?*anyopaque, cand: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx orelse return false));
+            for (self.files) |f| {
+                if (std.ascii.eqlIgnoreCase(f, cand)) return true;
+            }
+            return false;
+        }
+    };
+    var fs_ctx = FakeFs{
+        .files = &.{
+            ".\\npx.cmd",
+            ".\\bin\\npx.cmd",
+            "C:rel\\npx.cmd",
+            "\\rooted\\npx.cmd",
+            "C:\\Users\\alice\\AppData\\Roaming\\npm\\npx.cmd",
+        },
+    };
+    const resolved = try resolveExecutableWith(
+        arena.allocator(),
+        .windows,
+        "npx",
+        ".;.\\bin;C:rel;C:;\\rooted;C:\\Users\\alice\\AppData\\Roaming\\npm",
+        ".COM;.EXE;.BAT;.CMD",
+        "C:\\Work\\repo",
+        FakeFs.probe,
+        &fs_ctx,
+    );
+    try testing.expect(std.ascii.eqlIgnoreCase("C:\\Users\\alice\\AppData\\Roaming\\npm\\npx.cmd", resolved));
+
+    const verbatim = try resolveExecutableWith(
+        arena.allocator(),
+        .windows,
+        "\\\\?\\C:\\npm\\npx.cmd",
+        "",
+        ".COM;.EXE;.BAT;.CMD",
+        "C:\\Work\\repo",
+        FakeFs.probe,
+        &fs_ctx,
+    );
+    try testing.expectEqualStrings("\\\\?\\C:\\npm\\npx.cmd", verbatim);
+
+    const reserved = try resolveExecutableWith(
+        arena.allocator(),
+        .windows,
+        "C:\\npm\\CON.cmd",
+        "",
+        ".COM;.EXE;.BAT;.CMD",
+        "C:\\Work\\repo",
+        FakeFs.probe,
+        &fs_ctx,
+    );
+    try testing.expectEqualStrings("C:\\npm\\CON.cmd", reserved);
 }

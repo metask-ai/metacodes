@@ -241,6 +241,7 @@ TEST_BINARIES = {
     "metacodes-runner": RUNNER_BINARY,
     "mock_mcp_server": "tests/_harness/mock_mcp_server.zig",
     "mock_mcp_abi_server": "tests/_harness/mock_mcp_abi_server.zig",
+    "mock_mcp_spawn_probe": "tests/_harness/mock_mcp_spawn_probe.zig",
     "selfexe_probe": "tests/_harness/selfexe_probe.zig",
     "handover_probe": "tests/_harness/handover_probe.zig",
     "threaded_io_sigio_probe": "tests/_harness/threaded_io_sigio_probe.zig",

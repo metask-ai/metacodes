@@ -1530,3 +1530,93 @@ fn the_empty_skill_report_names_the_state_root_skills_folder_with_the_platform_s
         "{report}"
     );
 }
+
+#[test]
+fn mcp_report_renders_windows_batch_rejections_and_timeouts_in_english_chinese_and_narrow_viewports()
+ {
+    use metacodes_tui::app::reports::mcp_report;
+    use metacodes_tui::l10n::{self, Lang};
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().display().to_string();
+    let configuration = r#"{"servers":[{"name":"bad-npx","origin":"config","origin_label":"metacodes config","origin_path":"C:\\Users\\alice\\.metacodes\\config.json"},{"name":"slow-npx","origin":"config","origin_label":"metacodes config","origin_path":"C:\\Users\\alice\\.metacodes\\config.json"},{"name":"dev-cmd","origin":"config","origin_label":"metacodes config","origin_path":"C:\\Users\\alice\\.metacodes\\config.json"}],"pending":[],"disabled":[],"problems":[]}"#;
+    let describe = r#"{"configured":{"state":"ready","servers":[{"name":"bad-npx","state":"failed","detail":"argument #2 contains a batch special character (&, |, <, >, or ^), which cannot be passed safely through a Windows .cmd/.bat script; run `node` (or the target `.exe`) with the full `.js` script path instead, or connect over HTTP MCP for complex URLs","tool_count":0},{"name":"slow-npx","state":"failed","detail":"no response before the startup timeout","tool_count":0},{"name":"dev-cmd","state":"failed","detail":"the Windows .cmd/.bat script uses a reserved Windows device name (such as CON or NUL) and cannot be executed; rename the script or run `node` (or the target `.exe`) with the full `.js` script path instead","tool_count":0}]}}"#;
+
+    let en_report = l10n::with(Lang::En, || {
+        mcp_report(configuration, Some(describe), &root)
+    });
+    assert!(
+        en_report
+            .text()
+            .contains("argument #2 contains a batch special character"),
+        "{}",
+        en_report.text()
+    );
+    assert!(
+        en_report
+            .text()
+            .contains("no response before the startup timeout"),
+        "{}",
+        en_report.text()
+    );
+    assert!(
+        en_report.text().contains("reserved Windows device name"),
+        "{}",
+        en_report.text()
+    );
+
+    let mut narrow_en = UiState::new(metacodes_tui::kernel::SessionInfo::default(), 46, 24);
+    en_report.push(&mut narrow_en);
+    let wrapped_en_lines = narrow_en.transcript.plain_lines(46);
+    assert!(wrapped_en_lines.len() >= 15, "{wrapped_en_lines:?}");
+    let normalized_en = wrapped_en_lines
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        normalized_en.contains("connect over HTTP MCP"),
+        "{normalized_en}"
+    );
+    assert!(
+        normalized_en.contains("before the startup timeout"),
+        "{normalized_en}"
+    );
+    assert!(
+        normalized_en.contains("reserved Windows device name"),
+        "{normalized_en}"
+    );
+
+    let zh_report = l10n::with(Lang::ZhCn, || {
+        mcp_report(configuration, Some(describe), &root)
+    });
+    assert!(
+        zh_report.text().contains("第 2 个参数包含批处理特殊字符"),
+        "{}",
+        zh_report.text()
+    );
+    assert!(
+        zh_report
+            .text()
+            .contains("启动超时，未在启动时限内收到服务响应"),
+        "{}",
+        zh_report.text()
+    );
+    assert!(
+        zh_report.text().contains("Windows 保留设备名"),
+        "{}",
+        zh_report.text()
+    );
+
+    let mut narrow_zh = UiState::new(metacodes_tui::kernel::SessionInfo::default(), 46, 24);
+    zh_report.push(&mut narrow_zh);
+    let wrapped_zh_lines = narrow_zh.transcript.plain_lines(46);
+    assert!(wrapped_zh_lines.len() >= 10, "{wrapped_zh_lines:?}");
+    let joined_zh: String = wrapped_zh_lines.iter().map(|s| s.trim()).collect();
+    assert!(
+        joined_zh.contains("HTTP") && joined_zh.contains("MCP"),
+        "{joined_zh}"
+    );
+    assert!(joined_zh.contains("启动超时"), "{joined_zh}");
+    assert!(joined_zh.contains("保留设备名"), "{joined_zh}");
+}

@@ -321,9 +321,13 @@ test "CapabilityCache: 槽位按不同扩展名增长,重复扩展名不再增�
     try testing.expectEqual(std.meta.activeTag(direct), std.meta.activeTag(cache.get("/p/e.zig")));
 }
 
-test "capabilityForBinaryStatus: Windows wrapper reports unsupported_windows_wrapper, not server_not_installed or available" {
+test "capabilityForBinaryStatus: Windows .cmd is available and non-batch wrapper reports unsupported_windows_wrapper" {
     const def = fakeDef("typescript-language-server");
-    const cap = capabilityForBinaryStatus(&def, .{ .unsupported_wrapper = "C:\\npm\\typescript-language-server.cmd" });
+    switch (capabilityForBinaryStatus(&def, .{ .launchable = "C:\\npm\\typescript-language-server.cmd" })) {
+        .available => |d| try testing.expectEqualStrings("fake", d.server_id),
+        .unavailable => return error.TestUnexpectedResult,
+    }
+    const cap = capabilityForBinaryStatus(&def, .{ .unsupported_wrapper = "C:\\npm\\typescript-language-server.ps1" });
     switch (cap) {
         .available => return error.TestUnexpectedResult,
         .unavailable => |u| {
@@ -332,6 +336,7 @@ test "capabilityForBinaryStatus: Windows wrapper reports unsupported_windows_wra
             var buf: [capability.WHY_BUF]u8 = undefined;
             const msg = u.why(&buf);
             try testing.expect(std.mem.indexOf(u8, msg, "found on PATH") != null);
+            try testing.expect(std.mem.indexOf(u8, msg, ".ps1") != null);
             try testing.expect(std.mem.indexOf(u8, msg, "not installed") == null);
         },
     }

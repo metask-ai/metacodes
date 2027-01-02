@@ -10,7 +10,7 @@
 //! workspace(git 门)/servers(ServerDef 注册表 + 二进制可用性谓词)/capability(符号能力
 //! 三态词汇表)/reporter(格式化+XSS)/range_shift(行移 delta)。
 //!
-//! ## Windows 支持现状(**尚未支持,逐条登记,勿凭"PATH 修好了"就宣称可用**)
+//! ## Windows 支持现状
 //!
 //! | 环节 | 状态 |
 //! |------|------|
@@ -18,12 +18,9 @@
 //! | 子进程 spawn / pipe / poll / terminate(`transport` → `platform.process`) | ✅ 已有真 Windows 实现(CreatePipe + CreateProcessW + PeekNamedPipe + TerminateProcess) |
 //! | `workspace.isInsideWorkspace` 的边界判定 | ✅ 已支持盘符、UNC 共享根、`\\?\` 前缀、混用斜杠与 ASCII 大小写比对(`util/path.zig` + `workspace.zig`) |
 //! | `client.pathToUri` / `uriToPath` 产的 `file://` URI | ✅ 已支持盘符(`file:///c%3A/...`)、UNC(`file://server/share/...`)、verbatim 前缀与百分号编解码,并有往返单测(`service.getOrSpawn` 共用) |
-//! | npm 装出的 `.cmd` / `.bat` server 垫片 | ❌ `CreateProcess` 不能直接执行批处理,Windows 现仅放行原生 `.exe`/`.com` 并明确提示包装脚本暂不支持 |
+//! | npm 装出的 `.cmd` / `.bat` server 垫片 | ✅ 通过系统 `System32\cmd.exe /d /v:off /s /c` + 参数危险字符拒绝 + `NoDefaultCurrentDirectoryInExePath=1` + 剥离非绝对 `PATH` 段 + Job Object 整树回收安全放行(`.ps1`/`.vbs` 等非批处理脚本仍显式提示不支持) |
 //!
-//! 后两条不是"没做完",是**两件独立的事**:URI 要连同 `uriToPath` 一起改并做往返测试;
-//! `.cmd` 垫片要处理 `cmd.exe /c` 与 `CreateProcess` **不同的**引号规则(注入面),
-//! 都需要在真 Windows 上验证,不宜与 PATH 修复混在一起。
-//! 上表任一行由 ❌ 转 ✅ 时,**同时更新这里**——这张表是唯一的 Windows 就绪声明。
+//! 上表任一行状态变化时,**同时更新这里**——这张表是唯一的 Windows 就绪声明。
 
 pub const transport = @import("transport.zig");
 pub const protocol = @import("protocol.zig");

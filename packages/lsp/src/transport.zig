@@ -9,6 +9,8 @@
 //! notification by method)由上层 client 处理。abort-aware poll 守卫防阻塞 agent loop。
 const std = @import("std");
 const process = @import("platform").process;
+const windows_cmd = @import("platform").windows_cmd;
+const log = @import("metacodes-base").util.log;
 
 /// 中立 abort 检查(LSP 子系统自包含,不依赖 core 内部;集成时由 core.AbortSignal 适配)。
 pub const AbortCheck = struct {
@@ -38,12 +40,21 @@ pub const Transport = struct {
     /// spawn language server。argv null 结尾,argv[0] 绝对路径或在 PATH。走可移植 platform/process.spawnPipes
     /// (server stderr → null/NUL:M1 防 chatty server 日志糊花 TUI;inherit_env=true:server 需 PATH/HOME 找 node/python)。
     pub fn spawn(allocator: std.mem.Allocator, argv: []const ?[*:0]const u8) !Transport {
-        const child = process.spawnPipes(argv, true, null) catch {
-            // 取走(清掉)子进程的报告:lsp/ 是隔离模块,进不了 util/log,这里不记日志;留着
-            // 只会让同线程下一次读它的人看到过期原因。
-            _ = process.takeLastSpawnFailure();
+        const child = process.spawnPipesWith(argv, .{
+            .inherit_env = true,
+            .allow_batch_wrapper = true,
+        }) catch {
+            if (process.takeLastSpawnFailure()) |failure| {
+                var code_buf: [256]u8 = undefined;
+                const argv0: []const u8 = if (argv.len > 0) (if (argv[0]) |a0| std.mem.span(a0) else "?") else "?";
+                log.warn("lsp", "cannot start language server {s}: {s} failed ({s})", .{ argv0, @tagName(failure.step), failure.describeCode(&code_buf) });
+            }
             return error.SpawnFailed;
         };
+        var stripped_buf: [160]u8 = undefined;
+        if (windows_cmd.formatStrippedPathDiagnostic(child.stripped_batch_path_segments, &stripped_buf)) |diag| {
+            log.warn("lsp", "{s}", .{diag});
+        }
         return .{ .allocator = allocator, .child = child };
     }
 

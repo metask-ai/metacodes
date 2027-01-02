@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const workspace = @import("workspace.zig");
 const exe_lookup = @import("platform").exe_lookup;
 const paths = @import("platform").paths;
+const windows_cmd = @import("platform").windows_cmd;
 const util_path = @import("metacodes-base").util.path;
 
 pub const ServerDef = struct {
@@ -94,8 +95,8 @@ pub const BinaryStatus = union(enum) {
     not_found,
 };
 
-fn isDirectExecutableWindows(path: []const u8) bool {
-    return std.ascii.endsWithIgnoreCase(path, ".exe") or std.ascii.endsWithIgnoreCase(path, ".com");
+fn isLaunchableWindows(path: []const u8) bool {
+    return windows_cmd.classifyWindowsExecutable(path) != .unsupported;
 }
 
 pub fn resolveBinaryWith(
@@ -121,7 +122,7 @@ pub fn resolveBinaryWith(
             if (!util_path.isAbsoluteFor(path_style, dir)) continue;
         }
         if (!probe(probe_ctx, cand)) continue;
-        if (style == .posix or isDirectExecutableWindows(cand)) {
+        if (style == .posix or isLaunchableWindows(cand)) {
             if (cand.len > out_buf.len) return .not_found;
             @memcpy(out_buf[0..cand.len], cand);
             return .{ .launchable = out_buf[0..cand.len] };
@@ -316,7 +317,7 @@ const FakeBinFs = struct {
     }
 };
 
-test "resolveBinaryWith: Windows allows exe/com, flags cmd/bat wrapper, prefers later exe" {
+test "resolveBinaryWith: Windows allows exe/com/cmd/bat and flags non-batch script wrappers" {
     var out: [exe_lookup.max_exe_path_bytes]u8 = undefined;
 
     var exe_fs = FakeBinFs{ .files = &.{"C:\\Tools\\zls.exe"} };
@@ -333,19 +334,31 @@ test "resolveBinaryWith: Windows allows exe/com, flags cmd/bat wrapper, prefers 
 
     var cmd_fs = FakeBinFs{ .files = &.{ "C:\\npm\\typescript-language-server", "C:\\npm\\typescript-language-server.cmd" } };
     switch (resolveBinaryWith(.windows, "typescript-language-server", "C:\\npm", ".COM;.EXE;.BAT;.CMD", FakeBinFs.probe, &cmd_fs, &out)) {
-        .unsupported_wrapper => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\typescript-language-server.cmd", p)),
+        .launchable => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\typescript-language-server.cmd", p)),
         else => return error.TestUnexpectedResult,
     }
 
     var bat_fs = FakeBinFs{ .files = &.{"C:\\npm\\pyright-langserver.bat"} };
     switch (resolveBinaryWith(.windows, "pyright-langserver", "C:\\npm", ".COM;.EXE;.BAT;.CMD", FakeBinFs.probe, &bat_fs, &out)) {
-        .unsupported_wrapper => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\pyright-langserver.bat", p)),
+        .launchable => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\pyright-langserver.bat", p)),
         else => return error.TestUnexpectedResult,
     }
 
-    var mixed_fs = FakeBinFs{ .files = &.{ "C:\\npm\\pyright-langserver.cmd", "C:\\py\\pyright-langserver.exe" } };
-    switch (resolveBinaryWith(.windows, "pyright-langserver", "C:\\npm;C:\\py", ".COM;.EXE;.BAT;.CMD", FakeBinFs.probe, &mixed_fs, &out)) {
-        .launchable => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\py\\pyright-langserver.exe", p)),
+    var ps1_fs = FakeBinFs{ .files = &.{"C:\\npm\\typescript-language-server.ps1"} };
+    switch (resolveBinaryWith(.windows, "typescript-language-server", "C:\\npm", ".COM;.EXE;.BAT;.CMD;.PS1", FakeBinFs.probe, &ps1_fs, &out)) {
+        .unsupported_wrapper => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\typescript-language-server.ps1", p)),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var vbs_fs = FakeBinFs{ .files = &.{"C:\\npm\\pyright-langserver.vbs"} };
+    switch (resolveBinaryWith(.windows, "pyright-langserver", "C:\\npm", ".COM;.EXE;.BAT;.CMD;.VBS", FakeBinFs.probe, &vbs_fs, &out)) {
+        .unsupported_wrapper => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\pyright-langserver.vbs", p)),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var mixed_fs = FakeBinFs{ .files = &.{ "C:\\npm\\pyright-langserver.vbs", "C:\\py\\pyright-langserver.cmd" } };
+    switch (resolveBinaryWith(.windows, "pyright-langserver", "C:\\npm;C:\\py", ".COM;.EXE;.BAT;.CMD;.VBS", FakeBinFs.probe, &mixed_fs, &out)) {
+        .launchable => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\py\\pyright-langserver.cmd", p)),
         else => return error.TestUnexpectedResult,
     }
 
@@ -383,12 +396,12 @@ test "resolveBinaryWith: skips non-absolute PATH entries before probing on Windo
         &win_wrapper_fs,
         &out,
     );
-    try testing.expectEqual(@as(std.meta.Tag(BinaryStatus), .unsupported_wrapper), std.meta.activeTag(win_wrapper));
+    try testing.expectEqual(@as(std.meta.Tag(BinaryStatus), .launchable), std.meta.activeTag(win_wrapper));
     switch (win_wrapper) {
-        .unsupported_wrapper => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\typescript-language-server.cmd", p)),
+        .launchable => |p| try testing.expect(std.ascii.eqlIgnoreCase("C:\\npm\\typescript-language-server.cmd", p)),
         else => return error.TestUnexpectedResult,
     }
-    try testing.expectEqual(@as(usize, 5), win_wrapper_fs.probe_calls);
+    try testing.expectEqual(@as(usize, 4), win_wrapper_fs.probe_calls);
 
     var win_rel_only_fs = FakeBinFs{ .files = &.{
         ".\\zls.exe",

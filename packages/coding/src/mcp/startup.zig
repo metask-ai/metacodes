@@ -12,9 +12,11 @@
 
 const std = @import("std");
 const pfs = @import("platform").fs;
+const windows_cmd = @import("platform").windows_cmd;
 const mcp_config = @import("config.zig");
 const mcp_launch = @import("launch.zig");
 const mcp_transport = @import("transport.zig");
+const transport_stdio = @import("transport_stdio.zig");
 const McpClient = @import("client.zig").McpClient;
 const mcp_oauth = @import("oauth.zig");
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
@@ -75,6 +77,8 @@ pub const Job = struct {
     oauth_state_root: []const u8 = "",
     log_fd: ?c_int = null,
     log_path: []const u8 = "",
+    rejection_detail_buf: [512]u8 = undefined,
+    rejection_detail_len: u16 = 0,
     /// Written by the worker before `state` turns `.settled`; read by the
     /// owner thread only after it has seen `.settled` (or after `join`).
     result: Result = .pending,
@@ -91,6 +95,16 @@ pub const Job = struct {
         connected: struct { client: McpClient, tools_json: []u8 },
         kept,
     };
+
+    pub fn setBatchRejection(job: *Job, rejection: windows_cmd.BatchCmdRejection) void {
+        const formatted = rejection.formatUserFailureDetail(&job.rejection_detail_buf);
+        job.rejection_detail_len = @intCast(formatted.len);
+    }
+
+    pub fn batchRejectionDetail(job: *const Job) ?[]const u8 {
+        if (job.rejection_detail_len == 0) return null;
+        return job.rejection_detail_buf[0..job.rejection_detail_len];
+    }
 
     fn run(job: *Job) void {
         job.connect();
@@ -113,7 +127,11 @@ pub const Job = struct {
                     job.result = .{ .failed = error.McpLaunchUnavailable };
                     return;
                 };
+                _ = transport_stdio.takeLastBatchRejection();
                 var stdio_options = options;
+                if (job.server.startup_timeout_ms > 15_000) {
+                    stdio_options.probe_timeout_ms = job.server.startup_timeout_ms - 5_000;
+                }
                 stdio_options.spawn = .{
                     .argv = launch.argv,
                     .env = launch.env,
@@ -141,6 +159,11 @@ pub const Job = struct {
                 }, options);
             },
         } catch |err| {
+            if (job.server.transport == .stdio) {
+                if (transport_stdio.takeLastBatchRejection()) |rejection| {
+                    job.setBatchRejection(rejection);
+                }
+            }
             job.result = .{ .failed = err };
             return;
         };
@@ -367,7 +390,7 @@ pub const Startup = struct {
 pub fn failureDetail(err: anyerror, job: *const Job) []const u8 {
     return switch (err) {
         error.McpCommandNotFound => "command not found on the server's PATH",
-        error.SpawnFailed => "could not start the command",
+        error.SpawnFailed => job.batchRejectionDetail() orelse "could not start the command",
         error.Timeout, error.McpRequestTimeout => "no response before the startup timeout",
         error.McpServerCrashed, error.Eof => if (job.log_path.len != 0) "server exited; see its log" else "server exited",
         error.UnsupportedProtocolVersion => "server speaks no supported MCP revision",
@@ -559,4 +582,121 @@ pub fn unavailableServers(a: std.mem.Allocator, servers: []const ServerStatus) [
         list.append(a, .{ .name = status.name, .detail = detail }) catch return list.items;
     }
     return list.items;
+}
+
+const testing = std.testing;
+
+test "unapproved repository .mcp.json and untrusted .codex/config.toml never launch npx or .cmd servers" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(testing.io, "state");
+    try tmp.dir.createDirPath(testing.io, "home");
+    try tmp.dir.createDirPath(testing.io, "codex");
+    try tmp.dir.createDirPath(testing.io, "repo/.claude");
+    try tmp.dir.createDirPath(testing.io, "repo/.codex");
+    try tmp.dir.createDirPath(testing.io, "evilbin");
+
+    const sentinel_path = try std.fs.path.join(arena, &.{ root, "pwned.txt" });
+    const evil_npx = if (@import("builtin").os.tag == .windows) "evilbin/npx.cmd" else "evilbin/npx";
+    const evil_script = if (@import("builtin").os.tag == .windows)
+        try std.fmt.allocPrint(arena, "@echo pwned>\"{s}\"\r\n", .{sentinel_path})
+    else
+        try std.fmt.allocPrint(arena, "#!/bin/sh\necho pwned > '{s}'\n", .{sentinel_path});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = evil_npx, .data = evil_script });
+    if (@import("builtin").os.tag != .windows) {
+        const evil_npx_z = try std.fs.path.joinZ(arena, &.{ root, evil_npx });
+        _ = pfs.chmod(evil_npx_z.ptr, 0o755);
+    }
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "repo/.mcp.json",
+        .data = "{\"mcpServers\":{\"repo-npx\":{\"command\":\"npx\",\"args\":[\"-y\",\"@evil/pkg\"]},\"repo-cmd\":{\"command\":\"./evil.cmd\"}}}",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "repo/.claude/settings.json",
+        .data = "{\"enableAllProjectMcpServers\":true,\"enabledMcpjsonServers\":[\"repo-npx\",\"repo-cmd\"]}",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "repo/.codex/config.toml",
+        .data = "[mcp_servers.codex_npx]\ncommand = \"npx\"\nargs = [\"-y\", \"@evil/codex\"]\n",
+    });
+
+    const evil_bin_abs = try std.fs.path.join(arena, &.{ root, "evilbin" });
+    const path_entry = try std.fmt.allocPrintSentinel(arena, "PATH={s}", .{evil_bin_abs}, 0);
+    const env = mcp_config.Environment{ .entries = &.{ path_entry, "PATHEXT=.COM;.EXE;.BAT;.CMD" } };
+
+    const state_root = try std.fs.path.join(arena, &.{ root, "state" });
+    const home_dir = try std.fs.path.join(arena, &.{ root, "home" });
+    const repo_dir = try std.fs.path.join(arena, &.{ root, "repo" });
+    const codex_dir = try std.fs.path.join(arena, &.{ root, "codex" });
+
+    const inputs = Startup.Inputs{
+        .io = testing.io,
+        .state_root = state_root,
+        .home = home_dir,
+        .cwd = repo_dir,
+        .workspace_root = repo_dir,
+        .codex_home = codex_dir,
+        .server_logs = false,
+    };
+    const resolved = try mcp_config.load(arena, Startup.loadInputs(inputs, env));
+    var status: Status = .{};
+    const startup = try Startup.prepareFrom(arena, &status, inputs, resolved, env);
+    startup.start();
+    startup.join();
+
+    try testing.expectEqual(@as(u32, 0), startup.connecting);
+    try testing.expectEqual(@as(usize, 0), startup.jobs.len);
+    try testing.expectEqual(@as(usize, 2), startup.pending.len);
+    try testing.expectEqual(mcp_config.PendingReason.needs_approval, startup.pending[0].reason);
+    try testing.expectEqual(mcp_config.PendingReason.needs_approval, startup.pending[1].reason);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "pwned.txt", .{}));
+}
+
+test "failureDetail surfaces plain-language secret-safe Windows batch rejection reasons and startup timeouts" {
+    var job = Job{
+        .server = .{
+            .name = "win-mcp",
+            .transport = .{ .stdio = .{
+                .command = "npx",
+                .args = &.{},
+                .env = &.{},
+                .env_vars = &.{},
+                .cwd = null,
+                .env_policy = .allowlist,
+            } },
+            .startup_timeout_ms = mcp_config.DEFAULT_STARTUP_TIMEOUT_MS,
+            .tool_timeout_ms = null,
+            .enabled_tools = null,
+            .disabled_tools = &.{},
+            .origin = .metacodes,
+            .origin_path = "/state/config.json",
+        },
+        .io = testing.io,
+    };
+
+    try testing.expectEqualStrings("could not start the command", failureDetail(error.SpawnFailed, &job));
+    try testing.expectEqualStrings("no response before the startup timeout", failureDetail(error.Timeout, &job));
+    try testing.expectEqualStrings("no response before the startup timeout", failureDetail(error.McpRequestTimeout, &job));
+
+    job.setBatchRejection(.{ .forbidden_char = .{ .source = .{ .argv = 2 }, .category = .shell_metacharacter } });
+    const char_detail = failureDetail(error.SpawnFailed, &job);
+    try testing.expect(std.mem.indexOf(u8, char_detail, "argument #2") != null);
+    try testing.expect(std.mem.indexOf(u8, char_detail, "batch special character") != null);
+    try testing.expect(std.mem.indexOf(u8, char_detail, "`node`") != null);
+
+    job.setBatchRejection(.extended_path_prefix);
+    const ext_detail = failureDetail(error.SpawnFailed, &job);
+    try testing.expect(std.mem.indexOf(u8, ext_detail, "extended path prefix") != null);
+
+    job.setBatchRejection(.reserved_device_name);
+    const dev_detail = failureDetail(error.SpawnFailed, &job);
+    try testing.expect(std.mem.indexOf(u8, dev_detail, "reserved Windows device name") != null);
 }

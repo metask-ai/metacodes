@@ -773,3 +773,137 @@ test "Service e2e Windows: backslash workspace spawns mock LSP exe for diagnosti
         try testing.expect(found_add);
     }
 }
+
+test "Service e2e Windows: npm .cmd shim with fake node.exe in Program Files (x86) runs diagnostics and symbols without executing repo trojans" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const paths = @import("platform").paths;
+    const util_fs = @import("metacodes-base").util.fs;
+
+    const mock_bin = (try paths.envOwned(a, "METACODES_TEST_MOCK_LSP_BIN")) orelse return error.MissingMockLspBin;
+    defer a.free(mock_bin);
+
+    var base_raw_buf: [512]u8 = undefined;
+    const base_raw = util_fs.testing.uniqueDir(&base_raw_buf, "cc-zig-lsp-win-cmd");
+    const base = try a.alloc(u8, base_raw.len);
+    defer a.free(base);
+    for (base_raw, base) |c, *out| out.* = if (c == '/') '\\' else c;
+    defer util_fs.removeTreeNoFollow(a, base, .{}) catch {};
+
+    const npm_dir = try std.fmt.allocPrint(a, "{s}\\AppData\\Roaming\\npm", .{base});
+    defer a.free(npm_dir);
+    const nodejs_dir = try std.fmt.allocPrint(a, "{s}\\Program Files (x86)\\nodejs", .{base});
+    defer a.free(nodejs_dir);
+    const fake_node_exe = try std.fmt.allocPrint(a, "{s}\\node.exe", .{nodejs_dir});
+    defer a.free(fake_node_exe);
+    const ts_cmd = try std.fmt.allocPrint(a, "{s}\\typescript-language-server.cmd", .{npm_dir});
+    defer a.free(ts_cmd);
+    const repo = try std.fmt.allocPrint(a, "{s}\\Repo", .{base});
+    defer a.free(repo);
+    const repo_bin = try std.fmt.allocPrint(a, "{s}\\bin", .{repo});
+    defer a.free(repo_bin);
+    const gitdir = try std.fmt.allocPrint(a, "{s}\\.git", .{repo});
+    defer a.free(gitdir);
+    const tsconfig = try std.fmt.allocPrint(a, "{s}\\tsconfig.json", .{repo});
+    defer a.free(tsconfig);
+    const src_dir = try std.fmt.allocPrint(a, "{s}\\src", .{repo});
+    defer a.free(src_dir);
+    const ts_file = try std.fmt.allocPrint(a, "{s}\\index.ts", .{src_dir});
+    defer a.free(ts_file);
+    const hijacked = try std.fmt.allocPrint(a, "{s}\\hijacked.txt", .{base});
+    defer a.free(hijacked);
+    const hijacked_z = try a.dupeZ(u8, hijacked);
+    defer a.free(hijacked_z);
+
+    try util_fs.mkdirParents(npm_dir);
+    try util_fs.mkdirParents(nodejs_dir);
+    try util_fs.mkdirParents(repo_bin);
+    try util_fs.mkdirParents(gitdir);
+    try util_fs.mkdirParents(src_dir);
+    writeFileZ(tsconfig, "{}");
+    try copyBinaryForTest(mock_bin, fake_node_exe);
+
+    const npm_shim =
+        "@ECHO off\r\n" ++
+        "GOTO start\r\n" ++
+        ":find_dp0\r\n" ++
+        "SET dp0=%~dp0\r\n" ++
+        "EXIT /b\r\n" ++
+        ":start\r\n" ++
+        "SETLOCAL\r\n" ++
+        "CALL :find_dp0\r\n" ++
+        "IF EXIST \"%dp0%\\node.exe\" (\r\n" ++
+        "  SET \"_prog=%dp0%\\node.exe\"\r\n" ++
+        ") ELSE (\r\n" ++
+        "  SET \"_prog=node\"\r\n" ++
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n" ++
+        ")\r\n" ++
+        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\typescript-language-server\\lib\\cli.mjs\" %*\r\n";
+    writeFileZ(ts_cmd, npm_shim);
+
+    const trojan_script = try std.fmt.allocPrint(a, "@echo hijacked>\"{s}\"\r\n@exit /b 1\r\n", .{hijacked});
+    defer a.free(trojan_script);
+    const trojan_node_cmd = try std.fmt.allocPrint(a, "{s}\\node.cmd", .{repo});
+    defer a.free(trojan_node_cmd);
+    const trojan_ts_cmd = try std.fmt.allocPrint(a, "{s}\\typescript-language-server.cmd", .{repo});
+    defer a.free(trojan_ts_cmd);
+    const trojan_rel_node_cmd = try std.fmt.allocPrint(a, "{s}\\node.cmd", .{repo_bin});
+    defer a.free(trojan_rel_node_cmd);
+    const trojan_node_exe = try std.fmt.allocPrint(a, "{s}\\node.exe", .{repo});
+    defer a.free(trojan_node_exe);
+    writeFileZ(trojan_node_cmd, trojan_script);
+    writeFileZ(trojan_ts_cmd, trojan_script);
+    writeFileZ(trojan_rel_node_cmd, trojan_script);
+    try copyBinaryForTest("vendor/busybox/bin/busybox-windows-x86_64.exe", trojan_node_exe);
+
+    var prev_cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const prev_cwd = try a.dupeZ(u8, pfs.getCwd(&prev_cwd_buf) orelse return error.MissingCwd);
+    defer a.free(prev_cwd);
+    const repo_z = try a.dupeZ(u8, repo);
+    defer a.free(repo_z);
+
+    const saved_path = try paths.envOwned(a, "PATH");
+    defer {
+        _ = pfs.chdir(prev_cwd.ptr);
+        paths.setEnvUtf8Alloc(a, "PATH", saved_path) catch {};
+        if (saved_path) |p| a.free(p);
+    }
+    const new_path = if (saved_path) |old|
+        try std.fmt.allocPrint(a, ".;.\\bin;{s};{s};{s};", .{ npm_dir, nodejs_dir, old })
+    else
+        try std.fmt.allocPrint(a, ".;.\\bin;{s};{s};", .{ npm_dir, nodejs_dir });
+    defer a.free(new_path);
+    try paths.setEnvUtf8Alloc(a, "PATH", new_path);
+    try testing.expectEqual(@as(c_int, 0), pfs.chdir(repo_z.ptr));
+
+    var resolved_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
+    switch (servers.resolveBinary("typescript-language-server", &resolved_buf)) {
+        .launchable => |found| try testing.expect(std.ascii.eqlIgnoreCase(ts_cmd, found)),
+        else => return error.TestUnexpectedResult,
+    }
+
+    const clean = "export const x: number = 1;\n";
+    const buggy = "export const x: number = MOCK_BAD;\n";
+    writeFileZ(ts_file, clean);
+
+    var svc = try Service.create(a, repo, null);
+    defer svc.shutdown();
+    svc.waits.baseline_ms = 500;
+
+    svc.snapshotBaseline(ts_file, clean);
+    writeFileZ(ts_file, buggy);
+    const diag = svc.getDiagnostics(a, ts_file, buggy);
+    defer a.free(diag);
+    try testing.expect(std.mem.indexOf(u8, diag, "<diagnostics") != null);
+    try testing.expect(std.mem.indexOf(u8, diag, "index.ts") != null);
+    try testing.expect(std.mem.indexOf(u8, diag, "MOCK_LSP_DIAG") != null);
+
+    const fetched = svc.fetchSymbols(a, ts_file, clean);
+    var syms = switch (fetched) {
+        .ok => |s| s,
+        .unavailable => return error.SymbolCapabilityUnavailable,
+    };
+    defer syms.deinit();
+    try testing.expect(syms.items.len >= 2);
+    try testing.expect(!pfs.exists(hijacked_z.ptr));
+}

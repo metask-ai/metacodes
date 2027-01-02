@@ -61,9 +61,9 @@ pub const Unavailable = struct {
             ) catch "the language server for this file type is not installed (not found in PATH)",
             .unsupported_windows_wrapper => std.fmt.bufPrint(
                 buf,
-                "the '{s}' language server was found on PATH as a Windows .cmd/script wrapper, which is not yet supported on Windows; install a native .exe build instead",
+                "the '{s}' language server was found on PATH only as a non-batch Windows script wrapper (such as .ps1 or .vbs), which cannot be started directly; install a .exe, .com, .cmd, or .bat distribution instead",
                 .{self.detail},
-            ) catch "the language server for this file type was found on PATH as a Windows .cmd/script wrapper, which is not yet supported on Windows; install a native .exe build instead",
+            ) catch "the language server for this file type was found on PATH only as a non-batch Windows script wrapper (such as .ps1 or .vbs), which cannot be started directly; install a .exe, .com, .cmd, or .bat distribution instead",
             .server_unavailable => std.fmt.bufPrint(
                 buf,
                 "the '{s}' language server could not be started",
@@ -161,13 +161,14 @@ test "moreActionable: 先到的没得治的原因会被后到的可操作原因�
     try testing.expectEqualStrings("pyright-langserver", moreActionable(py, py2).detail);
 }
 
-test "why: unsupported_windows_wrapper names binary and explains wrapper is found on PATH" {
+test "why: unsupported_windows_wrapper names binary and explains non-batch script wrappers are unsupported" {
     var buf: [WHY_BUF]u8 = undefined;
     const u = Unavailable{ .reason = .unsupported_windows_wrapper, .detail = "typescript-language-server" };
     const s = u.why(&buf);
     try testing.expect(std.mem.indexOf(u8, s, "typescript-language-server") != null);
     try testing.expect(std.mem.indexOf(u8, s, "found on PATH") != null);
+    try testing.expect(std.mem.indexOf(u8, s, ".ps1") != null);
     try testing.expect(std.mem.indexOf(u8, s, ".cmd") != null);
-    try testing.expect(std.mem.indexOf(u8, s, ".exe") != null);
+    try testing.expect(std.mem.indexOf(u8, s, ".cmd/script wrapper") == null);
     try testing.expect(std.mem.indexOf(u8, s, "not installed") == null);
 }

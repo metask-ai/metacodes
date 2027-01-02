@@ -14,10 +14,26 @@
 
 const std = @import("std");
 const process = @import("platform").process;
+const windows_cmd = @import("platform").windows_cmd;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const Capture = @import("metacodes-guard").core.tool_result_artifact.Capture;
 const util_time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
+
+threadlocal var last_batch_rejection: ?windows_cmd.BatchCmdRejection = null;
+
+pub fn takeLastBatchRejection() ?windows_cmd.BatchCmdRejection {
+    const rejection = last_batch_rejection;
+    last_batch_rejection = null;
+    return rejection;
+}
+
+fn remainingPollMs(deadline_ms: ?i64) ?u32 {
+    const deadline = deadline_ms orelse return 100;
+    const left = deadline - util_time.nowMs();
+    if (left <= 0) return null;
+    return @intCast(@min(left, 100));
+}
 
 /// 单行(一条 JSON-RPC 响应/resource)字节上限(轴A OOM 防线)。MCP resource 可合法较大(文件内容),
 /// 64MB 对真实响应绰绰;超此值必是无 `\n` 的病态/恶意巨型行 → 断帧报错 error.McpLineTooLarge。
@@ -50,17 +66,25 @@ pub const StdioTransport = struct {
         argv: []const ?[*:0]const u8,
         options: process.PipeSpawnOptions,
     ) !StdioTransport {
-        const child = process.spawnPipesWith(argv, options) catch {
+        last_batch_rejection = null;
+        var pipe_options = options;
+        pipe_options.allow_batch_wrapper = true;
+        const child = process.spawnPipesWith(argv, pipe_options) catch {
             // 子进程报了具体原因(程序不存在/不可执行)就记进日志;错误名保持 SpawnFailed,
             // 调用方语义不动。过去这里 spawn "成功"、server 立刻死、握手再撞 McpServerCrashed,
             // 原因全程无人知道。
             if (process.takeLastSpawnFailure()) |failure| {
-                var code_buf: [32]u8 = undefined;
+                last_batch_rejection = failure.batch_rejection;
+                var code_buf: [256]u8 = undefined;
                 const argv0: []const u8 = if (argv.len > 0 and argv[0] != null) std.mem.span(argv[0].?) else "?";
                 log.warn("mcp", "cannot start MCP server {s}: {s} failed ({s})", .{ argv0, @tagName(failure.step), failure.describeCode(&code_buf) });
             }
             return error.SpawnFailed;
         };
+        var stripped_buf: [160]u8 = undefined;
+        if (windows_cmd.formatStrippedPathDiagnostic(child.stripped_batch_path_segments, &stripped_buf)) |diag| {
+            log.warn("mcp", "{s}", .{diag});
+        }
         return .{
             .child = child,
             .read_buf = .empty,
@@ -93,10 +117,10 @@ pub const StdioTransport = struct {
     }
 
     fn awaitWritable(self: *StdioTransport) !void {
-        const deadline = self.deadline_ms orelse return;
+        if (self.deadline_ms == null) return;
         while (true) {
-            if (util_time.nowMs() >= deadline) return error.Timeout;
-            if (self.child.pollWritable(100)) return;
+            const slice = remainingPollMs(self.deadline_ms) orelse return error.Timeout;
+            if (self.child.pollWritable(slice)) return;
         }
     }
 
@@ -125,11 +149,8 @@ pub const StdioTransport = struct {
                     if (self.abort) |ab| {
                         if (ab.isAborted()) return error.Aborted;
                     }
-                    if (self.deadline_ms) |deadline| {
-                        if (util_time.nowMs() >= deadline) return error.Timeout;
-                    }
-                    if (self.child.pollReadable(100)) break; // 有数据/EOF/错误 → 下面 read
-                    // 超时 → 回查 abort/deadline 后再 poll
+                    const slice = remainingPollMs(self.deadline_ms) orelse return error.Timeout;
+                    if (self.child.pollReadable(slice)) break; // 有数据/EOF/错误 → 下面 read
                 }
             }
             // 读更多
@@ -173,10 +194,8 @@ pub const StdioTransport = struct {
                     if (self.abort) |ab| {
                         if (ab.isAborted()) return error.Aborted;
                     }
-                    if (self.deadline_ms) |deadline| {
-                        if (util_time.nowMs() >= deadline) return error.Timeout;
-                    }
-                    if (self.child.pollReadable(100)) break;
+                    const slice = remainingPollMs(self.deadline_ms) orelse return error.Timeout;
+                    if (self.child.pollReadable(slice)) break;
                 }
             }
             const n = self.child.read(&chunk);

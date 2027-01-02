@@ -434,6 +434,9 @@ pub const PipeChild = struct {
     /// deadline (LSP, for example) still use the same safe write path.
     stdin_overlapped: bool = false,
     reaped: if (is_windows) void else bool = if (is_windows) {} else false,
+    terminated: bool = false,
+    group_killed: bool = false,
+    stripped_batch_path_segments: usize = 0,
     cached_exit: i32 = 0,
 
     /// 写子进程 stdin。返回写出字节数（<0=错误）。
@@ -624,6 +627,8 @@ pub const PipeChild = struct {
     /// Does not reap: follow with `tryWait`. Safe after the child itself has
     /// exited, while descendants live on.
     pub fn killGroup(self: *PipeChild) void {
+        if (self.terminated or self.group_killed) return;
+        self.group_killed = true;
         if (is_windows) {
             killTreeWindows(self.proc, self.job);
         } else {
@@ -633,16 +638,24 @@ pub const PipeChild = struct {
 
     pub fn terminate(self: *PipeChild) void {
         if (is_windows) {
-            if (self.proc == null and self.job == null) return;
-            if (!waitTreeExitedWindows(self.proc, self.job, PIPE_TERMINATE_GRACE_MS)) {
+            if (self.terminated or (self.proc == null and self.job == null)) {
+                self.terminated = true;
+                return;
+            }
+            if (!self.group_killed and !waitTreeExitedWindows(self.proc, self.job, PIPE_TERMINATE_GRACE_MS)) {
                 killTreeWindows(self.proc, self.job);
             }
             closeTreeHandlesWindows(&self.proc, &self.job);
+            self.terminated = true;
         } else {
-            if (self.reaped) return;
+            if (self.reaped) {
+                self.terminated = true;
+                return;
+            }
             killJob(self.proc);
             reapBlocking(self.proc);
             self.reaped = true;
+            self.terminated = true;
         }
     }
 };
@@ -741,6 +754,7 @@ const WindowsPipeLaunch = struct {
     app_w: [:0]u16,
     cmdline: [:0]u16,
     env_block: ?[]u16,
+    stripped_path_segments: usize = 0,
 };
 
 fn findWindowsEnvValue(entries: []const [:0]const u8, name: []const u8) ?[]const u8 {
@@ -752,6 +766,18 @@ fn findWindowsEnvValue(entries: []const [:0]const u8, name: []const u8) ?[]const
         }
     }
     return found;
+}
+
+fn collectWindowsPathEnv(alloc: std.mem.Allocator, entries: []const [:0]const u8) error{OutOfMemory}![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(alloc);
+    for (entries) |entry| {
+        const eq = std.mem.indexOfScalarPos(u8, entry, 1, '=') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(entry[0..eq], "PATH")) continue;
+        if (buf.items.len > 0) try buf.append(alloc, ';');
+        try buf.appendSlice(alloc, entry[eq + 1 ..]);
+    }
+    return buf.toOwnedSlice(alloc);
 }
 
 fn systemDirectoryWindows(alloc: std.mem.Allocator) error{OutOfMemory}![]const u8 {
@@ -777,6 +803,10 @@ fn systemCmdExePath(alloc: std.mem.Allocator) error{OutOfMemory}![]u8 {
     return std.fmt.allocPrint(alloc, "{s}\\cmd.exe", .{sys_dir});
 }
 
+fn unsupportedExeBatchRejection(allow_batch_wrapper: bool) ?windows_cmd.BatchCmdRejection {
+    return if (allow_batch_wrapper) .unsupported_extension else null;
+}
+
 fn prepareWindowsPipeLaunch(
     scratch: std.mem.Allocator,
     argv: []const ?[*:0]const u8,
@@ -793,6 +823,25 @@ fn prepareWindowsPipeLaunch(
     const raw_argv0 = std.mem.span(raw_argv0_z);
     if (!std.unicode.utf8ValidateSlice(raw_argv0)) return error.SpawnFailed;
     if (raw_argv0.len == 0) return windowsSpawnFailure(ERROR_FILE_NOT_FOUND, cwd);
+
+    if (windows_cmd.classifyWindowsExecutable(raw_argv0) == .batch_wrapper) {
+        if (windows_cmd.hasExtendedPathPrefix(raw_argv0)) {
+            if (!options.allow_batch_wrapper) return windowsSpawnFailure(ERROR_BAD_EXE_FORMAT, cwd);
+            return spawnFailureError(.{
+                .step = .exec,
+                .code = @bitCast(ERROR_INVALID_PARAMETER),
+                .batch_rejection = .extended_path_prefix,
+            });
+        }
+        if (windows_cmd.hasReservedDeviceBasename(raw_argv0)) {
+            if (!options.allow_batch_wrapper) return windowsSpawnFailure(ERROR_BAD_EXE_FORMAT, cwd);
+            return spawnFailureError(.{
+                .step = .exec,
+                .code = @bitCast(ERROR_INVALID_PARAMETER),
+                .batch_rejection = .reserved_device_name,
+            });
+        }
+    }
 
     const pathext_opt: ?[]const u8 = if (options.env) |entries|
         (findWindowsEnvValue(entries, "PATHEXT") orelse (paths.envOwned(scratch, "PATHEXT") catch return error.OutOfMemory))
@@ -822,7 +871,7 @@ fn prepareWindowsPipeLaunch(
         return windowsSpawnFailure(ERROR_FILE_NOT_FOUND, cwd);
     } else blk: {
         const path_val: []const u8 = if (options.env) |entries|
-            (findWindowsEnvValue(entries, "PATH") orelse "")
+            (collectWindowsPathEnv(scratch, entries) catch return error.OutOfMemory)
         else
             ((paths.envOwned(scratch, "PATH") catch return error.OutOfMemory) orelse "");
         var lookup_buf: [exe_lookup.max_exe_path_bytes]u8 = undefined;
@@ -837,7 +886,16 @@ fn prepareWindowsPipeLaunch(
     };
 
     switch (windows_cmd.classifyWindowsExecutable(resolved_exe)) {
-        .unsupported => return windowsSpawnFailure(ERROR_BAD_EXE_FORMAT, cwd),
+        .unsupported => {
+            if (unsupportedExeBatchRejection(options.allow_batch_wrapper)) |rejection| {
+                return spawnFailureError(.{
+                    .step = .exec,
+                    .code = @bitCast(ERROR_BAD_EXE_FORMAT),
+                    .batch_rejection = rejection,
+                });
+            }
+            return windowsSpawnFailure(ERROR_BAD_EXE_FORMAT, cwd);
+        },
         .direct_pe => {
             const app_w = std.unicode.utf8ToUtf16LeAllocZ(scratch, resolved_exe) catch return error.SpawnFailed;
             const cmdline = buildWindowsCmdline(scratch, effective_argv) catch return error.SpawnFailed;
@@ -875,9 +933,14 @@ fn prepareWindowsPipeLaunch(
                 entries
             else
                 (paths.environment(scratch) catch return error.OutOfMemory);
-            const merged_env = windows_cmd.withNoDefaultCurrentDirEnv(scratch, base_env) catch return error.OutOfMemory;
-            const env_block = buildWindowsEnvBlock(scratch, merged_env) catch return error.SpawnFailed;
-            return .{ .app_w = app_w, .cmdline = cmdline, .env_block = env_block };
+            const sanitized_env = windows_cmd.sanitizeBatchChildEnv(scratch, base_env) catch return error.OutOfMemory;
+            const env_block = buildWindowsEnvBlock(scratch, sanitized_env.entries) catch return error.SpawnFailed;
+            return .{
+                .app_w = app_w,
+                .cmdline = cmdline,
+                .env_block = env_block,
+                .stripped_path_segments = sanitized_env.stripped_path_segments,
+            };
         },
     }
 }
@@ -910,6 +973,15 @@ fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Ca
     const scratch = scratch_state.allocator();
 
     const launch = try prepareWindowsPipeLaunch(scratch, argv, options);
+    if (options.stderr_fd) |fd| {
+        var stripped_buf: [160]u8 = undefined;
+        if (windows_cmd.formatStrippedPathDiagnostic(launch.stripped_path_segments, &stripped_buf)) |diag| {
+            var line_buf: [192]u8 = undefined;
+            if (std.fmt.bufPrint(&line_buf, "[metacodes] {s}\n", .{diag})) |line| {
+                _ = pfs.writeAll(fd, line);
+            } else |_| {}
+        }
+    }
     const stderr_handle: ?win.HANDLE = if (options.stderr_fd) |fd| blk: {
         const raw = _get_osfhandle(fd);
         if (raw == std.math.maxInt(usize)) return error.SpawnFailed;
@@ -1119,6 +1191,7 @@ fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Ca
         .stdin_h = in_wr,
         .stdout_h = out_rd,
         .stdin_overlapped = true,
+        .stripped_batch_path_segments = launch.stripped_path_segments,
     };
 }
 
@@ -4225,6 +4298,59 @@ test "PipeChild handle lifecycle allows tryWait followed by killGroup and repeat
     child.terminate();
 }
 
+test "PipeChild.killGroup kills surviving descendants once after tryWait and sends no signal on repeat or after terminate" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+
+    var victim = try spawnPipes(&.{ "/bin/sh", "-c", "exec sleep 30", null }, true, null);
+    defer {
+        victim.closeStdin();
+        victim.closeStdout();
+        victim.terminate();
+    }
+
+    var leader = try spawnPipes(
+        &.{ "/bin/sh", "-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!; exit 0", null },
+        true,
+        null,
+    );
+    defer leader.closeStdout();
+    leader.closeStdin();
+
+    var pid_buf: [64]u8 = undefined;
+    const pid_text = try readFirstPipeLine(&leader, &pid_buf, 5000);
+    const desc_pid = try std.fmt.parseInt(std.c.pid_t, pid_text, 10);
+    defer _ = std.c.kill(desc_pid, std.c.SIG.KILL);
+
+    const reap_deadline = nowMs() + 5000;
+    while (leader.tryWait() == .running and nowMs() < reap_deadline) psync.sleepMs(10);
+    switch (leader.tryWait()) {
+        .exited => |code| try std.testing.expectEqual(@as(i32, 0), code),
+        .running => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(c_int, 0), std.c.kill(desc_pid, @enumFromInt(0)));
+
+    leader.killGroup();
+    const kill_deadline = nowMs() + 2000;
+    while (std.c.kill(desc_pid, @enumFromInt(0)) == 0 and nowMs() < kill_deadline) psync.sleepMs(10);
+    try std.testing.expect(std.c.kill(desc_pid, @enumFromInt(0)) != 0);
+
+    const saved_leader_proc = leader.proc;
+    leader.proc = victim.proc;
+    defer leader.proc = saved_leader_proc;
+    leader.killGroup();
+    try std.testing.expectEqual(ReapStatus.running, victim.tryWait());
+
+    var terminated_child = try spawnPipes(&.{ "/bin/sh", "-c", "exec sleep 30", null }, true, null);
+    defer terminated_child.closeStdout();
+    terminated_child.closeStdin();
+    terminated_child.terminate();
+    const saved_term_proc = terminated_child.proc;
+    terminated_child.proc = victim.proc;
+    defer terminated_child.proc = saved_term_proc;
+    terminated_child.killGroup();
+    try std.testing.expectEqual(ReapStatus.running, victim.tryWait());
+}
+
 fn readAllPipeStdout(alloc: std.mem.Allocator, child: *PipeChild, timeout_ms: i64) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -4313,9 +4439,31 @@ test "Windows PipeChild keeps .cmd/.bat gated off by default until allow_batch_w
     defer a.free(vbs_z);
     try std.testing.expectError(
         error.ChildExecFailed,
+        spawnPipesWith(&.{ vbs_z.ptr, null }, .{ .cwd = root, .allow_batch_wrapper = false }),
+    );
+    const vbs_off = takeLastSpawnFailure() orelse return error.TestExpectedSpawnFailure;
+    try std.testing.expect(vbs_off.batch_rejection == null);
+
+    try std.testing.expectError(
+        error.ChildExecFailed,
         spawnPipesWith(&.{ vbs_z.ptr, null }, .{ .cwd = root, .allow_batch_wrapper = true }),
     );
+    const vbs_on = takeLastSpawnFailure() orelse return error.TestExpectedSpawnFailure;
+    try std.testing.expectEqual(
+        windows_cmd.BatchCmdRejection.unsupported_extension,
+        vbs_on.batch_rejection orelse return error.TestUnexpectedResult,
+    );
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "ran.txt", .{}));
+}
+
+test "unsupportedExeBatchRejection tags unsupported_extension only when allow_batch_wrapper is enabled" {
+    try std.testing.expect(unsupportedExeBatchRejection(false) == null);
+    const rej = unsupportedExeBatchRejection(true) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(windows_cmd.BatchCmdRejection.unsupported_extension, rej);
+    var user_buf: [512]u8 = undefined;
+    const msg = rej.formatUserFailureDetail(&user_buf);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "cannot be started directly") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "`node`") != null);
 }
 
 test "Windows PipeChild hardened .cmd launch blocks injection and CWD trojans while preserving complex and Unicode arguments" {
@@ -4822,4 +4970,104 @@ test "Windows spawnPipes supports bare, relative, and absolute native .exe paths
     }
 
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "work\\pe_hijacked.txt", .{}));
+}
+
+test "Windows spawnPipesWith strips non-absolute PATH segments only for .cmd/.bat, preserves .exe PATH verbatim, and rejects extended prefixes and reserved device names" {
+    if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const busybox_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "vendor/busybox/bin/busybox-windows-x86_64.exe",
+        a,
+        .limited(16 * 1024 * 1024),
+    );
+    defer a.free(busybox_bytes);
+    try tmp.dir.createDirPath(std.testing.io, "bin");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bin\\busybox-env.exe", .data = busybox_bytes });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bin\\echo-path.cmd", .data = "@echo %PATH%\r\n" });
+
+    const bin_dir = try std.fs.path.join(a, &.{ root, "bin" });
+    defer a.free(bin_dir);
+    const exe_z = try std.fs.path.joinZ(a, &.{ bin_dir, "busybox-env.exe" });
+    defer a.free(exe_z);
+    const cmd_z = try std.fs.path.joinZ(a, &.{ bin_dir, "echo-path.cmd" });
+    defer a.free(cmd_z);
+    const log_z = try std.fs.path.joinZ(a, &.{ root, "stripped.log" });
+    defer a.free(log_z);
+
+    const sys_dir = try systemDirectoryWindows(a);
+    defer a.free(sys_dir);
+    const raw_path_1 = try std.fmt.allocPrintSentinel(a, "Path=.;.\\secret-rel;{s};", .{bin_dir}, 0);
+    defer a.free(raw_path_1);
+    const raw_path_2 = try std.fmt.allocPrintSentinel(a, "PATH=C:rel2;{s}", .{sys_dir}, 0);
+    defer a.free(raw_path_2);
+
+    {
+        const log_fd = pfs.open(log_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(log_fd >= 0);
+        var batch_child = try spawnPipesWith(
+            &.{ cmd_z.ptr, null },
+            .{ .env = &.{ raw_path_1, raw_path_2 }, .cwd = root, .stderr_fd = log_fd, .allow_batch_wrapper = true },
+        );
+        pfs.close(log_fd);
+        defer batch_child.terminate();
+        defer batch_child.closeStdout();
+        batch_child.closeStdin();
+        try std.testing.expectEqual(@as(usize, 3), batch_child.stripped_batch_path_segments);
+        const out = try readAllPipeStdout(a, &batch_child, 5000);
+        defer a.free(out);
+        const trimmed = std.mem.trim(u8, out, " \r\n");
+        const expected_batch_path = try std.fmt.allocPrint(a, "{s};{s}", .{ bin_dir, sys_dir });
+        defer a.free(expected_batch_path);
+        try std.testing.expectEqualStrings(expected_batch_path, trimmed);
+
+        const log_bytes = try tmp.dir.readFileAlloc(std.testing.io, "stripped.log", a, .limited(16 * 1024));
+        defer a.free(log_bytes);
+        try std.testing.expect(std.mem.indexOf(u8, log_bytes, "stripped 3 non-absolute PATH segment(s)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_bytes, "secret-rel") == null);
+        try std.testing.expect(std.mem.indexOf(u8, log_bytes, bin_dir) == null);
+    }
+
+    {
+        const pe_path_entry = try std.fmt.allocPrintSentinel(a, "PATH=.;.\\keep-rel;{s}", .{bin_dir}, 0);
+        defer a.free(pe_path_entry);
+        var pe_child = try spawnPipesWith(
+            &.{ exe_z.ptr, "sh", "-c", "printf '%s' \"$PATH\"", null },
+            .{ .env = &.{pe_path_entry}, .cwd = root, .allow_batch_wrapper = true },
+        );
+        defer pe_child.terminate();
+        defer pe_child.closeStdout();
+        pe_child.closeStdin();
+        try std.testing.expectEqual(@as(usize, 0), pe_child.stripped_batch_path_segments);
+        const pe_out = try readAllPipeStdout(a, &pe_child, 5000);
+        defer a.free(pe_out);
+        const expected_pe = try std.fmt.allocPrint(a, ".;.\\keep-rel;{s}", .{bin_dir});
+        defer a.free(expected_pe);
+        try std.testing.expectEqualStrings(expected_pe, pe_out);
+    }
+
+    {
+        const verbatim_cmd_z = try std.fmt.allocPrintSentinel(a, "\\\\?\\{s}", .{cmd_z}, 0);
+        defer a.free(verbatim_cmd_z);
+        try std.testing.expectError(
+            error.ChildExecFailed,
+            spawnPipesWith(&.{ verbatim_cmd_z.ptr, null }, .{ .cwd = root, .allow_batch_wrapper = true }),
+        );
+        const f1 = takeLastSpawnFailure() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(windows_cmd.BatchCmdRejection.extended_path_prefix, f1.batch_rejection orelse return error.TestUnexpectedResult);
+
+        const con_cmd_z = try std.fs.path.joinZ(a, &.{ bin_dir, "CON.cmd" });
+        defer a.free(con_cmd_z);
+        try std.testing.expectError(
+            error.ChildExecFailed,
+            spawnPipesWith(&.{ con_cmd_z.ptr, null }, .{ .cwd = root, .allow_batch_wrapper = true }),
+        );
+        const f2 = takeLastSpawnFailure() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(windows_cmd.BatchCmdRejection.reserved_device_name, f2.batch_rejection orelse return error.TestUnexpectedResult);
+    }
 }

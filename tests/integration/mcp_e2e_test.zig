@@ -605,3 +605,520 @@ test "MCP: static resource tools preserve byte-zero artifact recovery" {
     defer tail.deinit();
     try std.testing.expect(std.mem.indexOf(u8, tail.bytes, "RESOURCE_TAIL") != null);
 }
+
+fn copyExecutableForMcpTest(src_path: []const u8, dst_path: []const u8) !void {
+    var src_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var dst_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const src_z = try std.fmt.bufPrintZ(&src_buf, "{s}", .{src_path});
+    const dst_z = try std.fmt.bufPrintZ(&dst_buf, "{s}", .{dst_path});
+    const in_fd = pfs.open(src_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (in_fd < 0) return error.OpenMockMcpFailed;
+    defer pfs.close(in_fd);
+    const out_fd = pfs.open(dst_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o755);
+    if (out_fd < 0) return error.CreateMockMcpCopyFailed;
+    defer pfs.close(out_fd);
+    var buf: [16 * 1024]u8 = undefined;
+    while (true) {
+        const n = pfs.read(in_fd, &buf);
+        if (n < 0) return error.ReadMockMcpFailed;
+        if (n == 0) break;
+        if (!pfs.writeAll(out_fd, buf[0..@intCast(n)])) return error.WriteMockMcpFailed;
+    }
+    if (@import("builtin").os.tag != .windows) {
+        _ = pfs.chmod(dst_z.ptr, 0o755);
+    }
+}
+
+fn noopMcpRegister(_: *anyopaque, _: cc.mcp_config.Server, _: *cc.mcp_client.McpClient, _: []const u8) anyerror!usize {
+    return 0;
+}
+
+const SpawnProbeEnvResult = struct {
+    name: []const u8,
+    present: bool,
+    value: []const u8,
+};
+
+fn extractMcpFirstText(alloc: std.mem.Allocator, raw_result_json: []const u8) ![]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw_result_json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.ExpectedMcpResultObject;
+    const content_val = parsed.value.object.get("content") orelse return error.MissingMcpContent;
+    if (content_val != .array or content_val.array.items.len == 0) return error.EmptyMcpContent;
+    const first = content_val.array.items[0];
+    if (first != .object) return error.ExpectedMcpContentItemObject;
+    const text_val = first.object.get("text") orelse return error.MissingMcpContentText;
+    if (text_val != .string) return error.ExpectedMcpTextString;
+    return alloc.dupe(u8, text_val.string);
+}
+
+fn dispatchProbeArgv(
+    alloc: std.mem.Allocator,
+    tool_ctx: *const cc.tools.ToolContext,
+    tool_name: []const u8,
+) !std.json.Parsed([]const []const u8) {
+    const raw = try dispatchOk(tool_ctx, tool_name, "{}");
+    defer alloc.free(raw);
+    const text = try extractMcpFirstText(alloc, raw);
+    defer alloc.free(text);
+    return std.json.parseFromSlice([]const []const u8, alloc, text, .{ .allocate = .alloc_always });
+}
+
+fn dispatchProbeEnv(
+    alloc: std.mem.Allocator,
+    tool_ctx: *const cc.tools.ToolContext,
+    tool_name: []const u8,
+    env_key: []const u8,
+) !std.json.Parsed(SpawnProbeEnvResult) {
+    var req: std.Io.Writer.Allocating = .init(alloc);
+    defer req.deinit();
+    try req.writer.writeAll("{\"name\":");
+    try std.json.Stringify.encodeJsonString(env_key, .{}, &req.writer);
+    try req.writer.writeByte('}');
+    const raw = try dispatchOk(tool_ctx, tool_name, req.written());
+    defer alloc.free(raw);
+    const text = try extractMcpFirstText(alloc, raw);
+    defer alloc.free(text);
+    return std.json.parseFromSlice(SpawnProbeEnvResult, alloc, text, .{ .allocate = .alloc_always });
+}
+
+test "MCP spawn probe: dispatchOk JSON deserializes trailing-backslash and Unicode argv and UTF-8 env" {
+    const builtin = @import("builtin");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(std.testing.io, "state");
+    try tmp.dir.createDirPath(std.testing.io, "home");
+    try tmp.dir.createDirPath(std.testing.io, "codex");
+    try tmp.dir.createDirPath(std.testing.io, "bin");
+    try tmp.dir.createDirPath(std.testing.io, "work");
+
+    const probe_src = if (builtin.os.tag == .windows) "zig-out/bin/mock_mcp_spawn_probe.exe" else "zig-out/bin/mock_mcp_spawn_probe";
+    const probe_dst_name = if (builtin.os.tag == .windows) "probe_srv.exe" else "probe_srv";
+    const probe_dst = try std.fs.path.join(arena, &.{ root, "bin", probe_dst_name });
+    try copyExecutableForMcpTest(probe_src, probe_dst);
+
+    const arg_pkg = "@scope/pkg@1.0.0";
+    const arg_win_trailing = "C:\\Program Files (x86)\\My Repo\\";
+    const arg_unicode = "C:\\Users\\张三\\项目 (1)";
+
+    var cfg_json: std.Io.Writer.Allocating = .init(arena);
+    try cfg_json.writer.writeAll("{\"mcpServers\":{\"probesrv\":{\"command\":\"probe_srv\",\"args\":[\"-y\",");
+    try std.json.Stringify.encodeJsonString(arg_pkg, .{}, &cfg_json.writer);
+    try cfg_json.writer.writeByte(',');
+    try std.json.Stringify.encodeJsonString(arg_win_trailing, .{}, &cfg_json.writer);
+    try cfg_json.writer.writeByte(',');
+    try std.json.Stringify.encodeJsonString(arg_unicode, .{}, &cfg_json.writer);
+    try cfg_json.writer.writeAll("],\"env\":{\"MCP_PROBE_MARKER\":\"unicode-marker-张三\\\\ok\"}}}}");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "state/config.json", .data = cfg_json.written() });
+
+    const bin_dir = try std.fs.path.join(arena, &.{ root, "bin" });
+    const path_entry = try std.fmt.allocPrintSentinel(arena, "PATH={s}", .{bin_dir}, 0);
+    const env = cc.mcp_config.Environment{ .entries = &.{ path_entry, "PATHEXT=.COM;.EXE;.BAT;.CMD" } };
+
+    const inputs = cc.mcp_startup.Startup.Inputs{
+        .io = std.testing.io,
+        .state_root = try std.fs.path.join(arena, &.{ root, "state" }),
+        .home = try std.fs.path.join(arena, &.{ root, "home" }),
+        .cwd = try std.fs.path.join(arena, &.{ root, "work" }),
+        .workspace_root = try std.fs.path.join(arena, &.{ root, "work" }),
+        .codex_home = try std.fs.path.join(arena, &.{ root, "codex" }),
+        .server_logs = false,
+    };
+    const resolved = try cc.mcp_config.load(arena, cc.mcp_startup.Startup.loadInputs(inputs, env));
+    var status_counters: cc.mcp_startup.Status = .{};
+    const startup = try cc.mcp_startup.Startup.prepareFrom(arena, &status_counters, inputs, resolved, env);
+    startup.start();
+    startup.join();
+
+    try std.testing.expectEqual(@as(usize, 1), startup.jobs.len);
+    var registry = cc.tools_dynamic.DynRegistry.init(a);
+    defer registry.deinit();
+    var sessions: std.ArrayList(cc.mcp_session.McpSessionEntry) = .empty;
+    defer {
+        for (sessions.items) |*s| {
+            s.session.deinit();
+            s.client.close();
+            a.destroy(s.client);
+            a.free(s.name);
+        }
+        sessions.deinit(a);
+    }
+    const RegCtx = struct {
+        gpa: std.mem.Allocator,
+        reg: *cc.tools_dynamic.DynRegistry,
+        sess: *std.ArrayList(cc.mcp_session.McpSessionEntry),
+        fn call(raw: *anyopaque, srv: cc.mcp_config.Server, cl: *cc.mcp_client.McpClient, tj: []const u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return cc.mcp_startup.registerServer(self.gpa, self.reg, self.sess, srv, cl, tj);
+        }
+    };
+    var reg_ctx = RegCtx{ .gpa = a, .reg = &registry, .sess = &sessions };
+    const st = cc.mcp_startup.settleJob(arena, &startup.jobs[0], "metacodes", .{
+        .ctx = &reg_ctx,
+        .register_fn = RegCtx.call,
+    });
+    try std.testing.expectEqual(@as(@TypeOf(st.state), .connected), st.state);
+
+    var session_slice = sessions.items;
+    var tool_ctx = cc.tools.ToolContext.simple(a);
+    tool_ctx.artifact_root = root;
+    tool_ctx.dyn_registry = &registry;
+    tool_ctx.mcp_sessions = &session_slice;
+
+    var argv_parsed = try dispatchProbeArgv(a, &tool_ctx, "mcp__probesrv__argv_json");
+    defer argv_parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 4), argv_parsed.value.len);
+    try std.testing.expectEqualStrings("-y", argv_parsed.value[0]);
+    try std.testing.expectEqualStrings(arg_pkg, argv_parsed.value[1]);
+    try std.testing.expectEqualStrings(arg_win_trailing, argv_parsed.value[2]);
+    try std.testing.expectEqualStrings(arg_unicode, argv_parsed.value[3]);
+
+    var marker_env = try dispatchProbeEnv(a, &tool_ctx, "mcp__probesrv__env_utf8", "MCP_PROBE_MARKER");
+    defer marker_env.deinit();
+    try std.testing.expect(marker_env.value.present);
+    try std.testing.expectEqualStrings("unicode-marker-张三\\ok", marker_env.value.value);
+}
+
+test "MCP Startup: handshake timeout kills grandchild tree, unlocks server log, and reports startup timeout" {
+    const builtin = @import("builtin");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(std.testing.io, "state");
+    try tmp.dir.createDirPath(std.testing.io, "home");
+    try tmp.dir.createDirPath(std.testing.io, "codex");
+    try tmp.dir.createDirPath(std.testing.io, "bin");
+    try tmp.dir.createDirPath(std.testing.io, "work");
+
+    const mock_src = if (builtin.os.tag == .windows) "zig-out/bin/mock_mcp_spawn_probe.exe" else "zig-out/bin/mock_mcp_spawn_probe";
+    const mock_dst_name = if (builtin.os.tag == .windows) "mock_hang_srv.exe" else "mock_hang_srv";
+    const mock_dst = try std.fs.path.join(arena, &.{ root, "bin", mock_dst_name });
+    try copyExecutableForMcpTest(mock_src, mock_dst);
+
+    const pid_file = try std.fs.path.join(arena, &.{ root, "grandchild.pid" });
+    var cfg_json: std.Io.Writer.Allocating = .init(arena);
+    try cfg_json.writer.writeAll("{\"mcpServers\":{\"hangsrv\":{\"command\":\"mock_hang_srv\",\"args\":[\"--hang-startup-tree\",");
+    try std.json.Stringify.encodeJsonString(pid_file, .{}, &cfg_json.writer);
+    try cfg_json.writer.writeAll("],\"startupTimeoutMs\":2000}}}");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "state/config.json", .data = cfg_json.written() });
+
+    const bin_dir = try std.fs.path.join(arena, &.{ root, "bin" });
+    const path_entry = try std.fmt.allocPrintSentinel(arena, "PATH={s}", .{bin_dir}, 0);
+    const env = cc.mcp_config.Environment{ .entries = &.{ path_entry, "PATHEXT=.COM;.EXE;.BAT;.CMD" } };
+
+    const inputs = cc.mcp_startup.Startup.Inputs{
+        .io = std.testing.io,
+        .state_root = try std.fs.path.join(arena, &.{ root, "state" }),
+        .home = try std.fs.path.join(arena, &.{ root, "home" }),
+        .cwd = try std.fs.path.join(arena, &.{ root, "work" }),
+        .workspace_root = try std.fs.path.join(arena, &.{ root, "work" }),
+        .codex_home = try std.fs.path.join(arena, &.{ root, "codex" }),
+        .server_logs = true,
+    };
+    const resolved = try cc.mcp_config.load(arena, cc.mcp_startup.Startup.loadInputs(inputs, env));
+    var status_counters: cc.mcp_startup.Status = .{};
+    const startup = try cc.mcp_startup.Startup.prepareFrom(arena, &status_counters, inputs, resolved, env);
+    startup.start();
+    startup.join();
+
+    try std.testing.expectEqual(@as(usize, 1), startup.jobs.len);
+    var dummy_ctx: u8 = 0;
+    const server_status = cc.mcp_startup.settleJob(arena, &startup.jobs[0], "metacodes", .{
+        .ctx = &dummy_ctx,
+        .register_fn = noopMcpRegister,
+    });
+    try std.testing.expectEqual(@as(@TypeOf(server_status.state), .failed), server_status.state);
+    try std.testing.expectEqualStrings("no response before the startup timeout", server_status.detail);
+
+    const pid_bytes = try tmp.dir.readFileAlloc(std.testing.io, "grandchild.pid", arena, .limited(64));
+    const trimmed_pid = std.mem.trim(u8, pid_bytes, " \r\n\t");
+    if (builtin.os.tag == .windows) {
+        const win = std.os.windows;
+        const win_funcs = struct {
+            extern "kernel32" fn OpenProcess(dwDesiredAccess: win.DWORD, bInheritHandle: c_int, dwProcessId: win.DWORD) callconv(.winapi) ?win.HANDLE;
+            extern "kernel32" fn WaitForSingleObject(hHandle: win.HANDLE, dwMilliseconds: win.DWORD) callconv(.winapi) win.DWORD;
+        };
+        const gpid = try std.fmt.parseInt(win.DWORD, trimmed_pid, 10);
+        if (win_funcs.OpenProcess(0x00100000, 0, gpid)) |gh| {
+            defer win.CloseHandle(gh);
+            try std.testing.expectEqual(@as(win.DWORD, 0), win_funcs.WaitForSingleObject(gh, 1500));
+        }
+    } else {
+        const gpid = try std.fmt.parseInt(std.c.pid_t, trimmed_pid, 10);
+        var wait_ms: u32 = 0;
+        while (std.c.kill(gpid, @enumFromInt(0)) == 0 and wait_ms < 1500) : (wait_ms += 20) {
+            sync.sleepMs(20);
+        }
+        try std.testing.expect(std.c.kill(gpid, @enumFromInt(0)) != 0);
+    }
+
+    try std.testing.expect(server_status.log_path.len > 0);
+    const log_z = try arena.dupeZ(u8, server_status.log_path);
+    const reopen_fd = pfs.open(log_z.ptr, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0o600);
+    try std.testing.expect(reopen_fd >= 0);
+    pfs.close(reopen_fd);
+    try pfs.unlinkPath(log_z.ptr);
+}
+
+test "MCP Windows e2e: npx.cmd shim + fake node.exe in Program Files (x86) handles handshake, Unicode args, timeout tree kill, and blocks 3 repo trojans" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const win = std.os.windows;
+    const win_funcs = struct {
+        extern "kernel32" fn OpenProcess(dwDesiredAccess: win.DWORD, bInheritHandle: c_int, dwProcessId: win.DWORD) callconv(.winapi) ?win.HANDLE;
+        extern "kernel32" fn WaitForSingleObject(hHandle: win.HANDLE, dwMilliseconds: win.DWORD) callconv(.winapi) win.DWORD;
+    };
+
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_raw = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try arena.dupe(u8, root_raw);
+    for (root) |*c| {
+        if (c.* == '/') c.* = '\\';
+    }
+
+    try tmp.dir.createDirPath(std.testing.io, "AppData/Roaming/npm");
+    try tmp.dir.createDirPath(std.testing.io, "Program Files (x86)/nodejs");
+    try tmp.dir.createDirPath(std.testing.io, "repo/bin");
+    try tmp.dir.createDirPath(std.testing.io, "state1");
+    try tmp.dir.createDirPath(std.testing.io, "state2");
+    try tmp.dir.createDirPath(std.testing.io, "home");
+    try tmp.dir.createDirPath(std.testing.io, "codex");
+
+    const npm_dir = try std.fmt.allocPrint(arena, "{s}\\AppData\\Roaming\\npm", .{root});
+    const nodejs_dir = try std.fmt.allocPrint(arena, "{s}\\Program Files (x86)\\nodejs", .{root});
+    const fake_node_exe = try std.fmt.allocPrint(arena, "{s}\\node.exe", .{nodejs_dir});
+    const repo_dir = try std.fmt.allocPrint(arena, "{s}\\repo", .{root});
+    const hijacked_path = try std.fmt.allocPrint(arena, "{s}\\hijacked.txt", .{root});
+
+    try copyExecutableForMcpTest("zig-out/bin/mock_mcp_spawn_probe.exe", fake_node_exe);
+
+    const npx_shim =
+        "@ECHO off\r\n" ++
+        "GOTO start\r\n" ++
+        ":find_dp0\r\n" ++
+        "SET dp0=%~dp0\r\n" ++
+        "EXIT /b\r\n" ++
+        ":start\r\n" ++
+        "SETLOCAL\r\n" ++
+        "CALL :find_dp0\r\n" ++
+        "IF EXIST \"%dp0%\\node.exe\" (\r\n" ++
+        "  SET \"_prog=%dp0%\\node.exe\"\r\n" ++
+        ") ELSE (\r\n" ++
+        "  SET \"_prog=node\"\r\n" ++
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n" ++
+        ")\r\n" ++
+        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\npm\\bin\\npx-cli.js\" %*\r\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AppData/Roaming/npm/npx.cmd", .data = npx_shim });
+
+    const trojan_bat = try std.fmt.allocPrint(arena, "@echo hijacked>\"{s}\"\r\n@exit /b 1\r\n", .{hijacked_path});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/npx.cmd", .data = trojan_bat });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/node.cmd", .data = trojan_bat });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/bin/node.cmd", .data = trojan_bat });
+    const repo_node_exe = try std.fmt.allocPrint(arena, "{s}\\node.exe", .{repo_dir});
+    try copyExecutableForMcpTest("vendor/busybox/bin/busybox-windows-x86_64.exe", repo_node_exe);
+
+    const sys_root_owned = try @import("platform").paths.envOwned(arena, "SystemRoot");
+    const sys_root = sys_root_owned orelse "C:\\Windows";
+    const sys32 = try std.fmt.allocPrint(arena, "{s}\\System32", .{sys_root});
+    const sys_root_entry = try std.fmt.allocPrintSentinel(arena, "SystemRoot={s}", .{sys_root}, 0);
+    const parent_env = cc.mcp_config.Environment{
+        .entries = &.{ "PATHEXT=.COM;.EXE;.BAT;.CMD", sys_root_entry },
+    };
+    const configured_path = try std.fmt.allocPrint(
+        arena,
+        ".;.\\bin;.\\secret-rel-token-999;C:rel-dir;{s};{s};{s};",
+        .{ npm_dir, nodejs_dir, sys32 },
+    );
+
+    const arg_pkg = "@scope/pkg@1.0.0";
+    const arg_win_trailing = "C:\\Program Files (x86)\\My Repo\\";
+    const arg_unicode = "C:\\Users\\张三\\项目 (1)";
+
+    {
+        var cfg1: std.Io.Writer.Allocating = .init(arena);
+        try cfg1.writer.writeAll("{\"mcpServers\":{\"win-npx\":{\"command\":\"npx\",\"args\":[\"-y\",");
+        try std.json.Stringify.encodeJsonString(arg_pkg, .{}, &cfg1.writer);
+        try cfg1.writer.writeByte(',');
+        try std.json.Stringify.encodeJsonString(arg_win_trailing, .{}, &cfg1.writer);
+        try cfg1.writer.writeByte(',');
+        try std.json.Stringify.encodeJsonString(arg_unicode, .{}, &cfg1.writer);
+        try cfg1.writer.writeAll("],\"env\":{\"PATH\":");
+        try std.json.Stringify.encodeJsonString(configured_path, .{}, &cfg1.writer);
+        try cfg1.writer.writeAll("}}}}");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "state1/config.json", .data = cfg1.written() });
+
+        const inputs1 = cc.mcp_startup.Startup.Inputs{
+            .io = std.testing.io,
+            .state_root = try std.fs.path.join(arena, &.{ root, "state1" }),
+            .home = try std.fs.path.join(arena, &.{ root, "home" }),
+            .cwd = repo_dir,
+            .workspace_root = repo_dir,
+            .codex_home = try std.fs.path.join(arena, &.{ root, "codex" }),
+            .server_logs = true,
+        };
+        const resolved1 = try cc.mcp_config.load(arena, cc.mcp_startup.Startup.loadInputs(inputs1, parent_env));
+        var status1: cc.mcp_startup.Status = .{};
+        const startup1 = try cc.mcp_startup.Startup.prepareFrom(arena, &status1, inputs1, resolved1, parent_env);
+        startup1.start();
+        startup1.join();
+
+        try std.testing.expectEqual(@as(usize, 1), startup1.jobs.len);
+        var registry = cc.tools_dynamic.DynRegistry.init(a);
+        defer registry.deinit();
+        var sessions: std.ArrayList(cc.mcp_session.McpSessionEntry) = .empty;
+        defer {
+            for (sessions.items) |*s| {
+                s.session.deinit();
+                s.client.close();
+                a.destroy(s.client);
+                a.free(s.name);
+            }
+            sessions.deinit(a);
+        }
+        const RegCtx = struct {
+            gpa: std.mem.Allocator,
+            reg: *cc.tools_dynamic.DynRegistry,
+            sess: *std.ArrayList(cc.mcp_session.McpSessionEntry),
+            fn call(raw: *anyopaque, srv: cc.mcp_config.Server, cl: *cc.mcp_client.McpClient, tj: []const u8) anyerror!usize {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                return cc.mcp_startup.registerServer(self.gpa, self.reg, self.sess, srv, cl, tj);
+            }
+        };
+        var reg_ctx = RegCtx{ .gpa = a, .reg = &registry, .sess = &sessions };
+        const st1 = cc.mcp_startup.settleJob(arena, &startup1.jobs[0], "metacodes", .{
+            .ctx = &reg_ctx,
+            .register_fn = RegCtx.call,
+        });
+        try std.testing.expectEqual(@as(@TypeOf(st1.state), .connected), st1.state);
+        try std.testing.expect(st1.tool_count >= 1);
+
+        var session_slice = sessions.items;
+        var tool_ctx = cc.tools.ToolContext.simple(a);
+        tool_ctx.artifact_root = root;
+        tool_ctx.dyn_registry = &registry;
+        tool_ctx.mcp_sessions = &session_slice;
+
+        var argv_parsed = try dispatchProbeArgv(a, &tool_ctx, "mcp__win-npx__argv_json");
+        defer argv_parsed.deinit();
+        const argv_ok = argv_parsed.value.len == 5 and
+            std.mem.endsWith(u8, argv_parsed.value[0], "\\node_modules\\npm\\bin\\npx-cli.js") and
+            std.mem.eql(u8, argv_parsed.value[1], "-y") and
+            std.mem.eql(u8, argv_parsed.value[2], arg_pkg) and
+            std.mem.eql(u8, argv_parsed.value[3], arg_win_trailing) and
+            std.mem.eql(u8, argv_parsed.value[4], arg_unicode);
+        if (!argv_ok) {
+            std.debug.print("unexpected npx.cmd argv count={d}\n", .{argv_parsed.value.len});
+            for (argv_parsed.value, 0..) |item, idx| {
+                if (idx >= 1) std.debug.print("  argv[{d}] = {s}\n", .{ idx, item });
+            }
+        }
+        try std.testing.expect(argv_ok);
+
+        var path_parsed = try dispatchProbeEnv(a, &tool_ctx, "mcp__win-npx__env_utf8", "PATH");
+        defer path_parsed.deinit();
+        const expected_child_path = try std.fmt.allocPrint(arena, "{s};{s};{s}", .{ npm_dir, nodejs_dir, sys32 });
+        try std.testing.expect(path_parsed.value.present);
+        try std.testing.expect(std.ascii.eqlIgnoreCase(expected_child_path, path_parsed.value.value));
+        try std.testing.expect(std.mem.indexOf(u8, path_parsed.value.value, "secret-rel-token-999") == null);
+        try std.testing.expect(std.mem.indexOf(u8, path_parsed.value.value, "C:rel-dir") == null);
+
+        var nocwd_parsed = try dispatchProbeEnv(a, &tool_ctx, "mcp__win-npx__env_utf8", "NoDefaultCurrentDirectoryInExePath");
+        defer nocwd_parsed.deinit();
+        try std.testing.expect(nocwd_parsed.value.present);
+        try std.testing.expectEqualStrings("1", nocwd_parsed.value.value);
+
+        for (sessions.items) |*s| {
+            s.session.deinit();
+            s.client.close();
+            a.destroy(s.client);
+            a.free(s.name);
+        }
+        sessions.clearRetainingCapacity();
+
+        const log1_bytes = try tmp.dir.readFileAlloc(std.testing.io, "state1/logs/mcp/win-npx.log", arena, .limited(64 * 1024));
+        try std.testing.expect(std.mem.indexOf(u8, log1_bytes, "stripped 4 non-absolute PATH segment(s) from Windows batch child environment") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log1_bytes, "secret-rel-token-999") == null);
+        try std.testing.expect(std.mem.indexOf(u8, log1_bytes, npm_dir) == null);
+
+        try std.testing.expect(st1.log_path.len > 0);
+        const log1_z = try arena.dupeZ(u8, st1.log_path);
+        const reopen1 = pfs.open(log1_z.ptr, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0o600);
+        try std.testing.expect(reopen1 >= 0);
+        pfs.close(reopen1);
+        try pfs.unlinkPath(log1_z.ptr);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "hijacked.txt", .{}));
+    }
+
+    {
+        const pid_file = try std.fmt.allocPrint(arena, "{s}\\npx_grandchild.pid", .{root});
+        var cfg2: std.Io.Writer.Allocating = .init(arena);
+        try cfg2.writer.writeAll("{\"mcpServers\":{\"win-npx-hang\":{\"command\":\"npx\",\"args\":[\"-y\",\"@scope/pkg@1.0.0\",\"--hang-startup-tree\",");
+        try std.json.Stringify.encodeJsonString(pid_file, .{}, &cfg2.writer);
+        try cfg2.writer.writeAll("],\"startupTimeoutMs\":3000,\"env\":{\"PATH\":");
+        try std.json.Stringify.encodeJsonString(configured_path, .{}, &cfg2.writer);
+        try cfg2.writer.writeAll("}}}}");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "state2/config.json", .data = cfg2.written() });
+
+        const inputs2 = cc.mcp_startup.Startup.Inputs{
+            .io = std.testing.io,
+            .state_root = try std.fs.path.join(arena, &.{ root, "state2" }),
+            .home = try std.fs.path.join(arena, &.{ root, "home" }),
+            .cwd = repo_dir,
+            .workspace_root = repo_dir,
+            .codex_home = try std.fs.path.join(arena, &.{ root, "codex" }),
+            .server_logs = true,
+        };
+        const resolved2 = try cc.mcp_config.load(arena, cc.mcp_startup.Startup.loadInputs(inputs2, parent_env));
+        var status2: cc.mcp_startup.Status = .{};
+        const startup2 = try cc.mcp_startup.Startup.prepareFrom(arena, &status2, inputs2, resolved2, parent_env);
+        startup2.start();
+        startup2.join();
+
+        try std.testing.expectEqual(@as(usize, 1), startup2.jobs.len);
+        var dummy_ctx: u8 = 0;
+        const st2 = cc.mcp_startup.settleJob(arena, &startup2.jobs[0], "metacodes", .{
+            .ctx = &dummy_ctx,
+            .register_fn = noopMcpRegister,
+        });
+        try std.testing.expectEqual(@as(@TypeOf(st2.state), .failed), st2.state);
+        try std.testing.expectEqualStrings("no response before the startup timeout", st2.detail);
+
+        const gpid_bytes = try tmp.dir.readFileAlloc(std.testing.io, "npx_grandchild.pid", arena, .limited(64));
+        const gpid = try std.fmt.parseInt(win.DWORD, std.mem.trim(u8, gpid_bytes, " \r\n\t"), 10);
+        if (win_funcs.OpenProcess(0x00100000, 0, gpid)) |gh| {
+            defer win.CloseHandle(gh);
+            try std.testing.expectEqual(@as(win.DWORD, 0), win_funcs.WaitForSingleObject(gh, 1500));
+        }
+
+        try std.testing.expect(st2.log_path.len > 0);
+        const log2_z = try arena.dupeZ(u8, st2.log_path);
+        const reopen2 = pfs.open(log2_z.ptr, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0o600);
+        try std.testing.expect(reopen2 >= 0);
+        pfs.close(reopen2);
+        try pfs.unlinkPath(log2_z.ptr);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "hijacked.txt", .{}));
+    }
+}

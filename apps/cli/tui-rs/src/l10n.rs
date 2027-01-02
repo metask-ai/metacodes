@@ -511,6 +511,94 @@ pub fn unsaved_compaction_warning(message: &str) -> Option<String> {
     }
 }
 
+fn translate_batch_char_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        english::MCP_BATCH_CHAR_NUL => Some(mcp_batch_char_nul()),
+        english::MCP_BATCH_CHAR_LINE_BREAK => Some(mcp_batch_char_line_break()),
+        english::MCP_BATCH_CHAR_DOUBLE_QUOTE => Some(mcp_batch_char_double_quote()),
+        english::MCP_BATCH_CHAR_ENV_EXPANSION => Some(mcp_batch_char_env_expansion()),
+        english::MCP_BATCH_CHAR_SHELL_META => Some(mcp_batch_char_shell_meta()),
+        _ => None,
+    }
+}
+
+pub fn mcp_failure_detail(detail: &str) -> String {
+    if current() == Lang::En || detail.is_empty() {
+        return detail.to_string();
+    }
+    match detail {
+        english::MCP_DETAIL_STARTUP_TIMEOUT => return mcp_detail_startup_timeout().to_string(),
+        english::MCP_DETAIL_COMMAND_NOT_FOUND => return mcp_detail_command_not_found().to_string(),
+        english::MCP_DETAIL_SPAWN_FAILED => return mcp_detail_spawn_failed().to_string(),
+        english::MCP_DETAIL_EXITED_SEE_LOG => return mcp_detail_exited_see_log().to_string(),
+        english::MCP_DETAIL_EXITED => return mcp_detail_exited().to_string(),
+        english::MCP_DETAIL_CANCELED => return mcp_detail_canceled().to_string(),
+        english::MCP_DETAIL_BATCH_EXTENDED_PREFIX => {
+            return mcp_detail_batch_extended_prefix().to_string();
+        }
+        english::MCP_DETAIL_BATCH_RESERVED_DEVICE => {
+            return mcp_detail_batch_reserved_device().to_string();
+        }
+        english::MCP_DETAIL_BATCH_NOT_ABSOLUTE => {
+            return mcp_detail_batch_not_absolute().to_string();
+        }
+        english::MCP_DETAIL_BATCH_UNSUPPORTED_EXT => {
+            return mcp_detail_batch_unsupported_ext().to_string();
+        }
+        english::MCP_DETAIL_BATCH_PATH_UTF8 => return mcp_detail_batch_path_utf8().to_string(),
+        english::MCP_DETAIL_BATCH_FALLBACK => return mcp_detail_batch_fallback().to_string(),
+        _ => {}
+    }
+
+    const ARG_CHAR_SUFFIX: &str = ", which cannot be passed safely through a Windows .cmd/.bat script; run `node` (or the target `.exe`) with the full `.js` script path instead, or connect over HTTP MCP for complex URLs";
+    if let Some(rest) = detail
+        .strip_prefix("argument #")
+        .and_then(|s| s.strip_suffix(ARG_CHAR_SUFFIX))
+        && let Some((index, kind)) = rest.split_once(" contains ")
+        && !index.is_empty()
+        && index.bytes().all(|b| b.is_ascii_digit())
+        && let Some(localized_kind) = translate_batch_char_kind(kind)
+    {
+        return mcp_detail_batch_arg_char(&index, &localized_kind);
+    }
+
+    const PATH_CHAR_PREFIX: &str = "the Windows .cmd/.bat script path contains ";
+    const PATH_CHAR_SUFFIX: &str = ", which cmd.exe cannot run safely; move it to a path without special characters or run `node` (or the target `.exe`) with the full `.js` script path instead";
+    if let Some(kind) = detail
+        .strip_prefix(PATH_CHAR_PREFIX)
+        .and_then(|s| s.strip_suffix(PATH_CHAR_SUFFIX))
+        && let Some(localized_kind) = translate_batch_char_kind(kind)
+    {
+        return mcp_detail_batch_path_char(&localized_kind);
+    }
+
+    const CMDLINE_LONG_PREFIX: &str = "the Windows .cmd/.bat command line (";
+    const CMDLINE_LONG_SUFFIX: &str = "-character Windows limit; shorten the arguments or run `node` (or the target `.exe`) directly instead of a .cmd/.bat wrapper";
+    if let Some(rest) = detail
+        .strip_prefix(CMDLINE_LONG_PREFIX)
+        .and_then(|s| s.strip_suffix(CMDLINE_LONG_SUFFIX))
+        && let Some((actual, limit)) = rest.split_once(" UTF-16 characters) exceeds the ")
+        && !actual.is_empty()
+        && actual.bytes().all(|b| b.is_ascii_digit())
+        && !limit.is_empty()
+        && limit.bytes().all(|b| b.is_ascii_digit())
+    {
+        return mcp_detail_batch_cmdline_long(&actual, &limit);
+    }
+
+    const ARG_UTF8_SUFFIX: &str = " is not valid UTF-8 and cannot be passed to a Windows .cmd/.bat script; fix the encoding in the MCP server configuration";
+    if let Some(index) = detail
+        .strip_prefix("argument #")
+        .and_then(|s| s.strip_suffix(ARG_UTF8_SUFFIX))
+        && !index.is_empty()
+        && index.bytes().all(|b| b.is_ascii_digit())
+    {
+        return mcp_detail_batch_arg_utf8(&index);
+    }
+
+    detail.to_string()
+}
+
 fn pick(index: usize) -> &'static str {
     current().texts().get(index)
 }
@@ -708,6 +796,39 @@ mod tests {
                 )
             );
             assert_eq!(unsaved_compaction_warning("other warning"), None);
+        });
+    }
+
+    #[test]
+    fn mcp_failure_details_localize_windows_batch_rejections_and_startup_timeouts() {
+        let arg_char = "argument #2 contains a batch special character (&, |, <, >, or ^), which cannot be passed safely through a Windows .cmd/.bat script; run `node` (or the target `.exe`) with the full `.js` script path instead, or connect over HTTP MCP for complex URLs";
+        let cmdline_long = "the Windows .cmd/.bat command line (9000 UTF-16 characters) exceeds the 8191-character Windows limit; shorten the arguments or run `node` (or the target `.exe`) directly instead of a .cmd/.bat wrapper";
+        let extended_prefix = "Windows .cmd/.bat scripts cannot be started from an extended path prefix such as \\\\?\\ or \\??\\; configure a standard drive path (for example C:\\...) or run `node` (or the target `.exe`) directly";
+        let reserved_dev = "the Windows .cmd/.bat script uses a reserved Windows device name (such as CON or NUL) and cannot be executed; rename the script or run `node` (or the target `.exe`) with the full `.js` script path instead";
+        let timeout = "no response before the startup timeout";
+
+        assert_eq!(mcp_failure_detail(arg_char), arg_char);
+        assert_eq!(mcp_failure_detail(timeout), timeout);
+
+        with(Lang::ZhCn, || {
+            let zh_arg = mcp_failure_detail(arg_char);
+            assert!(zh_arg.contains("第 2 个参数包含批处理特殊字符"), "{zh_arg}");
+            assert!(zh_arg.contains("`node`"), "{zh_arg}");
+            assert!(zh_arg.contains("HTTP MCP"), "{zh_arg}");
+
+            let zh_long = mcp_failure_detail(cmdline_long);
+            assert!(zh_long.contains("9000 个 UTF-16 字符"), "{zh_long}");
+            assert!(zh_long.contains("8191 个字符"), "{zh_long}");
+
+            let zh_ext = mcp_failure_detail(extended_prefix);
+            assert!(zh_ext.contains("扩展路径前缀"), "{zh_ext}");
+
+            let zh_dev = mcp_failure_detail(reserved_dev);
+            assert!(zh_dev.contains("Windows 保留设备名"), "{zh_dev}");
+            assert!(zh_dev.contains("CON"), "{zh_dev}");
+
+            let zh_timeout = mcp_failure_detail(timeout);
+            assert_eq!(zh_timeout, "启动超时，未在启动时限内收到服务响应");
         });
     }
 }

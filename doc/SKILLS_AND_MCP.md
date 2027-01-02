@@ -362,13 +362,28 @@ repository may carry, and the flow is PKCE for a public client.
 - **Environment.** The allowlist is Codex's `DEFAULT_ENV_VARS` (`HOME`,
   `LOGNAME`, `PATH`, `SHELL`, `USER`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `TZ`,
   and the Windows equivalents) plus the CA-bundle variables, then `env_vars`,
-  then `env`. A bare command is looked up on the child's own `PATH`; a relative
-  path resolves against `cwd` (default: the session's working directory).
+  then `env`. A bare command is looked up on the child's own absolute `PATH`
+  entries (relative segments such as `.` or `.\bin` are skipped so a
+  checked-out repository cannot hijack a bare tool name); a relative path
+  resolves against `cwd` (default: the session's working directory). On
+  Windows, `.cmd` and `.bat` shims (such as `npx.cmd` from npm) run through
+  `<System32>\cmd.exe /d /v:off /s /c` inside a fail-closed Win32 Job Object
+  with `NoDefaultCurrentDirectoryInExePath=1` and non-absolute `PATH` segments
+  stripped from the batch child's environment (logging only the count of
+  stripped segments, never path contents). Batch arguments containing unsafe
+  `cmd.exe` characters (`NUL`, CR/LF, `"`, `%`, `!`, `&`, `|`, `<`, `>`, `^`),
+  command lines exceeding 8191 UTF-16 units, extended path prefixes (`\\?\`,
+  `\??\`), or reserved Windows device basenames (`CON`, `NUL`, `COM1`..`COM9`,
+  `LPT1`..`LPT9`) are refused before launch with an actionable diagnostic in
+  `metacodes mcp list` and `/mcp` (run `node` or the target `.exe` with the
+  full `.js` path directly, or connect over HTTP MCP).
 - **Timeouts.** The handshake has 30 s by default, connecting (DNS, TCP,
-  TLS) included; a server that does not answer is reported and the others start anyway (all servers start in
-  parallel). Tool calls are unbounded unless a tool timeout is configured
-  (Codex entries default to 300 s); an expired call is cancelled with
-  `notifications/cancelled`.
+  TLS) and initial `npx` package download included (configurable via
+  `startupTimeoutSec` / `startup_timeout_sec`); a server that does not answer
+  is stopped as a whole process tree, reported as a startup timeout, and the
+  others start anyway (all servers start in parallel). Tool calls are unbounded
+  unless a tool timeout is configured (Codex entries default to 300 s); an
+  expired call is cancelled with `notifications/cancelled`.
 - **Startup.** Both interactive interfaces (`metacodes-tui` and the
   built-in REPL) show the prompt while the servers connect; the footer
   reads `connecting to MCP servers (n/total)`. The first thing that sends a
