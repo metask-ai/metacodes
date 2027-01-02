@@ -1645,12 +1645,9 @@ const SlotDispatch = struct {
 
     fn executeBatch(self: SlotDispatch, batch: []Slot, execution_mode: ?kernel.ExecutionMode) error{ HostToolFatal, OutOfMemory }!void {
         if (execution_mode == null) {
-            if (batch[0].decision == .run and batch[0].prefetched) {
-                const notify_ctx = self.notifyContext();
-                notifySlotStart(notify_ctx, &batch[0]);
-                if (notify_ctx.observer) |obs| obs.notify(notify_ctx.slotIndex(&batch[0]), &batch[0], false);
+            if (batch[0].decision == .run and batch[0].prefetched) notifyPrefetched(self.notifyContext(), &batch[0]);
+            if (batch[0].decision == .run and batch[0].prefetched)
                 observeSuccessfulExecutions(batch, self.ctx);
-            }
             return;
         }
         const parallel = execution_mode == .parallel and batch.len > 1;
@@ -1971,6 +1968,13 @@ fn disableJobCompletion(job: *Job) void {
 fn notifySlotStart(ctx: NotifyContext, slot: *const Slot) void {
     const obs = ctx.observer orelse return;
     obs.notifyStart(ctx.slotIndex(slot), slot);
+}
+
+fn notifyPrefetched(ctx: NotifyContext, slot: *const Slot) void {
+    const obs = ctx.observer orelse return;
+    const slot_index = ctx.slotIndex(slot);
+    obs.notifyStart(slot_index, slot);
+    obs.notify(slot_index, slot, false);
 }
 
 fn markSlotAborted(slot: *Slot, allocator: std.mem.Allocator) error{OutOfMemory}!void {
