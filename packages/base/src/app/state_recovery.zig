@@ -191,6 +191,7 @@ pub const ModelsPhase = enum { before_recheck, after_recheck };
 
 pub const Options = struct {
     bundled_models: ?[]const u8 = null,
+    known_bundled_models: []const []const u8 = &.{},
     before_place: ?*const fn ([]const u8) void = null,
     models_hook: ?*const fn (ModelsPhase, []const u8) void = null,
     rename_no_replace: *const fn ([*:0]const u8, [*:0]const u8) pfs.RenameNoReplaceError!void = pfs.renameNoReplace,
@@ -239,6 +240,7 @@ pub const StartupInputs = struct {
     home: ?[]const u8,
     state_root: []const u8,
     bundled_models: ?[]const u8 = null,
+    known_bundled_models: []const []const u8 = &.{},
 };
 
 pub fn atStartup(arena: std.mem.Allocator, io: std.Io, inputs: StartupInputs) ?Report {
@@ -249,7 +251,10 @@ pub fn atStartup(arena: std.mem.Allocator, io: std.Io, inputs: StartupInputs) ?R
         .unreadable => |failure| return failedReport(legacyRootOf(arena, inputs.exe_path, shared) orelse return null, shared, failure),
     }
     const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
-    return recoverAndMark(arena, io, legacy, shared, .{ .bundled_models = inputs.bundled_models }, .said);
+    return recoverAndMark(arena, io, legacy, shared, .{
+        .bundled_models = inputs.bundled_models,
+        .known_bundled_models = inputs.known_bundled_models,
+    }, .said);
 }
 
 pub fn atInstall(arena: std.mem.Allocator, io: std.Io, legacy: []const u8, shared: []const u8, options: Options) ?Report {
@@ -447,12 +452,28 @@ const Copier = struct {
     }
 
     fn isBundled(self: *Copier, path: []const u8) !bool {
-        const bundled = self.options.bundled_models orelse return false;
-        const bytes = Dir.cwd().readFileAlloc(self.io, path, self.arena, .limited(bundled.len + 1)) catch |err| switch (err) {
+        var max_len: usize = 0;
+        var has_any = false;
+        if (self.options.bundled_models) |bundled| {
+            max_len = @max(max_len, bundled.len);
+            has_any = true;
+        }
+        for (self.options.known_bundled_models) |rev| {
+            max_len = @max(max_len, rev.len);
+            has_any = true;
+        }
+        if (!has_any) return false;
+        const bytes = Dir.cwd().readFileAlloc(self.io, path, self.arena, .limited(max_len + 1)) catch |err| switch (err) {
             error.StreamTooLong => return false,
             else => return err,
         };
-        return std.mem.eql(u8, bytes, bundled);
+        if (self.options.bundled_models) |bundled| {
+            if (std.mem.eql(u8, bytes, bundled)) return true;
+        }
+        for (self.options.known_bundled_models) |rev| {
+            if (std.mem.eql(u8, bytes, rev)) return true;
+        }
+        return false;
     }
 
     fn replaceBundled(self: *Copier, item: Entry, from: []const u8, to: []const u8, rel: []const u8) !void {
@@ -1387,4 +1408,23 @@ test "a recovery notice naming a non-ASCII path reaches the interface's UTF-8 re
     const kept = (try platform.paths.envOwned(a, notice_env)).?;
     defer a.free(kept);
     try std.testing.expectEqualStrings(long, kept);
+}
+
+test "older stock models.toml revisions in known_bundled_models are treated as unmodified defaults" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const old_stock = "[models]\n\"v1\" = 128000\n";
+    const cur_stock = "[models]\n\"v3\" = 200000\n";
+    const known = [_][]const u8{ old_stock, cur_stock };
+    try fx.put(fx.legacy, "auth.json", "a");
+    try fx.put(fx.legacy, "models.toml", "# user edited\n");
+    try fx.put(fx.shared, "models.toml", old_stock);
+
+    const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{
+        .bundled_models = cur_stock,
+        .known_bundled_models = &known,
+    });
+    try testing.expect(report.failure == null);
+    try testing.expectEqualStrings("# user edited\n", try fx.get(fx.shared, "models.toml"));
 }

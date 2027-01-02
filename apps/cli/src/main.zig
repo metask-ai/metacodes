@@ -312,6 +312,7 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
         return 1;
     };
     options.bundled_models = defaults.models;
+    options.known_bundled_models = defaults.known_models;
     options.local_config_template = defaults.template;
     options.blocks_migration = @import("app/update.zig").blocksMigration;
     options.has_sign_in = installation.has_sign_in;

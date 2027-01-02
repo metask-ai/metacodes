@@ -1644,3 +1644,58 @@ fn reauth_when_current_model_is_unavailable_explains_why_and_waits_for_confirmat
         config_before
     );
 }
+
+#[test]
+fn reauth_notices_render_in_chinese_l10n_for_preselected_unavailable_and_unbound_cases() {
+    metacodes_tui::l10n::with(metacodes_tui::l10n::Lang::ZhCn, || {
+        let mut preselected = driver(true);
+        preselected.state.metask_sign_in = true;
+        preselected.state.info.model = "switch-1".into();
+        send(&mut preselected, "/login --reauth");
+        if stage(&preselected) == Some(Stage::ChooseWay) {
+            key(&mut preselected, KeyCode::Char('1'));
+        }
+        poll(
+            &mut preselected,
+            &format!(
+                r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"new@example.com",{MODELS}}}"#
+            ),
+        );
+        let rows = screen(&preselected);
+        has(&rows, "已先选中原来的模型 switch-1");
+        has(&rows, "本次会话和以后默认");
+
+        let mut unavailable = driver(true);
+        unavailable.state.metask_sign_in = true;
+        unavailable.state.info.model = "claude-opus-4-8".into();
+        send(&mut unavailable, "/login --reauth");
+        if stage(&unavailable) == Some(Stage::ChooseWay) {
+            key(&mut unavailable, KeyCode::Char('1'));
+        }
+        poll(
+            &mut unavailable,
+            &format!(
+                r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"new@example.com",{MODELS}}}"#
+            ),
+        );
+        let rows = screen(&unavailable);
+        has(&rows, "新账号用不了原来的模型 claude-opus-4-8");
+        has(&rows, "本次会话和以后默认");
+
+        let mut unbound = driver(true);
+        unbound.state.info.model.clear();
+        send(&mut unbound, "/login --reauth");
+        if stage(&unbound) == Some(Stage::ChooseWay) {
+            key(&mut unbound, KeyCode::Char('1'));
+        }
+        poll(
+            &mut unbound,
+            &format!(
+                r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"new@example.com",{MODELS}}}"#
+            ),
+        );
+        let rows = screen(&unbound);
+        has(&rows, "请选择一个模型");
+        has(&rows, "本次会话和以后默认");
+    });
+}

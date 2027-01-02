@@ -8,33 +8,39 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const pfs = @import("platform").fs;
+const platform_process = @import("platform").process;
 const log = @import("metacodes-base").util.log;
 const model_name = @import("metacodes-base").api.model_name;
 
 pub const BUNDLED = @embedFile("model_context_default.toml");
 
+pub const legacy_notice_marker = ".metacodes-models-toml-notice-seen";
+pub const metask_base_url_notice_marker = ".metacodes-metask-base-url-notice-seen";
+
 pub const BundledRevision = struct {
     commit: []const u8,
-    len: usize,
-    sha256: [64]u8,
+    bytes: []const u8,
 };
 
 pub const KNOWN_BUNDLED_REVISIONS = [_]BundledRevision{
     .{
         .commit = "2c7832efa8",
-        .len = 1267,
-        .sha256 = "afe0128fd3817840859a742782933faa16bb918825dbdc64e1d2abaa74711ef2".*,
+        .bytes = @embedFile("model_context_revisions/2c7832efa8.toml"),
     },
     .{
         .commit = "0bbe106089",
-        .len = 1308,
-        .sha256 = "7ae4e3826f81ca0f67323ac7e325b8ff214b79563752da06c7bdf2a6edb99d76".*,
+        .bytes = @embedFile("model_context_revisions/0bbe106089.toml"),
     },
     .{
         .commit = "95f3a8dac3",
-        .len = 1231,
-        .sha256 = "9f6dff2143731a8c13a992f5b860f8d08962b3eb2668e2dc804c742fb348d382".*,
+        .bytes = @embedFile("model_context_revisions/95f3a8dac3.toml"),
     },
+};
+
+pub const KNOWN_BUNDLED_BYTES = [_][]const u8{
+    KNOWN_BUNDLED_REVISIONS[0].bytes,
+    KNOWN_BUNDLED_REVISIONS[1].bytes,
+    KNOWN_BUNDLED_REVISIONS[2].bytes,
 };
 
 pub const FileFormat = enum {
@@ -58,24 +64,80 @@ pub const LEGACY_MIGRATION_NOTICE =
 
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 var legacy_notice_logged: std.atomic.Value(bool) = .init(false);
+var marker_temp_seq: std.atomic.Value(u64) = .init(0);
 
 pub fn isKnownBundledBytes(bytes: []const u8) bool {
     if (std.mem.eql(u8, bytes, BUNDLED)) return true;
-    var length_matched = false;
     for (KNOWN_BUNDLED_REVISIONS) |rev| {
-        if (rev.len == bytes.len) {
-            length_matched = true;
-            break;
-        }
-    }
-    if (!length_matched) return false;
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    for (KNOWN_BUNDLED_REVISIONS) |rev| {
-        if (rev.len == bytes.len and std.mem.eql(u8, &hex, &rev.sha256)) return true;
+        if (std.mem.eql(u8, bytes, rev.bytes)) return true;
     }
     return false;
+}
+
+pub fn contentFingerprint(bytes: []const u8, buf: *[64]u8) []const u8 {
+    var fwd: u64 = 0xcbf29ce484222325;
+    for (bytes) |b| {
+        fwd ^= b;
+        fwd *%= 0x100000001b3;
+    }
+    var rev: u64 = 0xcbf29ce484222325;
+    var i = bytes.len;
+    while (i > 0) {
+        i -= 1;
+        rev ^= bytes[i];
+        rev *%= 0x100000001b3;
+    }
+    return std.fmt.bufPrint(buf, "{d}:{x:0>16}:{x:0>16}\n", .{ bytes.len, fwd, rev }) catch unreachable;
+}
+
+fn writeMarkerAtomic(allocator: std.mem.Allocator, state_root: []const u8, name: []const u8, bytes: []const u8) void {
+    const target = std.fs.path.join(allocator, &.{ state_root, name }) catch return;
+    defer allocator.free(target);
+    const seq = marker_temp_seq.fetchAdd(1, .monotonic);
+    const temp = std.fmt.allocPrint(allocator, "{s}.tmp.{d}.{d}", .{ target, platform_process.currentPid(), seq }) catch return;
+    defer allocator.free(temp);
+    const temp_z = allocator.dupeZ(u8, temp) catch return;
+    defer allocator.free(temp_z);
+    const target_z = allocator.dupeZ(u8, target) catch return;
+    defer allocator.free(target_z);
+
+    const fd = pfs.open(temp_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return;
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const n = pfs.write(fd, bytes[written..]);
+        if (n < 0) {
+            if (builtin.os.tag != .windows and pfs.lastErrnoIs(.INTR)) continue;
+            pfs.close(fd);
+            _ = pfs.unlinkPath(temp_z) catch {};
+            return;
+        }
+        if (n == 0) {
+            pfs.close(fd);
+            _ = pfs.unlinkPath(temp_z) catch {};
+            return;
+        }
+        written += @intCast(n);
+    }
+    pfs.close(fd);
+    if (pfs.renameReplace(temp_z.ptr, target_z.ptr) != 0) {
+        _ = pfs.unlinkPath(temp_z) catch {};
+    }
+}
+
+pub fn shouldShowMetaskApiBaseUrlNotice(allocator: std.mem.Allocator, state_root: []const u8) bool {
+    if (state_root.len == 0) return true;
+    const marker = std.fs.path.join(allocator, &.{ state_root, metask_base_url_notice_marker }) catch return true;
+    defer allocator.free(marker);
+    switch (readFile(allocator, marker)) {
+        .ok => |bytes| {
+            allocator.free(bytes);
+            return false;
+        },
+        .not_found, .read_error => {},
+    }
+    writeMarkerAtomic(allocator, state_root, metask_base_url_notice_marker, "1\n");
+    return true;
 }
 
 pub fn parseFileFormat(source: []const u8) FileFormat {
@@ -157,6 +219,19 @@ pub fn legacyNoticeForStateRoot(allocator: std.mem.Allocator, state_root: []cons
             defer allocator.free(bytes);
             if (isKnownBundledBytes(bytes)) return null;
             if (parseFileFormat(bytes) != .legacy) return null;
+            var fp_buf: [64]u8 = undefined;
+            const fp = contentFingerprint(bytes, &fp_buf);
+            if (std.fs.path.join(allocator, &.{ state_root, legacy_notice_marker })) |marker_path| {
+                defer allocator.free(marker_path);
+                switch (readFile(allocator, marker_path)) {
+                    .ok => |seen| {
+                        defer allocator.free(seen);
+                        if (std.mem.eql(u8, seen, fp)) return null;
+                    },
+                    .not_found, .read_error => {},
+                }
+            } else |_| {}
+            writeMarkerAtomic(allocator, state_root, legacy_notice_marker, fp);
             return std.fmt.allocPrint(allocator, "{s}: {s}", .{ full, LEGACY_MIGRATION_NOTICE }) catch null;
         },
     }
@@ -309,113 +384,6 @@ fn lookupEntries(entries: []const ModelContext.Entry, model: []const u8) ?u32 {
 
 const testing = std.testing;
 
-const HISTORICAL_V1_2C7832EFA8 =
-    \\# metacode 模型上下文窗口表(auto-compact 阈值用)。源自 models.dev,极度精简。
-    \\# 格式:"<model-id-substring>" = <context_window_tokens>
-    \\# 匹配:exact 优先,再 substring(长 key 优先)。命中此表 > /v1/models probe > 200000 默认。
-    \\# 用户可编辑本文件(~/.metacode/models.toml)覆盖/新增。
-    \\[models]
-    \\
-    \\# ── Claude(Anthropic)──
-    \\"claude-opus-4-8" = 1000000
-    \\"claude-opus-4-7" = 1000000
-    \\"claude-opus-4-6" = 1000000
-    \\"claude-opus-4-5" = 200000
-    \\"claude-opus-4-1" = 200000
-    \\"claude-opus-4" = 200000
-    \\"claude-sonnet-4-6" = 1000000
-    \\"claude-sonnet-4-5" = 200000
-    \\"claude-sonnet-4" = 200000
-    \\"claude-haiku-4" = 200000
-    \\"claude-3-5-haiku" = 200000
-    \\"claude-3-5-sonnet" = 200000
-    \\"opus" = 200000
-    \\"sonnet" = 200000
-    \\"haiku" = 200000
-    \\
-    \\# ── OpenAI ──
-    \\"gpt-5" = 400000
-    \\"gpt-4.1" = 1047576
-    \\"gpt-4o" = 128000
-    \\"o3" = 200000
-    \\"o1" = 200000
-    \\
-    \\# ── Google Gemini ──
-    \\"gemini-2.5-pro" = 1000000
-    \\"gemini-2.0-flash" = 1000000
-    \\"gemini" = 1000000
-    \\
-    \\# ── DeepSeek ──
-    \\"deepseek-v4" = 1048576
-    \\"deepseek-reasoner" = 128000
-    \\"deepseek-chat" = 128000
-    \\"deepseek" = 128000
-    \\
-    \\# ── Qwen ──
-    \\"qwen3-max" = 256000
-    \\"qwen-plus" = 1000000
-    \\"qwen-flash" = 1000000
-    \\"qwen" = 128000
-    \\
-    \\# ── MiniMax(metacode 常用代理后端)──
-    \\"minimax" = 1000000
-    \\
-;
-
-const HISTORICAL_V2_0BBE106089 =
-    \\# metacode 模型上下文窗口表(auto-compact 阈值用)。源自 models.dev,极度精简。
-    \\# 格式:"<model-id-substring>" = <context_window_tokens>
-    \\# 匹配:exact 优先,再 substring(长 key 优先)。命中此表 > /v1/models probe > 200000 默认。
-    \\# 用户可编辑本文件(~/.metacode/models.toml)覆盖/新增。
-    \\[models]
-    \\
-    \\# ── Claude(Anthropic)──
-    \\"claude-opus-4-8" = 1000000
-    \\"claude-opus-4-7" = 1000000
-    \\"claude-opus-4-6" = 1000000
-    \\"claude-opus-4-5" = 200000
-    \\"claude-opus-4-1" = 200000
-    \\"claude-opus-4" = 200000
-    \\"claude-sonnet-4-6" = 1000000
-    \\"claude-sonnet-4-5" = 200000
-    \\"claude-sonnet-4" = 200000
-    \\"claude-haiku-4" = 200000
-    \\"claude-3-5-haiku" = 200000
-    \\"claude-3-5-sonnet" = 200000
-    \\"opus" = 200000
-    \\"sonnet" = 200000
-    \\"haiku" = 200000
-    \\
-    \\# ── OpenAI ──
-    \\"gpt-5" = 400000
-    \\"gpt-4.1" = 1047576
-    \\"gpt-4o" = 128000
-    \\"o3" = 200000
-    \\"o1" = 200000
-    \\
-    \\# ── Google Gemini ──
-    \\"gemini-2.5-pro" = 1000000
-    \\"gemini-2.0-flash" = 1000000
-    \\"gemini" = 1000000
-    \\
-    \\# ── DeepSeek ──
-    \\"deepseek-v4" = 1048576
-    \\"deepseek-flash" = 1048576
-    \\"deepseek-reasoner" = 128000
-    \\"deepseek-chat" = 128000
-    \\
-    \\# ── Qwen ──
-    \\"qwen3.8-max" = 1000000
-    \\"qwen3.8-flash" = 1000000
-    \\"qwen3-max" = 256000
-    \\"qwen-plus" = 1000000
-    \\"qwen-flash" = 1000000
-    \\
-    \\# ── MiniMax(metacode 常用代理后端)──
-    \\"minimax" = 1000000
-    \\
-;
-
 test "TOML 解析 + windowFor exact/substring" {
     var mc = ModelContext.init(testing.allocator);
     defer mc.deinit();
@@ -489,7 +457,8 @@ test "fresh install reads built-in table without writing models.toml" {
 }
 
 test "unmodified historical stock models.toml upgrades in memory without modifying disk" {
-    for ([_][]const u8{ HISTORICAL_V1_2C7832EFA8, HISTORICAL_V2_0BBE106089, BUNDLED }) |stock| {
+    for (KNOWN_BUNDLED_REVISIONS) |rev| {
+        const stock = rev.bytes;
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "models.toml", .data = stock });
@@ -510,6 +479,7 @@ test "unmodified historical stock models.toml upgrades in memory without modifyi
         try testing.expectEqual(@as(?u32, null), mc.windowFor("qwen-future-model"));
         try testing.expectEqual(@as(?u32, null), mc.windowFor("deepseek-future-model"));
         try testing.expect(legacyNoticeForStateRoot(testing.allocator, root) == null);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, legacy_notice_marker, .{}));
 
         const after_models = try tmp.dir.statFile(testing.io, "models.toml", .{});
         const after_config = try tmp.dir.statFile(testing.io, "config.json", .{});
@@ -662,27 +632,20 @@ test "read failure falls back to built-in table in memory without truncating or 
 }
 
 test "bundled revision registry matches current model_context_default.toml and retains all shipped revisions" {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(BUNDLED, &digest, .{});
-    const current_hex = std.fmt.bytesToHex(digest, .lower);
     const latest = KNOWN_BUNDLED_REVISIONS[KNOWN_BUNDLED_REVISIONS.len - 1];
-    if (latest.len != BUNDLED.len or !std.mem.eql(u8, &latest.sha256, &current_hex)) {
+    if (!std.mem.eql(u8, latest.bytes, BUNDLED)) {
         std.debug.print(
-            "model_context_default.toml changed (len={d}, sha256={s}); keep all prior entries in KNOWN_BUNDLED_REVISIONS and append the new revision.\n",
-            .{ BUNDLED.len, &current_hex },
+            "model_context_default.toml changed (len={d}); keep all prior files in packages/ai/src/api/model_context_revisions/ and append the new snapshot to KNOWN_BUNDLED_REVISIONS.\n",
+            .{BUNDLED.len},
         );
         return error.UnregisteredBundledModelContextRevision;
     }
 
-    const required_shipped = [_][64]u8{
-        "afe0128fd3817840859a742782933faa16bb918825dbdc64e1d2abaa74711ef2".*,
-        "7ae4e3826f81ca0f67323ac7e325b8ff214b79563752da06c7bdf2a6edb99d76".*,
-        "9f6dff2143731a8c13a992f5b860f8d08962b3eb2668e2dc804c742fb348d382".*,
-    };
-    for (required_shipped) |req| {
+    const required_commits = [_][]const u8{ "2c7832efa8", "0bbe106089", "95f3a8dac3" };
+    for (required_commits) |req| {
         var found = false;
         for (KNOWN_BUNDLED_REVISIONS) |rev| {
-            if (std.mem.eql(u8, &rev.sha256, &req)) {
+            if (std.mem.eql(u8, rev.commit, req)) {
                 found = true;
                 break;
             }
@@ -691,12 +654,74 @@ test "bundled revision registry matches current model_context_default.toml and r
     }
 
     for (KNOWN_BUNDLED_REVISIONS, 0..) |a, i| {
+        try testing.expectEqual(a.bytes, KNOWN_BUNDLED_BYTES[i]);
         for (KNOWN_BUNDLED_REVISIONS[i + 1 ..]) |b| {
-            try testing.expect(!std.mem.eql(u8, &a.sha256, &b.sha256));
+            try testing.expect(!std.mem.eql(u8, a.bytes, b.bytes));
         }
+        try testing.expect(isKnownBundledBytes(a.bytes));
     }
-
-    try testing.expect(isKnownBundledBytes(HISTORICAL_V1_2C7832EFA8));
-    try testing.expect(isKnownBundledBytes(HISTORICAL_V2_0BBE106089));
     try testing.expect(isKnownBundledBytes(BUNDLED));
+}
+
+test "legacy models.toml notice fires once per file content across restarts and re-fires after edits" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const first_content = "[models]\n\"custom-a\" = 64000\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "models.toml", .data = first_content });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = "{}\n" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+
+    const first_notice = legacyNoticeForStateRoot(testing.allocator, root) orelse return error.TestExpectedNotice;
+    defer testing.allocator.free(first_notice);
+    try testing.expect(legacyNoticeForStateRoot(testing.allocator, root) == null);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"custom-a\" = 96000\n" });
+    const second_notice = legacyNoticeForStateRoot(testing.allocator, root) orelse return error.TestExpectedNotice;
+    defer testing.allocator.free(second_notice);
+    try testing.expect(legacyNoticeForStateRoot(testing.allocator, root) == null);
+
+    const cfg = try tmp.dir.readFileAlloc(testing.io, "config.json", testing.allocator, .limited(64));
+    defer testing.allocator.free(cfg);
+    try testing.expectEqualStrings("{}\n", cfg);
+}
+
+test "notice markers tolerate unwritable locations and concurrent writers without failing startup" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"custom-a\" = 64000\n" });
+    try tmp.dir.createDirPath(testing.io, legacy_notice_marker);
+    try tmp.dir.createDirPath(testing.io, metask_base_url_notice_marker);
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+
+    const n = legacyNoticeForStateRoot(testing.allocator, root) orelse return error.TestExpectedNotice;
+    defer testing.allocator.free(n);
+    try testing.expect(shouldShowMetaskApiBaseUrlNotice(testing.allocator, root));
+
+    var tmp2 = testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    try tmp2.dir.writeFile(testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"concurrent\" = 50000\n" });
+    const root2 = try tmp2.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root2);
+
+    const Worker = struct {
+        fn run(dir: []const u8) void {
+            var i: usize = 0;
+            while (i < 8) : (i += 1) {
+                if (legacyNoticeForStateRoot(testing.allocator, dir)) |msg| testing.allocator.free(msg);
+                _ = shouldShowMetaskApiBaseUrlNotice(testing.allocator, dir);
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{root2});
+    for (threads) |t| t.join();
+
+    try testing.expect(legacyNoticeForStateRoot(testing.allocator, root2) == null);
+    try testing.expect(!shouldShowMetaskApiBaseUrlNotice(testing.allocator, root2));
+    var it = tmp2.dir.iterate();
+    while (try it.next(testing.io)) |entry| {
+        try testing.expect(std.mem.indexOf(u8, entry.name, ".tmp.") == null);
+    }
 }

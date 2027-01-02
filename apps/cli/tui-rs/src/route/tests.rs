@@ -2423,3 +2423,45 @@ fn metask_api_base_url_alone_emits_one_notice_without_leaking_url_or_key_and_kee
         with_base_flag.notices
     );
 }
+
+#[test]
+fn metask_api_base_url_notice_is_shown_only_once_across_restarts_in_same_state_root() {
+    let shared = Case::new()
+        .env("METASK_API_KEY", "sk-metask-secret-111")
+        .env(
+            "METASK_API_BASE_URL",
+            "https://private-relay.example.invalid/v1",
+        );
+    let first = shared.chosen();
+    assert_eq!(
+        first
+            .notices
+            .iter()
+            .filter(|n| n.contains("METASK_API_BASE_URL"))
+            .count(),
+        1
+    );
+    let second = shared.chosen();
+    assert!(
+        !second
+            .notices
+            .iter()
+            .any(|n| n.contains("METASK_API_BASE_URL")),
+        "repeated notice on second start: {:?}",
+        second.notices
+    );
+
+    let zh = crate::l10n::with(crate::l10n::Lang::ZhCn, || {
+        Case::new()
+            .env("METASK_API_KEY", "sk-metask-secret-222")
+            .env("METASK_API_BASE_URL", "https://zh-relay.example.invalid/v1")
+            .chosen()
+    });
+    assert!(
+        zh.notices
+            .iter()
+            .any(|n| n.contains("METASK_API_BASE_URL") && n.contains("不会改变请求和密钥发给谁")),
+        "missing Chinese notice: {:?}",
+        zh.notices
+    );
+}

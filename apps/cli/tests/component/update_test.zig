@@ -2733,6 +2733,32 @@ test "install: an edited models.toml comes back over the bundled default the 0.1
     }
 }
 
+test "install: an older historical bundled models.toml in the home root is replaced by a recovered edited one" {
+    for (state_env.known_bundled_models_toml) |stock| {
+        var env: Env = undefined;
+        try env.init();
+        defer env.deinit();
+        const a = env.arena();
+        const roots = try orphanedInstall(&env);
+        try putFile(a, roots.legacy, "models.toml", "# edited\n");
+        try putFile(a, roots.shared, "models.toml", stock);
+        const unit = try env.stage(.{ .version = "1.0.0" });
+        var log: std.Io.Writer.Allocating = .init(a);
+        _ = try install.run(a, testing.io, unit.dir, .{
+            .prefix = env.prefix,
+            .upgrade = true,
+            .shared_state = true,
+            .self_check = false,
+            .verbose = true,
+            .home = roots.home,
+            .bundled_models = state_env.bundled_models_toml,
+            .known_bundled_models = state_env.known_bundled_models_toml,
+        }, &log.writer);
+        try testing.expectEqualStrings("# edited\n", try readFile(a, roots.shared, "models.toml"));
+        try testing.expect(std.mem.indexOf(u8, log.written(), "  recovered models.toml\n") != null);
+    }
+}
+
 test "startup: a <prefix>/state that cannot be read leaves the start working, says so, marks nothing, and the next start recovers, models.toml included (#1615)" {
     if (is_windows) return error.SkipZigTest;
     if (std.c.geteuid() == 0) return error.SkipZigTest;

@@ -984,7 +984,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     if (response_format_notice) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
     const models_toml_notice: ?[]const u8 = @import("metacodes-internal").api.model_context.legacyNoticeForStateRoot(allocator, config.state_root);
     if (models_toml_notice) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
-    const metask_api_base_url_hint: ?[]const u8 = metaskApiBaseUrlNotice(allocator, requested_base_url);
+    const metask_api_base_url_hint: ?[]const u8 = metaskApiBaseUrlNotice(allocator, config.state_root, requested_base_url);
     if (metask_api_base_url_hint) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
     const startup_alert: ?[]const u8 = joinNotices(allocator, &.{
         if (preset_unavailable) |unavailable| unavailablePresetAlert(allocator, unavailable) else null,
@@ -1492,6 +1492,7 @@ fn recoverOrphanedState(arena: std.mem.Allocator, io: std.Io, state_root: []cons
         .home = platform_paths.homeDir(),
         .state_root = state_root,
         .bundled_models = state_env_mod.bundled_models_toml,
+        .known_bundled_models = state_env_mod.known_bundled_models_toml,
     }) orelse return null;
     if (!report.worthSaying()) return null;
     const text = report.line(arena) catch return null;
@@ -2431,11 +2432,12 @@ test "trimPickHint strips terminal picker advice when fullscreen is unavailable"
 const metask_api_base_url_notice =
     "METASK_API_BASE_URL only identifies a Metask API address for request formatting and does not change where requests or credentials are sent. To route requests to another endpoint, set --base-url or METACODES_BASE_URL.";
 
-fn metaskApiBaseUrlNotice(allocator: std.mem.Allocator, requested_base_url: ?[]const u8) ?[]const u8 {
+fn metaskApiBaseUrlNotice(allocator: std.mem.Allocator, state_root: []const u8, requested_base_url: ?[]const u8) ?[]const u8 {
     if (requested_base_url != null) return null;
     const raw = (platform_paths.envUtf8(allocator, "METASK_API_BASE_URL") catch return null) orelse return null;
     defer allocator.free(raw);
     if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
+    if (!@import("metacodes-internal").api.model_context.shouldShowMetaskApiBaseUrlNotice(allocator, state_root)) return null;
     return metask_api_base_url_notice;
 }
 
@@ -2461,15 +2463,22 @@ test "metaskApiBaseUrlNotice warns once only when METASK_API_BASE_URL is set wit
         if (prev) |value| a.free(value);
     }
 
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+
     try platform_paths.setEnvUtf8("METASK_API_BASE_URL", null);
-    try std.testing.expect(metaskApiBaseUrlNotice(a, null) == null);
+    try std.testing.expect(metaskApiBaseUrlNotice(a, root, null) == null);
 
     try platform_paths.setEnvUtf8("METASK_API_BASE_URL", "   ");
-    try std.testing.expect(metaskApiBaseUrlNotice(a, null) == null);
+    try std.testing.expect(metaskApiBaseUrlNotice(a, root, null) == null);
 
     const secret_url = "https://private-relay.example.invalid/custom/path?token=leak";
     try platform_paths.setEnvUtf8("METASK_API_BASE_URL", secret_url);
-    const notice = metaskApiBaseUrlNotice(a, null) orelse return error.TestExpectedNotice;
+    try std.testing.expect(metaskApiBaseUrlNotice(a, root, "https://explicit.example/v1") == null);
+
+    const notice = metaskApiBaseUrlNotice(a, root, null) orelse return error.TestExpectedNotice;
     try std.testing.expect(std.mem.indexOf(u8, notice, "METASK_API_BASE_URL") != null);
     try std.testing.expect(std.mem.indexOf(u8, notice, "--base-url") != null);
     try std.testing.expect(std.mem.indexOf(u8, notice, "METACODES_BASE_URL") != null);
@@ -2477,5 +2486,5 @@ test "metaskApiBaseUrlNotice warns once only when METASK_API_BASE_URL is set wit
     try std.testing.expect(std.mem.indexOf(u8, notice, "/custom/path") == null);
     try std.testing.expect(std.mem.indexOf(u8, notice, "leak") == null);
 
-    try std.testing.expect(metaskApiBaseUrlNotice(a, "https://explicit.example/v1") == null);
+    try std.testing.expect(metaskApiBaseUrlNotice(a, root, null) == null);
 }

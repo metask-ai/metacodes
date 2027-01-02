@@ -669,17 +669,11 @@ impl MetaskDialog {
                 self.picker.adopt(Ok(offers_from_models(&self.models)));
                 if self.reauth {
                     self.picker.notice = Some(match (matched, self.previous_model.as_deref()) {
-                        (Some(index), _) => format!(
-                            "Current {} selected; Enter sets this session and future default.",
-                            self.models[index].id
-                        ),
-                        (None, Some(prev)) => format!(
-                            "{prev} unavailable on this account; pick for this session and future default."
-                        ),
-                        (None, None) => {
-                            "Choose a model; Enter sets this session and future default."
-                                .to_string()
+                        (Some(index), _) => {
+                            crate::l10n::metask_reauth_preselected(&self.models[index].id)
                         }
+                        (None, Some(prev)) => crate::l10n::metask_reauth_unavailable(&prev),
+                        (None, None) => crate::l10n::metask_reauth_choose().to_string(),
                     });
                 }
                 self.stage = Stage::ChooseModel;

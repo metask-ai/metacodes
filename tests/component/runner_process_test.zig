@@ -657,13 +657,14 @@ test "L2 runner -p: a prompt that alone does not fit the model's window fails be
     try std.testing.expect(std.mem.indexOf(u8, out.stderr, "error: The message is about ") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.stderr, "K tokens; this model takes at most ") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.stderr, "It was not sent and is not part of the conversation.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.stderr, "extends = \"builtin\"") != null);
     try std.testing.expectEqual(@as(usize, 0), server.requestCount());
     try std.testing.expectError(error.NoTranscript, transcriptContaining(&scratch, "OVERSIZE-MARK"));
 
     const small = try scratch.run(&.{}, &.{ "--state-dir", scratch.state, "--api-key", "sk-window", "--base-url", url, "--model", "window-model", "-p", "say hi" });
     try std.testing.expectEqual(@as(i32, 0), small.exit_code);
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
-    try std.testing.expect(std.mem.indexOf(u8, small.stderr, "extends = \"builtin\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, small.stderr, "extends = \"builtin\"") == null);
 }
 
 test "L2 runner -p: fresh install does not write models.toml and extends = builtin suppresses legacy notice" {
@@ -679,6 +680,8 @@ test "L2 runner -p: fresh install does not write models.toml and extends = built
     const fresh = try scratch.run(&.{}, &.{ "--state-dir", scratch.state, "--api-key", "sk-window", "--base-url", url, "--model", "claude-opus-4-8", "-p", "say hi" });
     try std.testing.expectEqual(@as(i32, 0), fresh.exit_code);
     try std.testing.expectError(error.FileNotFound, scratch.tmp.dir.access(io, "state/models.toml", .{}));
+    try std.testing.expectError(error.FileNotFound, scratch.tmp.dir.access(io, "state/.metacodes-models-toml-notice-seen", .{}));
+    try std.testing.expectError(error.FileNotFound, scratch.tmp.dir.access(io, "state/.metacodes-metask-base-url-notice-seen", .{}));
     try std.testing.expect(std.mem.indexOf(u8, fresh.stderr, "extends = \"builtin\"") == null);
 
     const custom = "extends = \"builtin\"\n[models]\n\"override-model\" = 50000\n";
@@ -714,6 +717,16 @@ test "L2 runner: METASK_API_BASE_URL alone warns once without leaking URL or key
     for ([_][]const u8{ secret_key, secret_url, "private-relay.example.invalid", "/custom/v1", "leak-token" }) |forbidden| {
         try std.testing.expect(std.mem.indexOf(u8, alone.stderr, forbidden) == null);
     }
+
+    const second = try scratch.run(
+        &.{
+            "METASK_API_BASE_URL=" ++ secret_url,
+            "METASK_API_KEY=" ++ secret_key,
+        },
+        &.{ "--state-dir", scratch.state, "--model", "claude-opus-4-8", "--dump-prompt" },
+    );
+    try std.testing.expectEqual(@as(i32, 0), second.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, second.stderr, "METASK_API_BASE_URL") == null);
 
     var server = try harness.MockServer.startCassette(&.{QUICK_REPLY}, 0);
     defer server.stop();
