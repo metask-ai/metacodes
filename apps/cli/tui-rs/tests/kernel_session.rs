@@ -884,7 +884,11 @@ fn connection_dns_url_tls_and_proxy_failures_emit_structured_codes_and_redact_se
         let port_err = run_expecting_error(closed_url);
         assert_eq!(
             port_err.code.as_deref(),
-            Some("connection_refused"),
+            Some(if cfg!(windows) {
+                "endpoint_unreachable"
+            } else {
+                "connection_refused"
+            }),
             "{port_err:?}"
         );
         assert!(
