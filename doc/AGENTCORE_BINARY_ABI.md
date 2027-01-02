@@ -4366,6 +4366,14 @@ retains unrecognized JSON object records in position so `total` and message
 for legacy sessions whose `meta.json` omits them, and missing `format_version`
 is reported as `1`.
 
+`read_messages` waits up to 12 seconds for the transcript lock, as opening the
+session does, so it also reads a session whose process was just killed in the
+middle of a save. The call does not return while it waits: a Host must not make
+it on the thread that runs its interface. Each page is a call of its own and
+waits for itself. A lock that stays in use for the whole 12 seconds is refused
+with `CORE_ERROR` (`transcript_unreadable`, `cause` `LockBusy`), and nothing is
+written.
+
 `delete_session` validates `cwd` and `session_id` with the same rules as
 `read_messages` (an id that is not 24 lowercase hex digits, or is the sentinel
 id, is `session_not_found`, so an id can never construct a path). If a live
@@ -5963,7 +5971,7 @@ start an ordinary Run or prepare a new proposal on the same Session.
 | `append_input` | Idle-only; never overlaps a Run, compact, checkpoint or mutation | Validation, image-capability, allocation or budget refusal leaves history unchanged; accepted records follow ordinary transcript warning/repair semantics |
 | `goal->get` | Like `describe`: never concurrent with a Run, compact, checkpoint, or mutation | Busy Session returns `STATUS_BUSY`; a Run reports goal changes as `goal_updated` events instead |
 | `goal->set`, `update`, `clear` | Idle-Session mutations like `set_prompt_profile` | Busy Session returns `STATUS_BUSY`; every refusal leaves the goal unchanged |
-| `transcript->read_messages`, `transcript->list_sessions` | Any thread, also while a Session of the same Runtime runs; `read_messages` waits briefly for the save of the session it reads | Read-only; a refusal changes nothing |
+| `transcript->read_messages`, `transcript->list_sessions` | Any thread, also while a Session of the same Runtime runs; `read_messages` waits for the save of the session it reads, up to 12 seconds without returning | Read-only; a refusal changes nothing |
 | `transcript->session_occupancy` | Any thread, any time | Takes no lock another caller waits for and changes no file |
 | `handoff` `poll` and `decline` | Any thread, also while the Session runs; they never make another call `BUSY` | A refusal changes nothing |
 | `handoff` `prepare_yield`, `abort_yield` and `confirm_synced` | One at a time, not from a callback | See "Handing a session over" |

@@ -2435,7 +2435,7 @@ pub fn loadTranscriptToOpen(conversation: *Conversation, session_dir: []const u8
 }
 
 pub fn viewTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !ContentId {
-    return (try loadTranscriptImpl(conversation, session_dir, allocator, .in_memory, .{})).as_found.content;
+    return (try loadTranscriptImpl(conversation, session_dir, allocator, .in_memory, .outlasts_leftover)).as_found.content;
 }
 
 pub const Repairs = enum { now, deferred };
@@ -9584,7 +9584,7 @@ const LeftLock = struct {
     }
 
     fn views(self: *LeftLock) !void {
-        _ = try self.rig.onDisk();
+        try std.testing.expect(self.rig.writer.contentId().?.eql(try self.rig.onDisk()));
     }
 
     fn saves(self: *LeftLock) !void {
@@ -9607,18 +9607,18 @@ const LeftLock = struct {
     }
 };
 
-test "every way to open a session outlasts a lock left 0.1 s before, and nothing else waits longer than it did" {
+test "opening a session in every way and viewing it outlast a lock left 0.1 s before, and nothing else waits longer than it did" {
     var left: LeftLock = undefined;
     try left.rig.init();
     defer left.rig.deinit();
     try left.rig.conversation.appendText(.user, "first");
     _ = try left.rig.flush();
-    inline for (.{ "opensClaim", "opensAndRepairs", "opensBeforeRepairs", "resumes", "opensUnsaved" }) |name| {
+    inline for (.{ "opensClaim", "opensAndRepairs", "opensBeforeRepairs", "resumes", "opensUnsaved", "views" }) |name| {
         errdefer std.debug.print("{s}: waited {d} ms\n", .{ name, left.fake.waited_ms });
         const waited = try left.waitOf(@field(LeftLock, name));
         try std.testing.expect(waited > 9_900 and waited <= 10_100);
     }
-    inline for (.{ "catchesUp", "repairsLater", "loads", "views", "saves", "renames", "deletes" }) |name| {
+    inline for (.{ "catchesUp", "repairsLater", "loads", "saves", "renames", "deletes" }) |name| {
         errdefer std.debug.print("{s}: waited {d} ms\n", .{ name, left.fake.waited_ms });
         try std.testing.expectError(error.LockBusy, left.waitOf(@field(LeftLock, name)));
         try std.testing.expectEqual(@as(i64, 9_655), left.fake.waited_ms);
