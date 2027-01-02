@@ -42,6 +42,7 @@ pub enum StoredDefault {
 pub struct StoredChoice {
     pub label: String,
     pub provider: String,
+    pub channel: Option<String>,
     pub model: String,
     pub effort: Option<String>,
 }

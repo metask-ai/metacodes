@@ -4731,7 +4731,7 @@ pub const App = struct {
                     .committed => |accepted| {
                         app.bindOrRevert(host, accepted) catch return;
                         app.applyCommittedReasoning(accepted.selection, !cli_reasoning_effort_explicit);
-                        std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model or --provider/--model to choose another.\n", .{ old_model, rep.model });
+                        std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model, --model <id>, or --provider <id> --model <id> to choose another.\n", .{ old_model, rep.model });
                         app.startup_warned_model = old_model;
                         app.retired_built_in_global_checked = true;
                         app.retired_built_in_global_switched = true;
@@ -4740,7 +4740,7 @@ pub const App = struct {
                 }
             },
             .retired_no_replacement => {
-                std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model or --provider/--model to choose another.\n", .{old_model});
+                std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model, --model <id>, or --provider <id> --model <id> to choose another.\n", .{old_model});
                 app.startup_warned_model = old_model;
                 app.retired_built_in_global_checked = true;
             },

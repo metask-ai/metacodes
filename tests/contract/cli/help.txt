@@ -27,7 +27,7 @@ Options:
   -h, --help                Show this help and exit
   --help-all                Show all options (routing, server, plugins, evaluation)
   --version                 Print version (--verbose: build details; --json: JSON)
-  --model <id>              Model id to use for the session
+  --model <id>              Model id for this run (overrides stored default model on the same route; env METACODES_MODEL)
   --provider <name>         Provider profile or alias (metask|openai|gemini|zai-coding-plan)
   --reasoning-effort <lvl>  none|minimal|low|medium|high|xhigh (alias: max)
   --max-tokens <n>          Override max output tokens per request

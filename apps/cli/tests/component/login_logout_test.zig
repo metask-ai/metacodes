@@ -2408,8 +2408,8 @@ test "a stored default Metask's list does not have, or that no list on this mach
     try testing.expectEqualStrings("", out.stdout);
     try testing.expectEqualStrings(stored, try case.tmp.dir.readFileAlloc(testing.io, "state/config.json", a, .limited(1 << 20)));
     const ways_out = try std.fmt.allocPrint(a, "`, or remove \"global_selection\" from {s}\n", .{config_path});
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: Metask's model list does not have it.\nPass --provider/--model to choose another route (`", .{pin}));
-    try expectContains(out.stderr, " --provider metask` starts on your Metask sign-in without it), choose another default with /model in `");
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: Metask's model list does not have it.\nPass --provider <id> --model <id> to choose another route (`", .{pin}));
+    try expectContains(out.stderr, " --provider metask --model <id>` starts on your Metask sign-in without it), choose another default with /model in `");
     try expectContains(out.stderr, ways_out);
     try testing.expectEqual(@as(usize, 1), gateway.requestCount());
     try testing.expect(std.mem.startsWith(u8, requestLine(gateway.requestAt(0).?), "GET /v1/models"));
@@ -2418,7 +2418,7 @@ test "a stored default Metask's list does not have, or that no list on this mach
     out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
     try testing.expectEqual(@as(i32, 2), out.exit_code);
     try testing.expectEqualStrings("", out.stdout);
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: Metask's model list could not be fetched (no connection), and none is kept on this machine.\nPass --provider/--model to choose another route (`", .{pin}));
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: Metask's model list could not be fetched (no connection), and none is kept on this machine.\nPass --provider <id> --model <id> to choose another route (`", .{pin}));
     try expectContains(out.stderr, ways_out);
     try testing.expectEqualStrings(stored, try case.tmp.dir.readFileAlloc(testing.io, "state/config.json", a, .limited(1 << 20)));
 
@@ -2430,7 +2430,7 @@ test "a stored default Metask's list does not have, or that no list on this mach
     out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
     try testing.expectEqual(@as(i32, 2), out.exit_code);
     try testing.expectEqualStrings("", out.stdout);
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: no model list on this machine has it.\nPass --provider/--model to choose another route, choose another default with /model in `", .{pin}));
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: no model list on this machine has it.\nPass --provider <id> --model <id> to choose another route, choose another default with /model in `", .{pin}));
     try expectContains(out.stderr, ways_out);
     try expectAbsent(out.stderr, "which the current catalog does not offer");
     try testing.expectEqualStrings(stored, try case.tmp.dir.readFileAlloc(testing.io, "state/config.json", a, .limited(1 << 20)));
@@ -2488,7 +2488,7 @@ test "a refused list whose sign-in cannot be renewed stops and says to sign in a
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
     try testing.expectEqual(@as(i32, 2), out.exit_code);
     try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: Metask's model list could not be fetched (the Metask sign-in has expired), and none is kept on this machine.\nSign in again with `", .{pin}));
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, " login`, pass --provider/--model to choose another route, or remove \"global_selection\" from {s}\n", .{config_path}));
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, " login`, pass --provider <id> --model <id> to choose another route, or remove \"global_selection\" from {s}\n", .{config_path}));
     try testing.expectEqual(@as(usize, 1), gateway.requestCount());
     try testing.expectEqual(@as(usize, 1), issuer.requestCount());
 }
@@ -2505,7 +2505,7 @@ test "a start asked for the Metask key path does not fetch Metask's list with th
     const origin = try originOf(a, gateway);
     const pin = try pinGatewayModel(&case, origin, "glm-5-air");
     try case.storeSession(origin, SESSION_TOKEN);
-    const stops = try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: no model list on this machine has it.\nPass --provider/--model to choose another route, choose another default with /model in `", .{pin});
+    const stops = try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: no model list on this machine has it.\nPass --provider <id> --model <id> to choose another route, choose another default with /model in `", .{pin});
 
     const starts = [_]struct { env: []const []const u8, args: []const []const u8 }{
         .{ .env = &.{"METASK_API_KEY=" ++ METASK_KEY}, .args = &.{ "-p", "hi" } },
@@ -2555,7 +2555,7 @@ test "a preset that pins a gateway model runs on it, and one Metask's list does 
 
     out = try runCli(&case, cli, &.{}, &.{ "--preset", "gone", "-p", "hi" });
     try testing.expectEqual(@as(i32, 2), out.exit_code);
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the preset gone in {s} names offer {s}, which cannot be used: Metask's model list does not have it.\nEdit or remove the preset there, or pass --provider/--model\n", .{ config_path, &gone.render() }));
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the preset gone in {s} names offer {s}, which cannot be used: Metask's model list does not have it.\nEdit or remove the preset there, or pass --provider <id> --model <id>\n", .{ config_path, &gone.render() }));
     try testing.expectEqual(@as(usize, 4), gateway.requestCount());
 }
 
@@ -2654,7 +2654,7 @@ test "-p on a Metask sign-in that cannot be renewed, for want of a connection or
     defer gateway.stop();
     try storeStaleSession(&case, try originOf(a, gateway), SESSION_TOKEN);
     try case.write("state/auth.json", "{\"selected_model\":\"glm-5\"}");
-    const stops = "error: the Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Check the connection and start again, or pass --provider/--model to use another provider.\n";
+    const stops = "error: the Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Check the connection and start again, or pass --provider <id> --model <id> to use another provider.\n";
 
     var out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });

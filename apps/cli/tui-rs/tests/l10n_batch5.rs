@@ -248,6 +248,16 @@ fn unbound_reasons_return_chinese_with_commands_and_keep_short_reason_intact() {
                 "/model",
                 Some("preset missing"),
             ),
+            (
+                Unbound::DefaultModelIncompatible {
+                    model: "gpt-6".into(),
+                    route: Some("DeepSeek".into()),
+                    pin: None,
+                    why: "model 'gpt-6' is not available on deepseek".into(),
+                },
+                "/model",
+                Some("gpt-6"),
+            ),
         ];
         for (reason, command, must_keep) in cases {
             let text = route::reminder(&reason, &ctx);

@@ -1687,6 +1687,7 @@ impl RealKernel {
                 channel: None,
                 protocol,
                 route_named: false,
+                require_listed_model: false,
             };
             let picked = crate::route::catalog::pick(self, &providers, &want)?;
             let endpoint = binding

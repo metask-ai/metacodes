@@ -2033,11 +2033,13 @@ fn a_stored_default_may_be_replaced_later_only_when_no_model_was_named() {
     for case in [by_flag, by_shell] {
         let named = case.chosen();
         assert_eq!(named.decision, Decision::StoredDefault);
-        assert_eq!(bound(&named), bound(&unnamed));
+        let route = named.route.as_ref().expect("bound");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.model, "glm-5");
         assert_eq!(
             named.start_model_source,
-            Some(crate::route::start::StartModelSource::StoredKept {
-                model: "DeepSeek-V4.1-Flash-1017".into()
+            Some(crate::route::start::StartModelSource::Explicit {
+                model: "glm-5".into()
             })
         );
     }
@@ -2046,4 +2048,136 @@ fn a_stored_default_may_be_replaced_later_only_when_no_model_was_named() {
         .state_file(".env", "METACODES_MODEL=glm-5\n")
         .chosen();
     assert_eq!(by_file.start_model_source, unnamed.start_model_source);
+}
+
+#[test]
+fn named_model_overrides_stored_default_keeping_provider_and_channel_without_inheriting_effort() {
+    let mut base = Case::new()
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .env("OPENAI_API_KEY", "sk-unit-workspace");
+    base.default = json!({"provider": "deepseek", "model": "deepseek-pro", "effort": "high", "resolved": true});
+
+    let mut by_flag = Case::new()
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .env("METACODES_MODEL", "deepseek-pro");
+    by_flag.default = base.default.clone();
+    by_flag.flags.model = Some("deepseek-flash".into());
+    let chosen_flag = by_flag.chosen();
+    assert_eq!(chosen_flag.decision, Decision::StoredDefault);
+    let route_flag = chosen_flag.route.as_ref().expect("bound route");
+    assert_eq!(route_flag.provider, "deepseek");
+    assert_eq!(route_flag.channel, "default");
+    assert_eq!(route_flag.model, "deepseek-flash");
+    assert_eq!(route_flag.effort, None);
+    assert_eq!(route_flag.key.expose(), "sk-unit-deepseek-file");
+
+    let mut by_env = Case::new()
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .env("METACODES_MODEL", "deepseek-flash");
+    by_env.default = base.default.clone();
+    let chosen_env = by_env.chosen();
+    let route_env = chosen_env.route.as_ref().expect("bound route");
+    assert_eq!(route_env.provider, "deepseek");
+    assert_eq!(route_env.model, "deepseek-flash");
+    assert_eq!(route_env.effort, None);
+
+    let mut by_dotenv = Case::new().state_file(
+        ".env",
+        "DEEPSEEK_API_KEY=sk-unit-deepseek-file\nMETACODES_MODEL=deepseek-flash\n",
+    );
+    by_dotenv.default = base.default.clone();
+    let chosen_dotenv = by_dotenv.chosen();
+    let route_dotenv = chosen_dotenv.route.as_ref().expect("bound route");
+    assert_eq!(route_dotenv.model, "deepseek-pro");
+    assert_eq!(route_dotenv.effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn named_model_incompatible_with_stored_default_or_unavailable_default_opens_unbound_without_switching_account()
+ {
+    let mut wrong_provider = Case::new()
+        .state_file(
+            ".env",
+            "DEEPSEEK_API_KEY=sk-unit-deepseek-file\nOPENAI_API_KEY=sk-unit-workspace\n",
+        )
+        .stored_default("deepseek", "deepseek-pro");
+    wrong_provider.flags.model = Some("gpt-6".into());
+    let chosen = wrong_provider.chosen();
+    assert!(
+        chosen.route.is_none(),
+        "must not bind Y or switch to openai: {:?}",
+        chosen.route
+    );
+    assert!(chosen.unbound.is_some());
+    assert!(
+        chosen
+            .reminder_text()
+            .unwrap_or_default()
+            .contains("/model")
+    );
+
+    let mut wrong_channel = Case::new()
+        .state_file(
+            "config.json",
+            &json!({
+                "global_selection": {
+                    "target": {"kind": "pinned_offer", "offer_id": "o-d3", "offer_revision": 1}
+                }
+            })
+            .to_string(),
+        )
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .stored_default("deepseek", "deepseek-flash");
+    wrong_channel.flags.model = Some("deepseek-pro".into());
+    let chosen_channel = wrong_channel.chosen();
+    assert!(
+        chosen_channel.route.is_none(),
+        "must not jump from anthropic channel to default channel: {:?}",
+        chosen_channel.route
+    );
+    assert!(chosen_channel.unbound.is_some());
+
+    let mut dead_default = Case::new()
+        .state_file(
+            "config.json",
+            &json!({
+                "global_selection": {
+                    "target": {"kind": "pinned_offer", "offer_id": "offer-deadbeef", "offer_revision": 1}
+                }
+            })
+            .to_string(),
+        )
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n");
+    dead_default.default =
+        json!({"provider": null, "model": null, "effort": null, "resolved": false});
+    dead_default.flags.model = Some("deepseek-flash".into());
+    let chosen_dead = dead_default.chosen();
+    assert!(
+        chosen_dead.route.is_none(),
+        "must not fall through to .env account when default is unavailable: {:?}",
+        chosen_dead.route
+    );
+    assert!(chosen_dead.unbound.is_some());
+
+    let mut global_off = Case::new()
+        .state_file(
+            "config.json",
+            &json!({
+                "global_default": false,
+                "global_selection": {
+                    "target": {"kind": "auto_route", "selector": "deepseek-pro"}
+                }
+            })
+            .to_string(),
+        )
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .stored_default("deepseek", "deepseek-pro");
+    global_off.flags.model = Some("deepseek-flash".into());
+    let chosen_off = global_off.chosen();
+    assert_eq!(chosen_off.decision, Decision::DirectoryUnchosen);
+    assert!(chosen_off.route.is_none());
+    assert!(matches!(
+        chosen_off.unbound,
+        Some(Unbound::DirectoryUnchosen { .. })
+    ));
 }

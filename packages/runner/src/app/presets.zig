@@ -252,8 +252,8 @@ pub const Refusal = union(enum) {
             .reasoning_effort => |value| std.fmt.allocPrint(arena, "the preset {s} in {s} sets reasoning_effort to '{s}'; use none, minimal, low, medium, high, xhigh or max", .{ name, config_path, value }),
             .unresolved => |failure| switch (failure) {
                 .unresolved_selection => |target| switch (target) {
-                    .pinned_offer => |pin| std.fmt.allocPrint(arena, "the preset {s} in {s} pins offer {s}, which this install does not offer; edit or remove it there, or pass --provider/--model", .{ name, config_path, &pin.offer_id.render() }),
-                    .auto_route => |route| std.fmt.allocPrint(arena, "the preset {s} in {s} asks for '{s}', which matches no route this install has; edit it there, or pass --provider/--model", .{ name, config_path, route.selector.slice() }),
+                    .pinned_offer => |pin| std.fmt.allocPrint(arena, "the preset {s} in {s} pins offer {s}, which this install does not offer; edit or remove it there, or pass --provider <id> --model <id>", .{ name, config_path, &pin.offer_id.render() }),
+                    .auto_route => |route| std.fmt.allocPrint(arena, "the preset {s} in {s} asks for '{s}', which matches no route this install has; edit it there, or pass --provider <id> --model <id>", .{ name, config_path, route.selector.slice() }),
                 },
                 else => std.fmt.allocPrint(arena, "the preset {s} in {s}: {s}", .{ name, config_path, try failure.message(arena) }),
             },
@@ -600,7 +600,7 @@ test "a preset lowers into the fields the flags would set, and a flag keeps its 
     const nowhere = try config_doc.RuntimeSelection.auto("no-such-model-489", .{}, .session);
     const unresolved = try apply(arena, registry, nowhere, &config);
     try testing.expectEqualStrings(
-        "the preset k in /s/config.json asks for 'no-such-model-489', which matches no route this install has; edit it there, or pass --provider/--model",
+        "the preset k in /s/config.json asks for 'no-such-model-489', which matches no route this install has; edit it there, or pass --provider <id> --model <id>",
         try unresolved.refused.message(arena, "k", "/s/config.json"),
     );
 }

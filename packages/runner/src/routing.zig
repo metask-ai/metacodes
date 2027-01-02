@@ -118,6 +118,27 @@ pub fn applyListedStartRoute(
     start_key: StartKey,
     listing: ?StartListing,
 ) StartRoute {
+    return applyListedStartRouteMode(config, allocator, profile_name, start_key, listing, false);
+}
+
+pub fn applyListedStartRouteStrict(
+    config: *types.Config,
+    allocator: std.mem.Allocator,
+    profile_name: ?[]const u8,
+    start_key: StartKey,
+    listing: ?StartListing,
+) StartRoute {
+    return applyListedStartRouteMode(config, allocator, profile_name, start_key, listing, true);
+}
+
+fn applyListedStartRouteMode(
+    config: *types.Config,
+    allocator: std.mem.Allocator,
+    profile_name: ?[]const u8,
+    start_key: StartKey,
+    listing: ?StartListing,
+    require_listed_model: bool,
+) StartRoute {
     const startup = @import("metacodes-internal").provider.startup;
     const host = buildProviderHost(allocator) orelse {
         std.debug.print("error: provider registry initialization failed\n", .{});
@@ -143,6 +164,7 @@ pub fn applyListedStartRoute(
         .model = if (config.model_explicit) config.model else null,
         .base_url = config.base_url,
         .key_region = key_region,
+        .require_listed_model = require_listed_model,
     }) catch {
         std.debug.print("error: out of memory while resolving the provider route\n", .{});
         platform_term.exitProcess(2);
@@ -188,6 +210,7 @@ pub const MetaskSearch = struct {
     gpa: std.mem.Allocator,
     session: *?provider_oauth_mod.Session,
     allow_retired_fallback: bool = true,
+    model_override: bool = false,
 };
 
 pub fn sessionGatewayMatches(session: ?*const provider_oauth_mod.Session, listed_gateway: []const u8) bool {
@@ -258,6 +281,7 @@ pub const PinLookup = union(enum) {
     found: ?MetaskList,
     retired_replaced: RetiredReplacement,
     retired_unreplaced: RetiredUnreplaced,
+    retired_overridden: MetaskList,
     missing: PinMissing,
 };
 
@@ -368,6 +392,7 @@ pub fn applyStoredDefault(config: *types.Config, allocator: std.mem.Allocator, m
     const stored = lookUpStoredDefault(scratch, config.*, metask, command_name) orelse return applyStoredSelection(config, allocator, null);
     return switch (stored.lookup) {
         .found => |list| applyStoredSelection(config, allocator, list),
+        .retired_overridden => |list| applyStoredSelectionWithModel(config, allocator, list, .from_config, config.base_url, false) != .none,
         .retired_replaced, .retired_unreplaced => failUnavailableDefault(scratch, .{ .pin = stored.pin, .why = "Metask's model list does not have it" }, stored.config_path, metask != null, command_name),
         .missing => |missing| failUnavailableDefault(scratch, .{ .pin = stored.pin, .why = missing.why, .sign_in_again = missing.sign_in_again }, stored.config_path, metask != null, command_name),
     };
@@ -449,7 +474,7 @@ pub fn metaskGatewayDefault(allocator: std.mem.Allocator, io: std.Io, state_root
     defer if (session) |*value| value.deinit();
     return switch (lookInMetask(allocator, host, state_root, selection, .{ .io = io, .gpa = allocator, .session = &session })) {
         .found => storedPin(allocator, selection.target) catch null,
-        .retired_replaced, .retired_unreplaced, .missing, .no_session => null,
+        .retired_replaced, .retired_unreplaced, .retired_overridden, .missing, .no_session => null,
     };
 }
 
@@ -477,6 +502,7 @@ pub fn lookUpPin(allocator: std.mem.Allocator, config: types.Config, selection: 
             .found => |list| return .{ .found = list },
             .retired_replaced => |rep| return .{ .retired_replaced = rep },
             .retired_unreplaced => |unrep| return .{ .retired_unreplaced = unrep },
+            .retired_overridden => |list| return .{ .retired_overridden = list },
             .missing => |missing| {
                 looked.append(allocator, missing.why) catch {};
                 sign_in_again = missing.sign_in_again;
@@ -519,6 +545,7 @@ pub const MetaskLookup = union(enum) {
     found: MetaskList,
     retired_replaced: RetiredReplacement,
     retired_unreplaced: RetiredUnreplaced,
+    retired_overridden: MetaskList,
     missing: PinMissing,
     no_session,
 };
@@ -534,6 +561,12 @@ pub fn lookInMetask(allocator: std.mem.Allocator, host: *provider_host.Host, sta
         .body => |body| listed: {
             host.ingestMetask(gateway, body, .messages_and_chat) catch break :listed .{ .why = "its answer was not a model list" };
             if (unresolvedIn(allocator, host, selection)) {
+                if (search.model_override) {
+                    const old_kept = metask_listing.kept(allocator, state_root, .{ .session = .{ .gateway = gateway, .bearer = "" } });
+                    if (decodeStoredMetaskSelection(allocator, gateway, old_kept, selection) != null) {
+                        return .{ .retired_overridden = .{ .gateway = gateway, .body = body, .live = true, .complete = true, .previous_kept = old_kept } };
+                    }
+                }
                 if (search.allow_retired_fallback) {
                     const old_kept = metask_listing.kept(allocator, state_root, .{ .session = .{ .gateway = gateway, .bearer = "" } });
                     if (decodeStoredMetaskSelection(allocator, gateway, old_kept, selection)) |decoded| {
@@ -611,11 +644,11 @@ pub fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredD
     const command = command_name(allocator);
     std.debug.print("error: the default model stored with /model ({s}) cannot be used: {s}.\n", .{ unavailable.pin, unavailable.why });
     if (unavailable.sign_in_again) |sign_in| {
-        std.debug.print("Sign in again with `{s} login{s}`, pass --provider/--model to choose another route, or remove \"global_selection\" from {s}\n", .{ command, sign_in.loginArguments(), config_path });
+        std.debug.print("Sign in again with `{s} login{s}`, pass --provider <id> --model <id> to choose another route, or remove \"global_selection\" from {s}\n", .{ command, sign_in.loginArguments(), config_path });
     } else if (metask_session) {
-        std.debug.print("Pass --provider/--model to choose another route (`{s} --provider metask` starts on your Metask sign-in without it), choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ command, command, config_path });
+        std.debug.print("Pass --provider <id> --model <id> to choose another route (`{s} --provider metask --model <id>` starts on your Metask sign-in without it), choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ command, command, config_path });
     } else {
-        std.debug.print("Pass --provider/--model to choose another route, choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ command, config_path });
+        std.debug.print("Pass --provider <id> --model <id> to choose another route, choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ command, config_path });
     }
     platform_term.exitProcess(2);
 }
@@ -660,9 +693,9 @@ pub fn presetUnresolved(outcome: anytype) bool {
 pub fn failUnavailablePreset(allocator: std.mem.Allocator, unavailable: UnavailablePreset, command_name: configuration.CommandName) noreturn {
     std.debug.print("error: the preset {s} in {s} names {s}, which cannot be used: {s}.\n", .{ unavailable.name, unavailable.config_path, unavailable.pin, unavailable.why });
     if (unavailable.sign_in_again) |sign_in| {
-        std.debug.print("Sign in again with `{s} login{s}`, edit or remove the preset there, or pass --provider/--model\n", .{ command_name(allocator), sign_in.loginArguments() });
+        std.debug.print("Sign in again with `{s} login{s}`, edit or remove the preset there, or pass --provider <id> --model <id>\n", .{ command_name(allocator), sign_in.loginArguments() });
     } else {
-        std.debug.print("Edit or remove the preset there, or pass --provider/--model\n", .{});
+        std.debug.print("Edit or remove the preset there, or pass --provider <id> --model <id>\n", .{});
     }
     platform_term.exitProcess(2);
 }
@@ -703,6 +736,113 @@ pub fn applyStoredSelection(config: *types.Config, allocator: std.mem.Allocator,
     if (unresolvedIn(allocator, host, selection)) _ = openrouter_catalog.adoptKept(host, allocator, config.state_root);
     applyStartupOutcome(config, allocator, resolveStoredSelection(allocator, host, selection));
     return true;
+}
+
+pub const StoredOverrideOutcome = enum {
+    none,
+    bound,
+    pending_metask,
+};
+
+pub fn applyStoredSelectionWithModel(
+    config: *types.Config,
+    allocator: std.mem.Allocator,
+    list: ?MetaskList,
+    start_key: StartKey,
+    requested_base_url: ?[]const u8,
+    metask_waits_for_list: bool,
+) StoredOverrideOutcome {
+    var store = provider_config_store.Store.initHome(allocator, config.state_root) catch return .none;
+    defer store.deinit();
+
+    var document = store.load() catch |err| {
+        std.debug.print(
+            "warning: <state root>/config.json could not be read ({s}); " ++
+                "any stored provider selection is being ignored\n",
+            .{@errorName(err)},
+        );
+        return .none;
+    };
+    defer document.deinit();
+    const selection = document.global_selection orelse return .none;
+
+    const host = buildProviderHost(allocator) orelse {
+        std.debug.print("error: provider registry initialization failed\n", .{});
+        platform_term.exitProcess(2);
+    };
+    defer host.destroy();
+    if (list) |found| host.ingestMetask(found.gateway, found.body, .messages_and_chat) catch {};
+    if (unresolvedIn(allocator, host, selection)) _ = openrouter_catalog.adoptKept(host, allocator, config.state_root);
+
+    const stored_outcome = resolveStoredSelection(allocator, host, selection);
+    var stored_route = switch (stored_outcome) {
+        .failure => |failure| failStartupRoute(allocator, failure),
+        .route => |route| route,
+    };
+    defer stored_route.deinit();
+
+    const provider = allocator.dupe(u8, stored_route.provider_id.slice()) catch {
+        std.debug.print("error: out of memory while resolving the stored provider selection\n", .{});
+        platform_term.exitProcess(2);
+    };
+    const channel = config.provider_channel orelse (allocator.dupe(u8, stored_route.channel_id.slice()) catch {
+        std.debug.print("error: out of memory while resolving the stored provider selection\n", .{});
+        platform_term.exitProcess(2);
+    });
+    config.provider_profile = provider;
+    config.provider_channel = channel;
+
+    if (stored_route.provider_id.eqlText("metask")) {
+        if (requested_base_url) |base_url| {
+            const normalized = providerBaseUrl(allocator, "metask", base_url);
+            config.base_url = allocator.dupe(u8, normalized) catch {
+                std.debug.print("error: out of memory while resolving the stored provider selection\n", .{});
+                platform_term.exitProcess(2);
+            };
+        } else if (list) |found| if (config.base_url == null) {
+            config.base_url = found.gateway;
+        };
+        if (list == null and metask_waits_for_list) {
+            config.resolved_provider_id = allocator.dupe(u8, "metask") catch {
+                std.debug.print("error: out of memory while resolving the stored provider selection\n", .{});
+                platform_term.exitProcess(2);
+            };
+            return .pending_metask;
+        }
+        const resolved = provider_startup.resolve(allocator, &host.registry, .{
+            .provider = provider,
+            .channel = channel,
+            .model = config.model,
+            .base_url = config.base_url,
+            .require_listed_model = true,
+        }) catch {
+            std.debug.print("error: out of memory while resolving the provider route\n", .{});
+            platform_term.exitProcess(2);
+        };
+        applyStartupOutcome(config, allocator, resolved);
+        return .bound;
+    }
+
+    if (stored_route.provider_id.eqlText("openrouter")) {
+        _ = openrouter_catalog.adoptKept(host, allocator, config.state_root);
+    }
+    const key_region = switch (start_key) {
+        .runtime_descriptor => null,
+        .from_config => if (host.registry.find(provider)) |profile| configuration.storedKeyRegion(allocator, config.*, profile) else null,
+    };
+    const resolved = provider_startup.resolve(allocator, &host.registry, .{
+        .provider = provider,
+        .channel = channel,
+        .model = config.model,
+        .base_url = config.base_url,
+        .key_region = key_region,
+        .require_listed_model = true,
+    }) catch {
+        std.debug.print("error: out of memory while resolving the provider route\n", .{});
+        platform_term.exitProcess(2);
+    };
+    applyStartupOutcome(config, allocator, resolved);
+    return .bound;
 }
 
 const MetaskListingFetch = union(enum) {
@@ -1099,7 +1239,7 @@ pub fn applyDecidedPreset(
             }
             outcome = presets_mod.apply(allocator, &host.registry, selection.*, config) catch presetFactsOutOfMemory();
         },
-        .retired_replaced, .retired_unreplaced => return .{ .unavailable = .{
+        .retired_replaced, .retired_unreplaced, .retired_overridden => return .{ .unavailable = .{
             .name = found.name,
             .config_path = facts.config_path,
             .pin = storedPin(allocator, selection.target) catch "it",

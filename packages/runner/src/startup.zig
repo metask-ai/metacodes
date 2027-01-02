@@ -394,18 +394,24 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         .gpa = init.gpa,
         .session = &startup_metask,
         .allow_retired_fallback = config.base_url == null and !model_named,
+        .model_override = model_named,
     } else null;
     const stops_unbound = !(config.dump_prompt or config.dump_plugins) and !(interactive_tui and platform_term.isatty(0));
     var stored_list: ?MetaskList = null;
     var retired_global_replacement: ?routing.RetiredReplacement = null;
     var retired_global_unreplaced: ?routing.RetiredUnreplaced = null;
+    var stored_retired_metask_override = false;
     if (startup_facts.stored_default == .unresolved) if (lookUpStoredDefault(allocator, config, metask_search)) |stored| switch (stored.lookup) {
         .found => |list| stored_list = list,
+        .retired_overridden => |list| {
+            stored_list = list;
+            stored_retired_metask_override = true;
+        },
         .retired_replaced => |rep| {
             retired_global_replacement = rep;
             stored_list = rep.list;
             if (!interactive_tui and retired_warns.first(allocator, rep.old_model)) {
-                std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model or --provider/--model to choose another.\n", .{ rep.old_model, rep.new_model });
+                std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model, --model <id>, or --provider <id> --model <id> to choose another.\n", .{ rep.old_model, rep.new_model });
                 startup_warned_model = rep.old_model;
             }
         },
@@ -413,7 +419,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             retired_global_unreplaced = unrep;
             stored_list = unrep.list;
             if (!interactive_tui and retired_warns.first(allocator, unrep.old_model)) {
-                std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model or --provider/--model to choose another.\n", .{unrep.old_model});
+                std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model, --model <id>, or --provider <id> --model <id> to choose another.\n", .{unrep.old_model});
                 startup_warned_model = unrep.old_model;
             }
         },
@@ -507,6 +513,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     var metask_start_listing: app_mod.App.MetaskStartListing = .not_needed;
     const start_key = routing.StartKey.at(startup_decision);
     var pending_model: ?provider_ids_mod.Slug = null;
+    var pending_require_listed_model = false;
     if (config.provider_profile) |profile_name| {
         const metask_model_waits_for_list = config.model_explicit and teammate_key == null and
             start_key == .from_config and std.ascii.eqlIgnoreCase(profile_name, "metask") and
@@ -526,6 +533,46 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         // would make a copied offer id unusable on its own.
         applyProviderRoute(&config, allocator, null);
         model_source = .explicit;
+    } else if (stored_default.consulted() and stored_retired_metask_override) {
+        const list = stored_list.?;
+        config.provider_profile = "metask";
+        if (config.provider_channel == null) config.provider_channel = "default";
+        if (requested_base_url) |base_url| {
+            config.base_url = try allocator.dupe(u8, routing.providerBaseUrl(allocator, "metask", base_url));
+        } else if (config.base_url == null) {
+            config.base_url = list.gateway;
+        }
+        bindPendingModelMode(&config, allocator, start_key, .{ .gateway = list.gateway, .body = list.body, .wires = .messages_and_chat }, true);
+        stored_default_applied = true;
+        model_source = .explicit;
+        if (list.live) {
+            metask_start_listing = .{ .live = .{ .body = list.body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = list.complete, .previous_kept = list.previous_kept } };
+        }
+    } else if (stored_default.consulted() and model_named) {
+        const metask_waits_for_list = teammate_key == null and start_key == .from_config and
+            (startup_facts.metask_session or metask_legacy_requested);
+        switch (routing.applyStoredSelectionWithModel(&config, allocator, stored_list, start_key, requested_base_url, metask_waits_for_list)) {
+            .bound => {
+                stored_default_applied = true;
+                model_source = .explicit;
+                if (stored_list) |list| if (list.live) {
+                    metask_start_listing = .{ .live = .{ .body = list.body, .at_ms = @import("metacodes-internal").util.time.nowMs(), .complete = list.complete, .previous_kept = list.previous_kept } };
+                };
+            },
+            .pending_metask => {
+                if (infer_metask_gateway) {
+                    const session = try loadStartupMetask(&startup_metask, init.gpa, config.state_root);
+                    config.base_url = if (try startupMetaskGateway(allocator, session)) |gateway| try allocator.dupe(u8, gateway) else null;
+                }
+                pending_model = provider_ids_mod.Slug.lit("metask");
+                pending_require_listed_model = true;
+                stored_default_applied = true;
+                model_source = .explicit;
+            },
+            .none => {
+                config.provider_kind = inferProviderKind(config.model);
+            },
+        }
     } else if (stored_default.consulted() and retired_global_replacement != null) {
         if (retired_global_replacement) |rep| {
             config.provider_profile = "metask";
@@ -558,12 +605,12 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     }
 
     const saved_selection = stored_default_applied or preset_applied;
-    if (stored_default_applied and requested_base_url != null and selectedProfileIsMetask(config)) {
+    if (stored_default_applied and !model_named and requested_base_url != null and selectedProfileIsMetask(config)) {
         if (requested_base_url) |base_url| {
             config.base_url = routing.providerBaseUrl(allocator, "metask", base_url);
             applyProviderRoute(&config, allocator, "metask");
         }
-    } else if (pending_model == null and infer_metask_gateway and startup_metask == null and std.ascii.eqlIgnoreCase(config.resolved_provider_id orelse "", "metask")) {
+    } else if (pending_model == null and !(stored_default_applied and model_named) and infer_metask_gateway and startup_metask == null and std.ascii.eqlIgnoreCase(config.resolved_provider_id orelse "", "metask")) {
         const session = try loadStartupMetask(&startup_metask, init.gpa, config.state_root);
         if (session.tokens != null) if (try startupMetaskGateway(allocator, session)) |gateway| {
             config.base_url = gateway;
@@ -740,7 +787,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             if (no_sign_in) {
                 std.debug.print(metask_session_hint, .{ .command = invokedCommand(allocator) });
             } else if (err == error.RefreshFailed) {
-                std.debug.print("error: the Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Check the connection and start again, or pass --provider/--model to use another provider.\n", .{});
+                std.debug.print("error: the Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Check the connection and start again, or pass --provider <id> --model <id> to use another provider.\n", .{});
                 platform_term.exitProcess(2);
             } else {
                 std.debug.print("Metask OAuth refresh failed: {s}\n", .{@errorName(err)});
@@ -848,18 +895,18 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                                 config.model = rep.model;
                                 if (!cli_reasoning_effort_explicit) config.reasoning_effort = rep.effort;
                                 if (!interactive_tui and retired_warns.first(allocator, old_model)) {
-                                    std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model or --provider/--model to choose another.\n", .{ old_model, rep.model });
+                                    std.debug.print("warning: model {s} is retired; switched to {s} for this run. Use /model, --model <id>, or --provider <id> --model <id> to choose another.\n", .{ old_model, rep.model });
                                     startup_warned_model = old_model;
                                 }
                             },
                             .retired_no_replacement => {
                                 if (!interactive_tui and retired_warns.first(allocator, config.model)) {
-                                    std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model or --provider/--model to choose another.\n", .{config.model});
+                                    std.debug.print("warning: model {s} is retired; no same-family replacement is available. Use /model, --model <id>, or --provider <id> --model <id> to choose another.\n", .{config.model});
                                     startup_warned_model = config.model;
                                 }
                             },
                         }
-                    } else if (model_source.isExplicit()) {
+                    } else if (model_source.isExplicit() and !pending_require_listed_model) {
                         switch (routing.evaluateMetaskModel(allocator, listed.gateway, live.body, listed.wires, config.model, null)) {
                             .listed => {},
                             .replaced, .retired_no_replacement => {
@@ -874,11 +921,11 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 else => {},
             };
             switch (listed.handed) {
-                .live => |live| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }),
-                .kept => |body| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }),
+                .live => |live| bindPendingModelMode(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }, pending_require_listed_model),
+                .kept => |body| bindPendingModelMode(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }, pending_require_listed_model),
                 .failed => |why| if (config.model_explicit) {
                     log.info("catalog", "Metask's model list is not available; the chosen model takes the compiled route: {s}", .{why});
-                    bindPendingModel(&config, allocator, start_key, null);
+                    bindPendingModelMode(&config, allocator, start_key, null, pending_require_listed_model);
                 } else {
                     log.info("catalog", "no model is chosen and Metask's model list is not available: {s}", .{why});
                     if (!may_open_unbound) routing.failStartupRoute(allocator, .{ .model_unchosen = provider });
@@ -887,7 +934,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 .not_needed => unreachable,
             }
         } else if (config.model_explicit) {
-            bindPendingModel(&config, allocator, start_key, null);
+            bindPendingModelMode(&config, allocator, start_key, null, pending_require_listed_model);
         }
         if (unbound == null and teammate_key == null) try applyMetaskWire(&config, allocator);
     };
@@ -1905,7 +1952,15 @@ pub const providerSignInToken = configuration.providerSignInToken;
 const providerSignInStored = configuration.providerSignInStored;
 
 fn bindPendingModel(config: *types.Config, allocator: std.mem.Allocator, start_key: routing.StartKey, listing: ?routing.StartListing) void {
-    switch (routing.applyListedStartRoute(config, allocator, config.provider_profile, start_key, listing)) {
+    bindPendingModelMode(config, allocator, start_key, listing, false);
+}
+
+fn bindPendingModelMode(config: *types.Config, allocator: std.mem.Allocator, start_key: routing.StartKey, listing: ?routing.StartListing, strict: bool) void {
+    const result = if (strict)
+        routing.applyListedStartRouteStrict(config, allocator, config.provider_profile, start_key, listing)
+    else
+        routing.applyListedStartRoute(config, allocator, config.provider_profile, start_key, listing);
+    switch (result) {
         .bound => {},
         .model_unchosen => |provider| routing.failStartupRoute(allocator, .{ .model_unchosen = provider }),
     }
