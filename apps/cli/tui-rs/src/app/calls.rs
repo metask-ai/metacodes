@@ -228,8 +228,29 @@ pub fn starts_turn(ask: &Ask) -> bool {
     )
 }
 
+pub fn prepare_offers_refresh<K: Kernel + ?Sized>(state: &mut UiState, kernel: &K) {
+    let endpoint = kernel.metask_refresh_endpoint().or_else(|| {
+        state
+            .is_metask_route()
+            .then(|| state.route_endpoint.clone())
+            .flatten()
+    });
+    if let Some(url) = endpoint {
+        super::proxy_notice::note_outbound_url(state, &url);
+    }
+}
+
 pub fn prepare_turn<K: Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
     let route = kernel.route_summary();
+    if state.info.unbound.is_none() {
+        let endpoint = route
+            .as_ref()
+            .map(|r| r.endpoint.clone())
+            .or_else(|| state.route_endpoint.clone());
+        if let Some(url) = endpoint {
+            super::proxy_notice::note_outbound_url(state, &url);
+        }
+    }
     let active_offer_id = kernel
         .current_offer()
         .or_else(|| route.as_ref().and_then(|r| r.offer_id.clone()))

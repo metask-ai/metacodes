@@ -76,6 +76,8 @@ mod pending_model_mode;
 mod permission_defaults;
 #[path = "consolidated/project_rules_lookup.rs"]
 mod project_rules_lookup;
+#[path = "consolidated/proxy_notice.rs"]
+mod proxy_notice;
 #[path = "consolidated/removed_commands.rs"]
 mod removed_commands;
 #[path = "consolidated/resume_failure.rs"]

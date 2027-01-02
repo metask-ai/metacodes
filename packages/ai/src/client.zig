@@ -78,6 +78,7 @@ fn isConnectNotSentError(err: anyerror) bool {
     return switch (err) {
         error.ConnectionRefused,
         error.ConnectFailed,
+        error.ConnectionPending,
         error.ConnectionResetByPeer,
         error.HttpConnectionClosing,
         error.BrokenPipe,
@@ -741,7 +742,7 @@ fn noteProxyUnreachable(variable: []const u8, err: anyerror) void {
 fn tunnelledSetupError(raw_err: anyerror, os_tag: std.Target.Os.Tag) anyerror {
     const err = requestSetupError(raw_err, os_tag);
     return switch (err) {
-        error.ConnectFailed, error.ConnectionResetByPeer => error.TlsInitializationFailed,
+        error.ConnectFailed, error.ConnectionPending, error.ConnectionResetByPeer => error.TlsInitializationFailed,
         else => err,
     };
 }
@@ -3105,6 +3106,7 @@ test "isConnectNotSentError classifies phase-1 DNS and route failures without pu
     const phase1 = [_]anyerror{
         error.ConnectionRefused,
         error.ConnectFailed,
+        error.ConnectionPending,
         error.ConnectionResetByPeer,
         error.HttpConnectionClosing,
         error.BrokenPipe,
@@ -3597,5 +3599,354 @@ test "non-streaming sendMessage replays slow-chunked JSON across text/html and m
         try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"non-stream replay ok\"}]", resp.content);
         const sr = resp.stop_reason orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("end_turn", sr);
+    }
+}
+
+var client_connect_signal_hits: std.atomic.Value(u32) = .init(0);
+
+fn countClientConnectSignal(_: std.posix.SIG) callconv(.c) void {
+    _ = client_connect_signal_hits.fetchAdd(1, .acq_rel);
+}
+
+test "Client: connect interrupted by a signal finishes on the same connection without failing the request" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const pnet = @import("platform").net;
+    const psync = @import("platform").sync;
+    client_connect_signal_hits.store(0, .release);
+
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = countClientConnectSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.USR1, &action, &previous);
+    defer std.posix.sigaction(std.posix.SIG.USR1, &previous, null);
+
+    const listener = try pnet.listenLoopback(0, 1);
+    defer pnet.closeSocket(listener.sock);
+
+    var fillers: [32]pnet.Socket = undefined;
+    var filler_count: usize = 0;
+    defer {
+        for (fillers[0..filler_count]) |sock| pnet.closeSocket(sock);
+    }
+
+    var in_addr: std.c.sockaddr.in = .{
+        .family = std.c.AF.INET,
+        .port = std.mem.nativeToBig(u16, listener.port),
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+        .zero = [_]u8{0} ** 8,
+    };
+    var queue_saturated = false;
+    while (filler_count < fillers.len) {
+        const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+        if (sock < 0) break;
+        if (!pnet.setNonblocking(sock, true)) {
+            pnet.closeSocket(sock);
+            break;
+        }
+        const rc = std.c.connect(sock, @ptrCast(&in_addr), @sizeOf(std.c.sockaddr.in));
+        if (rc < 0 and !pnet.pollWritable(sock, 15)) {
+            pnet.closeSocket(sock);
+            queue_saturated = true;
+            break;
+        }
+        fillers[filler_count] = sock;
+        filler_count += 1;
+    }
+    if (!queue_saturated) return error.SkipZigTest;
+
+    var io_rt = @import("platform").signal.threadedIo(a, .{
+        .async_limit = .nothing,
+        .concurrent_limit = .nothing,
+    });
+    defer io_rt.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/messages", .{listener.port});
+    var client = Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+    defer client.deinit();
+
+    const Worker = struct {
+        c: *Client,
+        tid_bits: std.atomic.Value(usize) = .init(0),
+        ready: std.atomic.Value(bool) = .init(false),
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.tid_bits.store(@intFromPtr(std.c.pthread_self()), .release);
+            self.ready.store(true, .release);
+            const msgs = [_]types.ApiMessage{
+                .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "ping" }} },
+            };
+            var stream = self.c.sendMessageStreamFullRetry(&msgs, null, null, null, null, null, 1, 1, null) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer stream.deinit();
+            while (true) {
+                const ev = (stream.next() catch |e| {
+                    self.err = e;
+                    return;
+                }) orelse break;
+                switch (ev) {
+                    .text => |t| self.c.allocator.free(t),
+                    else => {},
+                }
+                if (stream.done) break;
+            }
+        }
+    };
+
+    var worker = Worker{ .c = &client };
+    const worker_thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    while (!worker.ready.load(.acquire)) psync.sleepMs(1);
+    psync.sleepMs(25);
+    const tid: std.c.pthread_t = @ptrFromInt(worker.tid_bits.load(.acquire));
+    _ = std.c.pthread_kill(tid, std.posix.SIG.USR1);
+    psync.sleepMs(15);
+
+    var served_requests: usize = 0;
+    var rounds: usize = 0;
+    while (served_requests == 0 and rounds < 150) : (rounds += 1) {
+        if (!pnet.pollReadable(listener.sock, 100)) continue;
+        if (pnet.acceptConn(listener.sock)) |conn| {
+            defer pnet.closeSocket(conn);
+            if (!pnet.pollReadable(conn, 1_000)) continue;
+            served_requests += 1;
+            pnet.setRecvTimeoutMs(conn, 500);
+            var req_buf: [2048]u8 = undefined;
+            _ = pnet.recv(conn, &req_buf);
+            const sse =
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n" ++
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n" ++
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pong\"}}\n\n" ++
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+            var off: usize = 0;
+            while (off < sse.len) {
+                const n = pnet.send(conn, sse[off..]);
+                if (n <= 0) break;
+                off += @intCast(n);
+            }
+        }
+    }
+
+    worker_thread.join();
+    try std.testing.expect(client_connect_signal_hits.load(.acquire) >= 1);
+    if (worker.err) |e| return e;
+    try std.testing.expectEqual(@as(usize, 1), served_requests);
+}
+
+test "Client: unprovable interrupted connect enters pre-send budget while Unexpected and post-send failures never resend as setup errors" {
+    const a = std.testing.allocator;
+    const pnet = @import("platform").net;
+
+    const ServerMode = enum { ok_sse, drop_after_request_body, drop_mid_response_body };
+    const LocalServer = struct {
+        listener: pnet.Listener,
+        mode: ServerMode,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        requests_with_body: std.atomic.Value(u32) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn readRequestWithBody(conn: pnet.Socket) bool {
+            pnet.setRecvTimeoutMs(conn, 500);
+            var buf: [4096]u8 = undefined;
+            var used: usize = 0;
+            var header_end: ?usize = null;
+            var content_len: usize = 0;
+            while (used < buf.len) {
+                const n = pnet.recv(conn, buf[used..]);
+                if (n <= 0) break;
+                used += @intCast(n);
+                if (header_end == null) {
+                    if (std.mem.indexOf(u8, buf[0..used], "\r\n\r\n")) |idx| {
+                        header_end = idx + 4;
+                        var lines = std.mem.splitSequence(u8, buf[0..idx], "\r\n");
+                        while (lines.next()) |line| {
+                            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "content-length")) {
+                                content_len = std.fmt.parseUnsigned(usize, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch 0;
+                            }
+                        }
+                    }
+                }
+                if (header_end) |hend| {
+                    if (used >= hend + content_len and content_len > 0) return true;
+                }
+            }
+            return false;
+        }
+
+        fn sendAll(conn: pnet.Socket, bytes: []const u8) void {
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const n = pnet.send(conn, bytes[off..]);
+                if (n <= 0) return;
+                off += @intCast(n);
+            }
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                if (self.stop_flag.load(.acquire)) break;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                defer pnet.closeSocket(conn);
+                if (readRequestWithBody(conn)) {
+                    _ = self.requests_with_body.fetchAdd(1, .acq_rel);
+                }
+                switch (self.mode) {
+                    .ok_sse => {
+                        const sse =
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n" ++
+                            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n" ++
+                            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                        sendAll(conn, sse);
+                    },
+                    .drop_after_request_body => {},
+                    .drop_mid_response_body => {
+                        sendAll(conn, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n10\r\n{\"id\":\"cut\"");
+                    },
+                }
+            }
+        }
+    };
+
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "check" }} },
+    };
+
+    {
+        var srv = LocalServer{ .listener = try pnet.listenLoopback(0, 8), .mode = .ok_sse };
+        srv.thread = try std.Thread.spawn(.{}, LocalServer.run, .{&srv});
+        defer {
+            srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(srv.listener.sock);
+            srv.thread.join();
+            pnet.closeSocket(srv.listener.sock);
+        }
+
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/messages", .{srv.listener.port});
+        var client = Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+
+        var pending_injector = RequestSetupFailureInjector{
+            .remaining = 2,
+            .failure = error.ConnectionPending,
+            .os_tag = .macos,
+        };
+        client.request_setup_failure_injector = &pending_injector;
+        var connect_not_sent: u32 = 0;
+        const NoopReporter = struct {
+            fn onFailed(_: *anyopaque, _: u32, _: u32, _: u64) bool {
+                return true;
+            }
+            fn onBefore(_: *anyopaque, _: u32, _: u32) bool {
+                return true;
+            }
+        };
+        var dummy_ctx: u8 = 0;
+        const reporter = RetryReporter{
+            .state = &dummy_ctx,
+            .failedFn = NoopReporter.onFailed,
+            .beforeAttemptFn = NoopReporter.onBefore,
+            .connect_budget_enabled = true,
+            .connect_not_sent_failures_out = &connect_not_sent,
+        };
+
+        var stream = try client.sendMessageStreamFullRetry(&msgs, null, null, null, null, null, 1, 1, reporter);
+        defer stream.deinit();
+        while (try stream.next()) |ev| {
+            switch (ev) {
+                .text => |t| a.free(t),
+                else => {},
+            }
+            if (stream.done) break;
+        }
+        try std.testing.expectEqual(@as(u32, 0), pending_injector.remaining);
+        try std.testing.expectEqual(@as(u32, 2), connect_not_sent);
+        try std.testing.expectEqual(@as(u32, 1), srv.requests_with_body.load(.acquire));
+
+        var unexpected_injector = RequestSetupFailureInjector{
+            .remaining = 5,
+            .failure = error.Unexpected,
+            .os_tag = .macos,
+        };
+        client.request_setup_failure_injector = &unexpected_injector;
+        connect_not_sent = 0;
+        try std.testing.expectError(
+            error.RequestFailed,
+            client.sendMessageStreamFullRetry(&msgs, null, null, null, null, null, 3, 1, reporter),
+        );
+        try std.testing.expectEqual(@as(u32, 4), unexpected_injector.remaining);
+        try std.testing.expectEqual(@as(u32, 0), connect_not_sent);
+        try std.testing.expectEqual(@as(u32, 1), srv.requests_with_body.load(.acquire));
+    }
+
+    {
+        var srv = LocalServer{ .listener = try pnet.listenLoopback(0, 8), .mode = .drop_after_request_body };
+        srv.thread = try std.Thread.spawn(.{}, LocalServer.run, .{&srv});
+        defer {
+            srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(srv.listener.sock);
+            srv.thread.join();
+            pnet.closeSocket(srv.listener.sock);
+        }
+
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/messages", .{srv.listener.port});
+        var client = Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+
+        var connect_not_sent: u32 = 0;
+        const NoopReporter = struct {
+            fn onFailed(_: *anyopaque, _: u32, _: u32, _: u64) bool {
+                return true;
+            }
+            fn onBefore(_: *anyopaque, _: u32, _: u32) bool {
+                return true;
+            }
+        };
+        var dummy_ctx: u8 = 0;
+        const reporter = RetryReporter{
+            .state = &dummy_ctx,
+            .failedFn = NoopReporter.onFailed,
+            .beforeAttemptFn = NoopReporter.onBefore,
+            .connect_budget_enabled = true,
+            .connect_not_sent_failures_out = &connect_not_sent,
+        };
+        try std.testing.expectError(
+            error.TransientNetwork,
+            client.sendMessageStreamFullRetry(&msgs, null, null, null, null, null, 1, 1, reporter),
+        );
+        try std.testing.expectEqual(@as(u32, 0), connect_not_sent);
+        try std.testing.expectEqual(@as(u32, 1), srv.requests_with_body.load(.acquire));
+    }
+
+    {
+        var srv = LocalServer{ .listener = try pnet.listenLoopback(0, 8), .mode = .drop_mid_response_body };
+        srv.thread = try std.Thread.spawn(.{}, LocalServer.run, .{&srv});
+        defer {
+            srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(srv.listener.sock);
+            srv.thread.join();
+            pnet.closeSocket(srv.listener.sock);
+        }
+
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/messages", .{srv.listener.port});
+        var client = Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+
+        try std.testing.expectError(error.RequestFailed, client.sendMessage(&msgs, null, null));
+        try std.testing.expectEqual(@as(u32, 1), srv.requests_with_body.load(.acquire));
     }
 }

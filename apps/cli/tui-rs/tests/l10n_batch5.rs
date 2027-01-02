@@ -254,9 +254,25 @@ fn unbound_reasons_return_chinese_with_commands_and_keep_short_reason_intact() {
                     route: Some("DeepSeek".into()),
                     pin: None,
                     why: "model 'gpt-6' is not available on deepseek".into(),
+                    from_env: false,
                 },
                 "/model",
                 Some("gpt-6"),
+            ),
+            (
+                Unbound::DefaultModelIncompatible {
+                    model: "gpt-6".into(),
+                    route: Some("DeepSeek".into()),
+                    pin: None,
+                    why: "model 'gpt-6' is not available on deepseek".into(),
+                    from_env: true,
+                },
+                if cfg!(windows) {
+                    "Remove-Item Env:METACODES_MODEL"
+                } else {
+                    "unset METACODES_MODEL"
+                },
+                Some("启动配置"),
             ),
         ];
         for (reason, command, must_keep) in cases {

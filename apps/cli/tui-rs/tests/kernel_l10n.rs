@@ -315,3 +315,173 @@ fn switching_language_mid_run_sends_the_same_bytes() {
         return;
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unsupported_proxy_shows_one_sanitized_notice_in_english_and_chinese_only_when_used() {
+    let fixed = Fixed::new();
+    let cases = [
+        (
+            "en",
+            "Unsupported socks5 proxy; connecting directly for this session.",
+        ),
+        ("zh-CN", "不支持 socks5 代理，这次直接连接。"),
+    ];
+
+    for (language, expected_notice) in cases {
+        let (state, dir) = fixed.fresh();
+        let work = fixed.path.join("work");
+        let provider = MockProvider::start(vec![
+            Step::Text("first turn finished".into()),
+            Step::Text("second turn finished".into()),
+        ]);
+        let target_url = provider.url.replace("127.0.0.1", "127.1");
+        let mut s = Session::start_in(
+            Spawn {
+                program: bin(),
+                args: [
+                    "--provider",
+                    "anthropic",
+                    "--base-url",
+                    &target_url,
+                    "--model",
+                    "mock-model",
+                    "--api-key",
+                    "test-key",
+                    "--state-dir",
+                    &state.display().to_string(),
+                    "--no-kitty",
+                ]
+                .map(str::to_string)
+                .to_vec(),
+                cols: 100,
+                rows: 30,
+                answers: Default::default(),
+                env: [
+                    (MARKS_ENV, "1"),
+                    ("METACODES_LANG", language),
+                    (
+                        "HTTP_PROXY",
+                        "socks5://proxyuser:proxysecret@proxy.example.com:1080",
+                    ),
+                ]
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .into_iter()
+                .chain(kernel_support::bundle_tools_env())
+                .collect(),
+            },
+            dir,
+            &work,
+        );
+
+        s.wait_for("first frame", |s| s.status().contains("input"));
+        assert!(
+            !has(&s, "socks5") && !has(&s, expected_notice),
+            "idle session before any request must not warn ({language}): {:?}",
+            s.lines()
+        );
+
+        say(&mut s, "first");
+        s.wait_for("first turn", |s| has(s, "first turn finished"));
+        s.wait_for("first turn idle", |s| s.status().contains("input"));
+        assert!(
+            has(&s, expected_notice),
+            "missing proxy notice ({language}): {:?}",
+            s.lines()
+        );
+
+        say(&mut s, "second");
+        s.wait_for("second turn", |s| has(s, "second turn finished"));
+        s.wait_for("second turn idle", |s| s.status().contains("input"));
+
+        let joined_lines = s.lines().join("\n");
+        let notice_count = joined_lines.matches(expected_notice).count();
+        assert_eq!(
+            notice_count, 1,
+            "notice must appear once across multiple turns ({language}):\n{joined_lines}"
+        );
+        let raw_output = String::from_utf8_lossy(&s.raw);
+        for forbidden in [
+            "proxyuser",
+            "proxysecret",
+            "proxy.example.com",
+            "1080",
+            "warning: Unsupported",
+        ] {
+            assert!(
+                !joined_lines.contains(forbidden) && !raw_output.contains(forbidden),
+                "leaked or raw-stderr text {forbidden:?} in {language}"
+            );
+        }
+
+        s.send(CTRL_C);
+        s.wait_for("exit hint", |s| s.footer().contains("Ctrl-C"));
+        s.send(CTRL_C);
+        assert_eq!(s.wait_exit(), 0);
+    }
+
+    for extra_env in [
+        vec![
+            (
+                "HTTP_PROXY",
+                "socks5://proxyuser:proxysecret@proxy.example.com:1080",
+            ),
+            ("NO_PROXY", "127.1"),
+        ],
+        vec![(
+            "HTTPS_PROXY",
+            "socks5://proxyuser:proxysecret@proxy.example.com:1080",
+        )],
+    ] {
+        let (state, dir) = fixed.fresh();
+        let work = fixed.path.join("work");
+        let provider = MockProvider::start(vec![Step::Text("bypass turn finished".into())]);
+        let target_url = provider.url.replace("127.0.0.1", "127.1");
+        let mut env: Vec<(String, String)> = [(MARKS_ENV, "1"), ("METACODES_LANG", "en")]
+            .into_iter()
+            .chain(extra_env)
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .chain(kernel_support::bundle_tools_env())
+            .collect();
+        env.shrink_to_fit();
+        let mut s = Session::start_in(
+            Spawn {
+                program: bin(),
+                args: [
+                    "--provider",
+                    "anthropic",
+                    "--base-url",
+                    &target_url,
+                    "--model",
+                    "mock-model",
+                    "--api-key",
+                    "test-key",
+                    "--state-dir",
+                    &state.display().to_string(),
+                    "--no-kitty",
+                ]
+                .map(str::to_string)
+                .to_vec(),
+                cols: 100,
+                rows: 30,
+                answers: Default::default(),
+                env,
+            },
+            dir,
+            &work,
+        );
+        s.wait_for("first frame", |s| s.status().contains("input"));
+        say(&mut s, "check");
+        s.wait_for("bypass turn", |s| has(s, "bypass turn finished"));
+        s.wait_for("bypass idle", |s| s.status().contains("input"));
+        assert!(
+            !has(&s, "socks5") && !has(&s, "Unsupported"),
+            "unexpected proxy notice when bypassed or unused: {:?}",
+            s.lines()
+        );
+        s.send(CTRL_C);
+        s.wait_for("exit hint", |s| s.footer().contains("Ctrl-C"));
+        s.send(CTRL_C);
+        assert_eq!(s.wait_exit(), 0);
+    }
+}

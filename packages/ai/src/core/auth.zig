@@ -1044,7 +1044,7 @@ fn postTokenForm(allocator: std.mem.Allocator, form: []const u8) ![]u8 {
     const uri = std.Uri.parse(url) catch return error.InvalidOAuthTokenUrl;
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    var http_client = std.http.Client{ .allocator = allocator, .io = io_runtime.io() };
+    var http_client = std.http.Client{ .allocator = allocator, .io = @import("platform").name_lookup.cancelable(io_runtime.io()) };
     defer http_client.deinit();
     var req = http_client.request(.POST, uri, .{
         // Only the token endpoint can answer a grant it received.

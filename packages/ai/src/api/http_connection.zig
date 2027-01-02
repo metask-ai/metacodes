@@ -212,7 +212,7 @@ pub const ObservedIo = struct {
     bind_mutex: sync.Mutex = .{},
 
     pub fn init(base: std.Io) ObservedIo {
-        return .{ .base = unwrap(base) };
+        return .{ .base = @import("platform").name_lookup.cancelable(unwrap(base)) };
     }
 
     pub fn unwrap(io_val: std.Io) std.Io {
@@ -234,7 +234,7 @@ pub const ObservedIo = struct {
         const prev = self.bound_self.load(.monotonic);
         if (prev == self_addr) return;
         if (prev == 0) {
-            self.base = unwrap(http_client.io);
+            self.base = @import("platform").name_lookup.cancelable(unwrap(http_client.io));
         }
         http_client.io = self.io();
         self.bound_self.store(self_addr, .release);

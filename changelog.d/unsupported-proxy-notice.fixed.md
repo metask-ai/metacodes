@@ -1,0 +1,1 @@
+- Added a one-time sanitized unsupported-proxy notice (naming only the proxy scheme, never host, port, or credentials) in both the interactive TUI (localized in English and Chinese) and `-p` mode (`stderr` only, leaving `stdout` unchanged) when an outbound request actually falls back from an unsupported proxy to a direct connection and is not bypassed by `NO_PROXY`.

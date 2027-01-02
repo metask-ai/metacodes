@@ -189,6 +189,7 @@ TUI_KERNEL_FILES = (
     CLI_MODULE,
     LAUNCHER_BINARY,
     "apps/cli/src/tui_handoff.zig",
+    "tests/fixtures/http_proxy_vectors.json",
 )
 TUI_MACOS_SCRIPTS = (
     "scripts/ci_tui_kernel.sh",

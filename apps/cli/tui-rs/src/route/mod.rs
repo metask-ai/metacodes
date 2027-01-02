@@ -183,6 +183,7 @@ pub enum Unbound {
         route: Option<String>,
         pin: Option<String>,
         why: String,
+        from_env: bool,
     },
 }
 
@@ -195,6 +196,11 @@ pub struct ReminderContext {
 }
 
 pub const GUIDE_URL: &str = credentials::dotenv::GUIDE_URL;
+const CLEAR_MODEL_ENV_CMD: &str = if cfg!(windows) {
+    "Remove-Item Env:METACODES_MODEL"
+} else {
+    "unset METACODES_MODEL"
+};
 
 pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
     let mut w = String::new();
@@ -295,18 +301,39 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
             route,
             pin,
             why,
+            from_env,
         } => {
             if let Some(route) = route {
-                w.push_str(&crate::l10n::route_default_model_incompatible(
-                    model, route, why,
-                ));
+                if *from_env {
+                    w.push_str(&crate::l10n::route_default_model_env_incompatible(
+                        model, route, why,
+                    ));
+                } else {
+                    w.push_str(&crate::l10n::route_default_model_incompatible(
+                        model, route, why,
+                    ));
+                }
             } else {
                 let pin_label = pin.as_deref().unwrap_or("global_selection");
-                w.push_str(&crate::l10n::route_default_model_unavailable(
-                    model, &pin_label, why,
-                ));
+                if *from_env {
+                    w.push_str(&crate::l10n::route_default_model_env_unavailable(
+                        model, &pin_label, why,
+                    ));
+                } else {
+                    w.push_str(&crate::l10n::route_default_model_unavailable(
+                        model, &pin_label, why,
+                    ));
+                }
             }
             w.push_str(crate::l10n::route_choose_session());
+            if *from_env {
+                w.push_str(&crate::l10n::route_default_model_unset_env(
+                    &CLEAR_MODEL_ENV_CMD,
+                ));
+                if route.is_some() {
+                    w.push_str(crate::l10n::route_default_model_override_cmd());
+                }
+            }
             w.push_str(&crate::l10n::route_default_provider_cmd(model));
             w.push_str(&crate::l10n::route_how_to(&GUIDE_URL));
             return w;
@@ -399,12 +426,21 @@ pub fn reason_summary(reason: &Unbound) -> String {
             route,
             pin,
             why,
+            from_env,
         } => {
             if let Some(route) = route {
-                crate::l10n::route_default_model_incompatible_short(model, route, why)
+                if *from_env {
+                    crate::l10n::route_default_model_env_incompatible_short(model, route, why)
+                } else {
+                    crate::l10n::route_default_model_incompatible_short(model, route, why)
+                }
             } else {
                 let pin_label = pin.as_deref().unwrap_or("global_selection");
-                crate::l10n::route_default_model_unavailable_short(model, &pin_label, why)
+                if *from_env {
+                    crate::l10n::route_default_model_env_unavailable_short(model, &pin_label, why)
+                } else {
+                    crate::l10n::route_default_model_unavailable_short(model, &pin_label, why)
+                }
             }
         }
     }

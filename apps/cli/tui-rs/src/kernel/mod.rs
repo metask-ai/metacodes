@@ -610,6 +610,9 @@ pub trait Kernel {
     fn route_summary(&self) -> Option<crate::route::RouteSummary> {
         None
     }
+    fn metask_refresh_endpoint(&self) -> Option<String> {
+        None
+    }
     fn start_model_source(&self) -> Option<crate::route::start::StartModelSource> {
         None
     }

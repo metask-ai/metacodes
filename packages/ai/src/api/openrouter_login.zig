@@ -379,7 +379,7 @@ const Answer = struct {
 /// whatever its status.
 fn postJson(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body: []u8) !Answer {
     const uri = std.Uri.parse(url) catch return error.InvalidUrl;
-    var client = std.http.Client{ .allocator = allocator, .io = io };
+    var client = std.http.Client{ .allocator = allocator, .io = @import("platform").name_lookup.cancelable(io) };
     defer client.deinit();
     var request = try client.request(.POST, uri, .{
         .redirect_behavior = http_status.no_redirects,

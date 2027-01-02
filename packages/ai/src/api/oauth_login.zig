@@ -462,7 +462,7 @@ fn postFormRaw(
     form: []const u8,
 ) !RawResponse {
     const uri = std.Uri.parse(url) catch return error.InvalidOAuthTokenUrl;
-    var client = std.http.Client{ .allocator = allocator, .io = io };
+    var client = std.http.Client{ .allocator = allocator, .io = @import("platform").name_lookup.cancelable(io) };
     defer client.deinit();
     var request = client.request(.POST, uri, .{
         // Only the token endpoint can answer a grant it received.

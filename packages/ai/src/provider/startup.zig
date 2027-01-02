@@ -14,6 +14,7 @@
 //! must outlive the route, which the registry ownership rules already require.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("../types.zig");
 const ids = @import("ids.zig");
 const offer_mod = @import("offer.zig");
@@ -25,6 +26,10 @@ const selection_mod = @import("selection.zig");
 pub const Slug = ids.Slug;
 pub const OfferId = ids.OfferId;
 pub const ProviderRegistry = registry_mod.ProviderRegistry;
+pub const clear_model_env_cmd: []const u8 = if (builtin.os.tag == .windows)
+    "Remove-Item Env:METACODES_MODEL"
+else
+    "unset METACODES_MODEL";
 
 pub const StartupRequest = struct {
     /// Provider id or configuration alias. Null keeps the legacy path.
@@ -37,6 +42,7 @@ pub const StartupRequest = struct {
     base_url: ?[]const u8 = null,
     key_region: ?[]const u8 = null,
     require_listed_model: bool = false,
+    model_from_env: bool = false,
 };
 
 pub const StartupRoute = struct {
@@ -99,6 +105,7 @@ pub const Failure = union(enum) {
         provider_id: Slug,
         channel_id: ?Slug,
         model: []const u8,
+        from_env: bool = false,
     },
     model_unchosen: Slug,
     no_route,
@@ -168,25 +175,28 @@ pub const Failure = union(enum) {
                     .{route.selector.slice()},
                 ),
             },
-            .incompatible_model => |info| if (info.channel_id) |ch|
-                if (!ch.eqlText("default"))
+            .incompatible_model => |info| blk: {
+                const route_label = if (info.channel_id) |ch|
+                    if (!ch.eqlText("default"))
+                        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ info.provider_id.slice(), ch.slice() })
+                    else
+                        try allocator.dupe(u8, info.provider_id.slice())
+                else
+                    try allocator.dupe(u8, info.provider_id.slice());
+                defer allocator.free(route_label);
+                break :blk if (info.from_env)
                     std.fmt.allocPrint(
                         allocator,
-                        "model '{s}' is not available on the stored default route ({s}/{s}); pass --provider <id> --model {s} to choose another route, or choose a model with /model",
-                        .{ info.model, info.provider_id.slice(), ch.slice(), info.model },
+                        "METACODES_MODEL='{s}' from your shell environment is not available on the stored default route ({s}); run `{s}` to use the stored default (and remove it from your shell startup config if set there), pass --model <id> to override it for this run, pass --provider <id> --model {s} to choose another route, or choose a model with /model",
+                        .{ info.model, route_label, clear_model_env_cmd, info.model },
                     )
                 else
                     std.fmt.allocPrint(
                         allocator,
                         "model '{s}' is not available on the stored default route ({s}); pass --provider <id> --model {s} to choose another route, or choose a model with /model",
-                        .{ info.model, info.provider_id.slice(), info.model },
-                    )
-            else
-                std.fmt.allocPrint(
-                    allocator,
-                    "model '{s}' is not available on the stored default route ({s}); pass --provider <id> --model {s} to choose another route, or choose a model with /model",
-                    .{ info.model, info.provider_id.slice(), info.model },
-                ),
+                        .{ info.model, route_label, info.model },
+                    );
+            },
             .model_unchosen => |provider| std.fmt.allocPrint(
                 allocator,
                 "no model is chosen for {s} and its model list is not available; pass --model or choose one with /model",
@@ -326,6 +336,7 @@ pub fn resolve(
                 .provider_id = profile.id,
                 .channel_id = channel_filter orelse if (default_channel) |descriptor| descriptor.id else null,
                 .model = model,
+                .from_env = request.model_from_env,
             } } };
         }
         // Unlisted model: keep the user's exact string on a declared channel.
@@ -1161,4 +1172,23 @@ test "require_listed_model refuses models outside the provider or channel and su
     try std.testing.expect(std.mem.indexOf(u8, msg, "gpt-6.1-sol") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "zai-coding-plan/global-openai") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "--provider <id> --model gpt-6.1-sol") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "METACODES_MODEL") == null);
+
+    const bad_env = try resolve(a, &registry, .{
+        .provider = "zai-coding-plan",
+        .channel = "global-openai",
+        .model = "gpt-6.1-sol",
+        .require_listed_model = true,
+        .model_from_env = true,
+    });
+    try std.testing.expect(bad_env == .failure);
+    try std.testing.expect(bad_env.failure == .incompatible_model);
+    const env_msg = try bad_env.failure.message(a);
+    defer a.free(env_msg);
+    const clear_cmd = if (@import("builtin").os.tag == .windows) "Remove-Item Env:METACODES_MODEL" else "unset METACODES_MODEL";
+    try std.testing.expect(std.mem.indexOf(u8, env_msg, "METACODES_MODEL='gpt-6.1-sol'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_msg, clear_cmd) != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_msg, "shell startup config") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_msg, "--model <id>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_msg, "--provider <id> --model gpt-6.1-sol") != null);
 }

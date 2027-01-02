@@ -1,0 +1,1 @@
+- Recover OpenAI Chat Completions and Responses streams cut short by context-window exhaustion by discarding the partial attempt, running one automatic compaction, and re-issuing the turn while honoring cancellation immediately.

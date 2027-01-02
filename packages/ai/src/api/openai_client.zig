@@ -803,9 +803,13 @@ const OpenAIStream = struct {
     refusal_buf: std.ArrayList(u8) = .empty,
     saw_refusal: bool = false,
     reasoning_details: ?reasoning_capture.ReasoningDetails = null,
+    context_window_numbers: error_class.ContextWindowNumbers = .{},
 
     fn handle(self: *OpenAIStream) StreamHandle {
-        return .{ .ctx = @ptrCast(self), .image_placeholder_ids = self.image_placeholder_ids, .nextFn = &hNext, .deinitFn = &hDeinit, .stopReasonFn = &hStop, .requestIdFn = &hRid, .serverRequestIdFn = &hServerRid, .httpStatusFn = &hHttpStatus, .retryAttemptFn = &hRetryAttempt, .toolCallStartedFn = &hToolCallStarted };
+        return .{ .ctx = @ptrCast(self), .image_placeholder_ids = self.image_placeholder_ids, .nextFn = &hNext, .deinitFn = &hDeinit, .stopReasonFn = &hStop, .requestIdFn = &hRid, .serverRequestIdFn = &hServerRid, .httpStatusFn = &hHttpStatus, .retryAttemptFn = &hRetryAttempt, .contextWindowNumbersFn = &hContextWindowNumbers, .toolCallStartedFn = &hToolCallStarted };
+    }
+    fn hContextWindowNumbers(ctx: *anyopaque) error_class.ContextWindowNumbers {
+        return @as(*OpenAIStream, @ptrCast(@alignCast(ctx))).context_window_numbers;
     }
     /// A `tool_calls` delta (Chat) or a `function_call` item or arguments
     /// delta (Responses) has arrived, flushed or not (#461).
@@ -1024,7 +1028,7 @@ const OpenAIStream = struct {
         std.debug.assert(self.content_q.items.len == 0);
         if (util_json.topLevelObjectField(data, "error")) |err_obj| {
             self.done = true;
-            return client_mod.reportServerError("openai", self.id, err_obj, self.credential);
+            return self.reportStreamServerError(err_obj);
         }
         if (chatUsageObject(data)) |obj| {
             if (chatUsageReport(obj)) |report| self.usage_reports.record(report);
@@ -1302,10 +1306,7 @@ const OpenAIStream = struct {
                 } else if (std.mem.eql(u8, r, "content_filter")) {
                     self.last_stop = .content_filtered;
                     model_error.noteAbnormalStop(.unknown, r, self.refusal_buf.items);
-                } else if (std.mem.eql(u8, r, "max_input_tokens") or
-                    std.mem.eql(u8, r, "context_window_exceeded") or
-                    std.mem.eql(u8, r, "model_context_window_exceeded"))
-                {
+                } else if (isContextWindowStopReason(r)) {
                     self.last_stop = .context_window_exceeded;
                     model_error.noteAbnormalStop(.context_window, r, "");
                 } else if (std.mem.eql(u8, r, "pause_turn")) {
@@ -1329,13 +1330,14 @@ const OpenAIStream = struct {
         }
         // 失败终止(response.failed)/流级 error 事件:服务端声明的失败 → ApiError(不是断连,
         // agent_loop 不兜底重发;见 stream.zig midStreamReadError 的名字约定);过载是
-        // ServiceUnavailable,见 client.reportServerError。
+        // ServiceUnavailable,见 client.reportServerError;上下文超限识别并走
+        // error.ContextWindowExceeded。
         if (std.mem.eql(u8, ev_type, "response.failed") or std.mem.eql(u8, ev_type, "error")) {
             const response = util_json.topLevelObjectField(data, "response") orelse data;
             const err_obj = util_json.topLevelObjectField(response, "error") orelse
                 util_json.topLevelObjectField(data, "error") orelse data;
             self.done = true;
-            return client_mod.reportServerError("openai", self.id, err_obj, self.credential);
+            return self.reportStreamServerError(err_obj);
         }
         return null; // 其它 typed 事件(created/in_progress/output_text.done 等):忽略
     }
@@ -1466,6 +1468,15 @@ const OpenAIStream = struct {
         }
         client_mod.reportStreamIncomplete("openai", self.id);
         return error.StreamIncomplete;
+    }
+
+    fn reportStreamServerError(self: *OpenAIStream, err_obj: []const u8) error{ ApiError, ServiceUnavailable, ContextWindowExceeded } {
+        const reported = client_mod.reportServerError("openai", self.id, err_obj, self.credential);
+        if (error_class.isContextWindowExceeded(err_obj)) {
+            self.context_window_numbers = error_class.parseContextWindowNumbers(err_obj);
+            return error.ContextWindowExceeded;
+        }
+        return reported;
     }
 
     fn finishFlush(self: *OpenAIStream) !?StreamEvent {
@@ -1755,12 +1766,19 @@ fn responsesIncompleteReason(data: []const u8) ?[]const u8 {
     return null;
 }
 
+fn isContextWindowStopReason(reason: []const u8) bool {
+    return std.mem.eql(u8, reason, "model_length") or
+        std.mem.eql(u8, reason, "context_window_exceeded") or
+        std.mem.eql(u8, reason, "model_context_window_exceeded") or
+        std.mem.eql(u8, reason, "max_input_tokens");
+}
+
 fn mapFinish(fr: []const u8) StopReason {
     if (std.mem.eql(u8, fr, "stop")) return .end_turn;
     if (std.mem.eql(u8, fr, "tool_calls") or std.mem.eql(u8, fr, "function_call")) return .tool_use;
     if (std.mem.eql(u8, fr, "length")) return .max_tokens;
     if (std.mem.eql(u8, fr, "content_filter") or std.mem.eql(u8, fr, "sensitive")) return .content_filtered;
-    if (std.mem.eql(u8, fr, "model_length")) return .context_window_exceeded;
+    if (isContextWindowStopReason(fr)) return .context_window_exceeded;
     return StopReason.fromStr(fr);
 }
 
@@ -4542,4 +4560,136 @@ test "serializeOpenAIRequest synthesizes items for external array schemas and pr
     const complete_body = try serializeOpenAIRequest(std.testing.allocator, "gemini-2.5-pro", &msgs, null, &complete_tools, null, null);
     defer std.testing.allocator.free(complete_body);
     try std.testing.expect(std.mem.indexOf(u8, complete_body, "\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}") != null);
+}
+
+test "OpenAIStream: Chat and Responses map all four context-window stop reasons and drop half-built tool calls" {
+    const a = std.testing.allocator;
+    const reasons = [_][]const u8{
+        "model_length",
+        "context_window_exceeded",
+        "model_context_window_exceeded",
+        "max_input_tokens",
+    };
+
+    for (reasons) |reason| {
+        {
+            var capture: model_error.Capture = .{};
+            const scope = model_error.Scope.enter(&capture);
+            defer scope.exit();
+            const chat_sse = try std.fmt.allocPrint(
+                a,
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"half \",\"tool_calls\":[{{\"index\":0,\"id\":\"c_half\",\"function\":{{\"name\":\"Read\",\"arguments\":\"{{\\\"file_path\\\":\"}}}}]}}}}]}}\n\n" ++
+                    "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":900,\"completion_tokens\":25}}}}\n\n" ++
+                    DONE_LINE,
+                .{reason},
+            );
+            defer a.free(chat_sse);
+            var chat = try replaySse(a, "gpt-4o", .chat_completions, chat_sse);
+            defer chat.deinit(a);
+            try std.testing.expectEqualStrings("half ", chat.text.items);
+            try std.testing.expectEqual(@as(usize, 0), chat.tools.items.len);
+            try std.testing.expectEqual(StopReason.context_window_exceeded, chat.stop);
+            try std.testing.expect(capture.has_failure);
+            try std.testing.expectEqual(model_error.Category.context_window, capture.failure.category);
+        }
+        {
+            var capture: model_error.Capture = .{};
+            const scope = model_error.Scope.enter(&capture);
+            defer scope.exit();
+            const resp_sse = try std.fmt.allocPrint(
+                a,
+                "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"half \"}}\n\n" ++
+                    "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"type\":\"function_call\",\"call_id\":\"c_half\",\"name\":\"Read\"}}}}\n\n" ++
+                    "data: {{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{{\\\"file_path\\\":\"}}\n\n" ++
+                    "data: {{\"type\":\"response.incomplete\",\"response\":{{\"incomplete_details\":{{\"reason\":\"{s}\"}},\"usage\":{{\"input_tokens\":900,\"output_tokens\":25}}}}}}\n\n",
+                .{reason},
+            );
+            defer a.free(resp_sse);
+            var resp = try replaySse(a, "gpt-5", .responses, resp_sse);
+            defer resp.deinit(a);
+            try std.testing.expectEqualStrings("half ", resp.text.items);
+            try std.testing.expectEqual(@as(usize, 0), resp.tools.items.len);
+            try std.testing.expectEqual(StopReason.context_window_exceeded, resp.stop);
+            try std.testing.expect(capture.has_failure);
+            try std.testing.expectEqual(model_error.Category.context_window, capture.failure.category);
+        }
+    }
+}
+
+test "OpenAIStream: Chat and Responses mid-stream context-window error frames raise ContextWindowExceeded with parsed numbers" {
+    const a = std.testing.allocator;
+
+    {
+        var stream = OpenAIStream{
+            .allocator = a,
+            .model = "gpt-4o",
+            .dialect = dialect_mod.dialectFor(.openai, "gpt-4o"),
+            .content_chunks = .none,
+            .protocol = .chat_completions,
+            .request = undefined,
+            .response = undefined,
+            .id = .{ .bytes = .{0} ** 12 },
+            .credential = null,
+        };
+        defer stream.releaseParseState();
+        var body = std.Io.Reader.fixed(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}\n\n" ++
+                "data: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"This model's maximum context length is 128000 tokens. However, you requested 131000 tokens (120000 in the messages, 11000 in the completion).\"}}\n\n",
+        );
+        stream.reader = &body;
+        const h = stream.handle();
+        const first = (try h.next()).?;
+        defer a.free(first.text);
+        try std.testing.expectEqualStrings("half", first.text);
+        try std.testing.expectError(error.ContextWindowExceeded, h.next());
+        const nums = h.contextWindowNumbers();
+        try std.testing.expectEqual(@as(?u64, 128_000), nums.total_limit);
+        try std.testing.expectEqual(@as(?u64, 120_000), nums.input_actual);
+        try std.testing.expectEqual(@as(?u64, 11_000), nums.completion);
+    }
+
+    {
+        var stream = OpenAIStream{
+            .allocator = a,
+            .model = "gpt-5",
+            .dialect = dialect_mod.dialectFor(.openai, "gpt-5"),
+            .content_chunks = .none,
+            .protocol = .responses,
+            .request = undefined,
+            .response = undefined,
+            .id = .{ .bytes = .{0} ** 12 },
+            .credential = null,
+        };
+        defer stream.releaseParseState();
+        var body = std.Io.Reader.fixed(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"half\"}\n\n" ++
+                "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Input exceeds the context limit (150000 tokens).\"}}}\n\n",
+        );
+        stream.reader = &body;
+        const h = stream.handle();
+        const first = (try h.next()).?;
+        defer a.free(first.text);
+        try std.testing.expectEqualStrings("half", first.text);
+        try std.testing.expectError(error.ContextWindowExceeded, h.next());
+        const nums = h.contextWindowNumbers();
+        try std.testing.expectEqual(@as(?u64, 150_000), nums.unspecified_limit);
+    }
+
+    {
+        var stream = OpenAIStream{
+            .allocator = a,
+            .model = "gpt-4o",
+            .dialect = dialect_mod.dialectFor(.openai, "gpt-4o"),
+            .content_chunks = .none,
+            .protocol = .chat_completions,
+            .request = undefined,
+            .response = undefined,
+            .id = .{ .bytes = .{0} ** 12 },
+            .credential = null,
+        };
+        defer stream.releaseParseState();
+        var body = std.Io.Reader.fixed("data: {\"error\":{\"type\":\"server_error\",\"message\":\"internal failure\"}}\n\n");
+        stream.reader = &body;
+        try std.testing.expectError(error.ApiError, stream.handle().next());
+    }
 }

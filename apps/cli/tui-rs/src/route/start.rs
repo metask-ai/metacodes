@@ -233,6 +233,7 @@ pub fn read_config(state_root: &Path) -> ConfigFacts {
     .then(|| {
         root["global_selection"]["target"]["policy"]["only_channels"]
             .as_array()
+            .filter(|channels| channels.len() == 1)
             .and_then(|channels| channels.first())
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -570,6 +571,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         .provider
         .clone()
         .or_else(|| env.non_empty(dotenv::PROVIDER_VARIABLE).map(str::to_string));
+    let model_from_env = flags.model.is_none() && env.non_empty(dotenv::MODEL_VARIABLE).is_some();
     let model = flags
         .model
         .clone()
@@ -791,6 +793,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
             route: None,
             pin: Some(pin),
             why,
+            from_env: model_from_env,
         }))
     } else {
         match decision {
@@ -944,6 +947,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                                 route: Some(route_label),
                                 pin: None,
                                 why,
+                                from_env: model_from_env,
                             }))
                         }
                     }

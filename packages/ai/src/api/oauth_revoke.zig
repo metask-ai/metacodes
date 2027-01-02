@@ -182,7 +182,7 @@ const RevokeJob = struct {
         const uri = std.Uri.parse(job.url) catch return false;
         var io_runtime = @import("platform").signal.threadedIo(gpa, .{});
         defer io_runtime.deinit();
-        var client = std.http.Client{ .allocator = gpa, .io = io_runtime.io() };
+        var client = std.http.Client{ .allocator = gpa, .io = @import("platform").name_lookup.cancelable(io_runtime.io()) };
         defer client.deinit();
         // The token travels in the body; only the endpoint that received it
         // can answer.

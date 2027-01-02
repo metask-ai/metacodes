@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const pnet = @import("net.zig");
 const thread = @import("thread.zig");
 
 const Io = std.Io;
@@ -19,6 +20,9 @@ const threaded_vtable: *const Io.VTable = Io.Threaded.global_single_threaded.io(
 const cancelable_vtable: Io.VTable = table: {
     var table = threaded_vtable.*;
     table.netLookup = lookup;
+    if (builtin.os.tag != .windows) {
+        table.netConnectIp = connectIpPosix;
+    }
     break :table table;
 };
 
@@ -40,6 +44,18 @@ pub fn inFlight() u32 {
 
 pub fn replaceSystemLookupForTest(stand_in: ?Lookup) void {
     g_stand_in.store(stand_in, .release);
+}
+
+fn connectIpPosix(
+    userdata: ?*anyopaque,
+    address: *const IpAddress,
+    options: IpAddress.ConnectOptions,
+) IpAddress.ConnectError!Io.net.Socket {
+    if (options.mode != .stream) {
+        return threaded_vtable.netConnectIp(userdata, address, options);
+    }
+    const io: Io = .{ .userdata = userdata, .vtable = &cancelable_vtable };
+    return pnet.connectStreamIpPosix(io, address, options);
 }
 
 fn lookup(
@@ -379,4 +395,114 @@ test "name lookup: lookups past the limit wait for a slot, start no resolver and
 
     stalled.release();
     try settleInFlight(testing.io, 0);
+}
+
+var lookup_test_signal_hits: std.atomic.Value(u32) = .init(0);
+
+fn countLookupTestSignal(_: std.posix.SIG) callconv(.c) void {
+    _ = lookup_test_signal_hits.fetchAdd(1, .acq_rel);
+}
+
+test "name lookup: cancelable connect finishes on the same socket when interrupted by a signal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const psync = @import("sync.zig");
+    lookup_test_signal_hits.store(0, .release);
+
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = countLookupTestSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.USR1, &action, &previous);
+    defer std.posix.sigaction(std.posix.SIG.USR1, &previous, null);
+
+    const listener = try pnet.listenLoopback(0, 1);
+    defer pnet.closeSocket(listener.sock);
+
+    var fillers: [32]pnet.Socket = undefined;
+    var filler_count: usize = 0;
+    defer {
+        for (fillers[0..filler_count]) |sock| pnet.closeSocket(sock);
+    }
+
+    var in_addr: std.c.sockaddr.in = .{
+        .family = std.c.AF.INET,
+        .port = std.mem.nativeToBig(u16, listener.port),
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+        .zero = [_]u8{0} ** 8,
+    };
+    var queue_saturated = false;
+    while (filler_count < fillers.len) {
+        const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+        if (sock < 0) break;
+        if (!pnet.setNonblocking(sock, true)) {
+            pnet.closeSocket(sock);
+            break;
+        }
+        const rc = std.c.connect(sock, @ptrCast(&in_addr), @sizeOf(std.c.sockaddr.in));
+        if (rc < 0 and !pnet.pollWritable(sock, 15)) {
+            pnet.closeSocket(sock);
+            queue_saturated = true;
+            break;
+        }
+        fillers[filler_count] = sock;
+        filler_count += 1;
+    }
+    if (!queue_saturated) return error.SkipZigTest;
+
+    const Worker = struct {
+        io: Io,
+        port: u16,
+        tid_bits: std.atomic.Value(usize) = .init(0),
+        ready: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        outcome: IpAddress.ConnectError!Io.net.Stream = error.ConnectionRefused,
+
+        fn run(self: *@This()) void {
+            self.tid_bits.store(@intFromPtr(std.c.pthread_self()), .release);
+            self.ready.store(true, .release);
+            const target = pnet.loopback(self.port);
+            self.outcome = IpAddress.connect(&target, self.io, .{ .mode = .stream });
+            self.done.store(true, .release);
+        }
+    };
+
+    const io = cancelable(testing.io);
+    var worker = Worker{ .io = io, .port = listener.port };
+    const worker_thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    while (!worker.ready.load(.acquire)) psync.sleepMs(1);
+    psync.sleepMs(25);
+    const tid: std.c.pthread_t = @ptrFromInt(worker.tid_bits.load(.acquire));
+    _ = std.c.pthread_kill(tid, std.posix.SIG.USR1);
+    psync.sleepMs(15);
+
+    var accepted: [fillers.len + 1]pnet.Socket = undefined;
+    var accepted_count: usize = 0;
+    defer for (accepted[0..accepted_count]) |sock| pnet.closeSocket(sock);
+    var answered = false;
+    var rounds: usize = 0;
+    while (!answered and rounds < 150) : (rounds += 1) {
+        if (accepted_count < accepted.len and pnet.pollReadable(listener.sock, 100)) {
+            if (pnet.acceptConn(listener.sock)) |conn| {
+                accepted[accepted_count] = conn;
+                accepted_count += 1;
+                _ = pnet.send(conn, "ok");
+            }
+        }
+        if (!worker.done.load(.acquire)) continue;
+        const connected = worker.outcome catch break;
+        answered = pnet.pollReadable(connected.socket.handle, 10);
+    }
+
+    worker_thread.join();
+    try testing.expect(lookup_test_signal_hits.load(.acquire) >= 1);
+    var stream = try worker.outcome;
+    defer stream.close(io);
+    try testing.expect(answered);
+    var rbuf: [16]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    var got: [2]u8 = undefined;
+    try reader.interface.readSliceAll(&got);
+    try testing.expectEqualStrings("ok", &got);
 }

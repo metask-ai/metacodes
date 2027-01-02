@@ -3481,6 +3481,22 @@ class TuiRsTest(unittest.TestCase):
                 _, reason, chosen = self.chosen([("M", path)])
                 self.assertTrue(chosen.tui_rs and chosen.tui_kernel, reason)
 
+    def test_shared_http_proxy_vectors_selects_zig_units_and_rust_tui(self) -> None:
+        path = "tests/fixtures/http_proxy_vectors.json"
+        self.assertIn(path, ci_scope.TUI_KERNEL_FILES)
+        scope, reason, chosen = self.chosen([("M", path)])
+        self.assertEqual(scope, "tests", reason)
+        self.assertTrue(chosen.suites and chosen.units, chosen)
+        self.assertEqual(chosen.package_tests, ())
+        self.assertEqual(chosen.test_selection, "")
+        self.assertTrue(chosen.tui_rs and chosen.tui_kernel and chosen.tui_macos, chosen)
+        outputs = ci_scope.scope_outputs(scope, chosen, reason=reason)
+        self.assertEqual(outputs["units"], "true")
+        self.assertEqual(outputs["package_tests"], "")
+        self.assertEqual(outputs["tui_rs"], "true")
+        self.assertEqual(outputs["tui_kernel"], "true")
+        self.assertEqual(outputs["tui_macos"], "true")
+
     def test_the_kernel_of_this_tree_alone_leaves_it_to_the_tui_kernel_job(self) -> None:
         for path in ("sdk/metask/agentcore.h", "packages/agentcore/abi_v1.zig", "packages/runner/src/startup.zig"):
             with self.subTest(path=path):
