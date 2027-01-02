@@ -607,7 +607,7 @@ test "read failure falls back to built-in table in memory without truncating or 
     try testing.expectEqualStrings("do-not-touch", kept);
 
     if (builtin.os.tag != .windows and std.c.geteuid() != 0) {
-        var tmp2 = testing.tmpDir(.{});
+        var tmp2 = testing.tmpDir(.{ .iterate = true });
         defer tmp2.cleanup();
         const sentinel = "[models]\n\"keep-me\" = 42000\n";
         try tmp2.dir.writeFile(testing.io, .{ .sub_path = "models.toml", .data = sentinel });
@@ -699,7 +699,7 @@ test "notice markers tolerate unwritable locations and concurrent writers withou
     defer testing.allocator.free(n);
     try testing.expect(shouldShowMetaskApiBaseUrlNotice(testing.allocator, root));
 
-    var tmp2 = testing.tmpDir(.{});
+    var tmp2 = testing.tmpDir(.{ .iterate = true });
     defer tmp2.cleanup();
     try tmp2.dir.writeFile(testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"concurrent\" = 50000\n" });
     const root2 = try tmp2.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
