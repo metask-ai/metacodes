@@ -1,0 +1,1 @@
+- Opening a session right after its process was killed in the middle of a save succeeds the first time. The killed process leaves a lock file that counts as abandoned after 10 seconds, and opening could give up just before that; it now waits up to 12 seconds. While the TUI waits, Esc still cancels the opening at once.

@@ -233,6 +233,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     agentcore_contract_mod.addImport("agentcore-abi", agentcore_abi_test_mod);
     agentcore_contract_mod.addImport("agentcore-sdk", agentcore_sdk_mod);
     agentcore_contract_mod.addImport("metacodes-core", core_mod);
+    agentcore_contract_mod.addImport("metacodes-base", core_mod.import_table.get("metacodes-base").?);
     addPlatform(b, agentcore_contract_mod);
     const agentcore_contract_test = addRecordedTest(b, .{
         .name = "agentcore-abi-contract",

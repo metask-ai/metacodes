@@ -5022,6 +5022,7 @@ metacodes-core.transcript.Claim.lock: file_lock.Lock
 metacodes-core.transcript.Claim.writer_product: []const u8 = DEFAULT_WRITER_PRODUCT
 metacodes-core.transcript.Claim.setWriterProduct: fn setWriterProduct(self: *Claim, product: []const u8) void
 metacodes-core.transcript.Claim.acquire: fn acquire(allocator: std.mem.Allocator, session_dir: []const u8) !Claim
+metacodes-core.transcript.Claim.acquireToOpen: fn acquireToOpen(allocator: std.mem.Allocator, session_dir: []const u8) !Claim
 metacodes-core.transcript.Claim.release: fn release(self: *Claim) void
 metacodes-core.transcript.Claim.inspect: fn inspect(self: *const Claim, allocator: std.mem.Allocator) !Inspected
 metacodes-core.transcript.Claim.inspectSince: fn inspectSince(self: *const Claim, allocator: std.mem.Allocator, since: ContentId) !Inspected
@@ -5031,6 +5032,7 @@ metacodes-core.transcript.Claim.appendMissing: fn appendMissing(self: *Claim, mo
 metacodes-core.transcript.Claim.writeMeta: fn writeMeta(self: *Claim, model: []const u8, conversation: *const Conversation) !void
 metacodes-core.transcript.ensureLoadable: fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message) error{ SessionTooLarge, OutOfMemory }!void
 metacodes-core.transcript.loadTranscript: fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void
+metacodes-core.transcript.loadTranscriptToOpen: fn loadTranscriptToOpen(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void
 metacodes-core.transcript.viewTranscript: fn viewTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !ContentId
 metacodes-core.transcript.Repairs: enum
 metacodes-core.transcript.Repairs.now

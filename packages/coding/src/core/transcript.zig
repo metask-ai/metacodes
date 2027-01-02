@@ -2052,6 +2052,10 @@ pub const Claim = struct {
         return acquireWith(allocator, session_dir, .{});
     }
 
+    pub fn acquireToOpen(allocator: std.mem.Allocator, session_dir: []const u8) !Claim {
+        return acquireWith(allocator, session_dir, .outlasts_leftover);
+    }
+
     fn acquireWith(allocator: std.mem.Allocator, session_dir: []const u8, options: file_lock.Options) !Claim {
         try checkRestorableFormat(session_dir, allocator);
         const dir = try allocator.dupe(u8, session_dir);
@@ -2423,11 +2427,15 @@ pub fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message)
 /// 从 session 目录加载 transcript，把所有 message append 到 conversation。
 /// 失败则 conversation 保持调用前状态。
 pub fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void {
-    _ = try loadTranscriptImpl(conversation, session_dir, allocator, .in_memory);
+    _ = try loadTranscriptImpl(conversation, session_dir, allocator, .in_memory, .{});
+}
+
+pub fn loadTranscriptToOpen(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void {
+    _ = try loadTranscriptImpl(conversation, session_dir, allocator, .in_memory, .outlasts_leftover);
 }
 
 pub fn viewTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !ContentId {
-    return (try loadTranscriptImpl(conversation, session_dir, allocator, .in_memory)).as_found.content;
+    return (try loadTranscriptImpl(conversation, session_dir, allocator, .in_memory, .{})).as_found.content;
 }
 
 pub const Repairs = enum { now, deferred };
@@ -2460,13 +2468,14 @@ pub fn openTranscript(
     return loadTranscriptImpl(conversation, session_dir, allocator, switch (repairs) {
         .now => .on_disk,
         .deferred => .noted,
-    });
+    }, .outlasts_leftover);
 }
 
 pub fn repairTranscript(session_dir: []const u8, allocator: std.mem.Allocator, held: *const session_lock.SessionLock) !SavedVersion {
     var conversation = Conversation.init(allocator);
     defer conversation.deinit();
-    return (try openTranscript(&conversation, session_dir, allocator, held, .now)).saved;
+    if (!held.isHeldFor(session_dir)) return error.SessionLockFailed;
+    return (try loadTranscriptImpl(&conversation, session_dir, allocator, .on_disk, .{})).saved;
 }
 
 pub const PreparedImport = struct {
@@ -2564,7 +2573,7 @@ pub fn loadTranscriptForResume(conversation: *Conversation, session_dir: []const
 
 const RepairPlace = enum { in_memory, noted, on_disk };
 
-fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, repairs: RepairPlace) !Opened {
+fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, repairs: RepairPlace, waits: file_lock.Options) !Opened {
     const persist_repairs = repairs != .in_memory;
     var meta_unreadable = false;
     const format_info = readFormatInfo(session_dir, allocator) catch |err| switch (err) {
@@ -2591,7 +2600,7 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
     if (persist_repairs or (!format_info.isFutureFormat() and !meta_unreadable)) {
         var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const lock_path = try std.fmt.bufPrint(&pbuf, "{s}/transcript.jsonl", .{session_dir});
-        lock = file_lock.acquire(lock_path, .{}) catch |err| switch (err) {
+        lock = file_lock.acquire(lock_path, waits) catch |err| switch (err) {
             error.AccessDenied, error.NoSpace => if (persist_repairs) return err else null,
             else => return err,
         };
@@ -9503,6 +9512,119 @@ test "repairs noted while opening leave the files alone, and doing them later eq
     try again.appendText(.assistant, "after the repair");
     try std.testing.expectEqual(FlushOutcome.written, rig.writer.flushWithOutcome(&again));
     try std.testing.expect(rig.writer.contentId().?.eql(try rig.onDisk()));
+}
+
+const LeftLock = struct {
+    rig: ContentRig,
+    fake: file_lock.for_tests.FakeClock,
+
+    const Way = *const fn (self: *LeftLock) anyerror!void;
+
+    fn waitOf(self: *LeftLock, way: Way) !i64 {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const left_ms = @divTrunc(util_time.nowWallNs(), std.time.ns_per_ms);
+        try file_lock.for_tests.leaveLock(try std.fmt.bufPrint(&buf, "{s}/transcript.jsonl", .{self.rig.writer.dir}), left_ms, .pid_and_time);
+        self.fake = .{ .wall_ms = left_ms + 100 };
+        file_lock.for_tests.clock = self.fake.interface();
+        defer file_lock.for_tests.clock = null;
+        try way(self);
+        return self.fake.waited_ms;
+    }
+
+    fn opensClaim(self: *LeftLock) !void {
+        var claim = try Claim.acquireToOpen(std.testing.allocator, self.rig.writer.dir);
+        defer claim.release();
+        var inspected = try claim.inspect(std.testing.allocator);
+        defer inspected.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 1), inspected.present.conversation.len());
+    }
+
+    fn opens(self: *LeftLock, repairs: Repairs) !void {
+        var seen = Conversation.init(std.testing.allocator);
+        defer seen.deinit();
+        _ = try openTranscript(&seen, self.rig.writer.dir, std.testing.allocator, &self.rig.writer.session_lock, repairs);
+        try std.testing.expectEqual(@as(usize, 1), seen.len());
+    }
+
+    fn opensAndRepairs(self: *LeftLock) !void {
+        return self.opens(.now);
+    }
+
+    fn opensBeforeRepairs(self: *LeftLock) !void {
+        return self.opens(.deferred);
+    }
+
+    fn resumes(self: *LeftLock) !void {
+        var seen = Conversation.init(std.testing.allocator);
+        defer seen.deinit();
+        try loadTranscriptForResume(&seen, self.rig.writer.dir, std.testing.allocator, &self.rig.writer.session_lock);
+        try std.testing.expectEqual(@as(usize, 1), seen.len());
+    }
+
+    fn opensUnsaved(self: *LeftLock) !void {
+        var seen = Conversation.init(std.testing.allocator);
+        defer seen.deinit();
+        try loadTranscriptToOpen(&seen, self.rig.writer.dir, std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 1), seen.len());
+    }
+
+    fn catchesUp(self: *LeftLock) !void {
+        var claim = try Claim.acquire(std.testing.allocator, self.rig.writer.dir);
+        claim.release();
+    }
+
+    fn repairsLater(self: *LeftLock) !void {
+        _ = try repairTranscript(self.rig.writer.dir, std.testing.allocator, &self.rig.writer.session_lock);
+    }
+
+    fn loads(self: *LeftLock) !void {
+        var seen = Conversation.init(std.testing.allocator);
+        defer seen.deinit();
+        try loadTranscript(&seen, self.rig.writer.dir, std.testing.allocator);
+    }
+
+    fn views(self: *LeftLock) !void {
+        _ = try self.rig.onDisk();
+    }
+
+    fn saves(self: *LeftLock) !void {
+        try self.rig.conversation.appendText(.assistant, "not saved");
+        const outcome = self.rig.writer.flushWithOutcome(&self.rig.conversation);
+        if (outcome == .failed and outcome.failed == .lock_busy) return error.LockBusy;
+    }
+
+    fn savesDuringRun(self: *LeftLock) !void {
+        if (self.rig.writer.flushDuringRun(&self.rig.conversation, RunSaves.LOCK_WAIT_MS) == .lock_busy) return error.LockBusy;
+    }
+
+    fn renames(self: *LeftLock) !void {
+        try self.rig.writer.rename("another title");
+    }
+
+    fn deletes(self: *LeftLock) !void {
+        self.rig.writer.session_lock.release();
+        try deleteSessionDir(std.testing.allocator, self.rig.writer.dir, SessionId.fromSlice(std.fs.path.basename(self.rig.writer.dir)).?);
+    }
+};
+
+test "every way to open a session outlasts a lock left 0.1 s before, and nothing else waits longer than it did" {
+    var left: LeftLock = undefined;
+    try left.rig.init();
+    defer left.rig.deinit();
+    try left.rig.conversation.appendText(.user, "first");
+    _ = try left.rig.flush();
+    inline for (.{ "opensClaim", "opensAndRepairs", "opensBeforeRepairs", "resumes", "opensUnsaved" }) |name| {
+        errdefer std.debug.print("{s}: waited {d} ms\n", .{ name, left.fake.waited_ms });
+        const waited = try left.waitOf(@field(LeftLock, name));
+        try std.testing.expect(waited > 9_900 and waited <= 10_100);
+    }
+    inline for (.{ "catchesUp", "repairsLater", "loads", "views", "saves", "renames", "deletes" }) |name| {
+        errdefer std.debug.print("{s}: waited {d} ms\n", .{ name, left.fake.waited_ms });
+        try std.testing.expectError(error.LockBusy, left.waitOf(@field(LeftLock, name)));
+        try std.testing.expectEqual(@as(i64, 9_655), left.fake.waited_ms);
+    }
+    try std.testing.expectError(error.LockBusy, left.waitOf(LeftLock.savesDuringRun));
+    try std.testing.expect(left.fake.waited_ms <= RunSaves.LOCK_WAIT_MS);
 }
 
 test "a delete that names the version it means removes only that version, wherever the session is kept" {

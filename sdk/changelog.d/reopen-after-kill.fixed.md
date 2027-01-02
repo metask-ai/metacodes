@@ -1,0 +1,1 @@
+- Opening a saved session by `saved_session_id`, or restoring a checkpoint onto it, waits up to 12 seconds for a transcript lock left by a process that was killed in the middle of a save, so the first call succeeds. It could give up just before the lock counted as abandoned. A lock that stays in use is still refused, and the ABI revision is unchanged.

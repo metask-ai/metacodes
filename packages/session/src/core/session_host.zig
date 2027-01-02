@@ -1130,7 +1130,7 @@ const HostRestore = struct {
                 return err;
             };
         } else {
-            transcript.loadTranscript(conversation, dir, hosted.gpa) catch |err| {
+            transcript.loadTranscriptToOpen(conversation, dir, hosted.gpa) catch |err| {
                 if (err == error.NoParentDir and pfs.presence(file.ptr) == .absent) return error.TranscriptNotFound;
                 return err;
             };

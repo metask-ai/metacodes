@@ -4265,7 +4265,10 @@ another process moves the saved sessions is waited for up to 2 seconds and
 then is `BUSY`, with `saved sessions are being moved to the shared directory;
 try again in a moment` in `out_error`: no Session is created and neither copy
 is written, so the Host repeats the call later. `session_control->initialize`
-with a `create_config` answers the same way. Other values of `persist_transcript` are
+with a `create_config` answers the same way. A process killed in the middle of
+a save leaves `transcript.jsonl.lock` behind, which counts as abandoned once it
+is older than 10 seconds; opening waits up to 12 seconds for that lock, so the
+first call after such an end opens the session. Other values of `persist_transcript` are
 `INVALID_ARGUMENT`. `persist_transcript = 0` (the default) saves nothing and
 takes no session lock, as before.
 
@@ -4704,7 +4707,7 @@ sessions root.
 the transcript, `meta.json`, the Run journal or the checkpoint. The Host then
 opens the conversation from disk with `saved_session_id`; the checkpoint is
 only a backup, and its goal does not come back by itself. Another process holding the transcript
-lock past its retries is `BUSY`; a write that fails is `CHECKPOINT_IO`, and
+lock for more than 12 seconds is `BUSY`; a write that fails is `CHECKPOINT_IO`, and
 an append that fails leaves the transcript as it was, so a retry with the
 same checkpoint completes it. `meta.json` is written after the records: when
 it fails, the restore is `CHECKPOINT_IO` with the records of `transcript.jsonl`
