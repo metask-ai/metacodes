@@ -48,6 +48,7 @@ const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
 const json_mod = @import("../json.zig");
 const util_json = @import("metacodes-base").util.json;
+const tool_args_wire = @import("tool_args_wire.zig");
 const api_stream = @import("stream.zig");
 const provider_mod = @import("provider.zig");
 const client_mod = @import("../client.zig");
@@ -1470,7 +1471,7 @@ fn serializeGeminiContent(allocator: std.mem.Allocator, out: *std.ArrayList(u8),
             try util_json.serializeString(tu.name, out, allocator);
             try out.appendSlice(allocator, ",\"args\":");
             // tu.input 是 JSON 字符串(args 对象);直接内联(已是合法 JSON 对象)。
-            try out.appendSlice(allocator, if (tu.input.len > 0) tu.input else "{}");
+            try out.appendSlice(allocator, if (tu.input.len > 0) tool_args_wire.sanitizeObject(tu.input) else "{}");
             try out.append(allocator, '}');
             const known = if (signatures) |store| store.get(tu.id) else null;
             const signature: ?[]const u8 = known orelse
@@ -2413,4 +2414,66 @@ test "serializeGeminiRequest synthesizes items for external array schemas and pr
     const complete_body = try serializeGeminiRequest(std.testing.allocator, &msgs, null, &complete_tools, null, "gemini-2.5-pro", null, null);
     defer std.testing.allocator.free(complete_body);
     try std.testing.expect(std.mem.indexOf(u8, complete_body, "\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}") != null);
+}
+
+test "serializeGeminiRequest replaces over-deep tool_use arguments deterministically while preserving pairing and signature" {
+    const a = std.testing.allocator;
+    const jd = @import("metacodes-base").util.json_depth;
+    const expected_omitted = "{\"_omitted\":\"Original tool arguments were omitted because they exceeded the maximum JSON nesting depth (100 levels).\"}";
+    var sigs = gemini_signatures.Store.init(a);
+    defer sigs.deinit();
+    try sigs.put("tu_deep", "SIG-DEEP");
+
+    for ([_]usize{ jd.max_depth, 300 }) |inner_levels| {
+        const deep = try jd.nested(a, "{\"x\":", inner_levels, "}");
+        defer a.free(deep);
+        const msgs = [_]types.ApiMessage{
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+            .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .tool_use = .{ .id = "tu_deep", .name = "Bash", .input = deep } }} },
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .tool_result = .{ .tool_use_id = "tu_deep", .content = "ArgumentsTooDeep", .is_error = true } }} },
+        };
+        var report_1 = json_mod.SerializationReport{};
+        defer report_1.deinit(a);
+        const body_1 = try serializeGeminiRequestSigned(a, &msgs, null, null, null, "gemini-2.5-pro", .{}, dialect_mod.dialectFor(.gemini, "gemini-2.5-pro"), &report_1, &sigs);
+        defer a.free(body_1);
+        var report_2 = json_mod.SerializationReport{};
+        defer report_2.deinit(a);
+        const body_2 = try serializeGeminiRequestSigned(a, &msgs, null, null, null, "gemini-2.5-pro", .{}, dialect_mod.dialectFor(.gemini, "gemini-2.5-pro"), &report_2, &sigs);
+        defer a.free(body_2);
+        try std.testing.expectEqualStrings(body_1, body_2);
+        try std.testing.expect(!jd.exceeds(body_1, jd.max_depth));
+        try std.testing.expect(std.mem.indexOf(u8, body_1, "[[[[[") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body_1, "{\"functionCall\":{\"name\":\"Bash\",\"args\":" ++ expected_omitted ++ "},\"thoughtSignature\":\"SIG-DEEP\"}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body_1, "{\"functionResponse\":{\"name\":\"Bash\",\"response\":{\"result\":\"ArgumentsTooDeep\"}}}") != null);
+    }
+}
+
+test "serializeGeminiRequest prompt-cache zero-byte-drift for normal, string-bracket and at-limit tool arguments" {
+    const a = std.testing.allocator;
+    const jd = @import("metacodes-base").util.json_depth;
+    const at_limit = try jd.nested(a, "{\"x\":", jd.max_depth - 1, "}");
+    defer a.free(at_limit);
+    const brackets_in_str = "{\"note\":\"" ++ ("[" ** 300) ++ "\"}";
+    const cases = [_][]const u8{
+        "{}",
+        "{\"command\":\"echo hi\",\"env\":{\"A\":\"1\",\"LIST\":[1,2,{\"ok\":true}]}}",
+        brackets_in_str,
+        at_limit,
+    };
+    for (cases) |input| {
+        const msgs = [_]types.ApiMessage{
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+            .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .tool_use = .{ .id = "tu_1", .name = "Bash", .input = input } }} },
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .tool_result = .{ .tool_use_id = "tu_1", .content = "ok" } }} },
+        };
+        const body = try serializeGeminiRequest(a, &msgs, null, null, null, "gemini-2.5-pro", null, null);
+        defer a.free(body);
+        const expected = try std.mem.concat(a, u8, &.{
+            "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"Bash\",\"args\":",
+            input,
+            "}}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":\"Bash\",\"response\":{\"result\":\"ok\"}}}]}]}",
+        });
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, body);
+    }
 }

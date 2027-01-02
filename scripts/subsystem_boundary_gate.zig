@@ -190,6 +190,7 @@ const SUBSYSTEMS = [_]Subsystem{
             "packages/ai/src/api/request.zig",
             "packages/ai/src/api/request_overrides.zig",
             "packages/ai/src/api/stream.zig",
+            "packages/ai/src/api/tool_args_wire.zig",
             "packages/base/src/util/token_counts.zig",
             "packages/ai/src/core/auth.zig",
             "packages/guard/src/core/execution_effect.zig",

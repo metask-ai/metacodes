@@ -49,6 +49,7 @@ const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
 const json_mod = @import("../json.zig");
 const util_json = @import("metacodes-base").util.json;
+const tool_args_wire = @import("tool_args_wire.zig");
 const api_stream = @import("stream.zig");
 const provider_mod = @import("provider.zig");
 const client_mod = @import("../client.zig");
@@ -2252,7 +2253,7 @@ fn serializeOpenAIMessage(
                 try out.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
                 try util_json.serializeString(tu.name, out, allocator);
                 try out.appendSlice(allocator, ",\"arguments\":");
-                try util_json.serializeString(tu.input, out, allocator);
+                try util_json.serializeString(tool_args_wire.sanitizeObject(tu.input), out, allocator);
                 try out.appendSlice(allocator, "}}");
             },
             else => {},
@@ -2580,7 +2581,7 @@ fn serializeResponsesInputItems(
             try util_json.serializeString(tu.name, out, allocator);
             // arguments 是装在 string 里的 JSON 文档(serializeString 加回一层转义)。
             try out.appendSlice(allocator, ",\"arguments\":");
-            try util_json.serializeString(tu.input, out, allocator);
+            try util_json.serializeString(tool_args_wire.sanitizeObject(tu.input), out, allocator);
             try out.append(allocator, '}');
         },
         .tool_result => |tr| {
@@ -4691,5 +4692,97 @@ test "OpenAIStream: Chat and Responses mid-stream context-window error frames ra
         var body = std.Io.Reader.fixed("data: {\"error\":{\"type\":\"server_error\",\"message\":\"internal failure\"}}\n\n");
         stream.reader = &body;
         try std.testing.expectError(error.ApiError, stream.handle().next());
+    }
+}
+
+test "serializeOpenAIRequest and Responses replace over-deep tool_use arguments deterministically while preserving pairing" {
+    const a = std.testing.allocator;
+    const jd = @import("metacodes-base").util.json_depth;
+    const expected_omitted = "{\"_omitted\":\"Original tool arguments were omitted because they exceeded the maximum JSON nesting depth (100 levels).\"}";
+    const quoted_omitted = try std.json.Stringify.valueAlloc(a, expected_omitted, .{});
+    defer a.free(quoted_omitted);
+    const expected_chat_call = try std.mem.concat(a, u8, &.{
+        "{\"id\":\"tu_deep\",\"type\":\"function\",\"function\":{\"name\":\"Bash\",\"arguments\":",
+        quoted_omitted,
+        "}}",
+    });
+    defer a.free(expected_chat_call);
+    const expected_resp_call = try std.mem.concat(a, u8, &.{
+        "{\"type\":\"function_call\",\"call_id\":\"tu_deep\",\"name\":\"Bash\",\"arguments\":",
+        quoted_omitted,
+        "}",
+    });
+    defer a.free(expected_resp_call);
+
+    for ([_]usize{ jd.max_depth, 300 }) |inner_levels| {
+        const deep = try jd.nested(a, "{\"x\":", inner_levels, "}");
+        defer a.free(deep);
+        const msgs = [_]types.ApiMessage{
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+            .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .tool_use = .{ .id = "tu_deep", .name = "Bash", .input = deep } }} },
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .tool_result = .{ .tool_use_id = "tu_deep", .content = "ArgumentsTooDeep", .is_error = true } }} },
+        };
+
+        const chat_1 = try serializeOpenAIRequest(a, "gpt-5", &msgs, null, null, null, null);
+        defer a.free(chat_1);
+        const chat_2 = try serializeOpenAIRequest(a, "gpt-5", &msgs, null, null, null, null);
+        defer a.free(chat_2);
+        try std.testing.expectEqualStrings(chat_1, chat_2);
+        try std.testing.expect(std.mem.indexOf(u8, chat_1, "[[[[[") == null);
+        try std.testing.expect(std.mem.indexOf(u8, chat_1, expected_chat_call) != null);
+        try std.testing.expect(std.mem.indexOf(u8, chat_1, "{\"role\":\"tool\",\"tool_call_id\":\"tu_deep\",\"content\":\"ArgumentsTooDeep\"}") != null);
+
+        const resp_1 = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{}, dialect_mod.dialectFor(.openai, "gpt-5"));
+        defer a.free(resp_1);
+        const resp_2 = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{}, dialect_mod.dialectFor(.openai, "gpt-5"));
+        defer a.free(resp_2);
+        try std.testing.expectEqualStrings(resp_1, resp_2);
+        try std.testing.expect(std.mem.indexOf(u8, resp_1, "[[[[[") == null);
+        try std.testing.expect(std.mem.indexOf(u8, resp_1, expected_resp_call) != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp_1, "{\"type\":\"function_call_output\",\"call_id\":\"tu_deep\",\"output\":\"ArgumentsTooDeep\"}") != null);
+    }
+}
+
+test "serializeOpenAIRequest and Responses prompt-cache zero-byte-drift for normal, string-bracket and at-limit tool arguments" {
+    const a = std.testing.allocator;
+    const jd = @import("metacodes-base").util.json_depth;
+    const at_limit = try jd.nested(a, "{\"x\":", jd.max_depth - 1, "}");
+    defer a.free(at_limit);
+    const brackets_in_str = "{\"note\":\"" ++ ("[" ** 300) ++ "\"}";
+    const cases = [_][]const u8{
+        "{}",
+        "{\"command\":\"echo hi\",\"env\":{\"A\":\"1\",\"LIST\":[1,2,{\"ok\":true}]}}",
+        brackets_in_str,
+        at_limit,
+    };
+    for (cases) |input| {
+        var quoted_buf: std.ArrayList(u8) = .empty;
+        defer quoted_buf.deinit(a);
+        try util_json.serializeString(input, &quoted_buf, a);
+        const msgs = [_]types.ApiMessage{
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+            .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .tool_use = .{ .id = "tu_1", .name = "Bash", .input = input } }} },
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .tool_result = .{ .tool_use_id = "tu_1", .content = "ok" } }} },
+        };
+
+        const chat_body = try serializeOpenAIRequest(a, "gpt-5", &msgs, null, null, null, null);
+        defer a.free(chat_body);
+        const expected_chat = try std.mem.concat(a, u8, &.{
+            "{\"model\":\"gpt-5\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tu_1\",\"type\":\"function\",\"function\":{\"name\":\"Bash\",\"arguments\":",
+            quoted_buf.items,
+            "}}]},{\"role\":\"tool\",\"tool_call_id\":\"tu_1\",\"content\":\"ok\"}]}",
+        });
+        defer a.free(expected_chat);
+        try std.testing.expectEqualStrings(expected_chat, chat_body);
+
+        const resp_body = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{}, dialect_mod.dialectFor(.openai, "gpt-5"));
+        defer a.free(resp_body);
+        const expected_resp = try std.mem.concat(a, u8, &.{
+            "{\"model\":\"gpt-5\",\"stream\":true,\"store\":false,\"input\":[{\"role\":\"user\",\"content\":\"hi\"},{\"type\":\"function_call\",\"call_id\":\"tu_1\",\"name\":\"Bash\",\"arguments\":",
+            quoted_buf.items,
+            "},{\"type\":\"function_call_output\",\"call_id\":\"tu_1\",\"output\":\"ok\"}]}",
+        });
+        defer a.free(expected_resp);
+        try std.testing.expectEqualStrings(expected_resp, resp_body);
     }
 }

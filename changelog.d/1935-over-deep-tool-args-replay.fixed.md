@@ -1,0 +1,1 @@
+- Replace historical tool-call arguments that exceed the 100-level JSON nesting limit with a small deterministic omission object when replaying session history across Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, Google Gemini, and AWS Bedrock Converse requests while keeping the saved transcript unchanged (#1817, #1935).
