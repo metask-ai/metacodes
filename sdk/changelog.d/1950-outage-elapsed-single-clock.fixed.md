@@ -1,0 +1,1 @@
+- Align `outage_elapsed_ms` across `retry_notice`, `retry_attempt`, and `wait_notice` on one awake-clock outage origin (connect start for `connection_failed`, `dns_failed`, and `tls_failed`; disconnect detection for `stream_interrupted`; reset on recovery and `0` for non-outage retry reasons) without changing ABI revision 40 or event schemas.

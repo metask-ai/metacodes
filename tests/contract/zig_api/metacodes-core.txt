@@ -9564,6 +9564,19 @@ metacodes-core.api_provider.RetryReason.server_error
 metacodes-core.api_provider.RetryReason.stream_interrupted
 metacodes-core.api_provider.classifyRetryReason: fn classifyRetryReason(failure: []const u8) RetryReason
 metacodes-core.api_provider.isPreSendConnectFailureName: fn isPreSendConnectFailureName(failure: []const u8) bool
+metacodes-core.api_provider.OutageClock: struct
+metacodes-core.api_provider.OutageClock.StartPolicy: enum
+metacodes-core.api_provider.OutageClock.StartPolicy.from_connect_start
+metacodes-core.api_provider.OutageClock.StartPolicy.from_failure_detected
+metacodes-core.api_provider.OutageClock.StartPolicy.none
+metacodes-core.api_provider.OutageClock.attempt_connect_started_ms: ?u64 = null
+metacodes-core.api_provider.OutageClock.started_ms: ?u64 = null
+metacodes-core.api_provider.OutageClock.policyForReason: fn policyForReason(reason: RetryReason) StartPolicy
+metacodes-core.api_provider.OutageClock.noteConnectStart: fn noteConnectStart(self: *OutageClock, now_ms: u64) void
+metacodes-core.api_provider.OutageClock.noteRetryScheduled: fn noteRetryScheduled(self: *OutageClock, reason: RetryReason, now_ms: u64) u64
+metacodes-core.api_provider.OutageClock.elapsedMs: fn elapsedMs(self: *const OutageClock, now_ms: u64) u64
+metacodes-core.api_provider.OutageClock.isActive: fn isActive(self: *const OutageClock) bool
+metacodes-core.api_provider.OutageClock.clear: fn clear(self: *OutageClock) void
 metacodes-core.api_provider.WaitNotice: struct
 metacodes-core.api_provider.WaitNotice.seq: u64 = 0
 metacodes-core.api_provider.WaitNotice.active: bool
@@ -9630,9 +9643,12 @@ metacodes-core.api_provider.RequestAbortRegistry.monitor_exited: bool = false
 metacodes-core.api_provider.RequestAbortRegistry.monitor_cond: sync.Condition = .{}
 metacodes-core.api_provider.RequestAbortRegistry.keepalive: KeepaliveEvidence = .{}
 metacodes-core.api_provider.RequestAbortRegistry.keepalive_tuning: KeepaliveTuning = .{}
+metacodes-core.api_provider.RequestAbortRegistry.currentAwakeMs: fn currentAwakeMs(self: *const RequestAbortRegistry) u64
 metacodes-core.api_provider.RequestAbortRegistry.beginWaitWatch: fn beginWaitWatch( self: *RequestAbortRegistry, allocator: std.mem.Allocator, key: *anyopaque, sink: WaitNoticeSink, body_wait_enabled: bool, ) error{OutOfMemory}!void
 metacodes-core.api_provider.RequestAbortRegistry.noteWaitRetryScheduled: fn noteWaitRetryScheduled( self: *RequestAbortRegistry, key: *anyopaque, reason: RetryReason, next_attempt: u32, max: u32, delay_ms: u64, pre_send_connect: bool, ) void
+metacodes-core.api_provider.RequestAbortRegistry.recordWaitRetryScheduled: fn recordWaitRetryScheduled( self: *RequestAbortRegistry, key: *anyopaque, reason: RetryReason, next_attempt: u32, max: u32, delay_ms: u64, pre_send_connect: bool, ) ?u64
 metacodes-core.api_provider.RequestAbortRegistry.noteWaitRetryAttemptStart: fn noteWaitRetryAttemptStart( self: *RequestAbortRegistry, key: *anyopaque, attempt: u32, max: u32, ) void
+metacodes-core.api_provider.RequestAbortRegistry.recordWaitRetryAttemptStart: fn recordWaitRetryAttemptStart( self: *RequestAbortRegistry, key: *anyopaque, attempt: u32, max: u32, ) ?u64
 metacodes-core.api_provider.RequestAbortRegistry.noteWaitHeadAccepted: fn noteWaitHeadAccepted(self: *RequestAbortRegistry, key: *anyopaque) void
 metacodes-core.api_provider.RequestAbortRegistry.noteWaitBodyProgress: fn noteWaitBodyProgress(self: *RequestAbortRegistry, key: *anyopaque) void
 metacodes-core.api_provider.RequestAbortRegistry.endWaitWatch: fn endWaitWatch(self: *RequestAbortRegistry, key: *anyopaque) void

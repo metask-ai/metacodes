@@ -3948,9 +3948,9 @@ const TurnDriver = struct {
             actor_id: @import("metacodes-kernel").session_id.SessionId,
             observer: ?RetryObserver,
             wait_registry: ?*provider_mod.RequestAbortRegistry = null,
+            clock_registry: ?*provider_mod.RequestAbortRegistry = null,
             wait_key: ?*anyopaque = null,
-            outage_started_ms: ?u64 = null,
-            attempt_connect_started_ms: u64 = 0,
+            fallback_outage: provider_mod.OutageClock = .{},
             last_retry_reason: provider_mod.RetryReason = .connection_failed,
             attempt_started_ns: util_time.Nanos = 0,
             last_failure: []const u8 = "",
@@ -3984,36 +3984,44 @@ const TurnDriver = struct {
                 self.last_failure = failure;
             }
 
-            fn awakeMs() u64 {
+            fn nowAwakeMs(self: *const @This()) u64 {
+                if (self.clock_registry) |reg| return reg.currentAwakeMs();
                 return @intCast(@max(util_time.awakeNowMs(), 0));
             }
 
-            fn isNetworkOutageReason(reason: provider_mod.RetryReason) bool {
-                return switch (reason) {
-                    .connection_failed, .dns_failed, .tls_failed, .stream_interrupted => true,
-                    .rate_limited, .overloaded, .server_error, .head_timeout => false,
-                };
+            fn recordRetryScheduled(
+                self: *@This(),
+                reason: provider_mod.RetryReason,
+                next_attempt: u32,
+                max: u32,
+                delay_ms: u64,
+                pre_send: bool,
+            ) u64 {
+                if (self.wait_registry) |reg| {
+                    if (self.wait_key) |key| {
+                        if (reg.recordWaitRetryScheduled(key, reason, next_attempt, max, delay_ms, pre_send)) |outage_ms| {
+                            return outage_ms;
+                        }
+                    }
+                }
+                return self.fallback_outage.noteRetryScheduled(reason, self.nowAwakeMs());
             }
 
-            fn noteOutageStart(self: *@This(), reason: provider_mod.RetryReason, pre_send: bool) u64 {
-                if (!isNetworkOutageReason(reason) and !pre_send) {
-                    self.outage_started_ms = null;
-                    return 0;
+            fn recordRetryAttemptStart(self: *@This(), attempt: u32, max: u32) u64 {
+                if (self.wait_registry) |reg| {
+                    if (self.wait_key) |key| {
+                        if (reg.recordWaitRetryAttemptStart(key, attempt, max)) |outage_ms| {
+                            return outage_ms;
+                        }
+                    }
                 }
-                const now = awakeMs();
-                if (self.outage_started_ms == null) {
-                    self.outage_started_ms = if (pre_send) self.attempt_connect_started_ms else now;
-                }
-                return now -| (self.outage_started_ms orelse now);
-            }
-
-            fn currentOutageMs(self: *const @This()) u64 {
-                const started = self.outage_started_ms orelse return 0;
-                return awakeMs() -| started;
+                const now = self.nowAwakeMs();
+                self.fallback_outage.noteConnectStart(now);
+                return self.fallback_outage.elapsedMs(now);
             }
 
             fn clearOutage(self: *@This()) void {
-                self.outage_started_ms = null;
+                self.fallback_outage.clear();
             }
 
             fn failed(state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool {
@@ -4026,12 +4034,7 @@ const TurnDriver = struct {
                 const reason = provider_mod.classifyRetryReason(self.last_failure);
                 const pre_send = provider_mod.isPreSendConnectFailureName(self.last_failure);
                 self.last_retry_reason = reason;
-                const outage_ms = self.noteOutageStart(reason, pre_send);
-                if (self.wait_registry) |reg| {
-                    if (self.wait_key) |key| {
-                        reg.noteWaitRetryScheduled(key, reason, attempt + 1, max, delay_ms, pre_send);
-                    }
-                }
+                const outage_ms = self.recordRetryScheduled(reason, attempt + 1, max, delay_ms, pre_send);
                 self.be.emitEvent(self.session, .{ .retry_notice = .{
                     .attempt = attempt,
                     .next_attempt = attempt + 1,
@@ -4063,13 +4066,11 @@ const TurnDriver = struct {
                 self.max_attempts = max;
                 if (!self.startAttempt(attempt)) return false;
                 if (attempt >= 2) {
-                    if (self.wait_registry) |reg| {
-                        if (self.wait_key) |key| reg.noteWaitRetryAttemptStart(key, attempt, max);
-                    }
+                    const outage_ms = self.recordRetryAttemptStart(attempt, max);
                     self.be.emitEvent(self.session, .{ .retry_attempt = .{
                         .attempt = attempt,
                         .max = max,
-                        .outage_elapsed_ms = self.currentOutageMs(),
+                        .outage_elapsed_ms = outage_ms,
                         .reason = self.last_retry_reason,
                     } });
                 }
@@ -4079,7 +4080,7 @@ const TurnDriver = struct {
             fn startAttempt(self: *@This(), physical_attempt: u32) bool {
                 if (physical_attempt == 0 or physical_attempt > self.max_attempts) return false;
                 self.attempt_started_ns = util_time.nowNs();
-                self.attempt_connect_started_ms = awakeMs();
+                self.fallback_outage.noteConnectStart(self.nowAwakeMs());
                 model_error.noteAttempt();
                 const boundary = self.boundary orelse {
                     self.active_attempt = physical_attempt;
@@ -4135,6 +4136,7 @@ const TurnDriver = struct {
             .actor_id = opts.agent_ident orelse sess,
             .observer = opts.retry_observer,
             .wait_registry = wait_registry,
+            .clock_registry = provider.waitRegistry(),
             .wait_key = if (wait_registry != null) @ptrCast(&wait_sink_ctx) else null,
         };
         const PendingStreamRetry = struct {
@@ -4523,13 +4525,11 @@ const TurnDriver = struct {
                 pending_stream_retry = null;
                 const next_attempt = pending.attempt;
                 const reported_max = @max(pending.max, next_attempt);
-                if (wait_watch.active) if (wait_registry) |reg| {
-                    reg.noteWaitRetryAttemptStart(@ptrCast(&wait_sink_ctx), next_attempt, reported_max);
-                };
+                const outage_ms = retry_ui.recordRetryAttemptStart(next_attempt, reported_max);
                 backend.emitEvent(sess, .{ .retry_attempt = .{
                     .attempt = next_attempt,
                     .max = reported_max,
-                    .outage_elapsed_ms = retry_ui.currentOutageMs(),
+                    .outage_elapsed_ms = outage_ms,
                     .reason = pending.reason,
                 } });
             }
@@ -5263,12 +5263,9 @@ const TurnDriver = struct {
                             stream_cut_nudged = true;
                             try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                         }
-                        const outage_ms = retry_ui.noteOutageStart(.overloaded, false);
+                        const outage_ms = retry_ui.recordRetryScheduled(.overloaded, display_attempt + 1, display_max, delay_ms, false);
                         retry_ui.last_retry_reason = .overloaded;
                         announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, display_attempt, display_attempt + 1, display_max, @intCast(delay_ms), outage_ms, retracted_visible_output, .overloaded);
-                        if (wait_watch.active) if (wait_registry) |reg| {
-                            reg.noteWaitRetryScheduled(@ptrCast(&wait_sink_ctx), .overloaded, display_attempt + 1, display_max, delay_ms, false);
-                        };
                         retry_ui.announce(display_attempt, display_max, streamFailureName(stream_failure), delay_ms);
                         if (!client_mod.interruptibleSleepMs(delay_ms, opts.abort)) {
                             log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
@@ -5304,7 +5301,7 @@ const TurnDriver = struct {
                         streamFailureName(stream_failure),
                         retry_delay_ms,
                     );
-                    const outage_ms = retry_ui.noteOutageStart(.stream_interrupted, false);
+                    const outage_ms = retry_ui.recordRetryScheduled(.stream_interrupted, next_stream, retry_max, retry_delay_ms, false);
                     retry_ui.last_retry_reason = .stream_interrupted;
                     announceRetractedAttempt(
                         backend,
@@ -5319,9 +5316,6 @@ const TurnDriver = struct {
                         retracted_visible_output,
                         .stream_interrupted,
                     );
-                    if (wait_watch.active) if (wait_registry) |reg| {
-                        reg.noteWaitRetryScheduled(@ptrCast(&wait_sink_ctx), .stream_interrupted, next_stream, retry_max, retry_delay_ms, false);
-                    };
                     if (!waitStreamRetryBackoff(opts.abort, retry_delay_ms)) {
                         log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
                         return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls });

@@ -109,6 +109,63 @@ pub fn isPreSendConnectFailureName(failure: []const u8) bool {
         std.mem.eql(u8, failure, "Timeout");
 }
 
+pub const OutageClock = struct {
+    pub const StartPolicy = enum {
+        from_connect_start,
+        from_failure_detected,
+        none,
+    };
+
+    attempt_connect_started_ms: ?u64 = null,
+    started_ms: ?u64 = null,
+
+    pub fn policyForReason(reason: RetryReason) StartPolicy {
+        return switch (reason) {
+            .connection_failed, .dns_failed, .tls_failed => .from_connect_start,
+            .stream_interrupted => .from_failure_detected,
+            .rate_limited, .overloaded, .server_error, .head_timeout => .none,
+        };
+    }
+
+    pub fn noteConnectStart(self: *OutageClock, now_ms: u64) void {
+        self.attempt_connect_started_ms = now_ms;
+    }
+
+    pub fn noteRetryScheduled(self: *OutageClock, reason: RetryReason, now_ms: u64) u64 {
+        switch (policyForReason(reason)) {
+            .from_connect_start => {
+                if (self.started_ms == null) {
+                    self.started_ms = self.attempt_connect_started_ms orelse now_ms;
+                }
+                return now_ms -| (self.started_ms orelse now_ms);
+            },
+            .from_failure_detected => {
+                if (self.started_ms == null) {
+                    self.started_ms = now_ms;
+                }
+                return now_ms -| (self.started_ms orelse now_ms);
+            },
+            .none => {
+                self.started_ms = null;
+                return 0;
+            },
+        }
+    }
+
+    pub fn elapsedMs(self: *const OutageClock, now_ms: u64) u64 {
+        const started = self.started_ms orelse return 0;
+        return now_ms -| started;
+    }
+
+    pub fn isActive(self: *const OutageClock) bool {
+        return self.started_ms != null;
+    }
+
+    pub fn clear(self: *OutageClock) void {
+        self.started_ms = null;
+    }
+};
+
 pub const WaitNotice = struct {
     seq: u64 = 0,
     active: bool,
@@ -191,13 +248,12 @@ pub const RequestAbortRegistry = struct {
         sink: WaitNoticeSink,
         phase: WaitPhase = .connecting_head,
         head_started_ms: u64,
-        attempt_connect_started_ms: u64,
         body_last_progress_ms: u64,
         body_wait_enabled: bool = true,
         head_timeout_attempt: u32 = 0,
         outage_kind: ?WaitNoticeKind = null,
         outage_reason: ?RetryReason = null,
-        outage_started_ms: ?u64 = null,
+        outage: OutageClock = .{},
         retry_started_ms: ?u64 = null,
         backoff_end_ms: u64 = 0,
         attempt: u32 = 1,
@@ -357,6 +413,10 @@ pub const RequestAbortRegistry = struct {
 
     fn nowAwakeMs(self: *const RequestAbortRegistry) u64 {
         return if (self.awake_clock_ms) |clock| clock() else awakeMs();
+    }
+
+    pub fn currentAwakeMs(self: *const RequestAbortRegistry) u64 {
+        return self.nowAwakeMs();
     }
 
     fn ensureDispatchLocked(self: *RequestAbortRegistry) void {
@@ -551,9 +611,9 @@ pub const RequestAbortRegistry = struct {
                 .sink = sink,
                 .phase = .connecting_head,
                 .head_started_ms = now,
-                .attempt_connect_started_ms = now,
                 .body_last_progress_ms = now,
                 .body_wait_enabled = body_wait_enabled,
+                .outage = .{ .attempt_connect_started_ms = now },
             };
             self.ensureMonitorLocked();
             return;
@@ -564,9 +624,9 @@ pub const RequestAbortRegistry = struct {
             .sink = sink,
             .phase = .connecting_head,
             .head_started_ms = now,
-            .attempt_connect_started_ms = now,
             .body_last_progress_ms = now,
             .body_wait_enabled = body_wait_enabled,
+            .outage = .{ .attempt_connect_started_ms = now },
         });
         self.ensureMonitorLocked();
     }
@@ -580,12 +640,28 @@ pub const RequestAbortRegistry = struct {
         delay_ms: u64,
         pre_send_connect: bool,
     ) void {
+        _ = self.recordWaitRetryScheduled(key, reason, next_attempt, max, delay_ms, pre_send_connect);
+    }
+
+    pub fn recordWaitRetryScheduled(
+        self: *RequestAbortRegistry,
+        key: *anyopaque,
+        reason: RetryReason,
+        next_attempt: u32,
+        max: u32,
+        delay_ms: u64,
+        pre_send_connect: bool,
+    ) ?u64 {
+        _ = pre_send_connect;
         self.mutex.lock();
         defer self.mutex.unlock();
         const now = self.nowAwakeMs();
         for (self.wait_watches.items) |*w| {
             if (w.key != key) continue;
             if (reason == .head_timeout or w.head_timeout_attempt > 0) {
+                w.outage.clear();
+                w.outage_kind = null;
+                w.outage_reason = null;
                 w.head_timeout_attempt = next_attempt;
                 w.phase = .backoff;
                 w.backoff_end_ms = now +| delay_ms;
@@ -605,24 +681,21 @@ pub const RequestAbortRegistry = struct {
                     .max = max,
                     .reason = .head_timeout,
                 }, false);
-                return;
+                return 0;
             }
-            const kind: WaitNoticeKind = if (pre_send_connect or reason == .connection_failed or reason == .dns_failed or reason == .tls_failed)
-                .@"unreachable"
-            else if (reason == .stream_interrupted)
-                .connection_dropped
-            else
-                .service_busy;
-            const is_network_outage = kind == .@"unreachable" or kind == .connection_dropped;
+            const policy = OutageClock.policyForReason(reason);
+            const kind: WaitNoticeKind = switch (policy) {
+                .from_connect_start => .@"unreachable",
+                .from_failure_detected => .connection_dropped,
+                .none => .service_busy,
+            };
+            const is_network_outage = policy != .none;
+            const outage_ms = w.outage.noteRetryScheduled(reason, now);
             if (w.retry_started_ms == null) {
-                w.retry_started_ms = if (kind == .@"unreachable") w.attempt_connect_started_ms else now;
-            }
-            if (is_network_outage) {
-                if (w.outage_started_ms == null) {
-                    w.outage_started_ms = if (kind == .@"unreachable") w.attempt_connect_started_ms else now;
-                }
-            } else {
-                w.outage_started_ms = null;
+                w.retry_started_ms = if (policy == .from_connect_start)
+                    (w.outage.attempt_connect_started_ms orelse now)
+                else
+                    now;
             }
             w.outage_kind = kind;
             w.outage_reason = reason;
@@ -630,7 +703,6 @@ pub const RequestAbortRegistry = struct {
             w.backoff_end_ms = now +| delay_ms;
             w.attempt = next_attempt;
             w.max = max;
-            const outage_ms: u64 = if (is_network_outage) now -| (w.outage_started_ms orelse now) else 0;
             const kind_elapsed_ms: u64 = if (is_network_outage) outage_ms else now -| (w.retry_started_ms orelse now);
             if (kind_elapsed_ms >= self.wait_tuning.outage_debounce_ms) {
                 w.emitted_active = true;
@@ -657,8 +729,9 @@ pub const RequestAbortRegistry = struct {
                     .kind = prev_kind,
                 }, false);
             }
-            return;
+            return outage_ms;
         }
+        return null;
     }
 
     pub fn noteWaitRetryAttemptStart(
@@ -667,6 +740,15 @@ pub const RequestAbortRegistry = struct {
         attempt: u32,
         max: u32,
     ) void {
+        _ = self.recordWaitRetryAttemptStart(key, attempt, max);
+    }
+
+    pub fn recordWaitRetryAttemptStart(
+        self: *RequestAbortRegistry,
+        key: *anyopaque,
+        attempt: u32,
+        max: u32,
+    ) ?u64 {
         self.mutex.lock();
         defer self.mutex.unlock();
         const now = self.nowAwakeMs();
@@ -676,7 +758,7 @@ pub const RequestAbortRegistry = struct {
             w.backoff_end_ms = 0;
             w.attempt = attempt;
             w.max = max;
-            w.attempt_connect_started_ms = now;
+            w.outage.noteConnectStart(now);
             if (w.head_timeout_attempt > 0) {
                 w.head_timeout_attempt = attempt;
                 const elapsed = now -| w.head_started_ms;
@@ -693,11 +775,14 @@ pub const RequestAbortRegistry = struct {
                     .max = max,
                     .reason = .head_timeout,
                 }, false);
-            } else if (w.emitted_active) {
-                if (w.outage_kind) |kind| {
-                    const is_network_outage = kind == .@"unreachable" or kind == .connection_dropped;
-                    const outage_ms: u64 = if (is_network_outage) now -| (w.outage_started_ms orelse now) else 0;
-                    const kind_elapsed_ms: u64 = if (is_network_outage) outage_ms else now -| (w.retry_started_ms orelse now);
+                return 0;
+            }
+            const outage_ms = w.outage.elapsedMs(now);
+            if (w.outage_kind) |kind| {
+                const is_network_outage = w.outage.isActive();
+                const kind_elapsed_ms: u64 = if (is_network_outage) outage_ms else now -| (w.retry_started_ms orelse now);
+                if (w.emitted_active or kind_elapsed_ms >= self.wait_tuning.outage_debounce_ms) {
+                    w.emitted_active = true;
                     w.last_emitted_kind = kind;
                     w.last_emitted_attempt = attempt;
                     w.last_emit_ms = now;
@@ -713,8 +798,9 @@ pub const RequestAbortRegistry = struct {
                     }, false);
                 }
             }
-            return;
+            return outage_ms;
         }
+        return null;
     }
 
     pub fn noteWaitHeadAccepted(self: *RequestAbortRegistry, key: *anyopaque) void {
@@ -723,8 +809,8 @@ pub const RequestAbortRegistry = struct {
         const now = self.nowAwakeMs();
         for (self.wait_watches.items) |*w| {
             if (w.key != key) continue;
-            const had_network_outage = (w.outage_kind == .@"unreachable" or w.outage_kind == .connection_dropped) and w.outage_started_ms != null;
-            const outage_ms: u64 = if (had_network_outage) now -| (w.outage_started_ms orelse now) else 0;
+            const had_network_outage = (w.outage_kind == .@"unreachable" or w.outage_kind == .connection_dropped) and w.outage.isActive();
+            const outage_ms: u64 = if (had_network_outage) w.outage.elapsedMs(now) else 0;
             const leave_note = had_network_outage and outage_ms >= self.wait_tuning.recovery_note_ms;
             const preserve_body_notice = w.phase == .body and w.emitted_active and w.last_emitted_kind == .waiting_body;
             if ((!preserve_body_notice and w.emitted_active) or leave_note) {
@@ -742,7 +828,7 @@ pub const RequestAbortRegistry = struct {
             w.head_timeout_attempt = 0;
             w.outage_kind = null;
             w.outage_reason = null;
-            w.outage_started_ms = null;
+            w.outage.clear();
             w.retry_started_ms = null;
             w.backoff_end_ms = 0;
             if (!preserve_body_notice) {
@@ -847,8 +933,8 @@ pub const RequestAbortRegistry = struct {
                 continue;
             }
             if (w.phase != .body) if (w.outage_kind) |kind| {
-                const is_network_outage = kind == .@"unreachable" or kind == .connection_dropped;
-                const outage_ms: u64 = if (is_network_outage) now -| (w.outage_started_ms orelse now) else 0;
+                const is_network_outage = w.outage.isActive();
+                const outage_ms: u64 = if (is_network_outage) w.outage.elapsedMs(now) else 0;
                 const kind_elapsed_ms: u64 = if (is_network_outage) outage_ms else now -| (w.retry_started_ms orelse now);
                 if (kind_elapsed_ms < self.wait_tuning.outage_debounce_ms) continue;
                 const rem = if (w.phase == .backoff) w.backoff_end_ms -| now else 0;
@@ -2672,4 +2758,109 @@ test "RequestAbortRegistry wait_notice: pending_recoveries cap of 128 evicts old
         }
     }
     try std.testing.expectEqual(RequestAbortRegistry.MAX_PENDING_RECOVERIES, recovery_count);
+}
+
+test "OutageClock enforces single start policy, monotonic progression, recovery clear, and non-outage reset" {
+    var clock = OutageClock{};
+    clock.noteConnectStart(10_000);
+    try std.testing.expectEqual(@as(u64, 17_000), clock.noteRetryScheduled(.connection_failed, 27_000));
+    try std.testing.expect(clock.isActive());
+    clock.noteConnectStart(27_756);
+    try std.testing.expectEqual(@as(u64, 17_756), clock.elapsedMs(27_756));
+    try std.testing.expectEqual(@as(u64, 20_000), clock.noteRetryScheduled(.tls_failed, 30_000));
+    try std.testing.expectEqual(@as(u64, 0), clock.noteRetryScheduled(.rate_limited, 31_000));
+    try std.testing.expect(!clock.isActive());
+    try std.testing.expectEqual(@as(u64, 0), clock.elapsedMs(32_000));
+
+    clock.noteConnectStart(40_000);
+    try std.testing.expectEqual(@as(u64, 3_500), clock.noteRetryScheduled(.dns_failed, 43_500));
+    try std.testing.expectEqual(@as(u64, 0), clock.noteRetryScheduled(.overloaded, 44_000));
+    try std.testing.expect(!clock.isActive());
+
+    clock.noteConnectStart(50_000);
+    try std.testing.expectEqual(@as(u64, 2_000), clock.noteRetryScheduled(.tls_failed, 52_000));
+    try std.testing.expectEqual(@as(u64, 0), clock.noteRetryScheduled(.server_error, 53_000));
+    try std.testing.expect(!clock.isActive());
+
+    clock.noteConnectStart(60_000);
+    try std.testing.expectEqual(@as(u64, 4_000), clock.noteRetryScheduled(.connection_failed, 64_000));
+    try std.testing.expectEqual(@as(u64, 0), clock.noteRetryScheduled(.head_timeout, 65_000));
+    try std.testing.expect(!clock.isActive());
+
+    clock.noteConnectStart(70_000);
+    try std.testing.expectEqual(@as(u64, 0), clock.noteRetryScheduled(.stream_interrupted, 78_000));
+    try std.testing.expect(clock.isActive());
+    try std.testing.expectEqual(@as(u64, 2_500), clock.elapsedMs(80_500));
+    clock.clear();
+    try std.testing.expect(!clock.isActive());
+    try std.testing.expectEqual(@as(u64, 0), clock.elapsedMs(85_000));
+}
+
+test "RequestAbortRegistry recordWaitRetryScheduled clears prior outage on head_timeout and aligns return value with wait_notice" {
+    const a = std.testing.allocator;
+    const Clock = struct {
+        var now: std.atomic.Value(u64) = std.atomic.Value(u64).init(1_000);
+        fn read() u64 {
+            return now.load(.acquire);
+        }
+        fn set(ms: u64) void {
+            now.store(ms, .release);
+        }
+    };
+    const Recorder = struct {
+        mutex: sync.Mutex = .{},
+        events: std.ArrayList(WaitNotice) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            self.events.deinit(self.alloc);
+        }
+
+        fn emit(raw: *anyopaque, notice: WaitNotice) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.events.append(self.alloc, notice) catch {};
+        }
+    };
+
+    var registry = RequestAbortRegistry{};
+    defer registry.deinit(a);
+    registry.awake_clock_ms = Clock.read;
+
+    var rec = Recorder{ .alloc = a };
+    defer rec.deinit();
+    var watch_key: u8 = 0;
+
+    Clock.set(10_000);
+    try registry.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&rec), .emit_fn = Recorder.emit }, true);
+    Clock.set(27_000);
+    try std.testing.expectEqual(@as(?u64, 17_000), registry.recordWaitRetryScheduled(@ptrCast(&watch_key), .connection_failed, 2, 10, 1_000, false));
+    registry.flushWaitDispatchForTest();
+    Clock.set(28_000);
+    try std.testing.expectEqual(@as(?u64, 18_000), registry.recordWaitRetryAttemptStart(@ptrCast(&watch_key), 2, 10));
+    registry.flushWaitDispatchForTest();
+    Clock.set(60_000);
+    try std.testing.expectEqual(@as(?u64, 0), registry.recordWaitRetryScheduled(@ptrCast(&watch_key), .head_timeout, 3, 3, 1_000, false));
+    registry.flushWaitDispatchForTest();
+    Clock.set(61_000);
+    try std.testing.expectEqual(@as(?u64, 0), registry.recordWaitRetryAttemptStart(@ptrCast(&watch_key), 3, 3));
+    registry.flushWaitDispatchForTest();
+    Clock.set(62_000);
+    registry.noteWaitHeadAccepted(@ptrCast(&watch_key));
+    registry.endWaitWatch(@ptrCast(&watch_key));
+
+    rec.mutex.lock();
+    defer rec.mutex.unlock();
+    var saw_17k = false;
+    var saw_18k = false;
+    var saw_false_recovery = false;
+    for (rec.events.items) |ev| {
+        if (ev.active and ev.kind == .@"unreachable" and ev.outage_elapsed_ms == 17_000) saw_17k = true;
+        if (ev.active and ev.kind == .@"unreachable" and ev.outage_elapsed_ms == 18_000) saw_18k = true;
+        if (!ev.active and ev.leave_recovery_note) saw_false_recovery = true;
+    }
+    try std.testing.expect(saw_17k);
+    try std.testing.expect(saw_18k);
+    try std.testing.expect(!saw_false_recovery);
 }

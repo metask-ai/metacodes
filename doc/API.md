@@ -1382,7 +1382,13 @@ With `--stream-json`, stdout additionally emits `wait_notice` (`seq`, `active`,
 `delay_ms`, `next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`,
 `reason`), and `retry_attempt` (`attempt`, `max`,
 `outage_elapsed_ms`, `reason`; connection retries and same-turn mid-stream
-re-issues count their attempts separately from `1`) NDJSON events.
+re-issues count their attempts separately from `1`) NDJSON events. Across all
+three events, `outage_elapsed_ms` comes from one awake-clock outage origin:
+`connection_failed`, `dns_failed`, and `tls_failed` measure from when the
+failing attempt started connecting (including the wait before the first
+failure); `stream_interrupted` measures from when the stream drop is detected;
+recovery resets the clock; and non-outage retry reasons (`rate_limited`,
+`overloaded`, `server_error`, `head_timeout`) reset and report `0`.
 `metacodes runner` (and the AgentCore bundle's standalone `metacodes-runner`)
 takes the same print-mode options and prints the same
 output without the terminal UI; see [HEADLESS_RUNNER.md](HEADLESS_RUNNER.md).
