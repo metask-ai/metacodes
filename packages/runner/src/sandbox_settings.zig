@@ -118,3 +118,55 @@ test "a settings file nested past 100 levels is skipped instead of turning the s
     }
     try testing.expect(found == null);
 }
+
+test "Places.here skips parent settings outside a repository and finds the repo root inside one" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const fs_mod = @import("metacodes-base").util.fs;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var root_buf: [512]u8 = undefined;
+    const raw_root = fs_mod.testing.uniqueDir(&root_buf, "cc-zig-sb-places");
+    defer fs_mod.testing.rmrfBestEffort(raw_root);
+    try fs_mod.mkdirParents(raw_root);
+
+    var real_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const real_root_z = pfs.finalPath(raw_root.ptr, &real_buf) orelse return error.TestSetupFailed;
+    const real_root = std.mem.span(real_root_z);
+
+    const home = try std.fs.path.join(arena, &.{ real_root, "home" });
+    const claude_dir = try std.fs.path.join(arena, &.{ real_root, "parent", ".claude" });
+    const child_c_git = try std.fs.path.join(arena, &.{ real_root, "parent", "sub", "C", ".git" });
+    const sub_z = try std.fs.path.joinZ(arena, &.{ real_root, "parent", "sub" });
+    for ([_][]const u8{ home, claude_dir, child_c_git, sub_z }) |dir| {
+        try fs_mod.mkdirParents(dir);
+    }
+    const settings_file = try std.fs.path.joinZ(arena, &.{ claude_dir, "settings.json" });
+    {
+        const fd = pfs.open(settings_file.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (fd < 0) return error.TestSetupFailed;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, "{\"sandbox\":{\"enabled\":true}}");
+    }
+
+    var saved_cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const saved_cwd = pfs.getCwd(&saved_cwd_buf) orelse return error.TestSetupFailed;
+    const saved_cwd_z = try a.dupeZ(u8, saved_cwd);
+    defer a.free(saved_cwd_z);
+    if (pfs.chdir(sub_z.ptr) != 0) return error.TestSetupFailed;
+    defer _ = pfs.chdir(saved_cwd_z.ptr);
+
+    const outside_places = Places.here(arena, null);
+    try testing.expect(outside_places.project_dir == null);
+    try testing.expect(!isTurnedOn(a, .{ .project_dir = outside_places.project_dir, .home = home }));
+
+    const parent_git = try std.fs.path.join(arena, &.{ real_root, "parent", ".git" });
+    try fs_mod.mkdirParents(parent_git);
+    const parent_expected = try std.fs.path.join(arena, &.{ real_root, "parent" });
+    const repo_places = Places.here(arena, null);
+    const got_project = repo_places.project_dir orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(parent_expected, got_project);
+    try testing.expect(isTurnedOn(a, .{ .project_dir = repo_places.project_dir, .home = home }));
+}

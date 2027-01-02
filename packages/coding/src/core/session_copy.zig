@@ -15,6 +15,9 @@ pub const Digest = session_migrate.ToolResultDigest;
 const REFERENCE_KEY = "artifact_id";
 const IMAGE_KEY = "image_ref";
 const DIGEST_PREFIX = "sha256:";
+const OVERSIZED_ASSISTANT_REPLY_MARKER = "bytes of oversized assistant reply to fit context window; full reply saved to ";
+const OVERSIZED_ASSISTANT_ID_PREFIX = ".blob (artifact_id: sha256:";
+const OVERSIZED_ASSISTANT_SUFFIX = ") — use Read with offset/limit or ReadArtifact to read it]";
 
 pub const References = struct {
     files: []session_migrate.ToolResultReference,
@@ -42,7 +45,7 @@ pub fn referencedToolResults(gpa: std.mem.Allocator, transcript_bytes: []const u
         defer message.deinit(gpa);
         for (message.blocks, 0..) |block, index| {
             switch (block) {
-                .text => {},
+                .text => |text| if (message.role == .assistant) try collector.addOversizedAssistantReplies(text),
                 .tool_result => |result| try collector.addNamed(result.content),
                 else => continue,
             }
@@ -67,6 +70,25 @@ const Collector = struct {
             if (!std.mem.startsWith(u8, content[value..], DIGEST_PREFIX)) continue;
             const digest = digestAt(content[value + DIGEST_PREFIX.len ..]) orelse continue;
             _ = try self.is_image.getOrPutValue(self.gpa, digest, false);
+        }
+    }
+
+    fn addOversizedAssistantReplies(self: *Collector, content: []const u8) error{OutOfMemory}!void {
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, content, at, OVERSIZED_ASSISTANT_REPLY_MARKER)) |marker| {
+            const after_marker = marker + OVERSIZED_ASSISTANT_REPLY_MARKER.len;
+            const id_pos = std.mem.indexOfPos(u8, content, after_marker, OVERSIZED_ASSISTANT_ID_PREFIX) orelse return;
+            if (std.mem.indexOfScalar(u8, content[after_marker..id_pos], '\n') != null) {
+                at = after_marker;
+                continue;
+            }
+            const hex_start = id_pos + OVERSIZED_ASSISTANT_ID_PREFIX.len;
+            at = hex_start;
+            const digest = digestAt(content[hex_start..]) orelse continue;
+            const suffix_start = hex_start + @typeInfo(Digest).array.len;
+            if (!std.mem.startsWith(u8, content[suffix_start..], OVERSIZED_ASSISTANT_SUFFIX)) continue;
+            _ = try self.is_image.getOrPutValue(self.gpa, digest, false);
+            at = suffix_start + OVERSIZED_ASSISTANT_SUFFIX.len;
         }
     }
 
@@ -381,4 +403,20 @@ test "a copy that got its meta.json after it was judged abandoned is looked at a
     try std.Io.Dir.cwd().access(testing.io, dir, .{});
     var lock_buf: [std.fs.max_path_bytes]u8 = undefined;
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl.lock", .{dir}), .{}));
+}
+
+test "oversized assistant reply truncation notice registers its saved blob once while ordinary text does not" {
+    const saved = "f" ** 64;
+    const prose = "1" ** 64;
+    const user_named = "2" ** 64;
+    const lines =
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"[truncated 100 of 200 bytes of oversized assistant reply to fit context window; full reply saved to /s/tool-results/sha256/" ++ user_named ++ ".blob (artifact_id: sha256:" ++ user_named ++ ") — use Read with offset/limit or ReadArtifact to read it]\"}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"ordinary prose mentioning artifact_id: sha256:" ++ prose ++ "\"}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"head mentioning artifact_id: sha256:" ++ prose ++ "\\n\\n[truncated 2000000 of 2097152 bytes of oversized assistant reply to fit context window; full reply saved to /tmp/proj[1]/sessions/abc/tool-results/sha256/" ++ saved ++ ".blob (artifact_id: sha256:" ++ saved ++ ") — use Read with offset/limit or ReadArtifact to read it]\\n\\ntail\"}]}\n";
+    const found = try referencedToolResults(testing.allocator, lines);
+    defer found.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), found.files.len);
+    try testing.expectEqualStrings(saved, &found.files[0].digest);
+    try testing.expect(!found.files[0].is_image);
+    try testing.expectEqual(@as(usize, 0), found.malformed_images);
 }

@@ -178,6 +178,12 @@ pub enum Unbound {
         config_path: String,
         why: String,
     },
+    DefaultModelIncompatible {
+        model: String,
+        route: Option<String>,
+        pin: Option<String>,
+        why: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -284,6 +290,27 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
             w.push_str(&crate::l10n::route_how_to(&GUIDE_URL));
             return w;
         }
+        Unbound::DefaultModelIncompatible {
+            model,
+            route,
+            pin,
+            why,
+        } => {
+            if let Some(route) = route {
+                w.push_str(&crate::l10n::route_default_model_incompatible(
+                    model, route, why,
+                ));
+            } else {
+                let pin_label = pin.as_deref().unwrap_or("global_selection");
+                w.push_str(&crate::l10n::route_default_model_unavailable(
+                    model, &pin_label, why,
+                ));
+            }
+            w.push_str(crate::l10n::route_choose_session());
+            w.push_str(&crate::l10n::route_default_provider_cmd(model));
+            w.push_str(&crate::l10n::route_how_to(&GUIDE_URL));
+            return w;
+        }
     }
     w.push_str(crate::l10n::route_login_metask());
     append_other_routes(&mut w, r, template);
@@ -366,6 +393,19 @@ pub fn reason_summary(reason: &Unbound) -> String {
         Unbound::DirectoryUnchosen { .. } => crate::l10n::route_dir_missing_short().to_string(),
         Unbound::PresetUnavailable { name, why, .. } => {
             crate::l10n::route_preset_unavailable_short(&name, &why)
+        }
+        Unbound::DefaultModelIncompatible {
+            model,
+            route,
+            pin,
+            why,
+        } => {
+            if let Some(route) = route {
+                crate::l10n::route_default_model_incompatible_short(model, route, why)
+            } else {
+                let pin_label = pin.as_deref().unwrap_or("global_selection");
+                crate::l10n::route_default_model_unavailable_short(model, &pin_label, why)
+            }
         }
     }
 }

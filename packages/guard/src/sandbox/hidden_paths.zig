@@ -255,3 +255,25 @@ test "only paths inside the repository are watched" {
         try testing.expectEqual(Movement.unknown, try watch.movement(paths[1]));
     }
 }
+
+test "Watch.takeIn outside a repository ignores a child C/.git and watches nothing from parent" {
+    const a = testing.allocator;
+    const fs_mod = @import("metacodes-base").util.fs;
+    var root_buf: [512]u8 = undefined;
+    const root = fs_mod.testing.uniqueDir(&root_buf, "cc-zig-hidden-norepo");
+    defer fs_mod.testing.rmrfBestEffort(root);
+
+    const priv = try std.fmt.allocPrint(a, "{s}/plain/priv", .{root});
+    defer a.free(priv);
+    try fs_mod.mkdirParents(priv);
+    const child_c_git = try std.fmt.allocPrint(a, "{s}/plain/sub/C/.git", .{root});
+    defer a.free(child_c_git);
+    try fs_mod.mkdirParents(child_c_git);
+    const sub = try std.fmt.allocPrint(a, "{s}/plain/sub", .{root});
+    defer a.free(sub);
+
+    var watch = try Watch.takeIn(a, sub, &.{priv});
+    defer watch.deinit();
+    try testing.expectEqual(@as(usize, 0), watch.entries.len);
+    try testing.expectEqual(Movement.unknown, try watch.movement(priv));
+}

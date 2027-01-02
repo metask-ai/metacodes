@@ -2209,21 +2209,15 @@ fn expectTurnOn(run: Run, gateway: *harness.MockServer, model: []const u8) !void
     try testing.expectEqualStrings(try std.fmt.bufPrint(&model_buf, "\"{s}\"", .{model}), turn.jsonField("model") orelse "");
 }
 
-fn expectStoppedOnRetiredDefault(case: *Case, exit_code: i32, stderr: []const u8, gateway: *harness.MockServer) !void {
+fn expectIncompatibleModelStopped(exit_code: i32, stderr: []const u8, gateway: *harness.MockServer, model: []const u8) !void {
     errdefer std.debug.print("exit {d}; {d} turns; stderr:\n{s}\n", .{ exit_code, messagesRequests(gateway), stderr });
     try testing.expectEqual(@as(usize, 0), messagesRequests(gateway));
     try testing.expectEqual(@as(i32, 2), exit_code);
-    const a = case.arena();
-    const stored = try metaskSelection(try originOf(a, gateway), LISTS_DEFAULT, RETIRED_DEFAULT, .global);
-    const command_start = (std.mem.indexOf(u8, stderr, "another route (`") orelse return error.NoAdvice) + "another route (`".len;
-    const command = stderr[command_start .. std.mem.indexOfPos(u8, stderr, command_start, " --provider metask`") orelse return error.NoAdvice];
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "error: the default model stored with /model (offer {s}) cannot be used: Metask's model list does not have it.\n" ++
-        "Pass --provider/--model to choose another route (`{s} --provider metask` starts on your Metask sign-in without it), choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{
-        &stored.target.pinned_offer.offer_id.render(), command, command, try case.path("state/config.json"),
-    }), stderr);
+    try expectContains(stderr, model);
+    try expectContains(stderr, "--provider <id> --model");
 }
 
-fn namedModelStops(comptime listing: []const u8, env: []const []const u8, flags: []const []const u8) !void {
+fn namedModelRuns(comptime listing: []const u8, env: []const []const u8, flags: []const []const u8, expected_model: []const u8) !void {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
@@ -2233,24 +2227,25 @@ fn namedModelStops(comptime listing: []const u8, env: []const []const u8, flags:
     try storeMetaskDefault(&case, try originOf(a, gateway), LISTS_DEFAULT, RETIRED_DEFAULT);
     const before = try storedConfig(&case);
     const out = try case.runProbing(env, try std.mem.concat(a, []const u8, &.{ &.{ "-p", "hi" }, flags }));
-    try expectStoppedOnRetiredDefault(&case, out.exit_code, out.stderr, gateway);
+    try expectTurnOn(out, gateway, expected_model);
+    try expectAbsent(out.stderr, "retired");
     try testing.expectEqualStrings(before, try storedConfig(&case));
 }
 
-test "runner named model: -p --model stops with exit 2 and sends nothing when the stored default is retired and has a same-family successor" {
-    try namedModelStops(LISTS_SUCCESSOR, &.{}, &.{ "--model", "glm-5" });
+test "runner named model: -p --model runs the named model on the same account when the stored default is retired and has a same-family successor" {
+    try namedModelRuns(LISTS_SUCCESSOR, &.{}, &.{ "--model", "glm-5" }, "glm-5");
 }
 
-test "runner named model: -p --model stops with exit 2 and sends nothing when the stored default is retired and has no successor" {
-    try namedModelStops(LISTS_NO_SUCCESSOR, &.{}, &.{ "--model", "glm-5" });
+test "runner named model: -p --model runs the named model on the same account when the stored default is retired and has no successor" {
+    try namedModelRuns(LISTS_NO_SUCCESSOR, &.{}, &.{ "--model", "glm-5" }, "glm-5");
 }
 
-test "runner named model: METACODES_MODEL in the shell counts as naming the model when the stored default is retired" {
-    try namedModelStops(LISTS_SUCCESSOR, &.{"METACODES_MODEL=glm-5"}, &.{});
-    try namedModelStops(LISTS_NO_SUCCESSOR, &.{"METACODES_MODEL=glm-5"}, &.{});
+test "runner named model: METACODES_MODEL in the shell overrides a retired stored default without replacing or refusing" {
+    try namedModelRuns(LISTS_SUCCESSOR, &.{"METACODES_MODEL=glm-5"}, &.{}, "glm-5");
+    try namedModelRuns(LISTS_NO_SUCCESSOR, &.{"METACODES_MODEL=glm-5"}, &.{}, "glm-5");
 }
 
-test "runner named model: serve --model stops with exit 2 and sends nothing when the stored default is retired" {
+test "runner named model: serve --model stops with exit 2 and sends nothing when the named model is incompatible with the stored default" {
     inline for (.{ LISTS_SUCCESSOR, LISTS_NO_SUCCESSOR }) |listing| {
         var case: Case = undefined;
         try case.init();
@@ -2259,16 +2254,16 @@ test "runner named model: serve --model stops with exit 2 and sends nothing when
         var gateway = try startListingGateway(listing);
         defer gateway.stop();
         try storeMetaskDefault(&case, try originOf(a, gateway), LISTS_DEFAULT, RETIRED_DEFAULT);
-        const out = (try case.runCliBriefly(&.{}, &.{ "serve", "0", "--model", "glm-5" }, 60_000, try case.path("serve.stderr"))) orelse {
+        const out = (try case.runCliBriefly(&.{}, &.{ "serve", "0", "--model", "not-on-metask" }, 60_000, try case.path("serve.stderr"))) orelse {
             std.debug.print("serve kept running; stderr:\n{s}\n", .{try case.tmp.dir.readFileAlloc(testing.io, "serve.stderr", a, .limited(1 << 20))});
             return error.ServeKeptRunning;
         };
         const stderr = try case.tmp.dir.readFileAlloc(testing.io, "serve.stderr", a, .limited(1 << 20));
-        try expectStoppedOnRetiredDefault(&case, out.exit_code, stderr, gateway);
+        try expectIncompatibleModelStopped(out.exit_code, stderr, gateway, "not-on-metask");
     }
 }
 
-test "runner named model: a built-in stored default the list no longer has is not switched to its successor when a model is named" {
+test "runner named model: a built-in stored default the list no longer has runs the named model without switching to its successor" {
     for ([_]bool{ true, false }) |by_flag| {
         var case: Case = undefined;
         try case.init();
@@ -2277,12 +2272,14 @@ test "runner named model: a built-in stored default the list no longer has is no
         var gateway = try startListingGateway(LISTS_BUILTIN_SUCCESSOR);
         defer gateway.stop();
         try storeMetaskDefault(&case, try originOf(a, gateway), null, RETIRED_BUILTIN);
+        const before = try storedConfig(&case);
         const out = if (by_flag)
             try case.runProbing(&.{}, &.{ "-p", "hi", "--model", "glm-5" })
         else
             try case.runProbing(&.{"METACODES_MODEL=glm-5"}, &.{ "-p", "hi" });
-        try expectTurnOn(out, gateway, RETIRED_BUILTIN);
+        try expectTurnOn(out, gateway, "glm-5");
         try expectAbsent(out.stderr, "switched to");
+        try testing.expectEqualStrings(before, try storedConfig(&case));
     }
 }
 
@@ -2378,14 +2375,16 @@ test "runner named model: --provider metask --model runs on the named model whil
     try expectAbsent(out.stderr, "retired");
 }
 
-test "runner named model: a stored default the list still has keeps deciding the model" {
+test "runner named model: --model overrides a stored default the list still has without editing config.json" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
     var gateway = try startListingGateway(LISTS_DEFAULT);
     defer gateway.stop();
     try storeMetaskDefault(&case, try originOf(case.arena(), gateway), LISTS_DEFAULT, RETIRED_DEFAULT);
+    const before = try storedConfig(&case);
     const out = try case.runProbing(&.{}, &.{ "-p", "hi", "--model", "glm-5" });
-    try expectTurnOn(out, gateway, RETIRED_DEFAULT);
+    try expectTurnOn(out, gateway, "glm-5");
     try expectAbsent(out.stderr, "retired");
+    try testing.expectEqualStrings(before, try storedConfig(&case));
 }

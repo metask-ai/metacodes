@@ -1368,3 +1368,164 @@ test "L2 session peers: -p says that the turn is saved when only meta.json could
         try std.testing.expect(std.mem.indexOfPos(u8, request, at + said.len, said) == null);
     }
 }
+
+test "L2 session peers: SIGKILL before or after mid-turn oversized reply rewrite never leaves truncated text without its CAS blob" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base_tmp = if (builtin.os.tag == .macos) "/private/tmp" else "/tmp";
+    var nonce: [8]u8 = undefined;
+    if (!platform.rng.randomBytes(&nonce)) return error.RandomFailed;
+    const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
+    const root = try std.fmt.allocPrint(arena, "{s}/mc-oversized-peer-{s}", .{ base_tmp, &nonce_hex });
+    try core.util_fs.mkdirParents(root);
+    defer core.util_fs.removeTreeNoFollow(std.testing.allocator, root, .{}) catch {};
+    for ([_][]const u8{ "home", "state-a", "state-b", "sessions", "work", "work/.git" }) |sub| {
+        try core.util_fs.mkdirParents(try std.fs.path.join(arena, &.{ root, sub }));
+    }
+
+    const work_dir = try std.fs.path.join(arena, &.{ root, "work" });
+    const home_dir = try std.fs.path.join(arena, &.{ root, "home" });
+    const sessions_dir = try std.fs.path.join(arena, &.{ root, "sessions" });
+    const state_a = try std.fs.path.join(arena, &.{ root, "state-a" });
+    const state_b = try std.fs.path.join(arena, &.{ root, "state-b" });
+    const sid_str = "5e551011aaaabbbbccccdde9";
+    const session_dir = try core.transcript.sessionDir(
+        arena,
+        .{ .path = sessions_dir },
+        work_dir,
+        core.session_id.SessionId.fromSlice(sid_str).?,
+    );
+    try core.util_fs.mkdirParents(session_dir);
+
+    const middle_marker = "SIGKILL_CAS_MIDDLE_MARKER_7744";
+    const huge = try arena.alloc(u8, 2 * 1024 * 1024 + 4096);
+    @memset(huge, 'k');
+    @memcpy(huge[1024 * 1024 .. 1024 * 1024 + middle_marker.len], middle_marker);
+    const expected_sha = core.tool_result_artifact.sha256Hex(huge);
+    const blob_path = try std.fmt.allocPrint(arena, "{s}/tool-results/sha256/{s}.blob", .{ session_dir, &expected_sha });
+    const transcript_path = try std.fs.path.join(arena, &.{ session_dir, "transcript.jsonl" });
+
+    const huge_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_big\",\"role\":\"assistant\",\"model\":\"test-model\",\"usage\":{{\"input_tokens\":8,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{s}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":520000}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{huge},
+    );
+    const recover_call_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_rec\",\"role\":\"assistant\",\"model\":\"test-model\",\"usage\":{{\"input_tokens\":20,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_cas\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":{d},\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":10}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{ &expected_sha, @as(usize, 1024 * 1024) },
+    );
+
+    var server = try harness.MockServer.startCassette(&.{
+        huge_sse,
+        reply("unused gated response one"),
+        reply("unused gated response two"),
+        recover_call_sse,
+        reply("recovered after sigkill"),
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+
+    const makeOpen = struct {
+        fn build(
+            st: []const u8,
+            sess_root: []const u8,
+            product: []const u8,
+            ws: []const u8,
+            hm: []const u8,
+            base: []const u8,
+            session: @FieldType(session_peer.Open, "session"),
+        ) session_peer.Open {
+            return .{
+                .roots = .{ .state_dir = st, .sessions_dir = sess_root, .product = product, .tools = true },
+                .workspace = ws,
+                .home = hm,
+                .base_url = base,
+                .model = "test-model",
+                .session = session,
+            };
+        }
+    }.build;
+
+    var peer1 = try Peer.start(arena);
+    defer peer1.deinit();
+    try std.testing.expectEqual(
+        session_peer.OpenAttempt.opened,
+        try peer1.open(makeOpen(state_a, sessions_dir, "metacodes", work_dir, home_dir, url, .{ .new = sid_str })),
+    );
+    try peer1.run("generate huge report");
+    const turn1 = try peer1.settle();
+    try std.testing.expectEqual(wire.STATUS_OK, turn1.status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, turn1.stop_reason);
+
+    const full_transcript_before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(8 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, full_transcript_before, middle_marker) != null);
+
+    server.gateResponseAt(1);
+    {
+        var held_tr_lock = try file_lock.acquire(transcript_path, .{});
+        defer held_tr_lock.release();
+        try peer1.run("follow up killed before transcript rewrite");
+        try server.waitUntilResponseGated();
+
+        const published_blob = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, blob_path, arena, .limited(4 << 20));
+        try std.testing.expectEqualStrings(huge, published_blob);
+        const unrewritten = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(8 << 20));
+        try std.testing.expectEqualStrings(full_transcript_before, unrewritten);
+
+        try peer1.kill();
+        server.releaseGatedResponse();
+    }
+
+    var peer2 = try Peer.start(arena);
+    defer peer2.deinit();
+    try peer2.openWithin(
+        makeOpen(state_b, sessions_dir, "metawork", work_dir, home_dir, url, .{ .saved = sid_str }),
+        wire.STATUS_LOGICAL_SESSION_CONFLICT,
+        RELEASE_TIMEOUT_MS,
+    );
+    server.gateResponseAt(2);
+    try peer2.run("follow up killed after mid-turn rewrite");
+    try server.waitUntilResponseGated();
+
+    const mid_turn_rewritten = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(8 << 20));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, mid_turn_rewritten, "\n"));
+    try std.testing.expect(std.mem.indexOf(u8, mid_turn_rewritten, middle_marker) == null);
+    try std.testing.expect(std.mem.indexOf(u8, mid_turn_rewritten, &expected_sha) != null);
+    try std.testing.expect(std.mem.indexOf(u8, mid_turn_rewritten, "follow up killed after mid-turn rewrite") != null);
+
+    try peer2.kill();
+    server.releaseGatedResponse();
+
+    const surviving_blob = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, blob_path, arena, .limited(4 << 20));
+    try std.testing.expectEqualStrings(huge, surviving_blob);
+
+    var peer3 = try Peer.start(arena);
+    defer peer3.deinit();
+    try peer3.openWithin(
+        makeOpen(state_a, sessions_dir, "metacodes", work_dir, home_dir, url, .{ .saved = sid_str }),
+        wire.STATUS_LOGICAL_SESSION_CONFLICT,
+        RELEASE_TIMEOUT_MS,
+    );
+    try peer3.run("recover middle from cas blob");
+    const turn3 = try peer3.settle();
+    try std.testing.expectEqual(wire.STATUS_OK, turn3.status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, turn3.stop_reason);
+    const final_req = (server.lastRequest() orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, final_req, "follow up killed after mid-turn rewrite") != null);
+    try std.testing.expect(std.mem.indexOf(u8, final_req, middle_marker) != null);
+    try peer3.quit();
+}

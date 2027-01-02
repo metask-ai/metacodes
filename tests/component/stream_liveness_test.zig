@@ -2678,3 +2678,612 @@ test "L2 40s service_busy backoff does not inflate subsequent network outage_ela
     }
     try std.testing.expect(saw_true_recovery);
 }
+
+const FakeOutageClock = struct {
+    var now_ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(10_000);
+
+    fn read() u64 {
+        return now_ms.load(.acquire);
+    }
+
+    fn set(ms: u64) void {
+        now_ms.store(ms, .release);
+    }
+
+    fn advance(delta_ms: u64) void {
+        _ = now_ms.fetchAdd(delta_ms, .acq_rel);
+    }
+};
+
+const OutageConnectStep = struct {
+    wait_ms: u64,
+    failure: ?[]const u8 = null,
+    delay_ms: u64 = 0,
+    max: u32 = 10,
+    backoff_advance_ms: u64 = 0,
+};
+
+const OutageStreamStep = struct {
+    wait_before_drop_ms: u64 = 0,
+    fail_error: ?anyerror = null,
+};
+
+const FakeOutageCollector = struct {
+    const RetryNoticePayload = @FieldType(cc.ui_event.CoreEvent, "retry_notice");
+    const RetryAttemptPayload = @FieldType(cc.ui_event.CoreEvent, "retry_attempt");
+
+    mutex: @import("platform").sync.Mutex = .{},
+    alloc: std.mem.Allocator,
+    registry: *cc.api_provider.RequestAbortRegistry,
+    stream_backoff_advance_ms: u64 = 0,
+    retry_notices: std.ArrayList(RetryNoticePayload) = .empty,
+    retry_attempts: std.ArrayList(RetryAttemptPayload) = .empty,
+    wait_notices: std.ArrayList(cc.api_provider.WaitNotice) = .empty,
+
+    fn deinit(self: *@This()) void {
+        self.retry_notices.deinit(self.alloc);
+        self.retry_attempts.deinit(self.alloc);
+        self.wait_notices.deinit(self.alloc);
+    }
+
+    fn emit(raw: *anyopaque, _: cc.ui_backend.SessionId, ev: cc.ui_event.CoreEvent) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        var advance_stream_backoff: u64 = 0;
+        self.mutex.lock();
+        switch (ev) {
+            .retry_notice => |r| {
+                self.retry_notices.append(self.alloc, r) catch {};
+                if (r.reason == .stream_interrupted and self.stream_backoff_advance_ms > 0) {
+                    advance_stream_backoff = self.stream_backoff_advance_ms;
+                }
+            },
+            .retry_attempt => |r| {
+                self.retry_attempts.append(self.alloc, r) catch {};
+            },
+            .wait_notice => |w| {
+                self.wait_notices.append(self.alloc, w) catch {};
+            },
+            else => {},
+        }
+        self.mutex.unlock();
+        if (advance_stream_backoff > 0) {
+            FakeOutageClock.advance(advance_stream_backoff);
+            self.registry.tickWaitWatchesForTest(FakeOutageClock.read());
+        }
+    }
+
+    fn poll(_: *anyopaque, _: cc.ui_backend.SessionId) ?cc.ui_event.UiEvent {
+        return null;
+    }
+
+    fn backend(self: *@This()) cc.ui_backend.UiBackend {
+        return .{
+            .ctx = @ptrCast(self),
+            .emit = emit,
+            .poll = poll,
+            .supports_async_wait_notice = true,
+        };
+    }
+};
+
+const FakeOutageProvider = struct {
+    const ScriptedStream = struct {
+        alloc: std.mem.Allocator,
+        step: OutageStreamStep,
+        stage: u8 = 0,
+        rid: cc.util_log.RequestId,
+
+        fn next(raw: *anyopaque) anyerror!?cc.api_stream.StreamEvent {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.step.fail_error) |err| {
+                if (self.stage == 0) {
+                    self.stage = 1;
+                    FakeOutageClock.advance(self.step.wait_before_drop_ms);
+                    return err;
+                }
+                return null;
+            }
+            switch (self.stage) {
+                0 => {
+                    self.stage = 1;
+                    return .{ .text = try self.alloc.dupe(u8, "ok") };
+                },
+                1 => {
+                    self.stage = 2;
+                    return .done;
+                },
+                else => return null,
+            }
+        }
+
+        fn deinit(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.alloc.destroy(self);
+        }
+
+        fn stopReason(raw: *anyopaque) cc.api_stream.StopReason {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return if (self.step.fail_error != null) .unknown else .end_turn;
+        }
+
+        fn requestId(raw: *anyopaque) cc.util_log.RequestId {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.rid;
+        }
+    };
+
+    alloc: std.mem.Allocator,
+    registry: cc.api_provider.RequestAbortRegistry,
+    connect_steps: []const OutageConnectStep,
+    stream_steps: []const OutageStreamStep,
+    connect_index: usize = 0,
+    stream_index: usize = 0,
+
+    fn init(
+        alloc: std.mem.Allocator,
+        connect_steps: []const OutageConnectStep,
+        stream_steps: []const OutageStreamStep,
+    ) FakeOutageProvider {
+        return .{
+            .alloc = alloc,
+            .registry = .{
+                .awake_clock_ms = FakeOutageClock.read,
+                .wait_tuning = .{
+                    .head_notice_ms = 20_000,
+                    .body_notice_ms = 60_000,
+                    .repeat_interval_ms = 60_000,
+                    .outage_debounce_ms = 2_000,
+                    .recovery_note_ms = 30_000,
+                },
+            },
+            .connect_steps = connect_steps,
+            .stream_steps = stream_steps,
+        };
+    }
+
+    fn deinit(self: *FakeOutageProvider) void {
+        self.registry.deinit(self.alloc);
+    }
+
+    fn provider(self: *FakeOutageProvider) cc.api_provider.Provider {
+        return .{
+            .ctx = @ptrCast(self),
+            .modelFn = modelFn,
+            .sendStreamFn = sendStreamFn,
+            .sendStreamRetryFn = sendStreamRetryFn,
+            .sendFn = sendFn,
+            .maxTokensFn = maxTokensFn,
+            .maxInputTokensFn = maxInputTokensFn,
+            .reasoningEffortFn = reasoningEffortFn,
+            .supportsFn = supportsFn,
+            .waitRegistryFn = waitRegistryFn,
+        };
+    }
+
+    fn modelFn(_: *anyopaque) []const u8 {
+        return "claude-3-5-haiku-20241022";
+    }
+
+    fn maxTokensFn(_: *anyopaque) u32 {
+        return 4096;
+    }
+
+    fn maxInputTokensFn(_: *anyopaque) u32 {
+        return 200_000;
+    }
+
+    fn reasoningEffortFn(_: *anyopaque) ?cc.types_mod.ReasoningEffort {
+        return null;
+    }
+
+    fn supportsFn(_: *anyopaque, _: cc.api_provider.Capability) bool {
+        return false;
+    }
+
+    fn waitRegistryFn(raw: *anyopaque) ?*cc.api_provider.RequestAbortRegistry {
+        const self: *FakeOutageProvider = @ptrCast(@alignCast(raw));
+        return &self.registry;
+    }
+
+    fn sendStreamFn(
+        raw: *anyopaque,
+        messages: []const cc.types_mod.ApiMessage,
+        system: ?[]const u8,
+        tools: ?[]const cc.json_mod.ToolDefinition,
+        abort: ?*const cc.util_abort.AbortSignal,
+        model_override: ?[]const u8,
+        tool_choice: ?cc.json_mod.ToolChoice,
+        user_query: []const u8,
+    ) anyerror!cc.api_stream.StreamHandle {
+        return sendStreamRetryFn(raw, messages, system, tools, abort, model_override, tool_choice, 1, 0, null, user_query);
+    }
+
+    fn sendStreamRetryFn(
+        raw: *anyopaque,
+        _: []const cc.types_mod.ApiMessage,
+        _: ?[]const u8,
+        _: ?[]const cc.json_mod.ToolDefinition,
+        _: ?*const cc.util_abort.AbortSignal,
+        _: ?[]const u8,
+        _: ?cc.json_mod.ToolChoice,
+        _: u32,
+        _: u64,
+        reporter: ?cc.api_provider.RetryReporter,
+        _: []const u8,
+    ) anyerror!cc.api_stream.StreamHandle {
+        const self: *FakeOutageProvider = @ptrCast(@alignCast(raw));
+        var attempt: u32 = if (reporter) |rep| rep.physical_attempts_before + 1 else 1;
+        while (self.connect_index < self.connect_steps.len) {
+            const step = self.connect_steps[self.connect_index];
+            self.connect_index += 1;
+            FakeOutageClock.advance(step.wait_ms);
+            if (step.failure) |failure| {
+                if (reporter) |rep| {
+                    rep.noteFailure(failure);
+                    if (!rep.failed(attempt, step.max, step.delay_ms)) return error.Aborted;
+                }
+                self.registry.flushWaitDispatchForTest();
+                FakeOutageClock.advance(step.backoff_advance_ms);
+                attempt += 1;
+                if (reporter) |rep| {
+                    if (!rep.beforeAttempt(attempt, step.max)) return error.Aborted;
+                }
+                self.registry.flushWaitDispatchForTest();
+                continue;
+            }
+            const stream_step = if (self.stream_index < self.stream_steps.len) blk: {
+                const s = self.stream_steps[self.stream_index];
+                self.stream_index += 1;
+                break :blk s;
+            } else OutageStreamStep{};
+            const st = try self.alloc.create(ScriptedStream);
+            st.* = .{ .alloc = self.alloc, .step = stream_step, .rid = cc.util_log.genRequestId() };
+            return .{
+                .ctx = @ptrCast(st),
+                .nextFn = ScriptedStream.next,
+                .deinitFn = ScriptedStream.deinit,
+                .stopReasonFn = ScriptedStream.stopReason,
+                .requestIdFn = ScriptedStream.requestId,
+            };
+        }
+        return error.TransientNetwork;
+    }
+
+    fn sendFn(
+        _: *anyopaque,
+        _: []const cc.types_mod.ApiMessage,
+        _: ?[]const u8,
+        _: ?[]const cc.json_mod.ToolDefinition,
+        _: ?[]const u8,
+    ) anyerror!cc.api_provider.ApiResponse {
+        return .{};
+    }
+};
+
+test "L2 single outage clock: issue 1950 17s wait before connection_failed aligns retry_notice, retry_attempt, and wait_notice" {
+    const a = std.testing.allocator;
+    FakeOutageClock.set(10_000);
+
+    const connect_steps = [_]OutageConnectStep{
+        .{ .wait_ms = 17_000, .failure = "TransientNetwork", .delay_ms = 756, .max = 10, .backoff_advance_ms = 756 },
+        .{ .wait_ms = 50 },
+    };
+    const stream_steps = [_]OutageStreamStep{.{}};
+    var prov = FakeOutageProvider.init(a, &connect_steps, &stream_steps);
+    defer prov.deinit();
+
+    var collector = FakeOutageCollector{ .alloc = a, .registry = &prov.registry };
+    defer collector.deinit();
+    const be = collector.backend();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "hi");
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.no_interactive_prompt = true;
+    const defs: []const cc.json_mod.ToolDefinition = &.{};
+
+    const res = try cc.agent_loop.run(&conv, prov.provider(), defs, &perm, .{
+        .max_turns = 1,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.retry_notices.items.len);
+    try std.testing.expectEqual(cc.ui_event.RetryReason.connection_failed, collector.retry_notices.items[0].reason);
+    try std.testing.expectEqual(@as(u64, 17_000), collector.retry_notices.items[0].outage_elapsed_ms);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.retry_attempts.items.len);
+    try std.testing.expectEqual(cc.ui_event.RetryReason.connection_failed, collector.retry_attempts.items[0].reason);
+    try std.testing.expectEqual(@as(u64, 17_756), collector.retry_attempts.items[0].outage_elapsed_ms);
+
+    var saw_wait_fail = false;
+    var saw_wait_attempt = false;
+    var saw_wait_clear = false;
+    for (collector.wait_notices.items) |w| {
+        if (w.active and w.kind == .@"unreachable" and w.remaining_delay_ms == 756) {
+            saw_wait_fail = true;
+            try std.testing.expectEqual(@as(u64, 17_000), w.outage_elapsed_ms);
+        }
+        if (w.active and w.kind == .@"unreachable" and w.remaining_delay_ms == 0) {
+            saw_wait_attempt = true;
+            try std.testing.expectEqual(@as(u64, 17_756), w.outage_elapsed_ms);
+        }
+        if (!w.active) {
+            saw_wait_clear = true;
+            try std.testing.expect(!w.leave_recovery_note);
+            try std.testing.expectEqual(@as(u64, 17_806), w.outage_elapsed_ms);
+        }
+    }
+    try std.testing.expect(saw_wait_fail);
+    try std.testing.expect(saw_wait_attempt);
+    try std.testing.expect(saw_wait_clear);
+}
+
+test "L2 single outage clock: tls_failed includes pre-handshake wait across retry_notice, retry_attempt, and wait_notice" {
+    const a = std.testing.allocator;
+    FakeOutageClock.set(20_000);
+
+    const connect_steps = [_]OutageConnectStep{
+        .{ .wait_ms = 5_000, .failure = "TlsInitializationFailed", .delay_ms = 600, .max = 3, .backoff_advance_ms = 600 },
+        .{ .wait_ms = 100 },
+    };
+    const stream_steps = [_]OutageStreamStep{.{}};
+    var prov = FakeOutageProvider.init(a, &connect_steps, &stream_steps);
+    defer prov.deinit();
+
+    var collector = FakeOutageCollector{ .alloc = a, .registry = &prov.registry };
+    defer collector.deinit();
+    const be = collector.backend();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "hi");
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.no_interactive_prompt = true;
+    const defs: []const cc.json_mod.ToolDefinition = &.{};
+
+    const res = try cc.agent_loop.run(&conv, prov.provider(), defs, &perm, .{
+        .max_turns = 1,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.retry_notices.items.len);
+    try std.testing.expectEqual(cc.ui_event.RetryReason.tls_failed, collector.retry_notices.items[0].reason);
+    try std.testing.expectEqual(@as(u64, 5_000), collector.retry_notices.items[0].outage_elapsed_ms);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.retry_attempts.items.len);
+    try std.testing.expectEqual(cc.ui_event.RetryReason.tls_failed, collector.retry_attempts.items[0].reason);
+    try std.testing.expectEqual(@as(u64, 5_600), collector.retry_attempts.items[0].outage_elapsed_ms);
+
+    var saw_wait_fail = false;
+    var saw_wait_attempt = false;
+    var saw_wait_clear = false;
+    for (collector.wait_notices.items) |w| {
+        if (w.active and w.kind == .@"unreachable" and w.remaining_delay_ms == 600) {
+            saw_wait_fail = true;
+            try std.testing.expectEqual(@as(?cc.api_provider.RetryReason, .tls_failed), w.reason);
+            try std.testing.expectEqual(@as(u64, 5_000), w.outage_elapsed_ms);
+        }
+        if (w.active and w.kind == .@"unreachable" and w.remaining_delay_ms == 0) {
+            saw_wait_attempt = true;
+            try std.testing.expectEqual(@as(?cc.api_provider.RetryReason, .tls_failed), w.reason);
+            try std.testing.expectEqual(@as(u64, 5_600), w.outage_elapsed_ms);
+        }
+        if (!w.active) {
+            saw_wait_clear = true;
+            try std.testing.expect(!w.leave_recovery_note);
+            try std.testing.expectEqual(@as(u64, 5_700), w.outage_elapsed_ms);
+        }
+    }
+    try std.testing.expect(saw_wait_fail);
+    try std.testing.expect(saw_wait_attempt);
+    try std.testing.expect(saw_wait_clear);
+}
+
+test "L2 single outage clock: mid-stream drop starts at disconnect detection across retry_notice, retry_attempt, and wait_notice" {
+    const a = std.testing.allocator;
+    FakeOutageClock.set(10_000);
+
+    const connect_steps = [_]OutageConnectStep{
+        .{ .wait_ms = 4_000 },
+        .{ .wait_ms = 500 },
+    };
+    const stream_steps = [_]OutageStreamStep{
+        .{ .wait_before_drop_ms = 8_000, .fail_error = error.StreamIncomplete },
+        .{},
+    };
+    var prov = FakeOutageProvider.init(a, &connect_steps, &stream_steps);
+    defer prov.deinit();
+
+    var collector = FakeOutageCollector{
+        .alloc = a,
+        .registry = &prov.registry,
+        .stream_backoff_advance_ms = 2_500,
+    };
+    defer collector.deinit();
+    const be = collector.backend();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "hi");
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.no_interactive_prompt = true;
+    const defs: []const cc.json_mod.ToolDefinition = &.{};
+
+    const res = try cc.agent_loop.run(&conv, prov.provider(), defs, &perm, .{
+        .max_turns = 1,
+        .max_stream_turn_retries = 1,
+        .stream_retry_backoff_ms = 5,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.retry_notices.items.len);
+    try std.testing.expectEqual(cc.ui_event.RetryReason.stream_interrupted, collector.retry_notices.items[0].reason);
+    try std.testing.expectEqual(@as(u64, 0), collector.retry_notices.items[0].outage_elapsed_ms);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.retry_attempts.items.len);
+    try std.testing.expectEqual(cc.ui_event.RetryReason.stream_interrupted, collector.retry_attempts.items[0].reason);
+    try std.testing.expectEqual(@as(u64, 2_500), collector.retry_attempts.items[0].outage_elapsed_ms);
+
+    var saw_wait_dropped = false;
+    var saw_wait_clear = false;
+    for (collector.wait_notices.items) |w| {
+        if (w.active and w.kind == .connection_dropped) {
+            saw_wait_dropped = true;
+            try std.testing.expectEqual(@as(?cc.api_provider.RetryReason, .stream_interrupted), w.reason);
+            try std.testing.expectEqual(@as(u64, 2_500), w.outage_elapsed_ms);
+        }
+        if (!w.active and w.kind == .connection_dropped) {
+            saw_wait_clear = true;
+            try std.testing.expect(!w.leave_recovery_note);
+            try std.testing.expectEqual(@as(u64, 3_000), w.outage_elapsed_ms);
+        }
+    }
+    try std.testing.expect(saw_wait_dropped);
+    try std.testing.expect(saw_wait_clear);
+}
+
+test "L2 single outage clock: consecutive failures stay monotonic, recovery resets, and service_busy zeroes all three events" {
+    const a = std.testing.allocator;
+
+    {
+        FakeOutageClock.set(10_000);
+        const connect_steps = [_]OutageConnectStep{
+            .{ .wait_ms = 15_000, .failure = "TransientNetwork", .delay_ms = 1_000, .max = 10, .backoff_advance_ms = 1_000 },
+            .{ .wait_ms = 6_000, .failure = "TlsInitializationFailed", .delay_ms = 2_000, .max = 10, .backoff_advance_ms = 2_000 },
+            .{ .wait_ms = 8_000 },
+            .{ .wait_ms = 500 },
+        };
+        const stream_steps = [_]OutageStreamStep{
+            .{ .wait_before_drop_ms = 8_000, .fail_error = error.StreamIncomplete },
+            .{},
+        };
+        var prov = FakeOutageProvider.init(a, &connect_steps, &stream_steps);
+        defer prov.deinit();
+
+        var collector = FakeOutageCollector{
+            .alloc = a,
+            .registry = &prov.registry,
+            .stream_backoff_advance_ms = 2_500,
+        };
+        defer collector.deinit();
+        const be = collector.backend();
+
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+
+        const res = try cc.agent_loop.run(&conv, prov.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .max_stream_turn_retries = 1,
+            .stream_retry_backoff_ms = 5,
+            .auto_compact_threshold = std.math.maxInt(usize),
+        }, &be, a);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+
+        try std.testing.expectEqual(@as(usize, 3), collector.retry_notices.items.len);
+        try std.testing.expectEqual(@as(u64, 15_000), collector.retry_notices.items[0].outage_elapsed_ms);
+        try std.testing.expectEqual(@as(u64, 22_000), collector.retry_notices.items[1].outage_elapsed_ms);
+        try std.testing.expectEqual(@as(u64, 0), collector.retry_notices.items[2].outage_elapsed_ms);
+
+        try std.testing.expectEqual(@as(usize, 3), collector.retry_attempts.items.len);
+        try std.testing.expectEqual(@as(u64, 16_000), collector.retry_attempts.items[0].outage_elapsed_ms);
+        try std.testing.expectEqual(@as(u64, 24_000), collector.retry_attempts.items[1].outage_elapsed_ms);
+        try std.testing.expectEqual(@as(u64, 2_500), collector.retry_attempts.items[2].outage_elapsed_ms);
+
+        var saw_15k = false;
+        var saw_16k = false;
+        var saw_22k = false;
+        var saw_24k = false;
+        var saw_32k_recovery = false;
+        var saw_2500_drop = false;
+        var saw_3000_clear = false;
+        for (collector.wait_notices.items) |w| {
+            if (w.active and w.kind == .@"unreachable" and w.outage_elapsed_ms == 15_000) saw_15k = true;
+            if (w.active and w.kind == .@"unreachable" and w.outage_elapsed_ms == 16_000) saw_16k = true;
+            if (w.active and w.kind == .@"unreachable" and w.outage_elapsed_ms == 22_000) saw_22k = true;
+            if (w.active and w.kind == .@"unreachable" and w.outage_elapsed_ms == 24_000) saw_24k = true;
+            if (!w.active and w.leave_recovery_note and w.outage_elapsed_ms == 32_000) saw_32k_recovery = true;
+            if (w.active and w.kind == .connection_dropped and w.outage_elapsed_ms == 2_500) saw_2500_drop = true;
+            if (!w.active and w.kind == .connection_dropped and !w.leave_recovery_note and w.outage_elapsed_ms == 3_000) saw_3000_clear = true;
+        }
+        try std.testing.expect(saw_15k);
+        try std.testing.expect(saw_16k);
+        try std.testing.expect(saw_22k);
+        try std.testing.expect(saw_24k);
+        try std.testing.expect(saw_32k_recovery);
+        try std.testing.expect(saw_2500_drop);
+        try std.testing.expect(saw_3000_clear);
+    }
+
+    {
+        FakeOutageClock.set(100_000);
+        const connect_steps = [_]OutageConnectStep{
+            .{ .wait_ms = 17_000, .failure = "TransientNetwork", .delay_ms = 1_000, .max = 10, .backoff_advance_ms = 1_000 },
+            .{ .wait_ms = 1_000, .failure = "RateLimited", .delay_ms = 2_000, .max = 10, .backoff_advance_ms = 2_000 },
+            .{ .wait_ms = 1_000, .failure = "ServiceUnavailable", .delay_ms = 1_000, .max = 10, .backoff_advance_ms = 1_000 },
+            .{ .wait_ms = 200 },
+        };
+        const stream_steps = [_]OutageStreamStep{.{}};
+        var prov = FakeOutageProvider.init(a, &connect_steps, &stream_steps);
+        defer prov.deinit();
+
+        var collector = FakeOutageCollector{ .alloc = a, .registry = &prov.registry };
+        defer collector.deinit();
+        const be = collector.backend();
+
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+
+        const res = try cc.agent_loop.run(&conv, prov.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .auto_compact_threshold = std.math.maxInt(usize),
+        }, &be, a);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+
+        try std.testing.expectEqual(@as(usize, 3), collector.retry_notices.items.len);
+        try std.testing.expectEqual(@as(u64, 17_000), collector.retry_notices.items[0].outage_elapsed_ms);
+        try std.testing.expectEqual(@as(u64, 0), collector.retry_notices.items[1].outage_elapsed_ms);
+        try std.testing.expectEqual(@as(u64, 0), collector.retry_notices.items[2].outage_elapsed_ms);
+
+        try std.testing.expectEqual(@as(usize, 3), collector.retry_attempts.items.len);
+        try std.testing.expectEqual(@as(u64, 18_000), collector.retry_attempts.items[0].outage_elapsed_ms);
+        try std.testing.expectEqual(@as(u64, 0), collector.retry_attempts.items[1].outage_elapsed_ms);
+        try std.testing.expectEqual(@as(u64, 0), collector.retry_attempts.items[2].outage_elapsed_ms);
+
+        var saw_wait_unreachable_17k = false;
+        var saw_wait_unreachable_18k = false;
+        var saw_wait_busy_rate_limit_zero = false;
+        var saw_wait_busy_overloaded_zero = false;
+        var saw_wait_clear_zero = false;
+        for (collector.wait_notices.items) |w| {
+            if (w.active and w.kind == .@"unreachable" and w.outage_elapsed_ms == 17_000) saw_wait_unreachable_17k = true;
+            if (w.active and w.kind == .@"unreachable" and w.outage_elapsed_ms == 18_000) saw_wait_unreachable_18k = true;
+            if (w.active and w.kind == .service_busy) {
+                try std.testing.expectEqual(@as(u64, 0), w.outage_elapsed_ms);
+                if (w.reason == .rate_limited) saw_wait_busy_rate_limit_zero = true;
+                if (w.reason == .overloaded) saw_wait_busy_overloaded_zero = true;
+            }
+            if (!w.active) {
+                saw_wait_clear_zero = true;
+                try std.testing.expect(!w.leave_recovery_note);
+                try std.testing.expectEqual(@as(u64, 0), w.outage_elapsed_ms);
+            }
+        }
+        try std.testing.expect(saw_wait_unreachable_17k);
+        try std.testing.expect(saw_wait_unreachable_18k);
+        try std.testing.expect(saw_wait_busy_rate_limit_zero);
+        try std.testing.expect(saw_wait_busy_overloaded_zero);
+        try std.testing.expect(saw_wait_clear_zero);
+    }
+}

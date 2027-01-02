@@ -570,7 +570,9 @@ At start, metacodes takes the first of these that applies:
 
 1. **Flags and the shell environment**: `--provider`, `--offer`, or
    `METACODES_PROVIDER` set in the shell. `--model` (or `METACODES_MODEL` in
-   the shell) picks the model. A provider named this way and without a key
+   the shell; `--model` wins) picks the model for this run on whichever
+   provider, channel, and account the startup order below selects, without
+   changing `config.json`. A provider named this way and without a key
    is not replaced by another: the terminal UI opens without a model and
    names the variable it needs; `-p` stops with the same.
 2. **A preset named at start**: `--preset <name>`, or `METACODES_PRESET` set
@@ -579,16 +581,27 @@ At start, metacodes takes the first of these that applies:
    `config.json`).
 4. **The default you chose in `/model`** (Tab, "use from now on"), kept in
    `config.json`. When its provider has no key (anymore), it is passed over
-   for the steps below, and the start says so once. A default on a model only
-   a model list names (one the Metask gateway serves, or OpenRouter's) is
-   looked up there: in the list the gateway serves, or in the copy kept on
-   this machine when that cannot be fetched, then in OpenRouter's. When no
-   list has it, the terminal UI passes it over too and says why in red under
-   its banner; `-p` and `serve` stop and say what to do. One exception: when
-   the gateway no longer offers a Metask default and neither `--model` nor
-   `METACODES_MODEL` in the shell names a model, `-p` and `serve` continue on
-   the newer batch of the same model, or on the stored model when there is
-   none, with a warning.
+   for the steps below, and the start says so once. When you pass `--model X`
+   (or set `METACODES_MODEL=X` in the shell) without `--provider`, `--offer`,
+   or a higher-priority preset, the stored default still supplies the provider,
+   channel, and account, and metacodes resolves `X` strictly within that
+   route—recomputing endpoint, protocol, and request settings without editing
+   `config.json` and without inheriting the stored model's reasoning effort. If
+   `X` is not available on that provider or channel, or if the stored default
+   is unavailable so its account cannot be determined, metacodes does not
+   switch accounts or fall back to the stored model: the terminal UI opens
+   without a model and explains why so you can pick with `/model`, and `-p` and
+   `serve` stop with exit code 2. A default on a model only a model list names
+   (one the Metask gateway serves, or OpenRouter's) is looked up there: in the
+   list the gateway serves, or in the copy kept on this machine when that
+   cannot be fetched, then in OpenRouter's. When no list has it and no model
+   was named, the terminal UI passes it over too and says why in red under its
+   banner; `-p` and `serve` stop and say what to do. When the gateway no longer
+   offers a Metask default and `--model` or `METACODES_MODEL` names a model on
+   that account, the named model runs directly without replacing or refusing
+   because the stored default was retired; when neither names a model, `-p` and
+   `serve` continue on the newer batch of the same model, or on the stored
+   model when there is none, with a warning.
 5. **A Metask sign-in**: `--api-key`, `METASK_API_KEY` in the shell, a key in
    `auth.json`, or the Metask session `metacodes login` (or `/login`) stored
    in `oauth/metask.json`; a key comes before the session. `METASK_API_KEY` in this

@@ -53,6 +53,7 @@ impl ProviderEntry {
 pub enum StoredDefault {
     Resolved {
         provider: String,
+        channel: Option<String>,
         model: String,
         effort: Option<String>,
     },
@@ -160,6 +161,11 @@ impl Providers {
             ) {
                 (Some(provider), Some(model)) if resolved => StoredDefault::Resolved {
                     provider: provider.to_string(),
+                    channel: d
+                        .get("channel")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                     model: model.to_string(),
                     effort: d.get("effort").and_then(Value::as_str).map(str::to_string),
                 },
@@ -274,6 +280,7 @@ pub struct Want<'a> {
     pub model: Option<&'a str>,
     pub protocol: Option<OpenAiProtocol>,
     pub route_named: bool,
+    pub require_listed_model: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -554,6 +561,12 @@ fn pick_among(
         .collect();
     match matches.as_slice() {
         [only] => Ok(Picked::of((*only).clone(), only.model.clone())),
+        [] if want.require_listed_model => Err(match want.channel {
+            Some(ch) if !ch.is_empty() && ch != "default" => {
+                format!("model '{model}' is not available on {}/{ch}", entry.id)
+            }
+            _ => format!("model '{model}' is not available on {}", entry.id),
+        }),
         [] => Ok(Picked::of(default_offer()?, model.to_string())),
         several => {
             let on_default: Vec<&&OfferRef> = several

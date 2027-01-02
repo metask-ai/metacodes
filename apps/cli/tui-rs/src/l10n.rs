@@ -181,6 +181,7 @@ pub fn notification(message: &str) -> Option<String> {
     hook_notification(message)
         .or_else(|| subagent_unsent_overrides_notice(message))
         .or_else(|| image_limit_notification(message))
+        .or_else(|| oversized_reply_notification(message))
 }
 
 pub fn unsent_overrides_notice(message: &str) -> Option<String> {
@@ -206,6 +207,36 @@ fn subagent_unsent_overrides_notice(message: &str) -> Option<String> {
 
 fn is_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_lower_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn oversized_reply_notification(message: &str) -> Option<String> {
+    let rest = message.strip_prefix("Truncated oversized assistant reply (")?;
+    let (omitted, rest) = rest.split_once(" of ")?;
+    let (total, rest) =
+        rest.split_once(" bytes omitted) to fit the context window; full reply saved to ")?;
+    if !is_digits(omitted) || !is_digits(total) {
+        return None;
+    }
+    let body = rest.strip_suffix(").")?;
+    let (path, artifact_id) = body.rsplit_once(" (artifact_id: ")?;
+    let hex = artifact_id.strip_prefix("sha256:")?;
+    if !is_lower_hex(hex, 64) {
+        return None;
+    }
+    let expected_tail = format!("/tool-results/sha256/{hex}.blob");
+    if !path.ends_with(&expected_tail) {
+        return None;
+    }
+    Some(compact_oversized_reply(
+        &omitted,
+        &total,
+        &path,
+        &artifact_id,
+    ))
 }
 
 fn image_limit_notification(message: &str) -> Option<String> {

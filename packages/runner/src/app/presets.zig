@@ -252,8 +252,8 @@ pub const Refusal = union(enum) {
             .reasoning_effort => |value| std.fmt.allocPrint(arena, "the preset {s} in {s} sets reasoning_effort to '{s}'; use none, minimal, low, medium, high, xhigh or max", .{ name, config_path, value }),
             .unresolved => |failure| switch (failure) {
                 .unresolved_selection => |target| switch (target) {
-                    .pinned_offer => |pin| std.fmt.allocPrint(arena, "the preset {s} in {s} pins offer {s}, which this install does not offer; edit or remove it there, or pass --provider/--model", .{ name, config_path, &pin.offer_id.render() }),
-                    .auto_route => |route| std.fmt.allocPrint(arena, "the preset {s} in {s} asks for '{s}', which matches no route this install has; edit it there, or pass --provider/--model", .{ name, config_path, route.selector.slice() }),
+                    .pinned_offer => |pin| std.fmt.allocPrint(arena, "the preset {s} in {s} pins offer {s}, which this install does not offer; edit or remove it there, or pass --provider <id> --model <id>", .{ name, config_path, &pin.offer_id.render() }),
+                    .auto_route => |route| std.fmt.allocPrint(arena, "the preset {s} in {s} asks for '{s}', which matches no route this install has; edit it there, or pass --provider <id> --model <id>", .{ name, config_path, route.selector.slice() }),
                 },
                 else => std.fmt.allocPrint(arena, "the preset {s} in {s}: {s}", .{ name, config_path, try failure.message(arena) }),
             },
@@ -600,7 +600,7 @@ test "a preset lowers into the fields the flags would set, and a flag keeps its 
     const nowhere = try config_doc.RuntimeSelection.auto("no-such-model-489", .{}, .session);
     const unresolved = try apply(arena, registry, nowhere, &config);
     try testing.expectEqualStrings(
-        "the preset k in /s/config.json asks for 'no-such-model-489', which matches no route this install has; edit it there, or pass --provider/--model",
+        "the preset k in /s/config.json asks for 'no-such-model-489', which matches no route this install has; edit it there, or pass --provider <id> --model <id>",
         try unresolved.refused.message(arena, "k", "/s/config.json"),
     );
 }
@@ -703,4 +703,34 @@ test "gather reads global_default from config.json, and from the lenient read wh
     try testing.expect((try gather(arena, .{})).global_default);
     try testing.expect((try gather(arena, .{ .document = .{ .unreadable = "InvalidPreset" } })).global_default);
     try testing.expect(!(try gather(arena, .{ .document = .{ .unreadable = "InvalidPreset" }, .unreadable_global_default = false })).global_default);
+}
+
+test "directoryKey outside a repository ignores a child C/.git and does not inherit parent directoryPresets" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fs_mod = @import("metacodes-base").util.fs;
+
+    var root_buf: [512]u8 = undefined;
+    const root = fs_mod.testing.uniqueDir(&root_buf, "cc-zig-presets-norepo");
+    defer fs_mod.testing.rmrfBestEffort(root);
+
+    const child_c_git = try std.fmt.allocPrint(arena, "{s}/parent/sub/C/.git", .{root});
+    try fs_mod.mkdirParents(child_c_git);
+    const parent = try std.fmt.allocPrint(arena, "{s}/parent", .{root});
+    const sub_slash = try std.fmt.allocPrint(arena, "{s}/parent/sub/", .{root});
+    const sub_clean = try std.fmt.allocPrint(arena, "{s}/parent/sub", .{root});
+
+    var document = config_doc.Document.init(testing.allocator);
+    defer document.deinit();
+    try document.upsertPreset("upper", try config_doc.RuntimeSelection.auto("model-u", .{}, .session));
+    try document.setDirectoryPreset(parent, "upper");
+
+    const key = try directoryKey(arena, sub_slash);
+    try testing.expectEqualStrings(sub_clean, key);
+    try testing.expect(rememberedFor(&document, key) == null);
+
+    if (@import("builtin").os.tag == .windows) {
+        try testing.expectEqualStrings("C:\\no-such-repo-1935\\sub", try directoryKey(arena, "C:\\no-such-repo-1935\\sub\\"));
+    }
 }

@@ -247,6 +247,23 @@ fn expectNorm(expected: []const u8, path: []const u8, opts: NormalizeOptions) !v
 
 /// Locate the canonical repository root used as the Runtime workspace scope.
 pub fn findRepoRoot(allocator: std.mem.Allocator, start_dir: []const u8) ![]u8 {
+    return findRepoRootWith(host_style, allocator, start_dir, {}, defaultExists);
+}
+
+fn defaultExists(_: void, path_z: [*:0]const u8) bool {
+    return @import("platform").fs.exists(path_z);
+}
+
+fn isWindowsVerbatimPrefix(path: []const u8) bool {
+    return path.len >= 3 and isSep(path[0]) and isSep(path[1]) and path[2] == '?' and (path.len == 3 or isSep(path[3]));
+}
+
+fn findRepoRootPosixWith(
+    allocator: std.mem.Allocator,
+    start_dir: []const u8,
+    ctx: anytype,
+    comptime exists_fn: fn (@TypeOf(ctx), [*:0]const u8) bool,
+) ![]u8 {
     var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
     if (start_dir.len >= buffer.len) return error.PathTooLong;
     @memcpy(buffer[0..start_dir.len], start_dir);
@@ -259,7 +276,7 @@ pub fn findRepoRoot(allocator: std.mem.Allocator, start_dir: []const u8) ![]u8 {
         @memcpy(buffer[dir_len .. dir_len + suffix.len], suffix);
         buffer[dir_len + suffix.len] = 0;
         const path_z: [*:0]const u8 = @ptrCast(&buffer);
-        if (@import("platform").fs.exists(path_z)) return allocator.dupe(u8, buffer[0..dir_len]);
+        if (exists_fn(ctx, path_z)) return allocator.dupe(u8, buffer[0..dir_len]);
         if (dir_len == 1) break;
         var parent_len = dir_len;
         while (parent_len > 1 and !isSep(buffer[parent_len - 1])) parent_len -= 1;
@@ -268,6 +285,43 @@ pub fn findRepoRoot(allocator: std.mem.Allocator, start_dir: []const u8) ![]u8 {
         dir_len = parent_len;
     }
     return error.NotInGitRepo;
+}
+
+fn findRepoRootWith(
+    style: PathStyle,
+    allocator: std.mem.Allocator,
+    start_dir: []const u8,
+    ctx: anytype,
+    comptime exists_fn: fn (@TypeOf(ctx), [*:0]const u8) bool,
+) ![]u8 {
+    if (style == .posix or isWindowsVerbatimPrefix(start_dir)) {
+        return findRepoRootPosixWith(allocator, start_dir, ctx, exists_fn);
+    }
+    var probe_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (start_dir.len >= probe_buf.len) return error.PathTooLong;
+    const root = parseWindowsRoot(start_dir);
+    if (root == .invalid) return error.NotInGitRepo;
+    var dir = trimTrailingSepsFor(.windows, start_dir);
+    if (dir.len == 0) return error.NotInGitRepo;
+
+    while (true) {
+        if (root == .drive and dir.len == windowsRootEnd(root)) {
+            const drive_colon = dir[0..2];
+            const suffix = "/.git";
+            if (drive_colon.len + suffix.len + 1 >= probe_buf.len) return error.PathTooLong;
+            @memcpy(probe_buf[0..drive_colon.len], drive_colon);
+            @memcpy(probe_buf[drive_colon.len .. drive_colon.len + suffix.len], suffix);
+            probe_buf[drive_colon.len + suffix.len] = 0;
+            const path_z: [*:0]const u8 = @ptrCast(&probe_buf);
+            if (exists_fn(ctx, path_z)) return allocator.dupe(u8, drive_colon);
+            return error.NotInGitRepo;
+        }
+        const suffix_len = "\\.git".len;
+        if (dir.len + suffix_len + 1 >= probe_buf.len) return error.PathTooLong;
+        const joined = joinChildFor(.windows, dir, ".git", probe_buf[0 .. probe_buf.len - 1]) orelse return error.NotInGitRepo;
+        if (exists_fn(ctx, joined.ptr)) return allocator.dupe(u8, dir);
+        dir = dirnameFor(.windows, dir) orelse return error.NotInGitRepo;
+    }
 }
 
 inline fn isSep(value: u8) bool {
@@ -943,4 +997,260 @@ test "foldLexicalForPlatform: Windows verbatim drive path unwraps while volume, 
     const unc = try foldLexicalForPlatform(testing.allocator, "\\\\?\\UNC\\srv\\share\\..\\other", true);
     defer testing.allocator.free(unc);
     try testing.expectEqualStrings("/?/UNC/srv/other", unc);
+}
+
+const RepoProbeRecorder = struct {
+    allocator: std.mem.Allocator,
+    present: []const []const u8,
+    probes: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *RepoProbeRecorder) void {
+        for (self.probes.items) |item| self.allocator.free(item);
+        self.probes.deinit(self.allocator);
+    }
+
+    fn reset(self: *RepoProbeRecorder) void {
+        for (self.probes.items) |item| self.allocator.free(item);
+        self.probes.clearRetainingCapacity();
+    }
+
+    fn exists(self: *RepoProbeRecorder, path_z: [*:0]const u8) bool {
+        const span = std.mem.span(path_z);
+        const copy = self.allocator.dupe(u8, span) catch unreachable;
+        self.probes.append(self.allocator, copy) catch unreachable;
+        for (self.present) |item| {
+            if (std.mem.eql(u8, span, item)) return true;
+        }
+        return false;
+    }
+
+    fn saw(self: *const RepoProbeRecorder, needle: []const u8) bool {
+        for (self.probes.items) |item| {
+            if (std.mem.eql(u8, item, needle)) return true;
+        }
+        return false;
+    }
+};
+
+test "findRepoRootWith: Windows drive without repo stops at drive root without probing relative C/.git" {
+    var rec = RepoProbeRecorder{
+        .allocator = testing.allocator,
+        .present = &.{ "C/.git", "C\\.git" },
+    };
+    defer rec.deinit();
+
+    for ([_][]const u8{ "C:\\", "C:/", "C:\\\\" }) |root_in| {
+        rec.reset();
+        try testing.expectError(error.NotInGitRepo, findRepoRootWith(.windows, testing.allocator, root_in, &rec, RepoProbeRecorder.exists));
+        try testing.expectEqual(@as(usize, 1), rec.probes.items.len);
+        try testing.expect(!rec.saw("C/.git"));
+        try testing.expect(!rec.saw("C\\.git"));
+    }
+
+    rec.reset();
+    try testing.expectError(error.NotInGitRepo, findRepoRootWith(.windows, testing.allocator, "C:\\work\\sub", &rec, RepoProbeRecorder.exists));
+    try testing.expectEqual(@as(usize, 3), rec.probes.items.len);
+    try testing.expectEqualStrings("C:\\work\\sub\\.git", rec.probes.items[0]);
+    try testing.expectEqualStrings("C:\\work\\.git", rec.probes.items[1]);
+    try testing.expect(!rec.saw("C/.git"));
+    try testing.expect(!rec.saw("C\\.git"));
+
+    rec.reset();
+    try testing.expectError(error.NotInGitRepo, findRepoRootWith(.windows, testing.allocator, "C:/work\\sub/", &rec, RepoProbeRecorder.exists));
+    try testing.expectEqual(@as(usize, 3), rec.probes.items.len);
+    try testing.expectEqualStrings("C:/work\\sub\\.git", rec.probes.items[0]);
+    try testing.expectEqualStrings("C:/work\\.git", rec.probes.items[1]);
+    try testing.expect(!rec.saw("C/.git"));
+    try testing.expect(!rec.saw("C\\.git"));
+
+    for ([_][]const u8{ "", "C:", "C:foo", "C:foo\\bar" }) |bad_in| {
+        rec.reset();
+        try testing.expectError(error.NotInGitRepo, findRepoRootWith(.windows, testing.allocator, bad_in, &rec, RepoProbeRecorder.exists));
+        try testing.expectEqual(@as(usize, 0), rec.probes.items.len);
+    }
+}
+
+test "findRepoRootWith: Windows UNC without repo stops at share root without probing server or drive root" {
+    var rec = RepoProbeRecorder{
+        .allocator = testing.allocator,
+        .present = &.{ "\\\\server/.git", "\\\\server\\.git", "//server/.git", "//server\\.git", "\\/.git", "\\.git", "/.git" },
+    };
+    defer rec.deinit();
+
+    rec.reset();
+    try testing.expectError(error.NotInGitRepo, findRepoRootWith(.windows, testing.allocator, "\\\\server\\share\\sub", &rec, RepoProbeRecorder.exists));
+    try testing.expectEqual(@as(usize, 2), rec.probes.items.len);
+    try testing.expectEqualStrings("\\\\server\\share\\sub\\.git", rec.probes.items[0]);
+    try testing.expectEqualStrings("\\\\server\\share\\.git", rec.probes.items[1]);
+
+    rec.reset();
+    try testing.expectError(error.NotInGitRepo, findRepoRootWith(.windows, testing.allocator, "\\\\server\\share\\", &rec, RepoProbeRecorder.exists));
+    try testing.expectEqual(@as(usize, 1), rec.probes.items.len);
+    try testing.expectEqualStrings("\\\\server\\share\\.git", rec.probes.items[0]);
+
+    rec.reset();
+    try testing.expectError(error.NotInGitRepo, findRepoRootWith(.windows, testing.allocator, "//server/share/sub/", &rec, RepoProbeRecorder.exists));
+    try testing.expectEqual(@as(usize, 2), rec.probes.items.len);
+    try testing.expectEqualStrings("//server/share/sub\\.git", rec.probes.items[0]);
+    try testing.expectEqualStrings("//server/share\\.git", rec.probes.items[1]);
+
+    for ([_][]const u8{ "\\\\server", "\\\\server\\", "//server", "//server/", "\\\\", "\\\\\\" }) |incomplete| {
+        rec.reset();
+        try testing.expectError(error.NotInGitRepo, findRepoRootWith(.windows, testing.allocator, incomplete, &rec, RepoProbeRecorder.exists));
+        try testing.expectEqual(@as(usize, 0), rec.probes.items.len);
+    }
+}
+
+test "findRepoRootWith: Windows subdirectory and UNC share hits return nearest root with original spelling" {
+    var rec = RepoProbeRecorder{
+        .allocator = testing.allocator,
+        .present = &.{ "C:\\repo\\.git", "C:/项目\\.git", "C:/.git", "\\\\server\\share\\.git" },
+    };
+    defer rec.deinit();
+
+    const repo = try findRepoRootWith(.windows, testing.allocator, "C:\\repo\\sub\\", &rec, RepoProbeRecorder.exists);
+    defer testing.allocator.free(repo);
+    try testing.expectEqualStrings("C:\\repo", repo);
+    try testing.expectEqual(@as(usize, 2), rec.probes.items.len);
+    try testing.expectEqualStrings("C:\\repo\\sub\\.git", rec.probes.items[0]);
+    try testing.expectEqualStrings("C:\\repo\\.git", rec.probes.items[1]);
+
+    rec.reset();
+    const mixed = try findRepoRootWith(.windows, testing.allocator, "C:/项目\\src/", &rec, RepoProbeRecorder.exists);
+    defer testing.allocator.free(mixed);
+    try testing.expectEqualStrings("C:/项目", mixed);
+    try testing.expectEqual(@as(usize, 2), rec.probes.items.len);
+    try testing.expectEqualStrings("C:/项目\\src\\.git", rec.probes.items[0]);
+    try testing.expectEqualStrings("C:/项目\\.git", rec.probes.items[1]);
+
+    rec.reset();
+    const share = try findRepoRootWith(.windows, testing.allocator, "\\\\server\\share\\sub", &rec, RepoProbeRecorder.exists);
+    defer testing.allocator.free(share);
+    try testing.expectEqualStrings("\\\\server\\share", share);
+    try testing.expectEqual(@as(usize, 2), rec.probes.items.len);
+    try testing.expectEqualStrings("\\\\server\\share\\sub\\.git", rec.probes.items[0]);
+    try testing.expectEqualStrings("\\\\server\\share\\.git", rec.probes.items[1]);
+
+    var deep_path = std.ArrayList(u8).empty;
+    defer deep_path.deinit(testing.allocator);
+    try deep_path.appendSlice(testing.allocator, "C:\\repo");
+    var level: usize = 0;
+    while (level < 72) : (level += 1) {
+        try deep_path.appendSlice(testing.allocator, "\\s");
+    }
+    rec.reset();
+    const from_deep = try findRepoRootWith(.windows, testing.allocator, deep_path.items, &rec, RepoProbeRecorder.exists);
+    defer testing.allocator.free(from_deep);
+    try testing.expectEqualStrings("C:\\repo", from_deep);
+    try testing.expectEqual(@as(usize, 73), rec.probes.items.len);
+
+    try testing.expectError(error.OutOfMemory, findRepoRootWith(.windows, testing.failing_allocator, "C:\\repo\\sub", &rec, RepoProbeRecorder.exists));
+
+    const max_fit = std.fs.max_path_bytes - 6;
+    var long_buf: [std.fs.max_path_bytes + 4]u8 = undefined;
+    @memset(&long_buf, 'a');
+    long_buf[0] = 'C';
+    long_buf[1] = ':';
+    long_buf[2] = '\\';
+    rec.reset();
+    try testing.expectError(error.PathTooLong, findRepoRootWith(.windows, testing.allocator, long_buf[0 .. max_fit + 1], &rec, RepoProbeRecorder.exists));
+    try testing.expectEqual(@as(usize, 0), rec.probes.items.len);
+}
+
+test "findRepoRoot: POSIX behavior stays unchanged and real filesystem finds git dir and worktree file" {
+    var rec = RepoProbeRecorder{
+        .allocator = testing.allocator,
+        .present = &.{},
+    };
+    defer rec.deinit();
+
+    try testing.expectError(error.NotInGitRepo, findRepoRootWith(.posix, testing.allocator, "/", &rec, RepoProbeRecorder.exists));
+    try testing.expectEqual(@as(usize, 1), rec.probes.items.len);
+    try testing.expectEqualStrings("//.git", rec.probes.items[0]);
+
+    rec.reset();
+    try testing.expectError(error.NotInGitRepo, findRepoRootWith(.posix, testing.allocator, "/a/b", &rec, RepoProbeRecorder.exists));
+    try testing.expectEqual(@as(usize, 3), rec.probes.items.len);
+    try testing.expectEqualStrings("/a/b/.git", rec.probes.items[0]);
+    try testing.expectEqualStrings("/a/.git", rec.probes.items[1]);
+    try testing.expectEqualStrings("//.git", rec.probes.items[2]);
+
+    const pfs = @import("platform").fs;
+    var root_buf: [512]u8 = undefined;
+    const root = fs.testing.uniqueDir(&root_buf, "cc-zig-reporoot");
+    defer fs.testing.rmrfBestEffort(root);
+
+    const outer_git = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/outer/.git", .{root}, 0);
+    defer testing.allocator.free(outer_git);
+    try fs.mkdirParents(outer_git);
+
+    const leaf = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/outer/inner/leaf", .{root}, 0);
+    defer testing.allocator.free(leaf);
+    try fs.mkdirParents(leaf);
+
+    const inner_git_file = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/outer/inner/.git", .{root}, 0);
+    defer testing.allocator.free(inner_git_file);
+    const fd = pfs.open(inner_git_file.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    if (fd < 0) return error.TestSetupFailed;
+    _ = pfs.write(fd, "gitdir: /elsewhere\n");
+    _ = pfs.close(fd);
+
+    const inner_expected = try std.fmt.allocPrint(testing.allocator, "{s}/outer/inner", .{root});
+    defer testing.allocator.free(inner_expected);
+    const got_inner = try findRepoRoot(testing.allocator, leaf);
+    defer testing.allocator.free(got_inner);
+    try testing.expectEqualStrings(inner_expected, got_inner);
+
+    try pfs.unlinkPath(inner_git_file.ptr);
+    const outer_expected = try std.fmt.allocPrint(testing.allocator, "{s}/outer", .{root});
+    defer testing.allocator.free(outer_expected);
+    const got_outer = try findRepoRoot(testing.allocator, leaf);
+    defer testing.allocator.free(got_outer);
+    try testing.expectEqualStrings(outer_expected, got_outer);
+}
+
+test "findRepoRoot on Windows: real filesystem finds git directory and worktree file" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const pfs = @import("platform").fs;
+    var root_buf: [512]u8 = undefined;
+    const root_fwd = fs.testing.uniqueDir(&root_buf, "cc-zig-win-reporoot");
+    defer fs.testing.rmrfBestEffort(root_fwd);
+
+    const repo_git = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/repo/.git", .{root_fwd}, 0);
+    defer testing.allocator.free(repo_git);
+    try fs.mkdirParents(repo_git);
+    const sub_fwd = try std.fmt.allocPrint(testing.allocator, "{s}/repo/sub/leaf", .{root_fwd});
+    defer testing.allocator.free(sub_fwd);
+    try fs.mkdirParents(sub_fwd);
+
+    const wt_sub_fwd = try std.fmt.allocPrint(testing.allocator, "{s}/wt/sub", .{root_fwd});
+    defer testing.allocator.free(wt_sub_fwd);
+    try fs.mkdirParents(wt_sub_fwd);
+    const wt_git = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/wt/.git", .{root_fwd}, 0);
+    defer testing.allocator.free(wt_git);
+    const fd = pfs.open(wt_git.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    if (fd < 0) return error.TestSetupFailed;
+    _ = pfs.write(fd, "gitdir: C:\\elsewhere\n");
+    _ = pfs.close(fd);
+
+    const repo_bs = try testing.allocator.dupe(u8, root_fwd);
+    defer testing.allocator.free(repo_bs);
+    for (repo_bs) |*ch| {
+        if (ch.* == '/') ch.* = '\\';
+    }
+    const expected_repo = try std.fmt.allocPrint(testing.allocator, "{s}\\repo", .{repo_bs});
+    defer testing.allocator.free(expected_repo);
+    const start_repo = try std.fmt.allocPrint(testing.allocator, "{s}\\repo\\sub\\leaf\\", .{repo_bs});
+    defer testing.allocator.free(start_repo);
+    const got_repo = try findRepoRoot(testing.allocator, start_repo);
+    defer testing.allocator.free(got_repo);
+    try testing.expectEqualStrings(expected_repo, got_repo);
+
+    const expected_wt = try std.fmt.allocPrint(testing.allocator, "{s}\\wt", .{repo_bs});
+    defer testing.allocator.free(expected_wt);
+    const start_wt = try std.fmt.allocPrint(testing.allocator, "{s}\\wt\\sub", .{repo_bs});
+    defer testing.allocator.free(start_wt);
+    const got_wt = try findRepoRoot(testing.allocator, start_wt);
+    defer testing.allocator.free(got_wt);
+    try testing.expectEqualStrings(expected_wt, got_wt);
 }

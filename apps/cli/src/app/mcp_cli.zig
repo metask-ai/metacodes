@@ -174,10 +174,14 @@ const Here = struct {
     cwd: []const u8,
     workspace_root: []const u8,
 
+    fn forCwd(arena: std.mem.Allocator, cwd: []const u8) Here {
+        return .{ .cwd = cwd, .workspace_root = @import("metacodes-base").util.path.findRepoRoot(arena, cwd) catch cwd };
+    }
+
     fn current(arena: std.mem.Allocator) error{OutOfMemory}!Here {
         var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const cwd = try arena.dupe(u8, pfs.getCwd(&cwd_buffer) orelse "");
-        return .{ .cwd = cwd, .workspace_root = @import("metacodes-base").util.path.findRepoRoot(arena, cwd) catch cwd };
+        return forCwd(arena, cwd);
     }
 };
 
@@ -1179,4 +1183,36 @@ test "an sse entry without headers and a stdio entry without args or env leave t
     } }).toJson(testing.allocator);
     defer testing.allocator.free(full);
     try testing.expectEqualStrings("{\"type\":\"stdio\",\"command\":\"npx\",\"args\":[\"-y\",\"@scope/server\"],\"env\":{\"API_KEY\":\"k\"}}", full);
+}
+
+test "Here.forCwd stays on cwd outside a repository and resolves the repo root inside one" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fs_mod = @import("metacodes-base").util.fs;
+
+    var root_buf: [512]u8 = undefined;
+    const raw_root = fs_mod.testing.uniqueDir(&root_buf, "cc-zig-mcp-here");
+    defer fs_mod.testing.rmrfBestEffort(raw_root);
+    try fs_mod.mkdirParents(raw_root);
+
+    var real_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const real_root_z = pfs.finalPath(raw_root.ptr, &real_buf) orelse return error.TestSetupFailed;
+    const real_root = std.mem.span(real_root_z);
+
+    const child_c_git = try std.fs.path.join(arena, &.{ real_root, "plain", "sub", "C", ".git" });
+    try fs_mod.mkdirParents(child_c_git);
+    const plain_sub = try std.fs.path.join(arena, &.{ real_root, "plain", "sub" });
+    const outside_here = Here.forCwd(arena, plain_sub);
+    try testing.expectEqualStrings(plain_sub, outside_here.cwd);
+    try testing.expectEqualStrings(plain_sub, outside_here.workspace_root);
+
+    const repo_git = try std.fs.path.join(arena, &.{ real_root, "repo", ".git" });
+    try fs_mod.mkdirParents(repo_git);
+    const repo_sub = try std.fs.path.join(arena, &.{ real_root, "repo", "sub" });
+    try fs_mod.mkdirParents(repo_sub);
+    const repo_root = try std.fs.path.join(arena, &.{ real_root, "repo" });
+    const repo_here = Here.forCwd(arena, repo_sub);
+    try testing.expectEqualStrings(repo_sub, repo_here.cwd);
+    try testing.expectEqualStrings(repo_root, repo_here.workspace_root);
 }

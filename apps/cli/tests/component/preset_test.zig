@@ -644,3 +644,188 @@ test "presets: a Metask key in .env waits while the same file's preset is not on
     try expectContains(on_metask.stderr, "Level 5 of 7 decided");
     try expectContains(on_metask.stderr, try std.fmt.allocPrint(a, "      METASK_API_KEY: set in {s}\n", .{env_path}));
 }
+
+fn storeMetaskSession(case: *Case, origin: []const u8, token: []const u8) !void {
+    try case.tmp.dir.createDirPath(testing.io, "state/oauth");
+    try case.write("state/oauth/metask.json", try std.fmt.allocPrint(case.arena(),
+        \\{{"schema_version":1,"access_token":"{s}","refresh_token":"rt-test","expires_at":9999999999,"gateway_url":"{s}"}}
+    , .{ token, origin }));
+}
+
+fn gatewayOfferId(a: std.mem.Allocator, origin: []const u8, model: []const u8, wire: enum { messages, chat }) ![]const u8 {
+    const host = try core.provider_host.Host.create(a);
+    defer host.destroy();
+    const body = switch (wire) {
+        .messages => try std.fmt.allocPrint(a,
+            \\{{"object":"list","data":[{{"id":"{s}","capabilities":{{"endpoints":{{"messages":{{"supported":true}},"chat_completions":{{"supported":false}}}}}}}}]}}
+        , .{model}),
+        .chat => try std.fmt.allocPrint(a,
+            \\{{"object":"list","data":[{{"id":"{s}","capabilities":{{"endpoints":{{"messages":{{"supported":false}},"chat_completions":{{"supported":true}}}}}}}}]}}
+        , .{model}),
+    };
+    try host.ingestMetask(origin, body, .messages_and_chat);
+    const catalog = host.kernel.catalogSnapshot();
+    for (catalog.items()) |*offer| {
+        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model)) {
+            const rendered = offer.offer_id.render();
+            return a.dupe(u8, &rendered);
+        }
+    }
+    return error.OfferNotFound;
+}
+
+test "stored default: --model and METACODES_MODEL replace only this run's model on the same provider and channel without editing config.json" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var mock_a = try harness.MockServer.startCassette(&.{ OPENAI_SSE, OPENAI_SSE, OPENAI_SSE }, 0);
+    defer mock_a.stop();
+    var mock_b = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer mock_b.stop();
+    const orig_a = try originOf(a, mock_a);
+    const orig_b = try originOf(a, mock_b);
+
+    const cfg_base = try std.fmt.allocPrint(a,
+        \\{{"custom_providers": {{
+        \\  "prov-a": {{"display_name": "Prov A", "credential_kinds": ["api_key"],
+        \\    "env_aliases": [{{"name": "PROV_A_TOKEN", "kind": "api_key", "canonical": true}}],
+        \\    "channels": [
+        \\      {{"id": "ch-one", "base_url": "{s}/one/v1", "protocol": "openai_chat"}},
+        \\      {{"id": "ch-two", "base_url": "{s}/two/v1", "protocol": "openai_chat"}}
+        \\    ],
+        \\    "models": [
+        \\      {{"request_model_id": "a-y", "display_name": "A Y"}},
+        \\      {{"request_model_id": "a-x", "display_name": "A X"}}
+        \\    ]}},
+        \\  "prov-b": {{"display_name": "Prov B", "credential_kinds": ["api_key"],
+        \\    "env_aliases": [{{"name": "PROV_B_TOKEN", "kind": "api_key", "canonical": true}}],
+        \\    "channels": [{{"id": "primary", "base_url": "{s}/b/v1", "protocol": "openai_chat"}}],
+        \\    "models": [{{"request_model_id": "b-model", "display_name": "B model"}}]}}
+        \\}}}}
+    , .{ orig_a, orig_a, orig_b });
+    const host = try core.provider_host.Host.create(a);
+    defer host.destroy();
+    try host.adoptCustomProvidersLenient(cfg_base);
+    var ch_two_offer: ?[]const u8 = null;
+    for (host.kernel.catalogSnapshot().items()) |*offer| {
+        if (offer.provider_id.eqlText("prov-a") and offer.channel_id.eqlText("ch-two") and std.mem.eql(u8, offer.request_model_id, "a-y")) {
+            const rendered = offer.offer_id.render();
+            ch_two_offer = try a.dupe(u8, &rendered);
+            break;
+        }
+    }
+    const pinned_id = ch_two_offer orelse return error.OfferNotFound;
+    const cfg_full = try std.fmt.allocPrint(a,
+        \\{s}, "global_selection": {{"target": {{"kind": "pinned_offer", "offer_id": "{s}", "offer_revision": 1}}, "controls": {{"reasoning_effort": {{"text": "high"}}}}, "scope": "global"}}}}
+    , .{ cfg_base[0 .. cfg_base.len - 1], pinned_id });
+    try case.write("state/config.json", cfg_full);
+
+    const env_both = [_][]const u8{ "PROV_A_TOKEN=sk-a", "PROV_B_TOKEN=sk-b" };
+    try expectRequest(try case.run(&env_both, &.{ "-p", "hi", "--model", "a-x" }), mock_a, 1, "/two/v1/chat/completions", "sk-a", "a-x");
+    const req1 = mock_a.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expect(req1.jsonField("reasoning_effort") == null);
+    try testing.expectEqualStrings(cfg_full, try case.read("state/config.json"));
+
+    const env_model = [_][]const u8{ "PROV_A_TOKEN=sk-a", "PROV_B_TOKEN=sk-b", "METACODES_MODEL=a-x" };
+    try expectRequest(try case.run(&env_model, &.{ "-p", "hi" }), mock_a, 2, "/two/v1/chat/completions", "sk-a", "a-x");
+    try testing.expectEqualStrings(cfg_full, try case.read("state/config.json"));
+
+    const env_override = [_][]const u8{ "PROV_A_TOKEN=sk-a", "PROV_B_TOKEN=sk-b", "METACODES_MODEL=a-y" };
+    try expectRequest(try case.run(&env_override, &.{ "-p", "hi", "--model", "a-x" }), mock_a, 3, "/two/v1/chat/completions", "sk-a", "a-x");
+    try testing.expectEqual(@as(usize, 0), mock_b.requestCount());
+}
+
+test "stored default: --model recalculates protocol and endpoint on Metask and runs even when stored default Y is retired" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+
+    const old_list =
+        "{\"object\":\"list\",\"data\":[" ++
+        "{\"id\":\"DeepSeek-V4.1-Flash-1017\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true},\"chat_completions\":{\"supported\":false}},\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"high\",\"xhigh\"],\"default_effort\":\"high\"}}}," ++
+        "{\"id\":\"glm-chat-only\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false},\"chat_completions\":{\"supported\":true}}}}" ++
+        "]}";
+    const live_list =
+        "{\"object\":\"list\",\"data\":[" ++
+        "{\"id\":\"DeepSeek-V4.1-Flash-1214\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true},\"chat_completions\":{\"supported\":false}}}}," ++
+        "{\"id\":\"glm-chat-only\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false},\"chat_completions\":{\"supported\":true}}}}" ++
+        "]}";
+
+    var routes = [_]harness.MockServer.Route{
+        .{ .needle = "GET /v1/models", .bodies = &.{live_list} },
+        .{ .needle = "POST /v1/chat/completions", .bodies = &.{OPENAI_SSE} },
+        .{ .needle = "POST /v1/messages", .bodies = &.{ANTHROPIC_SSE} },
+    };
+    var gateway = try harness.MockServer.startCassetteRouted(&.{ANTHROPIC_SSE}, &routes);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    const tok = "at-metask-named-model";
+    try storeMetaskSession(&case, origin, tok);
+    core.api_metask_listing.keep(a, case.state, .{ .session = .{ .gateway = origin, .bearer = "" } }, old_list);
+    const retired_offer_id = try gatewayOfferId(a, origin, "DeepSeek-V4.1-Flash-1017", .messages);
+    const cfg = try std.fmt.allocPrint(a,
+        \\{{"global_selection": {{"target": {{"kind": "pinned_offer", "offer_id": "{s}", "offer_revision": 1}}, "controls": {{"reasoning_effort": {{"text": "xhigh"}}}}, "scope": "global"}}}}
+    , .{retired_offer_id});
+    try case.write("state/config.json", cfg);
+
+    const chat_run = try case.run(&.{}, &.{ "-p", "hi", "--model", "glm-chat-only" });
+    errdefer std.debug.print("chat exit {d}; stderr:\n{s}\n", .{ chat_run.exit_code, chat_run.stderr });
+    try testing.expectEqual(@as(i32, 0), chat_run.exit_code);
+    try expectAbsent(chat_run.stderr, "is retired");
+    const chat_req = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("POST /v1/chat/completions HTTP/1.1", requestLine(chat_req));
+    try testing.expectEqualStrings("Bearer " ++ tok, headerValue(chat_req, "authorization") orelse "");
+    try testing.expectEqualStrings("\"glm-chat-only\"", chat_req.jsonField("model") orelse "");
+    try testing.expect(chat_req.jsonField("reasoning_effort") == null);
+    try testing.expectEqualStrings(cfg, try case.read("state/config.json"));
+}
+
+test "stored default: incompatible --model or unavailable default stops -p and serve without switching account or falling back to Y" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var mocks = try Mocks.start();
+    defer mocks.stop();
+    const cfg_c = try presetConfig(a, &mocks, stored_default_of_c);
+    try case.write("state/config.json", cfg_c);
+
+    const bad_p = try case.run(&keys, &.{ "-p", "hi", "--model", "b-model" });
+    errdefer std.debug.print("bad -p exit {d}; stderr:\n{s}\n", .{ bad_p.exit_code, bad_p.stderr });
+    try testing.expectEqual(@as(i32, 2), bad_p.exit_code);
+    try expectContains(bad_p.stderr, "b-model");
+    try expectContains(bad_p.stderr, "--provider");
+    try testing.expectEqual(@as(usize, 0), mocks.total());
+    try testing.expectEqualStrings(cfg_c, try case.read("state/config.json"));
+
+    const bad_serve = try case.run(&keys, &.{ "serve", "0", "--model", "b-model" });
+    errdefer std.debug.print("bad serve exit {d}; stderr:\n{s}\n", .{ bad_serve.exit_code, bad_serve.stderr });
+    try testing.expectEqual(@as(i32, 2), bad_serve.exit_code);
+    try expectContains(bad_serve.stderr, "b-model");
+    try testing.expectEqual(@as(usize, 0), mocks.total());
+
+    try expectRequest(try case.run(&keys, &.{ "-p", "hi", "--provider", "prov-b", "--model", "b-model" }), mocks.b, 1, "/b/v1/chat/completions", "sk-b", "b-model");
+
+    const dead_cfg = try presetConfig(a, &mocks,
+        \\, "global_selection": {"target": {"kind": "pinned_offer", "offer_id": "offer-00000000000000000000000000000000", "offer_revision": 1}, "scope": "global"}
+    );
+    try case.write("state/config.json", dead_cfg);
+    try case.write("state/.env", "METACODES_PROVIDER=prov-b\nPROV_B_TOKEN=sk-b\n");
+    const dead_run = try case.run(&keys, &.{ "-p", "hi", "--model", "b-model" });
+    errdefer std.debug.print("dead exit {d}; stderr:\n{s}\n", .{ dead_run.exit_code, dead_run.stderr });
+    try testing.expectEqual(@as(i32, 2), dead_run.exit_code);
+    try expectContains(dead_run.stderr, "--provider <id> --model <id>");
+    try testing.expectEqual(@as(usize, 1), mocks.total());
+
+    const no_global_cfg = try presetConfig(a, &mocks, stored_default_of_c ++ no_global_default);
+    try case.write("state/config.json", no_global_cfg);
+    const off_run = try case.run(&keys, &.{ "-p", "hi", "--model", "c-model" });
+    try testing.expectEqual(@as(i32, 2), off_run.exit_code);
+    try expectContains(off_run.stderr, "global_default");
+    try testing.expectEqual(@as(usize, 1), mocks.total());
+}

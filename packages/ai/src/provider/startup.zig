@@ -36,6 +36,7 @@ pub const StartupRequest = struct {
     /// Explicit `--base-url`; validated against the profile/route policy.
     base_url: ?[]const u8 = null,
     key_region: ?[]const u8 = null,
+    require_listed_model: bool = false,
 };
 
 pub const StartupRoute = struct {
@@ -94,6 +95,11 @@ pub const Failure = union(enum) {
     unsupported_protocol: []const u8,
     /// A stored selection no longer resolves against the current catalog.
     unresolved_selection: selection_mod.SelectionTarget,
+    incompatible_model: struct {
+        provider_id: Slug,
+        channel_id: ?Slug,
+        model: []const u8,
+    },
     model_unchosen: Slug,
     no_route,
 
@@ -150,18 +156,37 @@ pub const Failure = union(enum) {
                 .pinned_offer => |pin| std.fmt.allocPrint(
                     allocator,
                     "the stored selection pins offer {s}, which the current catalog does not " ++
-                        "offer; pass --provider/--model to choose another route, or clear " ++
+                        "offer; pass --provider <id> --model <id> to choose another route, or clear " ++
                         "\"global_selection\" in <state root>/config.json",
                     .{&pin.offer_id.render()},
                 ),
                 .auto_route => |route| std.fmt.allocPrint(
                     allocator,
                     "the stored selection '{s}' matches no route the current catalog allows; " ++
-                        "pass --provider/--model to choose another route, or clear " ++
+                        "pass --provider <id> --model <id> to choose another route, or clear " ++
                         "\"global_selection\" in <state root>/config.json",
                     .{route.selector.slice()},
                 ),
             },
+            .incompatible_model => |info| if (info.channel_id) |ch|
+                if (!ch.eqlText("default"))
+                    std.fmt.allocPrint(
+                        allocator,
+                        "model '{s}' is not available on the stored default route ({s}/{s}); pass --provider <id> --model {s} to choose another route, or choose a model with /model",
+                        .{ info.model, info.provider_id.slice(), ch.slice(), info.model },
+                    )
+                else
+                    std.fmt.allocPrint(
+                        allocator,
+                        "model '{s}' is not available on the stored default route ({s}); pass --provider <id> --model {s} to choose another route, or choose a model with /model",
+                        .{ info.model, info.provider_id.slice(), info.model },
+                    )
+            else
+                std.fmt.allocPrint(
+                    allocator,
+                    "model '{s}' is not available on the stored default route ({s}); pass --provider <id> --model {s} to choose another route, or choose a model with /model",
+                    .{ info.model, info.provider_id.slice(), info.model },
+                ),
             .model_unchosen => |provider| std.fmt.allocPrint(
                 allocator,
                 "no model is chosen for {s} and its model list is not available; pass --model or choose one with /model",
@@ -295,6 +320,13 @@ pub fn resolve(
             }
             if (metaskMessagesOffer(&catalog, profile, model, channel_filter)) |chosen| return ownOrFail(allocator, &catalog, profile, chosen, false);
             return .{ .failure = .{ .ambiguous_model = ambiguity } };
+        }
+        if (request.require_listed_model) {
+            return .{ .failure = .{ .incompatible_model = .{
+                .provider_id = profile.id,
+                .channel_id = channel_filter orelse if (default_channel) |descriptor| descriptor.id else null,
+                .model = model,
+            } } };
         }
         // Unlisted model: keep the user's exact string on a declared channel.
         const base = baseOffer(&catalog, default_channel, channel_filter) orelse
@@ -1098,4 +1130,35 @@ test "a relay's OpenAI channel searches through the Messages channel on its own 
     defer route.deinit();
     try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", route.endpoint_url);
     try std.testing.expect(route.web_search_url == null);
+}
+
+test "require_listed_model refuses models outside the provider or channel and suggests --provider <id> --model <id>" {
+    const a = std.testing.allocator;
+    var registry = try ProviderRegistry.initWithBuiltins(a);
+    defer registry.deinit();
+
+    const ok = try resolve(a, &registry, .{
+        .provider = "zai-coding-plan",
+        .channel = "global-openai",
+        .model = "glm-5.3-flash",
+        .require_listed_model = true,
+    });
+    var route = ok.route;
+    defer route.deinit();
+    try std.testing.expectEqualStrings("global-openai", route.channel_id.slice());
+    try std.testing.expectEqualStrings("glm-5.3-flash", route.request_model_id);
+
+    const bad = try resolve(a, &registry, .{
+        .provider = "zai-coding-plan",
+        .channel = "global-openai",
+        .model = "gpt-6.1-sol",
+        .require_listed_model = true,
+    });
+    try std.testing.expect(bad == .failure);
+    try std.testing.expect(bad.failure == .incompatible_model);
+    const msg = try bad.failure.message(a);
+    defer a.free(msg);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "gpt-6.1-sol") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "zai-coding-plan/global-openai") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "--provider <id> --model gpt-6.1-sol") != null);
 }

@@ -521,3 +521,63 @@ fn replaced_earlier_image_notices_localize_only_in_chinese() {
         near_miss
     );
 }
+
+#[test]
+fn oversized_assistant_reply_truncation_notices_match_zig_and_localize_only_in_chinese() {
+    let agent_loop = repo_file("packages/coding/src/core/agent_loop.zig");
+    let template = "Truncated oversized assistant reply ({d} of {d} bytes omitted) to fit the context window; full reply saved to {s}/tool-results/sha256/{s}.blob (artifact_id: sha256:{s}).";
+    assert_eq!(
+        agent_loop.matches(&format!("\"{template}\"")).count(),
+        1,
+        "agent_loop.zig changed oversized assistant reply notification template"
+    );
+
+    let sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0fedcba9876543210";
+    for root in [
+        "/tmp/ws/sessions/000001a2d4c1c3",
+        "/tmp/dir (artifact_id: fake) to fit/sess",
+    ] {
+        let msg = fill_zig_template(template, &["1998848", "2097152", root, sha, sha]);
+        let expected_path = format!("{root}/tool-results/sha256/{sha}.blob");
+        let expected_artifact = format!("artifact_id: sha256:{sha}");
+
+        let en = l10n::with(Lang::En, || emit_notification(&msg));
+        assert_eq!(en, msg);
+
+        let zh = l10n::with(Lang::ZhCn, || emit_notification(&msg));
+        assert_ne!(zh, msg, "zh-CN fell back to English for {msg:?}");
+        assert!(zh.chars().any(is_han), "zh-CN missing Chinese: {zh:?}");
+        assert!(
+            !zh.contains("Truncated oversized assistant reply"),
+            "English lead left untranslated in {zh:?}"
+        );
+        assert!(zh.contains("1998848"), "omitted bytes lost in {zh:?}");
+        assert!(zh.contains("2097152"), "total bytes lost in {zh:?}");
+        assert!(zh.contains(&expected_path), "blob path lost in {zh:?}");
+        assert!(
+            zh.contains(&expected_artifact),
+            "artifact_id lost in {zh:?}"
+        );
+        assert_eq!(
+            zh,
+            format!(
+                "回复太长，为放进上下文已截短（共 2097152 字节，已截去 1998848 字节）；完整回复已保存在 {expected_path}（{expected_artifact}）。"
+            )
+        );
+    }
+
+    for near_miss in [
+        format!(
+            "Truncated oversized assistant reply (abc of 2097152 bytes omitted) to fit the context window; full reply saved to /tmp/s/tool-results/sha256/{sha}.blob (artifact_id: sha256:{sha})."
+        ),
+        "Truncated oversized assistant reply (100 of 200 bytes omitted) to fit the context window; full reply saved to /tmp/s/tool-results/sha256/short.blob (artifact_id: sha256:short).".to_string(),
+        format!(
+            "Truncated oversized assistant reply (100 of 200 bytes omitted) to fit the context window; full reply saved to /tmp/s/other/{sha}.blob (artifact_id: sha256:{sha})."
+        ),
+    ] {
+        assert_eq!(
+            l10n::with(Lang::ZhCn, || emit_notification(&near_miss)),
+            near_miss
+        );
+    }
+}

@@ -174,7 +174,11 @@ same events `metacodes` prints—including `wait_notice` (`seq`, `active`,
 `delay_ms`, `next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`,
 `reason`), and `retry_attempt` (`attempt`, `max`,
 `outage_elapsed_ms`, `reason`; connection retries and same-turn mid-stream
-re-issues count their attempts separately from `1`)—ending with the single `result` event;
+re-issues count their attempts separately from `1`; all three share one
+awake-clock `outage_elapsed_ms` origin: connect start for
+`connection_failed`/`dns_failed`/`tls_failed`, disconnect detection for
+`stream_interrupted`, reset on recovery and `0` for non-outage reasons)—ending
+with the single `result` event;
 diagnostics go to stderr. With `-p` or `-p --json` (without `--stream-json`),
 waiting for response headers (20s, then every 1m) or new body content (60s,
 then every 1m) writes plain non-spinning lines (`Still waiting for a response · <elapsed>`

@@ -158,3 +158,111 @@ test "workspace root: 目录还在 → 不动任何东西(字符串指针、syst
     try std.testing.expect(app.cwdAbs().ptr == before_ptr);
     try std.testing.expect(app.system_prompt.?.ptr == prompt_before.?.ptr);
 }
+
+test "workspace root and permissions: non-repo subdirectory skips parent resources and repo subdirectory keeps acceptEdits bounded to cwd" {
+    const a = std.testing.allocator;
+    const pfs = @import("platform").fs;
+    const Decision = core.permission.PermissionResult;
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var raw_buf: [512]u8 = undefined;
+    const raw_root = core.util_fs.testing.uniqueDir(&raw_buf, "cc-zig-app-reporoot");
+    defer core.util_fs.testing.rmrfBestEffort(raw_root);
+    try core.util_fs.mkdirParents(raw_root);
+
+    var real_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const real_root_z = pfs.finalPath(raw_root.ptr, &real_buf) orelse return error.TestSetupFailed;
+    const real_root = std.mem.span(real_root_z);
+
+    const home_z = try std.fs.path.joinZ(arena, &.{ real_root, "home" });
+    const codex_z = try std.fs.path.joinZ(arena, &.{ real_root, "home", ".codex" });
+    const plain_settings_dir = try std.fs.path.join(arena, &.{ real_root, "plain", ".claude" });
+    const plain_skill_dir = try std.fs.path.join(arena, &.{ real_root, "plain", ".claude", "skills", "upperskill" });
+    const plain_agent_dir = try std.fs.path.join(arena, &.{ real_root, "plain", ".claude", "agents" });
+    const plain_sub_c_git = try std.fs.path.join(arena, &.{ real_root, "plain", "sub", "C", ".git" });
+    const plain_sub_z = try std.fs.path.joinZ(arena, &.{ real_root, "plain", "sub" });
+    const repo_git = try std.fs.path.join(arena, &.{ real_root, "repo", ".git" });
+    const repo_sub_z = try std.fs.path.joinZ(arena, &.{ real_root, "repo", "sub" });
+    for ([_][]const u8{ home_z, codex_z, plain_settings_dir, plain_skill_dir, plain_agent_dir, plain_sub_c_git, repo_git, repo_sub_z }) |dir| {
+        try core.util_fs.mkdirParents(dir);
+    }
+
+    const settings_path = try std.fs.path.joinZ(arena, &.{ plain_settings_dir, "settings.json" });
+    {
+        const fd = pfs.open(settings_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (fd < 0) return error.TestSetupFailed;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, "{\"permissions\":{\"allow\":[\"Write(/**)\"]},\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"exit 2\"}]}]}}");
+    }
+    const skill_path = try std.fs.path.joinZ(arena, &.{ plain_skill_dir, "SKILL.md" });
+    {
+        const fd = pfs.open(skill_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (fd < 0) return error.TestSetupFailed;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, "---\nname: upperskill\ndescription: upper\n---\nUpper\n");
+    }
+    const agent_path = try std.fs.path.joinZ(arena, &.{ plain_agent_dir, "upper.md" });
+    {
+        const fd = pfs.open(agent_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (fd < 0) return error.TestSetupFailed;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, "---\nname: upperagent\ndescription: upper\n---\nUpper\n");
+    }
+
+    var saved_cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const saved_cwd = pfs.getCwd(&saved_cwd_buf) orelse return error.TestSetupFailed;
+    const saved_cwd_z = try a.dupeZ(u8, saved_cwd);
+    defer a.free(saved_cwd_z);
+    if (pfs.chdir(plain_sub_z.ptr) != 0) return error.TestSetupFailed;
+    defer _ = pfs.chdir(saved_cwd_z.ptr);
+
+    var home_guard = try EnvGuard.set(a, "HOME", home_z.ptr);
+    defer home_guard.restore();
+    var codex_guard = try EnvGuard.set(a, "CODEX_HOME", codex_z.ptr);
+    defer codex_guard.restore();
+    var probe_guard = try EnvGuard.set(a, "METACODES_NO_PROBE", "1");
+    defer probe_guard.restore();
+    var kg_guard = try EnvGuard.set(a, "METACODES_KG_AUTOSTART", "0");
+    defer kg_guard.restore();
+
+    const argv = [_][*:0]const u8{ "metacodes", "--permission", "acceptEdits" };
+    const config = cli_args.parse(&argv, arena);
+    try std.testing.expect(config.parse_error == null);
+    var io_rt = @import("platform").signal.threadedIo(arena, .{});
+    defer io_rt.deinit();
+    const app = try App.init(arena, io_rt.io(), config, "test-key");
+    defer app.deinit();
+
+    try std.testing.expect(app.project_dir == null);
+    try std.testing.expect(app.hooks == null);
+    try std.testing.expect(app.skills.find("upperskill") == null);
+    try std.testing.expect(app.agents.find("upperagent") == null);
+    try std.testing.expectEqualStrings(plain_sub_z, app.permission_ctx.match_ctx.project_root);
+
+    const plain_outside = try std.fs.path.join(arena, &.{ real_root, "plain", "outside.txt" });
+    const plain_outside_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = plain_outside, .content = "x" }, .{});
+    try std.testing.expectEqual(Decision.ask, core.permission.checkPermission(&app.permission_ctx, "Write", plain_outside_args));
+
+    if (pfs.chdir(repo_sub_z.ptr) != 0) return error.TestSetupFailed;
+    const gone = try std.fs.path.join(arena, &.{ real_root, "vanished-one" });
+    try plantRoot(app, gone);
+
+    const refreshed_to_repo = app.refreshWorkspaceRoot();
+    try std.testing.expect(refreshed_to_repo == .renamed);
+    const repo_expected = try std.fs.path.join(arena, &.{ real_root, "repo" });
+    const got_repo_dir = app.project_dir orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(repo_expected, got_repo_dir);
+    try std.testing.expectEqualStrings(repo_expected, app.permission_ctx.match_ctx.project_root);
+    try std.testing.expectEqualStrings(repo_sub_z, app.permission_ctx.match_ctx.cwd);
+
+    const repo_inside = try std.fs.path.join(arena, &.{ real_root, "repo", "sub", "inside.txt" });
+    const repo_inside_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = repo_inside, .content = "x" }, .{});
+    try std.testing.expectEqual(Decision.allow, core.permission.checkPermission(&app.permission_ctx, "Write", repo_inside_args));
+
+    const repo_sibling = try std.fs.path.join(arena, &.{ real_root, "repo", "sibling.txt" });
+    const repo_sibling_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = repo_sibling, .content = "x" }, .{});
+    try std.testing.expectEqual(Decision.ask, core.permission.checkPermission(&app.permission_ctx, "Write", repo_sibling_args));
+}

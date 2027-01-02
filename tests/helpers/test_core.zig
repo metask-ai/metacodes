@@ -46,6 +46,7 @@ pub const util_path = @import("metacodes-internal").util.path;
 pub const conversation = @import("metacodes-internal").core.conversation;
 pub const message = @import("metacodes-internal").core.message;
 pub const compact_summary = @import("metacodes-internal").core.compact_summary;
+pub const compaction_control = @import("metacodes-internal").core.compaction_control;
 pub const agent_loop = @import("metacodes-internal").core.agent_loop;
 pub const request_gate = @import("metacodes-internal").core.request_gate;
 pub const harnessmm = @import("metacodes-internal").core.harnessmm;

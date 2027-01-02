@@ -46399,3 +46399,275 @@ test "L2 transcript: list_sessions marks diverged sessions across project and al
         try std.testing.expectEqual(false, item.object.get("diverged").?.bool);
     }
 }
+
+test "L2 transcript: oversized assistant reply spills to CAS during RunCompaction and follows prepare_yield, import_session copy, and delete_session" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const root = try transcriptWorkspace(&fixture);
+    const sid = core.session_id.gen();
+    const session_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, sid);
+
+    const middle_sentinel = "ABI_OVERSIZED_REPLY_MIDDLE_SENTINEL_991";
+    const tail_sentinel = "ABI_OVERSIZED_REPLY_TAIL_SENTINEL_992";
+    const huge = try arena.alloc(u8, 2 * 1024 * 1024 + 4096);
+    @memset(huge, 'm');
+    @memcpy(huge[1024 * 1024 .. 1024 * 1024 + middle_sentinel.len], middle_sentinel);
+    @memcpy(huge[huge.len - tail_sentinel.len ..], tail_sentinel);
+    const expected_sha = core.tool_result_artifact.sha256Hex(huge);
+
+    const huge_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_huge\",\"role\":\"assistant\",\"model\":\"test-model\",\"usage\":{{\"input_tokens\":12,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{s}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":520000}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{huge},
+    );
+
+    const read_copied_sse = try toolUseSse(
+        arena,
+        "toolu_read_copied",
+        "ReadArtifact",
+        try std.fmt.allocPrint(
+            arena,
+            "{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":{d},\\\"limit\\\":128}}",
+            .{ &expected_sha, @as(usize, 1024 * 1024) },
+        ),
+    );
+
+    var server = try harness.MockServer.startCassette(&.{
+        huge_sse,
+        FINAL_SSE,
+        read_copied_sse,
+        FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("ReadArtifact")};
+    var rt_cfg = std.mem.zeroes(wire.RuntimeConfigV1);
+    rt_cfg.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    rt_cfg.builtin_tools = &tools;
+    rt_cfg.builtin_tool_count = tools.len;
+    var rt: ?*wire.RuntimeHandle = null;
+    var rt_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&rt_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&rt_cfg, null, &rt, &rt_diag));
+    defer _ = fixture.api.runtime().destroy()(rt, &rt_diag);
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        try openTranscriptSessionWithIds(&fixture, rt.?, url, root, 1, "", sid.asSlice(), &tools, &session),
+    );
+
+    var run_opts = std.mem.zeroes(wire.RunOptionsV1);
+    run_opts.struct_size = @sizeOf(wire.RunOptionsV1);
+    run_opts.max_turns = 2;
+    var run_res = std.mem.zeroes(wire.RunResultV1);
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, 1, sdk.bytesView("produce full report"), &run_opts, &run_res, &diag));
+    try std.testing.expectEqual(wire.STOP_END_TURN, run_res.stop_reason_code);
+
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, 2, sdk.bytesView("continue after oversized report"), &run_opts, &run_res, &diag));
+    try std.testing.expectEqual(wire.STOP_END_TURN, run_res.stop_reason_code);
+
+    const source_blob_path = try std.fmt.allocPrint(arena, "{s}/tool-results/sha256/{s}.blob", .{ session_dir, &expected_sha });
+    const source_blob = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, source_blob_path, arena, .limited(4 * 1024 * 1024));
+    try std.testing.expectEqualStrings(huge, source_blob);
+
+    var yield_out = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&yield_out);
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        fixture.api.sessionControl().handoff().?(session, sdk.bytesView("{\"action\":\"prepare_yield\",\"request_id\":null}"), &yield_out, &diag),
+    );
+    const yield_obj = try expectProviderOk(&fixture, .{
+        .code = wire.STATUS_OK,
+        .json = try fixture.take(&yield_out),
+        .diagnostic = "",
+    });
+    try std.testing.expect(yield_obj.get("ready").?.bool);
+    const yielded_content_id = yield_obj.get("content_id").?.string;
+
+    const read_req = try std.json.Stringify.valueAlloc(arena, .{ .cwd = root, .session_id = sid.asSlice() }, .{});
+    const read_page = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), read_req));
+    try std.testing.expectEqualStrings(yielded_content_id, read_page.get("content_id").?.string);
+    try std.testing.expect(pathExists(source_blob_path));
+
+    destroyTranscriptSession(&fixture, &session);
+
+    const transcript_path = try std.fs.path.join(arena, &.{ session_dir, "transcript.jsonl" });
+    const import_req = try std.json.Stringify.valueAlloc(arena, .{
+        .cwd = root,
+        .source = "metacodes",
+        .path = transcript_path,
+    }, .{});
+    const imported = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), import_req));
+    const copied_id_str = imported.get("session_id").?.string;
+    const tr_counts = imported.get("tool_results").?.object;
+    try std.testing.expectEqual(@as(i64, 1), tr_counts.get("referenced").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), tr_counts.get("copied").?.integer);
+
+    const copied_sid = core.session_id.SessionId.fromSlice(copied_id_str).?;
+    const copied_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, copied_sid);
+    const copied_blob_path = try std.fmt.allocPrint(arena, "{s}/tool-results/sha256/{s}.blob", .{ copied_dir, &expected_sha });
+    const copied_blob = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, copied_blob_path, arena, .limited(4 * 1024 * 1024));
+    try std.testing.expectEqualStrings(huge, copied_blob);
+
+    const delete_req = try std.json.Stringify.valueAlloc(arena, .{ .cwd = root, .session_id = sid.asSlice() }, .{});
+    _ = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().deleteSession(), delete_req));
+    try std.testing.expect(!pathExists(session_dir));
+    try std.testing.expect(!pathExists(source_blob_path));
+    try std.testing.expect(pathExists(copied_blob_path));
+
+    var copied_session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &copied_session);
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        try openTranscriptSessionWithTools(&fixture, rt.?, url, root, 1, copied_id_str, &tools, &copied_session),
+    );
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(copied_session, 1, sdk.bytesView("read middle from copied session"), &run_opts, &run_res, &diag));
+    try std.testing.expectEqual(wire.STOP_END_TURN, run_res.stop_reason_code);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 3), middle_sentinel) != null);
+}
+
+test "L2 transcript: RunCompaction summarizes older history and spills an oversized reply in a single durable budget transaction" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const root = try transcriptWorkspace(&fixture);
+    const sid = core.session_id.gen();
+    const session_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, sid);
+
+    const tiny_path = try std.fs.path.join(arena, &.{ root, "tiny.txt" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = tiny_path, .data = "ok\n" });
+
+    const oversized_300k = try arena.alloc(u8, 300 * 1024);
+    @memset(oversized_300k, 'Q');
+    const expected_sha = core.tool_result_artifact.sha256Hex(oversized_300k);
+
+    const oversized_and_tool_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_300k\",\"role\":\"assistant\",\"model\":\"claude-opus-4-8\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{s}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_tiny\",\"name\":\"Read\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{
+            oversized_300k,
+            std.json.fmt(try std.fmt.allocPrint(arena, "{{\"file_path\":{f}}}", .{std.json.fmt(tiny_path, .{})}), .{}),
+        },
+    );
+
+    const unmetered_ok =
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_ok\",\"role\":\"assistant\",\"model\":\"claude-opus-4-8\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    var server = try harness.MockServer.startCassette(&.{
+        unmetered_ok,
+        unmetered_ok,
+        unmetered_ok,
+        unmetered_ok,
+        oversized_and_tool_sse,
+        unmetered_ok,
+        unmetered_ok,
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var rt_cfg = std.mem.zeroes(wire.RuntimeConfigV1);
+    rt_cfg.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    rt_cfg.builtin_tools = &tools;
+    rt_cfg.builtin_tool_count = tools.len;
+    var rt: ?*wire.RuntimeHandle = null;
+    var rt_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&rt_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&rt_cfg, null, &rt, &rt_diag));
+    defer _ = fixture.api.runtime().destroy()(rt, &rt_diag);
+
+    const budget = wire.DurableBudgetProfileV1{
+        .struct_size = @sizeOf(wire.DurableBudgetProfileV1),
+        .reserved0 = 0,
+        .hard_bytes = 1024 * 1024,
+        .soft_bytes = 320 * 1024,
+        .input_cap_bytes = 128 * 1024,
+        .provider_request_cap_bytes = 1020 * 1024,
+        .provider_result_cap_bytes = 335 * 1024,
+        .tool_result_cap_bytes = 32 * 1024,
+        .mcp_result_cap_bytes = 32 * 1024,
+        .audit_reserve_bytes = 4 * 1024,
+        .terminal_reserve_bytes = 2 * 1024,
+        .reserved = [_]u64{0} ** 4,
+    };
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    host_config.durable_budget = &budget;
+    var config = sessionCreateConfig(&host_config, "claude-opus-4-8");
+    config.persist_transcript = 1;
+    config.new_session_id = sdk.bytesView(sid.asSlice());
+    var probe = AutoCompactProbe{};
+    const callbacks = eventCallbacks(&probe, AutoCompactProbe.event);
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(rt.?, &config, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    const chunk_75k = try arena.alloc(u8, 75 * 1024);
+    @memset(chunk_75k, 'H');
+
+    var run_opts = std.mem.zeroes(wire.RunOptionsV1);
+    run_opts.struct_size = @sizeOf(wire.RunOptionsV1);
+    run_opts.max_turns = 4;
+    var run_res = std.mem.zeroes(wire.RunResultV1);
+
+    for (1..5) |run_id| {
+        probe.run_id = run_id;
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, run_id, sdk.bytesView(chunk_75k), &run_opts, &run_res, &diag));
+        try std.testing.expectEqual(wire.STOP_END_TURN, run_res.stop_reason_code);
+    }
+    try std.testing.expect(run_res.durable_usage_bytes < budget.soft_bytes);
+
+    probe.run_id = 5;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, 5, sdk.bytesView("emit oversized report and read tiny"), &run_opts, &run_res, &diag));
+    try std.testing.expectEqual(wire.STOP_END_TURN, run_res.stop_reason_code);
+    try std.testing.expectEqual(wire.RUN_CHECKPOINT_NONE, run_res.checkpoint_outcome_code);
+    try std.testing.expect(run_res.durable_usage_bytes < budget.soft_bytes);
+    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 1), probe.auto_compacts);
+    const summary_req = server.requestAt(5) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, summary_req.body(), "Summarize this conversation for compaction") != null);
+
+    const blob_path = try std.fmt.allocPrint(arena, "{s}/tool-results/sha256/{s}.blob", .{ session_dir, &expected_sha });
+    const saved_blob = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, blob_path, arena, .limited(1024 * 1024));
+    try std.testing.expectEqualStrings(oversized_300k, saved_blob);
+}

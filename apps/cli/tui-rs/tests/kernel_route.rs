@@ -5047,18 +5047,40 @@ fn started_on_a_stored_default_the_gateway_drops_next(
     .to_string();
     let new_models = json!({
         "object": "list",
-        "data": [{
-            "id": "DeepSeek-V4.1-Flash-1214",
-            "display_name": "DeepSeek V4.1 Flash 1214",
-            "capabilities": {
-                "reasoning": {
-                    "supported": true,
-                    "translated": true,
-                    "efforts": ["low", "medium", "high"],
-                    "default_effort": "medium"
+        "data": [
+            {
+                "id": "DeepSeek-V4.1-Flash-1214",
+                "display_name": "DeepSeek V4.1 Flash 1214",
+                "capabilities": {
+                    "reasoning": {
+                        "supported": true,
+                        "translated": true,
+                        "efforts": ["low", "medium", "high"],
+                        "default_effort": "medium"
+                    }
+                }
+            },
+            {
+                "id": "glm-5",
+                "display_name": "GLM-5",
+                "capabilities": {
+                    "endpoints": {
+                        "messages": {"supported": true},
+                        "chat_completions": {"supported": false}
+                    }
+                }
+            },
+            {
+                "id": "glm-chat-only",
+                "display_name": "GLM Chat Only",
+                "capabilities": {
+                    "endpoints": {
+                        "messages": {"supported": false},
+                        "chat_completions": {"supported": true}
+                    }
                 }
             }
-        }]
+        ]
     })
     .to_string();
     let mut seed_boot = Boot::new();
@@ -5171,13 +5193,20 @@ fn a_named_model_keeps_a_retired_stored_default_unswitched_and_unwritten() {
         let auth_before = std::fs::read_to_string(&auth_path).expect("auth before");
         assert!(config_before.contains(&old_offer_id));
         let route_before = s.kernel().route_summary().expect("route before");
-        assert_eq!(route_before.model, "DeepSeek-V4.1-Flash-1017");
+        assert_eq!(route_before.model, "glm-5");
+        assert_eq!(route_before.effort, None);
+        assert_eq!(
+            s.kernel().start_model_source(),
+            Some(metacodes_tui::route::start::StartModelSource::Explicit {
+                model: "glm-5".into()
+            })
+        );
 
-        let mut state = ui_state_for_started(&mut s);
-        drive_retired_refresh(&mut s, &mut state);
-
-        let route_after = s.kernel().route_summary().expect("route after");
-        assert_eq!(route_after.model, "DeepSeek-V4.1-Flash-1017");
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/messages");
+        assert!(carries(&head, "tok-session-8888"), "{head:?}");
+        assert_eq!(body["model"], "glm-5");
+        assert!(body.get("reasoning_effort").is_none());
         assert_eq!(
             std::fs::read_to_string(&config_path).expect("config after"),
             config_before
@@ -5186,13 +5215,55 @@ fn a_named_model_keeps_a_retired_stored_default_unswitched_and_unwritten() {
             std::fs::read_to_string(&auth_path).expect("auth after"),
             auth_before
         );
-        let notices = transcript_texts(&state)
-            .iter()
-            .filter(|text| text.contains("DeepSeek-V4.1-Flash-1017 is retired. Use /model"))
-            .count();
-        assert_eq!(notices, 1);
-        let (_head, body) = s.first_request();
-        assert_eq!(body["model"], "DeepSeek-V4.1-Flash-1017");
+    });
+}
+
+#[test]
+fn a_named_model_recalculates_protocol_and_endpoint_and_rejects_incompatible_model_unbound() {
+    locked(|| {
+        let (mut s, old_offer_id) =
+            started_on_a_stored_default_the_gateway_drops_next(Some("glm-chat-only"));
+        let config_path = s.boot.sandbox.state.join("config.json");
+        let config_before = std::fs::read_to_string(&config_path).expect("config before");
+        assert!(config_before.contains(&old_offer_id));
+        let route = s.kernel().route_summary().expect("chat route");
+        assert_eq!(route.model, "glm-chat-only");
+        assert_eq!(route.effort, None);
+        assert!(
+            route.endpoint.ends_with("/v1/chat/completions"),
+            "{}",
+            route.endpoint
+        );
+
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/chat/completions");
+        assert!(carries(&head, "tok-session-8888"), "{head:?}");
+        assert_eq!(body["model"], "glm-chat-only");
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("config after"),
+            config_before
+        );
+    });
+
+    locked(|| {
+        let (mut s, old_offer_id) =
+            started_on_a_stored_default_the_gateway_drops_next(Some("not-on-metask"));
+        let config_path = s.boot.sandbox.state.join("config.json");
+        let config_before = std::fs::read_to_string(&config_path).expect("config before");
+        assert!(config_before.contains(&old_offer_id));
+        assert!(s.kernel().route_summary().is_none());
+        let unbound = s.kernel().session_info().unbound.expect("unbound reminder");
+        assert!(unbound.contains("not-on-metask"), "{unbound}");
+        assert!(unbound.contains("/model"), "{unbound}");
+        assert!(
+            unbound.contains("--provider <id> --model not-on-metask"),
+            "{unbound}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("config after"),
+            config_before
+        );
     });
 }
 
