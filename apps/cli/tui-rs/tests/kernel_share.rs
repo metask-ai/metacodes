@@ -1555,9 +1555,10 @@ fn a_terminal_closed_during_a_reply_still_saves_the_turn() {
     let saved = || transcript_of(&session);
     say(&mut a, "second question");
     until(&mut a, "counting");
-    assert!(!saved().contains("second question"), "{}", saved());
+    assert!(!saved().contains("counting"), "{}", saved());
     close_like_a_terminal(&mut a);
     assert!(saved().contains("second question"), "{}", saved());
+    assert!(saved().contains("counting"), "{}", saved());
 }
 
 #[test]

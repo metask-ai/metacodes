@@ -1181,6 +1181,7 @@ fn resumeLoadFailure(err: anyerror) []const u8 {
     if (err == error.UnsupportedTranscriptFormat) return "saved session uses a newer format version than this build supports; upgrade before continuing";
     if (err == error.MetaTooLarge) return "saved session meta.json exceeds the 1 MiB safety limit and cannot be opened for writing";
     if (err == error.InvalidMeta) return "saved session meta.json is invalid or corrupted and cannot be opened for writing";
+    if (err == error.AccessDenied) return "permission denied while opening the saved session";
     if (err == error.NoSpace) return "not enough disk space; free some space and try again";
     if (err == error.NoParentDir) return "the session directory does not exist";
     return @errorName(err);
@@ -2342,4 +2343,10 @@ test "trimPickHint strips terminal picker advice when fullscreen is unavailable"
     try std.testing.expectEqualStrings(raw, trimPickHint(raw, true));
     const other = "error: --resume: no saved sessions in this directory.";
     try std.testing.expectEqualStrings(other, trimPickHint(other, false));
+}
+
+test "resumeLoadFailure explains permission denied when opening a saved session" {
+    const msg = resumeLoadFailure(error.AccessDenied);
+    try std.testing.expect(!std.mem.eql(u8, msg, "AccessDenied"));
+    try std.testing.expect(std.mem.indexOf(u8, msg, "permission denied") != null);
 }

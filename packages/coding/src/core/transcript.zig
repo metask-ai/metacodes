@@ -30,6 +30,8 @@ const platform_process = @import("platform").process;
 const msg_mod = @import("metacodes-kernel").message;
 const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const types = @import("metacodes-ai").types;
+const extractImageResult = @import("metacodes-ai").json.extractImageResult;
+const run_save = @import("run_save.zig");
 const util_json = @import("metacodes-base").util.json;
 const utf8 = @import("metacodes-base").util.utf8;
 const util_fs = @import("metacodes-base").util.fs;
@@ -899,12 +901,49 @@ pub const Writer = struct {
         self.flush_mutex.lock();
         defer self.flush_mutex.unlock();
         var taken_back = false;
-        const meta_error = self.flushImpl(conversation, &taken_back) catch |err| {
-            if (!taken_back) self.needs_repair = true;
-            log.warn("transcript", "flush failed: {s}", .{@errorName(err)});
-            return .{ .failed = classifyFlushError(err) };
-        };
+        const meta_error = self.flushImpl(conversation, .{}, &taken_back) catch |err|
+            return .{ .failed = self.noteFailedFlush(err, taken_back) };
         return if (meta_error) |err| .{ .meta_failed = err } else .written;
+    }
+
+    fn noteFailedFlush(self: *Writer, err: anyerror, taken_back: bool) FlushError {
+        if (!taken_back) self.needs_repair = true;
+        log.warn("transcript", "flush failed: {s}", .{@errorName(err)});
+        return classifyFlushError(err);
+    }
+
+    const RunFlush = enum { written, nothing_new, lock_busy, failed };
+
+    fn flushDuringRun(self: *Writer, conversation: *const Conversation, max_wait_ms: i64) RunFlush {
+        const deadline = util_time.nowMs() + max_wait_ms;
+        while (!self.flush_mutex.tryLock()) {
+            if (util_time.nowMs() >= deadline) return .lock_busy;
+            util_time.sleepMs(1);
+        }
+        defer self.flush_mutex.unlock();
+        if (!self.owesSave(conversation)) return .nothing_new;
+        var taken_back = false;
+        const meta_error = self.flushImpl(conversation, .{ .max_wait_ms = @max(0, deadline - util_time.nowMs()) }, &taken_back) catch |err| {
+            if (err == error.LockBusy) return .lock_busy;
+            _ = self.noteFailedFlush(err, taken_back);
+            return .failed;
+        };
+        return if (meta_error == null) .written else .failed;
+    }
+
+    fn owesSave(self: *const Writer, conversation: *const Conversation) bool {
+        return self.needs_repair or self.meta_owed or self.flushed_count != conversation.messages.items.len or
+            self.seen_shrink_epoch != conversation.shrink_epoch;
+    }
+
+    fn owesImage(self: *const Writer, conversation: *const Conversation) bool {
+        const messages = conversation.messages.items;
+        for (messages[@min(self.flushed_count, messages.len)..]) |m| for (m.blocks) |b| switch (b) {
+            .image => return true,
+            .tool_result => |result| if (extractImageResult(result.content) != null) return true,
+            else => {},
+        };
+        return false;
     }
 
     pub fn settleMeta(self: *Writer, conversation: *const Conversation) void {
@@ -931,14 +970,14 @@ pub const Writer = struct {
         return pfs.setSize(fd, size);
     }
 
-    fn flushImpl(self: *Writer, conversation: *const Conversation, taken_back: *bool) !?FlushError {
+    fn flushImpl(self: *Writer, conversation: *const Conversation, waits: file_lock.Options, taken_back: *bool) !?FlushError {
         const fields = metaFields(self.model, conversation);
         const pre_meta = try prepareMetaBytes(self.allocator, self.dir, fields, self.writer_product, false);
         self.allocator.free(pre_meta);
 
         var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const lock_path = try std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{self.dir});
-        var lock = try file_lock.acquire(lock_path, .{});
+        var lock = try file_lock.acquire(lock_path, waits);
         defer lock.release();
         defer if (self.fd != FD_UNSET) {
             _ = pfs.close(self.fd);
@@ -1973,6 +2012,32 @@ pub const CatchUp = struct {
     };
 };
 
+pub const RunSaves = struct {
+    writer: *Writer,
+    stopped: bool = false,
+
+    const LOCK_WAIT_MS: i64 = 300;
+
+    pub fn hook(self: *RunSaves) run_save.Hook {
+        return .{ .ctx = self, .saveFn = save };
+    }
+
+    fn save(raw: *anyopaque, conversation: *const Conversation, point: run_save.Point) void {
+        const self: *RunSaves = @ptrCast(@alignCast(raw));
+        if (self.stopped) return;
+        switch (point) {
+            .before_request => if (self.writer.owesImage(conversation)) return,
+            .request_accepted => if (!self.writer.owesImage(conversation)) return,
+            .before_tools => {},
+        }
+        switch (self.writer.flushDuringRun(conversation, LOCK_WAIT_MS)) {
+            .written, .nothing_new => {},
+            .lock_busy => log.info("transcript", "the session file is in use; this save is left to the next one", .{}),
+            .failed => self.stopped = true,
+        }
+    }
+};
+
 pub const Claim = struct {
     allocator: std.mem.Allocator,
     dir: []const u8,
@@ -2534,7 +2599,7 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{session_dir});
     const fd = openSessionFile(@ptrCast(path.ptr));
-    if (fd < 0) return error.OpenFailed;
+    if (fd < 0) return errnoOpenError();
     var source_open = true;
     defer {
         if (source_open) _ = pfs.close(fd);
@@ -7158,6 +7223,129 @@ test "a turn that did not fit on the disk is taken back whole, and the next save
     FullDisk.empty();
     try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
     try expectSavedWhole(&writer, &conv);
+}
+
+fn appendToolRound(conversation: *Conversation, id: []const u8, content: []const u8) !void {
+    var call = [_]msg_mod.Block{.{ .tool_use = .{ .id = id, .name = "Bash", .input = "{}" } }};
+    try conversation.append(try (msg_mod.Message{ .role = .assistant, .blocks = &call }).dupe(conversation.allocator));
+    var result = [_]msg_mod.Block{.{ .tool_result = .{ .tool_use_id = id, .content = content, .is_error = false } }};
+    try conversation.append(try (msg_mod.Message{ .role = .user, .blocks = &result }).dupe(conversation.allocator));
+}
+
+test "once the disk is full a run saves nothing more until it ends, and the next run saves as it goes" {
+    var rig: ContentRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    defer FullDisk.empty();
+    const conv = &rig.conversation;
+    var saves: RunSaves = .{ .writer = &rig.writer };
+    const hook = saves.hook();
+    try conv.appendText(.user, "plant a tree");
+    hook.save(conv, .before_request);
+    try expectSavedWhole(&rig.writer, conv);
+    const saved_as = rig.writer.contentId().?;
+    const lines = try readFileForTest(std.testing.allocator, rig.writer.dir, "transcript.jsonl");
+    defer std.testing.allocator.free(lines);
+
+    try appendToolRound(conv, "t1", "planted");
+    FullDisk.fill(10);
+    hook.save(conv, .before_tools);
+    try std.testing.expect(saves.stopped);
+    FullDisk.empty();
+    for (std.enums.values(run_save.Point)) |point| hook.save(conv, point);
+    const kept = try readFileForTest(std.testing.allocator, rig.writer.dir, "transcript.jsonl");
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings(lines, kept);
+    try std.testing.expect(saved_as.eql(rig.writer.contentId().?));
+    const before = try fileIdentity(std.testing.allocator, rig.writer.dir, "transcript.jsonl");
+    _ = try rig.flush();
+    try expectSavedWhole(&rig.writer, conv);
+    try std.testing.expectEqual(before.inode, (try fileIdentity(std.testing.allocator, rig.writer.dir, "transcript.jsonl")).inode);
+
+    var next: RunSaves = .{ .writer = &rig.writer };
+    try conv.appendText(.user, "and another");
+    next.hook().save(conv, .before_request);
+    try std.testing.expect(!next.stopped);
+    try expectSavedWhole(&rig.writer, conv);
+}
+
+test "a save during a run that finds the session file locked leaves the writer as it was, and the next one appends" {
+    const a = std.testing.allocator;
+    var rig: ContentRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const conv = &rig.conversation;
+    const writer = &rig.writer;
+    var saves: RunSaves = .{ .writer = writer };
+    const hook = saves.hook();
+    try conv.appendText(.user, "plant a tree");
+    hook.save(conv, .before_request);
+    const saved_as = writer.contentId().?;
+    const before = try fileIdentity(a, writer.dir, "transcript.jsonl");
+    try appendToolRound(conv, "t1", "planted");
+    {
+        const path = try std.fmt.allocPrint(a, "{s}/transcript.jsonl", .{writer.dir});
+        defer a.free(path);
+        var lock = try file_lock.acquire(path, .{});
+        defer lock.release();
+        const started = util_time.nowMs();
+        hook.save(conv, .before_tools);
+        const waited = util_time.nowMs() - started;
+        errdefer std.debug.print("waited {d} ms\n", .{waited});
+        try std.testing.expect(waited >= RunSaves.LOCK_WAIT_MS - 50 and waited < 5_000);
+        try std.testing.expect(!saves.stopped and !writer.needs_repair and !writer.meta_owed);
+        try std.testing.expectEqual(@as(usize, 1), writer.flushed_count);
+        try std.testing.expect(saved_as.eql(writer.contentId().?));
+        try std.testing.expectEqual(before, try fileIdentity(a, writer.dir, "transcript.jsonl"));
+        try std.testing.expectError(error.OpenFailed, readFileForTest(a, writer.dir, "meta.json.tmp"));
+    }
+    try appendToolRound(conv, "t2", "watered");
+    hook.save(conv, .before_request);
+    try std.testing.expectEqual(before.inode, (try fileIdentity(a, writer.dir, "transcript.jsonl")).inode);
+    try expectSavedWhole(writer, conv);
+}
+
+test "a save during a run waits no longer for a writer that is busy with the session's title" {
+    var rig: ContentRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.conversation.appendText(.user, "plant a tree");
+    rig.writer.flush_mutex.lock();
+    const outcome = rig.writer.flushDuringRun(&rig.conversation, 20);
+    rig.writer.flush_mutex.unlock();
+    try std.testing.expectEqual(Writer.RunFlush.lock_busy, outcome);
+    try std.testing.expectEqual(Writer.RunFlush.written, rig.writer.flushDuringRun(&rig.conversation, 20));
+    try std.testing.expectEqual(Writer.RunFlush.nothing_new, rig.writer.flushDuringRun(&rig.conversation, 20));
+    try expectSavedWhole(&rig.writer, &rig.conversation);
+}
+
+test "a picture that no accepted request has carried is not saved during a run, whether the user or a tool gave it" {
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const from_tool = "{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"" ++ png ++ "\"}";
+    try std.testing.expect(extractImageResult(from_tool) != null);
+    for ([_]bool{ false, true }) |by_tool| {
+        errdefer std.debug.print("by a tool: {}\n", .{by_tool});
+        var rig: ContentRig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const conv = &rig.conversation;
+        var saves: RunSaves = .{ .writer = &rig.writer };
+        const hook = saves.hook();
+        if (by_tool) {
+            try conv.appendText(.user, "look at the tree");
+            try appendToolRound(conv, "t1", from_tool);
+        } else try conv.appendUserParts(&.{ .{ .text = "look at the tree" }, .{ .image = .{ .media_type = "image/png", .data = png } } });
+        hook.save(conv, .before_request);
+        try std.testing.expectEqual(@as(usize, 0), rig.writer.flushed_count);
+        conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+        hook.save(conv, .request_accepted);
+        try expectSavedWhole(&rig.writer, conv);
+        var reopened = Conversation.init(std.testing.allocator);
+        defer reopened.deinit();
+        try loadTranscript(&reopened, rig.writer.dir, std.testing.allocator);
+        try std.testing.expect(reopened.messages.items[conv.messages.items.len - 1].delivered);
+        try std.testing.expectEqual(@as(usize, 0), reopened.nonTrimmableImageBytes());
+    }
 }
 
 test "a turn whose meta.json cannot be replaced stays in the conversation, and the next save only brings meta.json up to date" {

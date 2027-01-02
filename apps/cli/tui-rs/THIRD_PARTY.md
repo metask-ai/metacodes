@@ -89,14 +89,20 @@ and `examples/README.md`, plus these patches:
   `a_longer_lone_esc_wait_joins_a_slow_split_arrow_and_still_flushes_after_expiry`
   in `mio.rs` and `a_slow_ssh_split_left_arrow_keeps_the_viewer_and_moves_the_cursor`
   in `tests/terminal_e2e.rs`.
-- `src/event/source/unix/mio.rs` (`PASTE_START`, `in_bracketed_paste`): while
-  buffering an incomplete bracketed paste (`ESC[200~` without `ESC[201~`), the
-  `TTY_TOKEN` read loop breaks back to `Poll::poll` once `FIONREAD`
-  (`!input_waiting()`) reports no queued bytes, because the terminal fd is
-  blocking. That lets `try_read` honor its timeout and keeps other poll tokens
-  such as `SIGNAL_TOKEN` (`SIGWINCH` resize) responsive without prematurely
-  flushing slow multi-chunk pastes. Covered by the bracketed-paste tests in
-  `mio.rs`.
+- `src/event/source/unix/mio.rs` (`PASTE_START`, `in_bracketed_paste`,
+  `is_standalone_ctrl_c`, `advance_chunk`): while buffering an incomplete
+  bracketed paste (`ESC[200~` without `ESC[201~`), the `TTY_TOKEN` read loop
+  breaks back to `Poll::poll` once `FIONREAD` (`!input_waiting()`) reports no
+  queued bytes, because the terminal fd is blocking. That lets `try_read`
+  honor its timeout and keeps other poll tokens such as `SIGNAL_TOKEN`
+  (`SIGWINCH` resize) responsive without prematurely flushing slow multi-chunk
+  pastes. If an unclosed paste never receives `ESC[201~`, a standalone Ctrl+C
+  read (`0x03`, Kitty `CSI u`, or xterm `modifyOtherKeys` Ctrl+C press) arriving
+  as the first read of a poll wakeup with no queued bytes discards the broken
+  paste buffer and emits Ctrl+C immediately without any idle timeout, while
+  pastes containing `0x03` or standalone non-Ctrl+C chunks remain intact.
+  Covered by the bracketed-paste tests in `mio.rs` and
+  `ctrl_c_breaks_out_of_unclosed_bracketed_paste` in `tests/terminal_e2e.rs`.
 - `src/event/sys/windows/parse.rs`, `parse_key_event_record`: an Alt code,
   a `VK_MENU` release whose `uChar` holds a character, is reported as a
   press of that character. ConPTY delivers a character that is not on the

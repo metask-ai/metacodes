@@ -57,6 +57,8 @@ const Run = struct {
     }
 };
 
+const TOOLS = [_]wire.BytesViewV1{ sdk.bytesView("Bash"), sdk.bytesView("Read"), sdk.bytesView("Agent") };
+
 const Hosted = struct {
     api: sdk.Api,
     runtime: *wire.RuntimeHandle,
@@ -165,11 +167,15 @@ const Peer = struct {
         host_config.base_url = sdk.bytesView(request.base_url);
         host_config.workspace_root = sdk.bytesView(request.workspace);
         host_config.workspace_home = sdk.bytesView(request.home);
+        if (request.roots.tools) {
+            host_config.allowed_tools = &TOOLS;
+            host_config.allowed_tool_count = TOOLS.len;
+        }
         var config = std.mem.zeroes(wire.SessionCreateConfigV1);
         config.struct_size = @sizeOf(wire.SessionCreateConfigV1);
         config.host = &host_config;
         config.sync_gate_code = if (request.sync_gate) wire.SYNC_GATE_ON else wire.SYNC_GATE_OFF;
-        config.model = sdk.bytesView("test-model");
+        config.model = sdk.bytesView(request.model);
         config.persist_transcript = 1;
         switch (request.session) {
             .new => |id| config.new_session_id = sdk.bytesView(id),
@@ -202,6 +208,10 @@ const Peer = struct {
         var config = std.mem.zeroes(wire.RuntimeConfigV1);
         config.struct_size = @sizeOf(wire.RuntimeConfigV1);
         config.settings = &settings;
+        if (roots.tools) {
+            config.builtin_tools = &TOOLS;
+            config.builtin_tool_count = TOOLS.len;
+        }
         var runtime: ?*wire.RuntimeHandle = null;
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer api.bufferRelease()(&diagnostic);

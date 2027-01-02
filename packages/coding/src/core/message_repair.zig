@@ -374,7 +374,7 @@ fn balanceBrackets(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
 // ============================================================================
 
 /// 无结果 tool_use 的占位结果内容(static;借用语义永不 free)。
-const MISSING_RESULT_STUB = "[tool_use had no result — omitted to keep the conversation valid]";
+const MISSING_RESULT_STUB = "No result was recorded for this tool call. It may have run completely, partly or not at all. Check the current state before you decide whether to run it again.";
 
 /// 发请求前对 ApiMessage 序列跑一遍规范化:剥孤儿 tool_result → 补缺失 tool_result → 合并连续
 /// 同角色。就地改写 list(维持 content 数组 owned、block 借用的内存契约)。幂等:已规范的序列不变。
@@ -789,6 +789,38 @@ test "normalizeApiMessages: 补桩按轮判定,后轮同 id 的结果不算前�
     try testing.expectEqual(types.MessageRole.user, list.items[1].role);
     try testing.expectEqualStrings(MISSING_RESULT_STUB, list.items[1].content[0].tool_result.content);
     try testing.expectEqualStrings("grep result", list.items[3].content[0].tool_result.content);
+}
+
+test "normalizeApiMessages: of parallel calls only the one without a result gets the note, and with every result there nothing changes" {
+    const a = testing.allocator;
+    for ([_]usize{ 1, 2 }) |answered| {
+        var list = std.ArrayList(types.ApiMessage).empty;
+        defer freeList(a, &list);
+        const calls = try a.alloc(types.ApiContent, 2);
+        calls[0] = .{ .tool_use = .{ .id = "c1", .name = "Bash", .input = "{}" } };
+        calls[1] = .{ .tool_use = .{ .id = "c2", .name = "Bash", .input = "{}" } };
+        try list.append(a, .{ .role = .assistant, .content = calls });
+        const results = try a.alloc(types.ApiContent, answered);
+        const ids = [_][]const u8{ "c1", "c2" };
+        for (results, ids[0..answered]) |*result, id| result.* = .{ .tool_result = .{ .tool_use_id = id, .content = "ran" } };
+        try list.append(a, .{ .role = .user, .content = results });
+
+        try normalizeApiMessages(a, &list);
+        var notes: usize = 0;
+        var ran: usize = 0;
+        for (list.items) |m| for (m.content) |c| if (c == .tool_result) {
+            if (std.mem.eql(u8, c.tool_result.content, MISSING_RESULT_STUB)) {
+                notes += 1;
+                try testing.expectEqualStrings("c2", c.tool_result.tool_use_id);
+            } else ran += 1;
+        };
+        try testing.expectEqual(2 - answered, notes);
+        try testing.expectEqual(answered, ran);
+        if (answered == 2) {
+            try testing.expectEqual(@as(usize, 2), list.items.len);
+            try testing.expectEqual(results.ptr, list.items[1].content.ptr);
+        }
+    }
 }
 
 test "normalizeApiMessages: 连续 user 合并" {

@@ -8,11 +8,15 @@ use metacodes_tui::app::Event;
 use metacodes_tui::app::gate::Timing;
 use metacodes_tui::app::load_failure::FailedStart;
 use metacodes_tui::app::load_failure::Problem;
+use metacodes_tui::app::load_failure::during_a_session;
+use metacodes_tui::app::load_failure::in_words;
 use metacodes_tui::app::run::RunOptions;
 use metacodes_tui::app::run::prepare_state;
 use metacodes_tui::app::sessions;
 use metacodes_tui::app::settings::CliPermissions;
 use metacodes_tui::app::startup::SuggestionGit;
+use metacodes_tui::kernel::share::refusal_detail;
+use metacodes_tui::kernel::share::split_denied;
 
 const FIRST: &str = "aaaa00000000000000000001";
 const SECOND: &str = "bbbb00000000000000000002";
@@ -217,4 +221,108 @@ fn engine_reasons_map_to_the_problem_they_name() {
     ] {
         assert_eq!(Problem::of(line), problem, "{line}");
     }
+}
+
+#[test]
+fn transcript_unreadable_access_denied_refusal_maps_to_permission_denied() {
+    let denied_json = serde_json::json!({
+        "error": "transcript_unreadable",
+        "session_id": SECOND,
+        "cause": "AccessDenied",
+    })
+    .to_string();
+    let detail = refusal_detail(
+        &denied_json,
+        "the saved session cannot be read: permission denied".into(),
+    );
+    assert_eq!(
+        split_denied(&detail),
+        (
+            "the saved session cannot be read: permission denied",
+            Some("")
+        )
+    );
+    let status_line = format!("CoreError: {detail}");
+    assert_eq!(
+        Problem::of(&status_line),
+        Some(Problem::Denied(
+            "no permission to read its saved files".into(),
+        ))
+    );
+    assert_eq!(
+        during_a_session("older notes", &status_line),
+        "Could not open 'older notes': no permission to read its saved files (CoreError: the saved session cannot be read: permission denied). You are still in the session you had open."
+    );
+
+    let other_json = serde_json::json!({
+        "error": "transcript_unreadable",
+        "session_id": SECOND,
+        "cause": "InvalidTranscript",
+    })
+    .to_string();
+    let other_detail = refusal_detail(&other_json, "the saved session cannot be read".into());
+    assert_eq!(other_detail, "the saved session cannot be read");
+    assert_eq!(Problem::of(&format!("CoreError: {other_detail}")), None);
+}
+
+#[test]
+fn opening_an_unreadable_session_by_id_shows_permission_denied_while_title_says_no_match() {
+    let denied_json = serde_json::json!({
+        "error": "transcript_unreadable",
+        "session_id": SECOND,
+        "cause": "AccessDenied",
+    })
+    .to_string();
+    let detail = refusal_detail(
+        &denied_json,
+        "the saved session cannot be read: permission denied".into(),
+    );
+    let told = format!("CoreError: {detail}");
+    let failed_by_id = FailedStart::Unresolved {
+        query: SECOND.into(),
+        detail: format!("error: --resume: {}", in_words(&told)),
+    };
+
+    let d_id = started_after(failed_by_id.clone(), true);
+    let shown_id = flat(&d_id);
+    assert!(
+        shown_id.contains(&format!(
+            "Could not open '{SECOND}': no permission to read its saved files: CoreError: the saved session cannot be read: permission denied."
+        )),
+        "{shown_id}"
+    );
+    assert!(!shown_id.contains("no session matching"), "{shown_id}");
+    assert!(!shown_id.contains("no saved sessions"), "{shown_id}");
+    assert!(!shown_id.contains("session_access_denied"), "{shown_id}");
+    assert!(
+        failed_by_id
+            .refusal()
+            .contains("no permission to read its saved files"),
+        "{}",
+        failed_by_id.refusal()
+    );
+
+    let failed_create = FailedStart::NotOpened {
+        id: SECOND.into(),
+        label: "older notes".into(),
+        detail: "core error: AccessDenied".into(),
+        status_line: "CoreError: core error: AccessDenied".into(),
+    };
+    let d_create = started_after(failed_create, true);
+    let shown_create = flat(&d_create);
+    assert!(
+        shown_create.contains(
+            "Could not open 'older notes': no permission to read or write its saved files (core error: AccessDenied)."
+        ),
+        "{shown_create}"
+    );
+
+    let d_title = started_after(unresolved("saved question"), true);
+    let shown_title = flat(&d_title);
+    assert!(
+        shown_title.contains(
+            "Could not open 'saved question': no session matching 'saved question' (2 sessions in this directory)."
+        ),
+        "{shown_title}"
+    );
 }

@@ -1417,7 +1417,7 @@ test "L2 session_migrate: next startup cleans SIGKILL-leftover empty target dir 
 
     var report = try session_migrate.migrate(a, old_root, new_root, .{});
     defer report.deinit(a);
-    try std.testing.expectEqual(@as(usize, 2), report.cleaned_stale_staging);
+    try std.testing.expectEqual(@as(usize, 1), report.cleaned_stale_staging);
     try std.testing.expectEqual(@as(usize, 1), report.migrated.len);
     try std.testing.expectEqualStrings(sid_empty_target.asSlice(), report.migrated[0].session_id);
     try std.testing.expectEqual(@as(usize, 1), report.skipped_existing);
@@ -1453,6 +1453,49 @@ test "L2 session_migrate: next startup cleans SIGKILL-leftover empty target dir 
     const preserved_again = try readFile(a, dst_nonempty, "meta.json");
     defer a.free(preserved_again);
     try std.testing.expectEqualStrings(meta_new_nonempty, preserved_again);
+}
+
+test "L2 session_migrate: cleanStaleStagingDirs preserves a newly created empty session dir while removing .migrating-* leftovers" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/fresh-empty-race");
+    const fresh_sid = transcript.genSessionId();
+    const other_sid = transcript.genSessionId();
+
+    const dst_proj = try std.fmt.allocPrint(a, "{s}/projects/{s}", .{ new_root, cwd_hash[0..] });
+    defer a.free(dst_proj);
+    const fresh_dir = try transcript.sessionDirForHash(a, .{ .path = new_root }, cwd_hash[0..], fresh_sid);
+    defer a.free(fresh_dir);
+    try util_fs.mkdirParents(fresh_dir);
+
+    const stale_staging = try std.fmt.allocPrint(a, "{s}/.migrating-{s}-99999-1", .{ dst_proj, other_sid.asSlice() });
+    defer a.free(stale_staging);
+    try writeFile(a, stale_staging, "meta.json", "stale");
+
+    var report = try session_migrate.migrate(a, old_root, new_root, .{});
+    defer report.deinit(a);
+    try std.testing.expect(!try pathExists(a, stale_staging));
+    try std.testing.expect(try pathExists(a, fresh_dir));
+    try std.testing.expectEqual(@as(usize, 1), report.cleaned_stale_staging);
+
+    var held = try session_lock.SessionLock.acquire(fresh_dir);
+    defer held.release();
+    const meta_path = try std.fmt.allocPrintSentinel(a, "{s}/meta.json", .{fresh_dir}, 0);
+    defer a.free(meta_path);
+    const fd = pfs.open(meta_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(fd >= 0);
+    defer pfs.close(fd);
+    const meta_bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":0,\"title_guess\":\"\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    try std.testing.expect(pfs.writeAll(fd, meta_bytes));
 }
 
 const RULE_FINAL_SSE =

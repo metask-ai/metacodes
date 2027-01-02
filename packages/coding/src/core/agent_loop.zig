@@ -41,6 +41,7 @@ const context_caps = @import("context_caps.zig");
 const error_class = @import("metacodes-ai").api.error_class;
 const compact_kernel = @import("compact_kernel.zig");
 const compaction_control = @import("compaction_control.zig");
+const run_save = @import("run_save.zig");
 const result_projection = @import("result_projection.zig");
 const rejected_image = @import("rejected_image.zig");
 const rejected_thinking = @import("rejected_thinking.zig");
@@ -481,6 +482,7 @@ pub const Options = struct {
     /// Like `response_observer`, never passed to a subagent: a child compacts
     /// its own discarded Conversation, which is not durable state.
     compaction_control: ?compaction_control.Control = null,
+    run_save: ?run_save.Hook = null,
     /// 本次 run 归属的会话(emit/poll 路由用)。默认 .single(N=1/TUI);M6 多 Session 时
     /// 由 SessionContext 传各自的 id。所有 backend.emitEvent 用它路由到对应 UI 视图。
     session: @import("metacodes-kernel").session_id.SessionId = @import("metacodes-kernel").session_id.SessionId.single,
@@ -4155,6 +4157,7 @@ const TurnDriver = struct {
                 if (run_cost_usd >= budget)
                     return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }) };
             }
+            if (opts.run_save) |hook| hook.save(conversation, .before_request);
             const model_request_started_ns = util_time.nowNs();
             var stream: api_stream.StreamHandle = undefined;
             const history_images: HistoryImages = if (provider.imageInput(opts.model_override).supported) .native else .omitted;
@@ -4555,6 +4558,7 @@ const TurnDriver = struct {
                 .user_images_omitted = history_images == .omitted,
             });
             defer stream.deinit();
+            if (opts.run_save) |hook| hook.save(conversation, .request_accepted);
             // Every provider, not only the HTTP clients: an accepted request
             // ends what the attempts before it failed with.
             model_error.clearFailure();
@@ -5811,6 +5815,8 @@ const TurnDriver = struct {
             };
             return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .end_turn, .turns = turns + 1, .tool_calls = total_tool_calls }) };
         }
+
+        if (opts.run_save) |hook| hook.save(conversation, .before_tools);
 
         // 6. 执行所有 tool_use，把结果作为 user-role 的 tool_result block 追加。
         //    批1:权限检查主线程串行,执行按 isConcurrencySafe 分批并发(tool_exec.zig)。

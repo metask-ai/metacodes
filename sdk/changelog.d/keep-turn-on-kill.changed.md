@@ -1,0 +1,1 @@
+- A persisted Session saves its conversation during a Run, before each request and before the tools of an answer start, not only when the Run ends. The content id therefore changes several times while a Run is under way. The ABI revision and the session format are unchanged.

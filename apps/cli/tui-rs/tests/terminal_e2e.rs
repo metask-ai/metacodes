@@ -1664,3 +1664,20 @@ fn ctrl_z_writes_no_title_when_titles_are_off() {
     assert_eq!(s.count(TITLE_SAVE), 0);
     assert_eq!(s.count(TITLE_SET), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_breaks_out_of_unclosed_bracketed_paste() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"\x1b[200~stuck");
+    s.settle(Duration::from_millis(50));
+    s.send(CTRL_C);
+    s.settle(Duration::from_millis(50));
+    s.send(b"ok");
+    s.wait_for(
+        "typing works after ctrl-c breaks out of unclosed paste",
+        |s| s.draft_lines() == ["ok"],
+    );
+    quit(&mut s);
+}

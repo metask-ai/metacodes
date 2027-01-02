@@ -1123,6 +1123,7 @@ const AbiSession = struct {
     hold: session_hold.Hold = .none,
     presence: session_presence.Publisher = .{},
     transcript_writer: ?core.transcript.Writer = null,
+    run_saves: ?core.transcript.RunSaves = null,
     auto_title: core.session_autotitle_runner.AutoTitleRunner = core.session_autotitle_runner.AutoTitleRunner.init(allocator),
     auto_title_enabled: bool = false,
     transcript_model: []u8 = &.{},
@@ -3151,6 +3152,16 @@ const AbiSession = struct {
         return outcome;
     }
 
+    fn beginRunSaves(self: *AbiSession) void {
+        self.run_saves = if (self.transcript_writer) |*writer| .{ .writer = writer } else null;
+        self.core_session.setRunSave(if (self.run_saves) |*saves| saves.hook() else null);
+    }
+
+    fn endRunSaves(self: *AbiSession) void {
+        self.core_session.setRunSave(null);
+        self.run_saves = null;
+    }
+
     fn persistFirst(self: *AbiSession) void {
         switch (self.hold) {
             .syncing => |*unconfirmed| if (self.transcript_writer != null and unconfirmed.opened == .none) {
@@ -4914,6 +4925,8 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
+        self.beginRunSaves();
+        defer self.endRunSaves();
         const prev_request_cap = self.core_session.provider_request_bytes_cap;
         const request_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
         self.core_session.setProviderRequestBytesCap(request_cap);
@@ -5112,6 +5125,8 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
+        self.beginRunSaves();
+        defer self.endRunSaves();
         const prev_request_cap = self.core_session.provider_request_bytes_cap;
         const request_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
         self.core_session.setProviderRequestBytesCap(request_cap);
@@ -8519,11 +8534,18 @@ const SavedTranscriptRead = struct {
         const self: *SavedTranscriptRead = @ptrCast(@alignCast(ctx));
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.TranscriptNotFound;
-        if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
-        try core.transcript.checkWritableFormat(self.dir, allocator);
+        if (pfs.presence(file.ptr) == .absent) return error.TranscriptNotFound;
+        core.transcript.checkWritableFormat(self.dir, allocator) catch |err| {
+            if (err == error.OpenFailed and (pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS)))
+                return error.AccessDenied;
+            return err;
+        };
         self.session_lock = try core.session_lock.SessionLock.acquireWith(self.dir, self.lock_options);
         if (self.left_in_place) |left| try left.confirm();
-        self.opened = try core.transcript.openTranscript(conversation, self.dir, allocator, &self.session_lock.?, self.repairs);
+        self.opened = core.transcript.openTranscript(conversation, self.dir, allocator, &self.session_lock.?, self.repairs) catch |err| {
+            if (err == error.NoParentDir and pfs.presence(file.ptr) == .absent) return error.TranscriptNotFound;
+            return err;
+        };
     }
 };
 
