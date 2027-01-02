@@ -1963,15 +1963,6 @@ jobs:
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
         run: python -m unittest scripts.tests.test_verify_kernel_provenance -v
-      # The repository-wide suite on the native Windows host (#53), as its
-      # three parts, one per leg: the integration suite waits five minutes for
-      # the ReleaseSmall app here, so it gets a runner of its own. Each part
-      # builds both kernels itself (-Dlean-kernels=on). No METACODES_TEST_REQUIRE_LEAN_SDK here: the
-      # Python Lean-SDK suites stay POSIX-only (scripts/eval/tests/
-      # posix_only.py), and the component tests that drive a kernel through
-      # POSIX-only paths skip on Windows as before. --test-timeout 5m: the
-      # build runner watchdog between tests is max(--test-timeout, 60s), same
-      # as the AgentCore gate. --summary all: see `gates-linux`.
       - name: Enable 8.3 short names on the Windows test volume
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false'
         shell: pwsh
@@ -2056,6 +2047,15 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_ENV -Value ("WINDOWS_8DOT3_STEP_START_UTC=" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
           Write-Output "Verified 8.3 short-name probe on $drive after enabling: .git -> '$afterLeaf' (will restore $drive to $volumeState after tests)"
+      # The repository-wide suite on the native Windows host (#53), as its
+      # three parts, one per leg: the integration suite waits five minutes for
+      # the ReleaseSmall app here, so it gets a runner of its own. Each part
+      # builds both kernels itself (-Dlean-kernels=on). No METACODES_TEST_REQUIRE_LEAN_SDK here: the
+      # Python Lean-SDK suites stay POSIX-only (scripts/eval/tests/
+      # posix_only.py), and the component tests that drive a kernel through
+      # POSIX-only paths skip on Windows as before. --test-timeout 5m: the
+      # build runner watchdog between tests is max(--test-timeout, 60s), same
+      # as the AgentCore gate. --summary all: see `gates-linux`.
       - name: Offline test suite (units)
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS == ''
         shell: pwsh
