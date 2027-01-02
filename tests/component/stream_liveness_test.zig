@@ -2303,7 +2303,7 @@ test "L2 early exit on cancel or body timeout drains wait watch before diag_run_
     }
 }
 
-test "L2 retry_attempt fires only after boundary and request_gate admission and keeps physical attempt numbers monotonic across connect and stream retries" {
+test "L2 retry_attempt fires only after boundary and request_gate admission and numbers connection retries and same-turn re-issues separately" {
     const a = std.testing.allocator;
     const pnet = @import("platform").net;
     const RetryNoticePayload = @FieldType(cc.ui_event.CoreEvent, "retry_notice");
@@ -2554,8 +2554,8 @@ test "L2 retry_attempt fires only after boundary and request_gate admission and 
         try std.testing.expectEqual(@as(u32, 2), rec.attempts.items[0].attempt);
 
         try std.testing.expectEqual(@as(u32, 1), rec.notices.items[1].attempt);
-        try std.testing.expectEqual(@as(u32, 3), rec.notices.items[1].next_attempt);
-        try std.testing.expectEqual(@as(u32, 3), rec.attempts.items[1].attempt);
+        try std.testing.expectEqual(@as(u32, 2), rec.notices.items[1].next_attempt);
+        try std.testing.expectEqual(@as(u32, 2), rec.attempts.items[1].attempt);
     }
 }
 

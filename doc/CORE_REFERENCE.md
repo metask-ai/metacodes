@@ -249,7 +249,7 @@ pub const CoreEvent = union(enum) {
     auto_compact: struct { dropped, kept, before_tokens, after_tokens, cause }, // 自动压缩历史;cause 以 context_window_exceeded_ 开头的是恢复,不是压缩
     retry_notice: struct { attempt, max, delay_ms, next_attempt, outage_elapsed_ms, retracted_visible_output, reason }, // 流式建连或同轮重发重试
     wait_notice: WaitNotice, // 内核统一等待态提示（清醒相对毫秒，异步受管投递线程）
-    retry_attempt: struct { attempt, max, outage_elapsed_ms, reason }, // 退避结束发起下一次物理尝试
+    retry_attempt: struct { attempt, max, outage_elapsed_ms, reason }, // 退避结束发起下一次尝试；建连重试与同轮重发各自从 1 计数
     input_adopted: struct { input_id, sequence, turn }, // Session 活动 Run 的 Host 输入已进对话(§3.3,#270)
     ui_request_pending: struct { tool_use_id, request_json }, // 可挂起 UI 请求(异步前端,见 §5.3)
 

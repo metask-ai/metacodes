@@ -4135,6 +4135,7 @@ const TurnDriver = struct {
             .wait_key = if (wait_registry != null) @ptrCast(&wait_sink_ctx) else null,
         };
         const PendingStreamRetry = struct {
+            attempt: u32,
             max: u32,
             reason: provider_mod.RetryReason,
         };
@@ -4483,6 +4484,18 @@ const TurnDriver = struct {
                 })
             else
                 [_]u8{'0'} ** 64;
+            // The provider attempt id must be unique within a Run. A mid-stream
+            // failure re-issues the same request bytes (same request_sha256,
+            // same logical turn) and `prepare` restarts the provider retry
+            // budget at physical_attempt 1, so without a per-re-issue
+            // discriminator the second attempt's id collides with the first's
+            // — and a later resume's journal validation rejects the duplicate.
+            // Fold every same-turn re-issue (context recovery, bounded
+            // mid-stream retry, overload retry and the rejected-image and
+            // rejected-thinking retries)
+            // into the recorded generation; each outer
+            // `continue :request_recovery` advances exactly one of these
+            // counters, so the sum strictly increases per turn.
             const attempt_generation = context_recovery.attempts +
                 @as(usize, stream_turn_retries) +
                 @as(usize, request_stream_retries) +
@@ -4505,7 +4518,7 @@ const TurnDriver = struct {
 
             if (pending_stream_retry) |pending| {
                 pending_stream_retry = null;
-                const next_attempt = physical_attempts_spent + 1;
+                const next_attempt = pending.attempt;
                 const reported_max = @max(pending.max, next_attempt);
                 if (wait_watch.active) if (wait_registry) |reg| {
                     reg.noteWaitRetryAttemptStart(@ptrCast(&wait_sink_ctx), next_attempt, reported_max);
@@ -5237,7 +5250,7 @@ const TurnDriver = struct {
                             log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
                             return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls });
                         }
-                        pending_stream_retry = .{ .max = display_max, .reason = .overloaded };
+                        pending_stream_retry = .{ .attempt = physical_attempts_spent + 1, .max = display_max, .reason = .overloaded };
                         resuming_retry_watch = wait_watch.active;
                         continue :request_recovery;
                     }
@@ -5257,9 +5270,7 @@ const TurnDriver = struct {
                         @as(u32, run_retry_cap -| run_stream_retries_at_request);
                     const retry_max = @max(max_streams, failed_streams + 1);
                     const retry_delay_ms = streamRetryDelayMs(opts.stream_retry_backoff_ms, failed_streams);
-                    physical_attempts_spent = stream_physical_attempts;
-                    const next_physical_attempt = stream_physical_attempts + 1;
-                    const physical_retry_max = stream_physical_attempts +| (retry_max -| failed_streams);
+                    const next_stream = failed_streams + 1;
                     retry_ui.announce(
                         failed_streams,
                         retry_max,
@@ -5274,7 +5285,7 @@ const TurnDriver = struct {
                         discarded_segment,
                         if (showed_output) thinking_bytes else 0,
                         failed_streams,
-                        next_physical_attempt,
+                        next_stream,
                         retry_max,
                         retry_delay_ms,
                         outage_ms,
@@ -5282,13 +5293,13 @@ const TurnDriver = struct {
                         .stream_interrupted,
                     );
                     if (wait_watch.active) if (wait_registry) |reg| {
-                        reg.noteWaitRetryScheduled(@ptrCast(&wait_sink_ctx), .stream_interrupted, next_physical_attempt, physical_retry_max, retry_delay_ms, false);
+                        reg.noteWaitRetryScheduled(@ptrCast(&wait_sink_ctx), .stream_interrupted, next_stream, retry_max, retry_delay_ms, false);
                     };
                     if (!waitStreamRetryBackoff(opts.abort, retry_delay_ms)) {
                         log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
                         return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls });
                     }
-                    pending_stream_retry = .{ .max = physical_retry_max, .reason = .stream_interrupted };
+                    pending_stream_retry = .{ .attempt = next_stream, .max = retry_max, .reason = .stream_interrupted };
                     resuming_retry_watch = wait_watch.active;
                     continue :request_recovery;
                 }
