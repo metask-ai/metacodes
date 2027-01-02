@@ -437,7 +437,7 @@ const RevokeJob = struct {
         const uri = std.Uri.parse(url) catch return false;
         var io_runtime = @import("platform").signal.threadedIo(gpa, .{});
         defer io_runtime.deinit();
-        var client = std.http.Client{ .allocator = gpa, .io = io_runtime.io() };
+        var client = std.http.Client{ .allocator = gpa, .io = @import("platform").name_lookup.cancelable(io_runtime.io()) };
         defer client.deinit();
         // The token travels in the body; only the endpoint that received it
         // can answer.
@@ -695,7 +695,7 @@ const RawResponse = struct { ok: bool, status: u16, body: []u8 };
 
 fn postJson(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body: []const u8) !RawResponse {
     const uri = std.Uri.parse(url) catch return error.InvalidUrl;
-    var client = std.http.Client{ .allocator = allocator, .io = io };
+    var client = std.http.Client{ .allocator = allocator, .io = @import("platform").name_lookup.cancelable(io) };
     defer client.deinit();
     // The device and token grants travel in the body; only the endpoint
     // that received one can answer it.

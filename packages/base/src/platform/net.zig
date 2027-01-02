@@ -453,9 +453,350 @@ pub fn connectAddress(address: IpAddress) Error!Socket {
     if (is_windows) {
         if (sys.connect(s, @ptrCast(&addr.raw), addr.len) != 0) return error.ConnectFailed;
     } else {
-        if (std.c.connect(s, @ptrCast(&addr.raw), addr.len) < 0) return error.ConnectFailed;
+        connectPosixWithOps(s, @ptrCast(&addr.raw), addr.len, null, .none, .{}) catch return error.ConnectFailed;
     }
     return s;
+}
+
+const ConnectCallResult = union(enum) {
+    connected,
+    already_connected,
+    pending,
+    failed: std.c.E,
+    unnamed_failure,
+};
+
+const PollOutResult = enum {
+    ready,
+    timed_out,
+    interrupted,
+    resources,
+    bug,
+};
+
+const SocketErrorResult = union(enum) {
+    clear,
+    err: std.c.E,
+    unnamed_err,
+    failed: IpAddress.ConnectError,
+};
+
+const PeerNameResult = enum {
+    connected,
+    not_connected,
+    bug,
+};
+
+const PosixConnectOps = struct {
+    set_nonblocking: *const fn (c_int, bool) bool = setNonblockingPosix,
+    connect: *const fn (c_int, *const std.c.sockaddr, std.c.socklen_t) ConnectCallResult = rawConnectPosix,
+    poll_out: *const fn (c_int, i32) PollOutResult = rawPollOutPosix,
+    socket_error: *const fn (c_int) SocketErrorResult = rawSocketErrorPosix,
+    peer_name: *const fn (c_int) PeerNameResult = rawPeerNamePosix,
+};
+
+fn setNonblockingPosix(fd: c_int, enable: bool) bool {
+    if (is_windows) unreachable;
+    return setNonblocking(fd, enable);
+}
+
+fn rawConnectPosix(fd: c_int, addr: *const std.c.sockaddr, len: std.c.socklen_t) ConnectCallResult {
+    if (is_windows) unreachable;
+    if (std.c.connect(fd, addr, len) == 0) return .connected;
+    const tag = pfs.errnoTag(pfs.lastErrno()) orelse return .unnamed_failure;
+    return switch (tag) {
+        .ISCONN => .already_connected,
+        .INTR, .INPROGRESS, .ALREADY => .pending,
+        else => .{ .failed = tag },
+    };
+}
+
+fn rawPollOutPosix(fd: c_int, timeout_ms: i32) PollOutResult {
+    if (is_windows) unreachable;
+    var pfd = std.c.pollfd{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 };
+    const fds: [*]std.c.pollfd = @ptrCast(&pfd);
+    const n = std.c.poll(fds, 1, timeout_ms);
+    if (n == 0) return .timed_out;
+    if (n < 0) {
+        if (pfs.lastErrnoIs(.INTR) or pfs.lastErrnoIs(.AGAIN)) return .interrupted;
+        if (pfs.lastErrnoIs(.NOMEM)) return .resources;
+        return .bug;
+    }
+    if ((pfd.revents & std.c.POLL.NVAL) != 0) return .bug;
+    if ((pfd.revents & (std.c.POLL.OUT | std.c.POLL.ERR | std.c.POLL.HUP)) != 0) return .ready;
+    return .timed_out;
+}
+
+fn rawSocketErrorPosix(fd: c_int) SocketErrorResult {
+    if (is_windows) unreachable;
+    var raw_err: c_int = 0;
+    var opt_len: std.c.socklen_t = @sizeOf(c_int);
+    while (true) {
+        if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, @ptrCast(&raw_err), &opt_len) == 0) break;
+        if (pfs.lastErrnoIs(.INTR)) continue;
+        const tag = pfs.errnoTag(pfs.lastErrno()) orelse return .{ .failed = error.ConnectionResetByPeer };
+        return switch (tag) {
+            .BADF, .NOTSOCK, .FAULT, .INVAL => .{ .failed = error.Unexpected },
+            .NOBUFS, .NOMEM => .{ .failed = error.SystemResources },
+            else => .{ .failed = error.ConnectionResetByPeer },
+        };
+    }
+    if (raw_err == 0) return .clear;
+    if (pfs.errnoTag(raw_err)) |tag| return .{ .err = tag };
+    return .unnamed_err;
+}
+
+fn rawPeerNamePosix(fd: c_int) PeerNameResult {
+    if (is_windows) unreachable;
+    var peer: std.c.sockaddr.storage = undefined;
+    var peer_len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
+    while (true) {
+        if (std.c.getpeername(fd, @ptrCast(&peer), &peer_len) == 0) return .connected;
+        if (pfs.lastErrnoIs(.INTR)) continue;
+        const tag = pfs.errnoTag(pfs.lastErrno()) orelse return .not_connected;
+        return switch (tag) {
+            .BADF, .NOTSOCK, .FAULT => .bug,
+            else => .not_connected,
+        };
+    }
+}
+
+fn mapImmediateConnectErrnoPosix(tag: std.c.E) IpAddress.ConnectError {
+    return switch (tag) {
+        .ADDRNOTAVAIL, .ADDRINUSE, .AGAIN => error.AddressUnavailable,
+        .AFNOSUPPORT => error.AddressFamilyUnsupported,
+        .CONNREFUSED => error.ConnectionRefused,
+        .CONNRESET, .CONNABORTED, .PIPE => error.ConnectionResetByPeer,
+        .HOSTUNREACH => error.HostUnreachable,
+        .NETUNREACH => error.NetworkUnreachable,
+        .TIMEDOUT => error.Timeout,
+        .ACCES, .PERM => error.AccessDenied,
+        .NETDOWN => error.NetworkDown,
+        .NOBUFS, .NOMEM => error.SystemResources,
+        .PROTOTYPE => error.SocketModeUnsupported,
+        else => error.Unexpected,
+    };
+}
+
+fn mapPendingSocketErrorPosix(tag: std.c.E) IpAddress.ConnectError {
+    return switch (tag) {
+        .ADDRNOTAVAIL, .ADDRINUSE, .AGAIN => error.AddressUnavailable,
+        .AFNOSUPPORT => error.AddressFamilyUnsupported,
+        .CONNREFUSED => error.ConnectionRefused,
+        .CONNRESET, .CONNABORTED, .PIPE => error.ConnectionResetByPeer,
+        .HOSTUNREACH => error.HostUnreachable,
+        .NETUNREACH => error.NetworkUnreachable,
+        .TIMEDOUT => error.Timeout,
+        .ACCES, .PERM => error.AccessDenied,
+        .NETDOWN => error.NetworkDown,
+        .NOBUFS, .NOMEM => error.SystemResources,
+        else => error.ConnectionResetByPeer,
+    };
+}
+
+const VerifyConnectedState = union(enum) {
+    connected,
+    still_connecting,
+};
+
+fn verifyConnectedPosix(fd: c_int, ops: PosixConnectOps, allow_pending: bool) IpAddress.ConnectError!VerifyConnectedState {
+    switch (ops.socket_error(fd)) {
+        .clear => {},
+        .err => |tag| {
+            if (allow_pending and (tag == .INPROGRESS or tag == .ALREADY)) return .still_connecting;
+            return mapPendingSocketErrorPosix(tag);
+        },
+        .unnamed_err => return error.ConnectionResetByPeer,
+        .failed => |err| return err,
+    }
+    switch (ops.peer_name(fd)) {
+        .connected => return .connected,
+        .bug => return error.Unexpected,
+        .not_connected => {
+            switch (ops.socket_error(fd)) {
+                .err => |tag| {
+                    if (tag != .INPROGRESS and tag != .ALREADY) return mapPendingSocketErrorPosix(tag);
+                },
+                .unnamed_err => return error.ConnectionResetByPeer,
+                .failed => |err| return err,
+                .clear => {},
+            }
+            return error.ConnectionResetByPeer;
+        },
+    }
+}
+
+fn connectPosixWithOps(
+    fd: c_int,
+    addr: *const std.c.sockaddr,
+    addr_len: std.c.socklen_t,
+    io: ?std.Io,
+    timeout: std.Io.Timeout,
+    ops: PosixConnectOps,
+) IpAddress.ConnectError!void {
+    if (is_windows) unreachable;
+    if (io) |active_io| try active_io.checkCancel();
+    const deadline = if (io) |active_io| timeout.toDeadline(active_io) else std.Io.Timeout.none;
+    if (!ops.set_nonblocking(fd, true)) return error.Unexpected;
+
+    switch (ops.connect(fd, addr, addr_len)) {
+        .connected => {
+            if (!ops.set_nonblocking(fd, false)) return error.Unexpected;
+            return;
+        },
+        .already_connected => {
+            _ = try verifyConnectedPosix(fd, ops, false);
+            if (!ops.set_nonblocking(fd, false)) return error.Unexpected;
+            return;
+        },
+        .pending => {},
+        .failed => |tag| return mapImmediateConnectErrnoPosix(tag),
+        .unnamed_failure => return error.Unexpected,
+    }
+
+    const default_slice_ms: i32 = if (io != null) 20 else 50;
+    while (true) {
+        if (io) |active_io| try active_io.checkCancel();
+        var wait_ms: i32 = default_slice_ms;
+        if (io) |active_io| {
+            if (deadline.toDurationFromNow(active_io)) |remaining| {
+                if (remaining.raw.nanoseconds <= 0) return error.Timeout;
+                const ceil_ms = @divTrunc(remaining.raw.nanoseconds + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                if (ceil_ms < wait_ms) wait_ms = @intCast(@max(ceil_ms, 1));
+            }
+        }
+        switch (ops.poll_out(fd, wait_ms)) {
+            .interrupted, .timed_out => continue,
+            .resources => return error.SystemResources,
+            .bug => return error.Unexpected,
+            .ready => switch (try verifyConnectedPosix(fd, ops, true)) {
+                .still_connecting => continue,
+                .connected => {
+                    if (!ops.set_nonblocking(fd, false)) return error.Unexpected;
+                    return;
+                },
+            },
+        }
+    }
+}
+
+fn mapOpenSocketErrnoPosix(raw_errno: c_int) IpAddress.ConnectError {
+    const tag = pfs.errnoTag(raw_errno) orelse return error.Unexpected;
+    return switch (tag) {
+        .AFNOSUPPORT => error.AddressFamilyUnsupported,
+        .INVAL => error.ProtocolUnsupportedBySystem,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOBUFS, .NOMEM => error.SystemResources,
+        .PROTONOSUPPORT => error.ProtocolUnsupportedByAddressFamily,
+        .PROTOTYPE => error.SocketModeUnsupported,
+        .ACCES, .PERM => error.AccessDenied,
+        else => error.Unexpected,
+    };
+}
+
+fn openStreamSocketPosix(
+    io: std.Io,
+    address: *const IpAddress,
+    protocol: ?std.Io.net.Protocol,
+) IpAddress.ConnectError!c_int {
+    if (is_windows) unreachable;
+    const domain: c_uint = switch (address.*) {
+        .ip4 => std.c.AF.INET,
+        .ip6 => std.c.AF.INET6,
+    };
+    const proto: c_uint = if (protocol) |p| @intCast(@intFromEnum(p)) else 0;
+    while (true) {
+        try io.checkCancel();
+        if (!is_darwin) {
+            const fd = std.c.socket(domain, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, proto);
+            if (fd >= 0) return fd;
+            if (pfs.lastErrnoIs(.INTR)) continue;
+            return mapOpenSocketErrnoPosix(pfs.lastErrno());
+        }
+        pproc.forkSerialLock();
+        const fd = std.c.socket(domain, std.c.SOCK.STREAM, proto);
+        const saved_errno = if (fd < 0) pfs.lastErrno() else 0;
+        const cloexec_ok = if (fd >= 0) setCloseOnExec(fd) else false;
+        if (fd >= 0 and !cloexec_ok) _ = std.c.close(fd);
+        pproc.forkSerialUnlock();
+        if (fd >= 0) {
+            if (!cloexec_ok) return error.Unexpected;
+            return fd;
+        }
+        if (saved_errno == @intFromEnum(std.c.E.INTR)) continue;
+        return mapOpenSocketErrnoPosix(saved_errno);
+    }
+}
+
+fn posixSockaddrOf(address: *const IpAddress) struct { raw: SockaddrAny, len: std.c.socklen_t } {
+    if (is_windows) unreachable;
+    return switch (address.*) {
+        .ip4 => |ip4| .{
+            .raw = .{
+                .in = .{
+                    .family = std.c.AF.INET,
+                    .port = std.mem.nativeToBig(u16, ip4.port),
+                    .addr = @bitCast(ip4.bytes),
+                    .zero = [_]u8{0} ** 8,
+                },
+            },
+            .len = @sizeOf(SockaddrIn),
+        },
+        .ip6 => |ip6| .{
+            .raw = .{
+                .in6 = .{
+                    .family = std.c.AF.INET6,
+                    .port = std.mem.nativeToBig(u16, ip6.port),
+                    .flowinfo = ip6.flow,
+                    .addr = ip6.bytes,
+                    .scope_id = ip6.interface.index,
+                },
+            },
+            .len = @sizeOf(SockaddrIn6),
+        },
+    };
+}
+
+fn readLocalAddressPosix(fd: c_int, fallback_family: IpAddress.Family) IpAddress.ConnectError!IpAddress {
+    if (is_windows) unreachable;
+    var bound: SockaddrAny = undefined;
+    var bound_len: std.c.socklen_t = @sizeOf(SockaddrAny);
+    while (true) {
+        if (std.c.getsockname(fd, @ptrCast(&bound), &bound_len) == 0) break;
+        if (pfs.lastErrnoIs(.INTR)) continue;
+        return error.Unexpected;
+    }
+    return switch (fallback_family) {
+        .ip4 => .{
+            .ip4 = .{
+                .bytes = @bitCast(bound.in.addr),
+                .port = std.mem.bigToNative(u16, bound.in.port),
+            },
+        },
+        .ip6 => .{
+            .ip6 = .{
+                .bytes = bound.in6.addr,
+                .port = std.mem.bigToNative(u16, bound.in6.port),
+                .flow = bound.in6.flowinfo,
+                .interface = .{ .index = bound.in6.scope_id },
+            },
+        },
+    };
+}
+
+pub fn connectStreamIpPosix(
+    io: std.Io,
+    address: *const IpAddress,
+    options: IpAddress.ConnectOptions,
+) IpAddress.ConnectError!std.Io.net.Socket {
+    if (is_windows) unreachable;
+    const fd = try openStreamSocketPosix(io, address, options.protocol);
+    errdefer closeSocket(fd);
+    const addr = posixSockaddrOf(address);
+    try connectPosixWithOps(fd, @ptrCast(&addr.raw), addr.len, io, options.timeout, .{});
+    const local_address = try readLocalAddressPosix(fd, address.*);
+    return .{ .handle = fd, .address = local_address };
 }
 
 // ============================================================================
@@ -653,7 +994,24 @@ pub fn connectUnix(path: []const u8) Error!Socket {
     const s = socketCloexec(std.c.AF.UNIX, std.c.SOCK.STREAM) orelse return error.SocketFailed;
     errdefer closeSocket(s);
     var addr = unixAddr(path);
-    if (std.c.connect(s, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) < 0) return error.ConnectFailed;
+    while (std.c.connect(s, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) < 0) {
+        const tag = pfs.errnoTag(pfs.lastErrno()) orelse return error.ConnectFailed;
+        switch (tag) {
+            .INTR => continue,
+            .ISCONN => {
+                if (rawSocketErrorPosix(s) != .clear) return error.ConnectFailed;
+                break;
+            },
+            .INPROGRESS, .ALREADY => {
+                while (!pollWritable(s, 50)) {
+                    if (!pfs.lastErrnoIs(.INTR)) return error.ConnectFailed;
+                }
+                if (rawSocketErrorPosix(s) != .clear) return error.ConnectFailed;
+                break;
+            },
+            else => return error.ConnectFailed,
+        }
+    }
     return s;
 }
 
@@ -1177,4 +1535,199 @@ test "listenerTableHas matches a listener on 127.0.0.1 or the wildcard at the po
     @memcpy(bytes[4..][0..@sizeOf(Row)], std.mem.asBytes(&rows[4]));
     try testing.expectEqual(@as(?bool, true), listenerTableHas(bytes, port));
     try testing.expectEqual(@as(?bool, null), listenerTableHas(bytes[0..2], port));
+}
+
+fn countNetTestSignal(_: std.posix.SIG) callconv(.c) void {
+    _ = net_test_signal_hits.fetchAdd(1, .acq_rel);
+}
+
+var net_test_signal_hits: std.atomic.Value(u32) = .init(0);
+
+test "connectAddress finishes when a signal without SA_RESTART interrupts connect" {
+    if (is_windows) return error.SkipZigTest;
+    net_test_signal_hits.store(0, .release);
+
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = countNetTestSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.USR1, &action, &previous);
+    defer std.posix.sigaction(std.posix.SIG.USR1, &previous, null);
+
+    const listener = try listenLoopback(0, 1);
+    defer closeSocket(listener.sock);
+
+    var fillers: [32]Socket = undefined;
+    var filler_count: usize = 0;
+    defer {
+        for (fillers[0..filler_count]) |sock| closeSocket(sock);
+    }
+
+    var queue_saturated = false;
+    while (filler_count < fillers.len) {
+        const sock = try newTcp(.ip4);
+        if (!setNonblocking(sock, true)) {
+            closeSocket(sock);
+            return error.TestUnexpectedResult;
+        }
+        const addr = sockaddrOf(loopback(listener.port));
+        const rc = std.c.connect(sock, @ptrCast(&addr.raw), addr.len);
+        if (rc < 0 and !pollWritable(sock, 15)) {
+            closeSocket(sock);
+            queue_saturated = true;
+            break;
+        }
+        fillers[filler_count] = sock;
+        filler_count += 1;
+    }
+    if (!queue_saturated) return error.SkipZigTest;
+
+    const Worker = struct {
+        port: u16,
+        tid_bits: std.atomic.Value(usize) = .init(0),
+        ready: std.atomic.Value(bool) = .init(false),
+        outcome: Error!Socket = error.ConnectFailed,
+
+        fn run(self: *@This()) void {
+            self.tid_bits.store(@intFromPtr(std.c.pthread_self()), .release);
+            self.ready.store(true, .release);
+            self.outcome = connectLoopback(self.port);
+        }
+    };
+
+    var worker = Worker{ .port = listener.port };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    while (!worker.ready.load(.acquire)) psync.sleepMs(1);
+    psync.sleepMs(25);
+    const tid: std.c.pthread_t = @ptrFromInt(worker.tid_bits.load(.acquire));
+    _ = std.c.pthread_kill(tid, std.posix.SIG.USR1);
+    psync.sleepMs(15);
+
+    var drained: usize = 0;
+    while (drained < filler_count and pollReadable(listener.sock, 200)) : (drained += 1) {
+        if (acceptConn(listener.sock)) |accepted_filler| closeSocket(accepted_filler);
+    }
+
+    var accepted_worker: ?Socket = null;
+    defer if (accepted_worker) |sock| closeSocket(sock);
+    if (pollReadable(listener.sock, 500)) {
+        accepted_worker = acceptConn(listener.sock);
+    }
+    if (accepted_worker) |srv_conn| {
+        _ = send(srv_conn, "ok");
+    }
+
+    thread.join();
+    try testing.expect(net_test_signal_hits.load(.acquire) >= 1);
+    const client_sock = try worker.outcome;
+    defer closeSocket(client_sock);
+    var got: [2]u8 = undefined;
+    try testing.expectEqual(@as(isize, 2), recv(client_sock, &got));
+    try testing.expectEqualStrings("ok", &got);
+}
+
+test "connectPosixWithOps reuses proven EISCONN and interrupted handshakes without swallowing unprovable or programmer errors" {
+    if (is_windows) return error.SkipZigTest;
+
+    const Fake = struct {
+        var connect_calls: u32 = 0;
+        var poll_calls: u32 = 0;
+        var nonblock_state: bool = false;
+        var connect_result: ConnectCallResult = .connected;
+        var poll_sequence: [4]PollOutResult = .{ .ready, .ready, .ready, .ready };
+        var so_error_result: SocketErrorResult = .clear;
+        var peer_result: PeerNameResult = .connected;
+
+        fn reset() void {
+            connect_calls = 0;
+            poll_calls = 0;
+            nonblock_state = false;
+            connect_result = .connected;
+            poll_sequence = .{ .ready, .ready, .ready, .ready };
+            so_error_result = .clear;
+            peer_result = .connected;
+        }
+
+        fn setNb(_: c_int, enable: bool) bool {
+            nonblock_state = enable;
+            return true;
+        }
+
+        fn doConnect(_: c_int, _: *const std.c.sockaddr, _: std.c.socklen_t) ConnectCallResult {
+            connect_calls += 1;
+            return connect_result;
+        }
+
+        fn doPoll(_: c_int, _: i32) PollOutResult {
+            const idx = @min(poll_calls, poll_sequence.len - 1);
+            poll_calls += 1;
+            return poll_sequence[idx];
+        }
+
+        fn getErr(_: c_int) SocketErrorResult {
+            return so_error_result;
+        }
+
+        fn getPeer(_: c_int) PeerNameResult {
+            return peer_result;
+        }
+
+        const ops: PosixConnectOps = .{
+            .set_nonblocking = setNb,
+            .connect = doConnect,
+            .poll_out = doPoll,
+            .socket_error = getErr,
+            .peer_name = getPeer,
+        };
+    };
+
+    const addr = posixSockaddrOf(&loopback(443));
+
+    Fake.reset();
+    Fake.connect_result = .already_connected;
+    Fake.so_error_result = .clear;
+    Fake.peer_result = .connected;
+    try connectPosixWithOps(7, @ptrCast(&addr.raw), addr.len, null, .none, Fake.ops);
+    try testing.expectEqual(@as(u32, 1), Fake.connect_calls);
+    try testing.expectEqual(@as(u32, 0), Fake.poll_calls);
+    try testing.expect(!Fake.nonblock_state);
+
+    Fake.reset();
+    Fake.connect_result = .pending;
+    Fake.poll_sequence = .{ .interrupted, .timed_out, .ready, .ready };
+    Fake.so_error_result = .clear;
+    Fake.peer_result = .connected;
+    try connectPosixWithOps(7, @ptrCast(&addr.raw), addr.len, null, .none, Fake.ops);
+    try testing.expectEqual(@as(u32, 1), Fake.connect_calls);
+    try testing.expectEqual(@as(u32, 3), Fake.poll_calls);
+    try testing.expect(!Fake.nonblock_state);
+
+    Fake.reset();
+    Fake.connect_result = .already_connected;
+    Fake.so_error_result = .clear;
+    Fake.peer_result = .not_connected;
+    try testing.expectError(
+        error.ConnectionResetByPeer,
+        connectPosixWithOps(7, @ptrCast(&addr.raw), addr.len, null, .none, Fake.ops),
+    );
+    try testing.expectEqual(@as(u32, 1), Fake.connect_calls);
+
+    Fake.reset();
+    Fake.connect_result = .pending;
+    Fake.poll_sequence = .{ .interrupted, .ready, .ready, .ready };
+    Fake.so_error_result = .{ .err = .CONNREFUSED };
+    Fake.peer_result = .not_connected;
+    try testing.expectError(
+        error.ConnectionRefused,
+        connectPosixWithOps(7, @ptrCast(&addr.raw), addr.len, null, .none, Fake.ops),
+    );
+
+    Fake.reset();
+    Fake.connect_result = .{ .failed = .BADF };
+    try testing.expectError(
+        error.Unexpected,
+        connectPosixWithOps(7, @ptrCast(&addr.raw), addr.len, null, .none, Fake.ops),
+    );
 }

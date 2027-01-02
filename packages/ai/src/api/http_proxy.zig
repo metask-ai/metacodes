@@ -281,11 +281,12 @@ pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Err
 
     const proxied = try normal.allocator.create(ProxiedClient);
     errdefer normal.allocator.destroy(proxied);
+    const base_io = platform.name_lookup.cancelable(normal.io);
 
     switch (scheme_protocol) {
         .plain => {
             proxied.* = .{
-                .client = .{ .allocator = normal.allocator, .io = normal.io },
+                .client = .{ .allocator = normal.allocator, .io = base_io },
                 .proxy = .{
                     .protocol = parsed.protocol,
                     .host = parsed.host,
@@ -303,7 +304,7 @@ pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Err
             const owned_target = try normal.allocator.dupe(u8, target_host.bytes);
             errdefer normal.allocator.free(owned_target);
             proxied.* = .{
-                .client = .{ .allocator = normal.allocator, .io = normal.io },
+                .client = .{ .allocator = normal.allocator, .io = base_io },
                 .proxy = .{
                     .protocol = parsed.protocol,
                     .host = parsed.host,
@@ -315,7 +316,7 @@ pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Err
                 .authorization = parsed.authorization,
                 .target_host = owned_target,
                 .tunnel = .{
-                    .inner_io = normal.io,
+                    .inner_io = base_io,
                     .proxy_host = parsed.host,
                     .proxy_port = parsed.port,
                     .target_host = owned_target,

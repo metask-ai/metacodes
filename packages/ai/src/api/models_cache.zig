@@ -267,7 +267,7 @@ pub const Refresh = struct {
     fn fetch(self: *Refresh) ![]u8 {
         var threaded = platform.signal.threadedIo(gpa, .{});
         defer threaded.deinit();
-        var http_client = std.http.Client{ .allocator = gpa, .io = threaded.io() };
+        var http_client = std.http.Client{ .allocator = gpa, .io = platform.name_lookup.cancelable(threaded.io()) };
         defer http_client.deinit();
         var status: u16 = 0;
         const body = try client_mod.getModelsList(gpa, &http_client, self.messages_url, .{ .header = .{ .name = self.auth_name, .value = self.auth_value } }, &status, client_mod.MODELS_PAGE_TIMEOUT_MS);
