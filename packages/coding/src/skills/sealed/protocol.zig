@@ -9,6 +9,7 @@
 //! Step or Entry is one allocation-lifetime, freed in one call.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const PROTOCOL_ID = "metask.sealed-skill/v1";
@@ -1093,7 +1094,10 @@ fn keyLessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
 pub fn serializeValue(allocator: std.mem.Allocator, value: std.json.Value) ParseError![]const u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    json_depth.write(value, .{}, &out.writer) catch |err| switch (err) {
+        error.JsonNestingTooDeep => return error.InvalidJson,
+        else => return error.OutOfMemory,
+    };
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 

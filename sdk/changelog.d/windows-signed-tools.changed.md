@@ -1,0 +1,1 @@
+- The Windows x64 AgentCore bundle ships signed copies of `rg.exe`, `busybox.exe`, `tinykg.exe` and `tinykgd.exe`. Hosts that pin these files should use the new SHA-256 values in the bundle manifest. Windows ARM64 also uses the signed x64 BusyBox.

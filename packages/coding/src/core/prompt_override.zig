@@ -32,13 +32,12 @@ const MAX_SLOT_LEN = 64;
 pub fn lookup(allocator: std.mem.Allocator, slot: []const u8) ?[]u8 {
     if (slot.len == 0 or slot.len > MAX_SLOT_LEN) return null;
 
-    // 拼 env 变量名(栈缓冲 + NUL 结尾,供 std.c.getenv)。
-    var name_buf: [PREFIX.len + MAX_SLOT_LEN + 1]u8 = undefined;
-    const name = std.fmt.bufPrintZ(&name_buf, "{s}{s}", .{ PREFIX, slot }) catch return null;
+    var name_buf: [PREFIX.len + MAX_SLOT_LEN]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "{s}{s}", .{ PREFIX, slot }) catch return null;
 
-    const raw_c = std.c.getenv(name.ptr) orelse return null;
-    const b64 = std.mem.span(raw_c);
-    if (b64.len == 0) return null;
+    const b64_owned = (ppaths.envOwnedZ(allocator, name) catch return null) orelse return null;
+    defer allocator.free(b64_owned);
+    const b64: []const u8 = b64_owned;
 
     const dec = std.base64.standard.Decoder;
     const out_len = dec.calcSizeForSlice(b64) catch return null;

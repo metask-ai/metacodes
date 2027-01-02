@@ -7,6 +7,9 @@ never this file (`zig build release:notices` fails when it is stale).
 
 <!-- table: rendered by scripts/gen_third_party_notices.py from the manifests -->
 
+Hangzhou Yuan Renwu Technology Co., Ltd. signs the Windows x86_64 copies of
+ripgrep, BusyBox, TinyKG and TinyKGd with Authenticode.
+
 Historical tree-sitter and TinyKG source snapshots remain in Git history but are
 not part of the current source tree. Before public launch, run a complete history
 and release-artifact license scan and confirm that the binary manifest, upstream

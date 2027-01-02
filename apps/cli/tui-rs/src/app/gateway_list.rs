@@ -55,31 +55,30 @@ impl Shown {
             Shown::Asked => Some(asking_text()),
             Shown::Unread { reason, fallback } => Some(match fallback {
                 Fallback::Nothing => unread_text(reason),
-                Fallback::LastList => format!(
-                    "ctrl+r retries · {DISPLAY_NAME}'s model list did not refresh ({reason}); the last one is shown"
-                ),
-                Fallback::KeyList => format!(
-                    "ctrl+r retries · {DISPLAY_NAME}'s model list could not be read ({reason}); the built-in one is shown"
-                ),
+                Fallback::LastList => crate::l10n::gateway_unread_last(&DISPLAY_NAME, reason),
+                Fallback::KeyList => crate::l10n::gateway_unread_built_in(&DISPLAY_NAME, reason),
             }),
         }
     }
 }
 
 pub fn asking_text() -> String {
-    format!("Asking {DISPLAY_NAME} for the models your account can use…")
+    crate::l10n::gateway_asking(&DISPLAY_NAME)
 }
 
 pub fn unread_text(reason: &str) -> String {
-    format!("ctrl+r retries · {DISPLAY_NAME}'s model list could not be read ({reason})")
+    crate::l10n::gateway_unread(&DISPLAY_NAME, &reason)
 }
 
 pub fn unlisted_text(reason: &str) -> String {
-    format!("{DISPLAY_NAME} did not list its models: {reason}")
+    if reason == NOT_SIGNED_IN {
+        return crate::l10n::gateway_unlisted_signed_out(&DISPLAY_NAME);
+    }
+    crate::l10n::gateway_unlisted(&DISPLAY_NAME, &reason)
 }
 
 pub fn still_asking_text() -> String {
-    format!("nothing matches yet — {DISPLAY_NAME}'s models are still loading")
+    crate::l10n::gateway_still_asking(&DISPLAY_NAME)
 }
 
 pub const NOT_SIGNED_IN: &str = "not signed in";

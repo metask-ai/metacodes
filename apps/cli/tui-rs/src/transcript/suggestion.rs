@@ -7,12 +7,11 @@ use crate::path_style::PathStyle;
 use crate::text::truncate_to_width;
 use crate::view::theme;
 
-const LEAD: &str = "  suggestion: explain or improve ";
-
 fn row(file: &str, cols: usize) -> Option<String> {
-    let room = cols.saturating_sub(1 + LEAD.width());
+    let lead = crate::l10n::suggestion_lead();
+    let room = cols.saturating_sub(1 + lead.width());
     if file.width() <= room {
-        return Some(format!("{LEAD}{file}"));
+        return Some(format!("{lead}{file}"));
     }
     if room < 2 {
         return None;
@@ -23,7 +22,7 @@ fn row(file: &str, cols: usize) -> Option<String> {
     };
     let room = room - opening.len();
     if name.width() <= room {
-        return Some(format!("{LEAD}{opening}{name}"));
+        return Some(format!("{lead}{opening}{name}"));
     }
     let kept = truncate_to_width(name, room - 1);
     let kept = if opening.is_empty() {
@@ -34,7 +33,7 @@ fn row(file: &str, cols: usize) -> Option<String> {
     if kept.is_empty() {
         return None;
     }
-    Some(format!("{LEAD}{opening}{kept}…"))
+    Some(format!("{lead}{opening}{kept}…"))
 }
 
 fn file_name(path: &str) -> &str {

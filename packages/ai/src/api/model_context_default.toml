@@ -37,13 +37,11 @@
 "deepseek-v4" = 1048576
 "deepseek-reasoner" = 128000
 "deepseek-chat" = 128000
-"deepseek" = 128000
 
 # ── Qwen ──
 "qwen3-max" = 256000
 "qwen-plus" = 1000000
 "qwen-flash" = 1000000
-"qwen" = 128000
 
 # ── MiniMax(metacode 常用代理后端)──
 "minimax" = 1000000

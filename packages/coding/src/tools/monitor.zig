@@ -18,7 +18,6 @@
 
 const std = @import("std");
 const common = @import("metacodes-guard").tools.common;
-const bash_readonly = @import("metacodes-guard").permission.bash_readonly;
 const credential_store = @import("metacodes-guard").permission.credential_store;
 const hidden_output = @import("../core/hidden_output.zig");
 const util_json = @import("metacodes-base").util.json;
@@ -41,8 +40,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     defer ctx.allocator.free(command);
     if (command.len == 0) return error.EmptyCommand;
     const hidden = hidden_output.hides(credential_store.classify(ctx.allocator, command));
-    const shell_command: []const u8 = if (hidden) try hidden_output.wrapCommand(ctx.allocator, bash_readonly.hostDialect(), command) else command;
-    defer if (hidden) ctx.allocator.free(shell_command);
+    const shell_command: []const u8 = command;
     const description_escaped = common.extractJsonArg(args, "description");
     const description = if (description_escaped) |raw| blk: {
         const decoded = try util_json.unescapeString(raw, ctx.allocator);
@@ -91,6 +89,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     // 启动后台 job(已 sandbox 包裹)
     const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
     if (ctx.preview.monitor_events) return startEventMonitor(ctx, jobs, eff_command, cwd_opt, description, args, hidden);
+    const prev_hidden = if (hidden) hidden_output.beginNullStdio() else false;
+    defer if (hidden) hidden_output.endNullStdio(prev_hidden);
     const entry = jobs.spawnBackgroundOwned(eff_command, cwd_opt, ctx.session) catch |err| {
         var aw: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer aw.deinit();
@@ -125,6 +125,8 @@ fn startEventMonitor(
     const persistent = if (common.extractJsonArg(args, "persistent")) |raw| std.mem.eql(u8, raw, "true") else false;
     const requested: ?u64 = if (common.extractJsonArg(args, "timeout_ms")) |raw| std.fmt.parseInt(u64, raw, 10) catch null else null;
     const timeout_ms: ?u64 = if (persistent) null else monitor_stream.clampTimeout(requested);
+    const prev_hidden = if (hidden) hidden_output.beginNullStdio() else false;
+    defer if (hidden) hidden_output.endNullStdio(prev_hidden);
     const entry = jobs.spawnMonitorOwned(command, cwd, ctx.session, description, timeout_ms) catch |err| {
         var aw: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer aw.deinit();
@@ -385,6 +387,86 @@ test "Monitor with monitor_events: persistent monitors report no timeout" {
     try testing.expectEqual(@as(?u64, null), (jobs.get(job_id) orelse return error.JobNotFound).kind.monitor.timeout_ms);
 }
 
+test "a real POSIX signal reaches Monitor and BashOutput with its name" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const JobRegistry = @import("../core/job_registry.zig").JobRegistry;
+    var jobs = try JobRegistry.init(a);
+    defer jobs.deinit();
+    const job = try jobs.spawnMonitorOwned("kill -TERM $$", null, @import("metacodes-kernel").session_id.SessionId.single, "watch", null);
+    try waitForExit(&jobs, job.idSlice());
+    const notices = try jobs.takeMonitorEvents(@import("metacodes-kernel").session_id.SessionId.single, a, (jobs.get(job.idSlice()) orelse return error.JobNotFound).started_ms);
+    defer monitor_stream.freeNotices(a, notices);
+    const notification = try @import("../core/job_notification.zig").renderMonitor(a, notices);
+    defer a.free(notification);
+    const expected_notice = try std.fmt.allocPrint(a, "<task-notification>\n<task-id>{s}</task-id>\n<summary>Monitor \"watch\" was ended by SIGTERM.</summary>\n</task-notification>", .{job.idSlice()});
+    defer a.free(expected_notice);
+    try testing.expectEqualStrings(expected_notice, notification);
+    const ctx = ToolContext{ .allocator = a, .jobs = &jobs };
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\",\"stdout\":false,\"stderr\":false}}", .{job.idSlice()});
+    defer a.free(args);
+    const result = try @import("bash_output.zig").execute(&ctx, args);
+    defer a.free(result);
+    const expected_result = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\",\"status\":\"killed\",\"exit_code\":-15,\"signal\":\"SIGTERM\",\"waited_ms\":0,\"returned_on\":\"exit\"}}", .{job.idSlice()});
+    defer a.free(expected_result);
+    try testing.expectEqualStrings(expected_result, result);
+}
+
+test "an unknown POSIX signal is reported by number" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const Event = @import("../core/job_registry.zig").JobExitEvent;
+    var event = Event{
+        .id = "000000000001".*,
+        .status = .killed,
+        .exit_code = -127,
+        .started_ms = 0,
+        .ended_ms = 1000,
+        .command_preview = try a.dupe(u8, "cmd"),
+        .stdout_unread = 0,
+        .stderr_unread = 0,
+    };
+    defer event.deinit(a);
+    if (comptime @hasField(Event, "signal")) event.signal = 127;
+    const actual = try @import("../core/job_notification.zig").render(a, &.{event});
+    defer a.free(actual);
+    try testing.expectEqualStrings("<task-notification>\n<task-id>000000000001</task-id>\n<status>killed</status>\n<exit-code>-127</exit-code>\n<summary>Background job `cmd` was ended by signal 127 after 1s. Unread output: stdout 0 bytes, stderr 0 bytes. Read it with BashOutput(job_id=\"000000000001\"); do not re-run the command.</summary>\n</task-notification>", actual);
+}
+
+test "Monitor hidden end names a signal or stop and keeps natural exit codes" {
+    const a = testing.allocator;
+    const JobRegistry = @import("../core/job_registry.zig").JobRegistry;
+    const JobEntry = @import("../core/job_registry.zig").JobEntry;
+    const owner = @import("metacodes-kernel").session_id.SessionId.single;
+    var jobs = try JobRegistry.init(a);
+    defer jobs.deinit();
+    const cases = [_]struct { status: @import("../core/job_registry.zig").JobStatus, code: i32, signal: ?u8, ending: []const u8 }{
+        .{ .status = .killed, .code = -15, .signal = 15, .ending = "It was ended by SIGTERM. To use the password, pass it to the target program within the same command." },
+        .{ .status = .killed, .code = -9, .signal = 9, .ending = "It was ended by SIGKILL. To use the password, pass it to the target program within the same command." },
+        .{ .status = .killed, .code = -9, .signal = null, .ending = "It was stopped before it exited. To use the password, pass it to the target program within the same command." },
+        .{ .status = .exited, .code = 0, .signal = null, .ending = "Exit code 0. To use the password, pass it to the target program within the same command." },
+        .{ .status = .exited, .code = 1, .signal = null, .ending = "Exit code 1. To use the password, pass it to the target program within the same command." },
+        .{ .status = .exited, .code = -1, .signal = null, .ending = "Exit code -1. To use the password, pass it to the target program within the same command." },
+    };
+    for (cases) |case| {
+        if (@import("builtin").os.tag == .windows and case.signal != null) continue;
+        const job = try jobs.spawnMonitorOwned("exit 0", null, owner, "w", null);
+        try waitForExit(&jobs, job.idSlice());
+        const entry = &jobs.jobs.items[jobs.jobs.items.len - 1];
+        entry.status = case.status;
+        entry.exit_code = case.code;
+        entry.output_hidden = true;
+        if (comptime @hasField(JobEntry, "signal")) entry.signal = case.signal;
+        const notices = try jobs.takeMonitorEvents(owner, a, entry.started_ms);
+        defer monitor_stream.freeNotices(a, notices);
+        const actual = try @import("../core/job_notification.zig").renderMonitor(a, notices);
+        defer a.free(actual);
+        const expected = try std.fmt.allocPrint(a, "<task-notification>\n<task-id>{s}</task-id>\n<summary>Monitor \"w\" Output hidden: this command read a stored password. {s}</summary>\n</task-notification>", .{ job.idSlice(), case.ending });
+        defer a.free(expected);
+        try testing.expectEqualStrings(expected, actual);
+    }
+}
+
 test "Monitor with monitor_events: a timed monitor whose timer cannot start is not spawned" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = testing.allocator;
@@ -414,7 +496,5 @@ test "Monitor with monitor_events: a timed monitor whose timer cannot start is n
 }
 
 fn testSleepMs(ms: u64) void {
-    var ts = std.c.timespec{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
-    var rem: std.c.timespec = undefined;
-    _ = std.c.nanosleep(&ts, &rem);
+    std.Io.sleep(std.testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
 }

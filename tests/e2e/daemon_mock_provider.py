@@ -23,6 +23,7 @@ import json
 import re
 import select
 import socket
+import socketserver
 import sys
 import time
 from pathlib import Path
@@ -151,11 +152,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         del args
 
 
+class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         raise SystemExit("usage: daemon_mock_provider.py <url-file>")
     url_file = Path(sys.argv[1])
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = _LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     pending = url_file.with_name(url_file.name + ".tmp")
     pending.write_text(f"http://127.0.0.1:{server.server_port}/v1/messages\n", encoding="utf-8")
     pending.replace(url_file)  # readers never see a partial line

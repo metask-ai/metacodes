@@ -435,75 +435,7 @@ test "L2 auth: stored API key wins over OAuth unless oauth-first is explicit" {
     try std.testing.expectEqualStrings("oauth-stored-precedence-l2", oauth_resolved.bearer_token);
 }
 
-test "L2 auth: expiring OAuth refreshes before request and persists replacement" {
-    const a = std.testing.allocator;
-    var auth_path_buf: [512]u8 = undefined;
-    const auth_path = authPath(&auth_path_buf, "refresh");
-    defer core.util_fs.testing.rmrfBestEffort(authDir());
-    _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
-    _ = setenv(core.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
-    defer _ = unsetenv(core.core_auth.AUTH_FILE_ENV);
-    defer {
-        if (std.heap.c_allocator.dupeZ(u8, auth_path)) |z| {
-            @import("platform").fs.unlinkPath(z.ptr) catch {};
-            std.heap.c_allocator.free(z);
-        } else |_| {}
-    }
-
-    var creds = core.core_auth.StoredCredentials{ .oauth = .{
-        .access_token = try a.dupe(u8, "old-access-l2"),
-        .refresh_token = try a.dupe(u8, "old refresh/l2"),
-        .expires_at = nowSeconds() + 30,
-    } };
-    defer creds.deinit(a);
-    try core.core_auth.saveToPath(a, auth_path, creds);
-
-    var token_srv = try harness.MockServer.start(
-        \\{"access_token":"new-access-l2","refresh_token":"new-refresh-l2","token_type":"Bearer","expires_in":3600,"account_id":"acct-refresh"}
-    , 0);
-    defer token_srv.stop();
-    const token_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/oauth/token", .{token_srv.port});
-    defer a.free(token_url);
-    const token_url_z = try a.dupeZ(u8, token_url);
-    defer a.free(token_url_z);
-    _ = setenv(core.core_auth.OAUTH_TOKEN_URL_ENV, token_url_z.ptr, 1);
-    defer _ = unsetenv(core.core_auth.OAUTH_TOKEN_URL_ENV);
-
-    var resolved = try core.core_auth.resolveCredential(a, "", null, .oauth_first);
-    defer resolved.deinit(a);
-    try std.testing.expectEqual(core.core_auth.CredentialSource.stored_oauth, resolved.source);
-    try std.testing.expectEqualStrings("new-access-l2", resolved.bearer_token);
-
-    const token_req = token_srv.lastRequest() orelse return error.NoRefreshRequestCaptured;
-    try std.testing.expect(std.mem.indexOf(u8, token_req.body(), "grant_type=refresh_token") != null);
-    // An `auth.json` sign-in is an earlier version's: napi issued it to
-    // `metacode-cli`, and it is refreshed as that client (#527).
-    try std.testing.expect(std.mem.indexOf(u8, token_req.body(), "client_id=metacode-cli&") != null);
-    try std.testing.expect(std.mem.indexOf(u8, token_req.body(), "refresh_token=old%20refresh%2Fl2") != null);
-
-    var loaded = try core.core_auth.loadFromPath(a, auth_path);
-    defer loaded.deinit(a);
-    try std.testing.expectEqualStrings("new-access-l2", loaded.oauth.?.access_token);
-    try std.testing.expectEqualStrings("new-refresh-l2", loaded.oauth.?.refresh_token);
-
-    var srv = try harness.MockServer.start(OK_SSE, 0);
-    defer srv.stop();
-    const url = try srv.urlOwned(a);
-    defer a.free(url);
-
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-    var client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), resolved.bearer_token, "claude-3-5-haiku-20241022", url);
-    defer client.deinit();
-    var resp = try client.sendMessageStream(&.{}, null, null);
-    try drain(&resp);
-    resp.deinit();
-
-    const cap = srv.lastRequest() orelse return error.NoRequestCaptured;
-    try std.testing.expect(rawHasAuth(cap.raw, "new-access-l2"));
-}
-
-test "L2 auth: invalid refresh grant surfaces login required without fallback" {
+test "L2 auth: an expired stored OAuth token asks for a new sign-in, sends nothing and does not fall back" {
     const a = std.testing.allocator;
     var auth_path_buf: [512]u8 = undefined;
     const auth_path = authPath(&auth_path_buf, "invalid-grant");
@@ -521,15 +453,13 @@ test "L2 auth: invalid refresh grant surfaces login required without fallback" {
 
     var creds = core.core_auth.StoredCredentials{ .oauth = .{
         .access_token = try a.dupe(u8, "expired-access-l2"),
-        .refresh_token = try a.dupe(u8, "revoked-refresh-l2"),
+        .refresh_token = try a.dupe(u8, "expired-refresh-l2"),
         .expires_at = nowSeconds() - 1,
     } };
     defer creds.deinit(a);
     try core.core_auth.saveToPath(a, auth_path, creds);
 
-    var token_srv = try harness.MockServer.startWithStatus(
-        \\{"error":"invalid_grant","error_description":"revoked"}
-    , 0, "HTTP/1.1 400 Bad Request");
+    var token_srv = try harness.MockServer.start("{}", 0);
     defer token_srv.stop();
     const token_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/oauth/token", .{token_srv.port});
     defer a.free(token_url);
@@ -539,6 +469,7 @@ test "L2 auth: invalid refresh grant surfaces login required without fallback" {
     defer _ = unsetenv(core.core_auth.OAUTH_TOKEN_URL_ENV);
 
     try std.testing.expectError(error.OAuthLoginRequired, core.core_auth.resolveCredential(a, "", null, .oauth_first));
+    try std.testing.expectEqual(@as(usize, 0), token_srv.requestCount());
 }
 
 const CallbackInput = struct {

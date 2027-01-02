@@ -89,7 +89,7 @@ pub fn notice(p: Progress, acknowledged: bool) -> Option<Notice> {
     }
     if p.connecting() {
         return Some(Notice {
-            text: format!("connecting to MCP servers ({}/{})", p.settled, p.total),
+            text: crate::l10n::mcp_connecting(&p.settled, &p.total),
             tone: Tone::Progress,
         });
     }
@@ -100,16 +100,10 @@ pub fn notice(p: Progress, acknowledged: bool) -> Option<Notice> {
     let other = p.failed - auth;
     let mut parts = Vec::new();
     if other != 0 {
-        let noun = if other == 1 { "server" } else { "servers" };
-        parts.push(format!("{other} MCP {noun} failed"));
+        parts.push(crate::l10n::mcp_failed(other));
     }
     if auth != 0 {
-        let noun = if auth == 1 {
-            "server needs"
-        } else {
-            "servers need"
-        };
-        parts.push(format!("{auth} MCP {noun} auth"));
+        parts.push(crate::l10n::mcp_needs_auth(auth));
     }
     Some(Notice {
         text: format!("{} · /mcp", parts.join(", ")),

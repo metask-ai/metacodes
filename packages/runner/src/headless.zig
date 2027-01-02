@@ -30,6 +30,9 @@ const permission_mod = @import("metacodes-internal").permission_root;
 const project_activation = @import("metacodes-internal").core.project_rule_activation;
 const lean_trigger = @import("metacodes-internal").formal.lean_trigger;
 const platform_signal = @import("metacodes-internal").platform.signal;
+const platform_sync = @import("metacodes-internal").platform.sync;
+const platform_thread = @import("metacodes-internal").platform.thread;
+const util_time = @import("metacodes-internal").util.time;
 const run_journal = @import("metacodes-internal").core.tool_observation_journal;
 const self_evolution_mod = @import("metacodes-internal").core.self_evolution;
 const request_gate_mod = @import("metacodes-internal").core.request_gate;
@@ -164,9 +167,103 @@ fn buildImageUserMessage(
     return .{ .role = .user, .blocks = try blocks.toOwnedSlice(allocator) };
 }
 
+fn describeIoFailure(err: anyerror) []const u8 {
+    if (err == error.NoSpace) return "not enough disk space; free some space and try again";
+    if (err == error.NoParentDir) return "the session directory does not exist";
+    if (err == error.MigrationLockBusy) return @import("metacodes-internal").core.session_migrate.moving_elsewhere;
+    return @errorName(err);
+}
+
 fn saveTurn(app: *app_mod.App) void {
     const unsaved = @import("metacodes-internal").core.transcript.unsavedTurn(app.saveTranscript()) orelse return;
     std.debug.print("warning: {s}\n", .{unsaved});
+}
+
+const DeadlineTimer = struct {
+    app: *app_mod.App,
+    timeout_seconds: ?u64,
+    deadline_ms: i64 = 0,
+    mutex: platform_sync.Mutex = .{},
+    cond: platform_sync.Condition = .{},
+    stopped: bool = false,
+    thread: ?std.Thread = null,
+
+    fn init(app: *app_mod.App, timeout_seconds: ?u64) DeadlineTimer {
+        return .{
+            .app = app,
+            .timeout_seconds = timeout_seconds,
+        };
+    }
+
+    fn start(self: *DeadlineTimer) !void {
+        const seconds = self.timeout_seconds orelse return;
+        const delta_ms = try std.math.mul(u64, seconds, std.time.ms_per_s);
+        const delta_i64 = std.math.cast(i64, delta_ms) orelse return error.Overflow;
+        self.deadline_ms = try std.math.add(i64, util_time.nowMs(), delta_i64);
+        self.thread = try platform_thread.spawn(.waiter, wait, .{self});
+    }
+
+    fn stop(self: *DeadlineTimer) void {
+        const thread = self.thread orelse return;
+        self.thread = null;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.stopped = true;
+            self.cond.signal();
+        }
+        thread.join();
+    }
+
+    fn wait(self: *DeadlineTimer) void {
+        const max_slice_ms: u64 = 60 * std.time.ms_per_s;
+        var fired = false;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            while (!self.stopped) {
+                const now = util_time.nowMs();
+                if (now >= self.deadline_ms) {
+                    fired = true;
+                    break;
+                }
+                const remaining_ms: u64 = @intCast(self.deadline_ms - now);
+                const wait_ms: u64 = @min(remaining_ms, max_slice_ms);
+                _ = self.cond.timedWait(&self.mutex, wait_ms * std.time.ns_per_ms);
+            }
+            if (!fired) return;
+        }
+        self.app.abort.abort(.timeout);
+        self.app.cancelInFlightRequest(&self.app.abort);
+        if (self.app.agent_jobs) |*jobs| _ = jobs.abortAllRunningForSession(self.app.session_id);
+    }
+};
+
+fn writeTimeoutNotice(
+    timeout_seconds: ?u64,
+    abort: *const @import("metacodes-internal").util.abort.AbortSignal,
+    write_ctx: ?*anyopaque,
+    write_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void,
+) void {
+    const seconds = timeout_seconds orelse return;
+    if (abort.reason() != .timeout) return;
+    var line_buf: [64]u8 = undefined;
+    const line = std.fmt.bufPrint(&line_buf, "timed out after {d} s", .{seconds}) catch "timed out";
+    write_fn(write_ctx, line);
+}
+
+fn emitEarlyTimeout(app: *app_mod.App, allocator: std.mem.Allocator, json_output: bool, stream_json: bool) !void {
+    const seconds = app.config.timeout_seconds orelse return;
+    if (app.abort.reason() != .timeout) return;
+    if (json_output or stream_json) {
+        const empty_result: agent_loop.RunResult = .{
+            .stop_reason = .aborted,
+            .turns = 0,
+            .tool_calls = 0,
+        };
+        try emitJson(allocator, "", "none", &app.file_change_journal, null, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), seconds, empty_result, &app.usage, app.activeModel());
+    }
+    writeTimeoutNotice(seconds, &app.abort, null, defaultStderrLine);
 }
 
 /// headless 用 WriterBackend null-sink:吞掉 agent_loop 的流式输出（ANSI + tool 注解），
@@ -196,8 +293,7 @@ pub fn run(
         return 1;
     }
     if (app.transcript_meta_error) |err| {
-        const reason = if (err == error.MigrationLockBusy) @import("metacodes-internal").core.session_migrate.moving_elsewhere else @errorName(err);
-        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), reason });
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), describeIoFailure(err) });
         return 1;
     }
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
@@ -207,6 +303,9 @@ pub fn run(
     }
     const task_hint_env = try platform_paths.envUtf8(allocator, learning_turn_mod.TASK_HINT_ENV);
     defer if (task_hint_env) |hint| allocator.free(hint);
+    const cost_budget_env = try platform_paths.envUtf8(allocator, "METACODES_COST_BUDGET");
+    defer if (cost_budget_env) |raw| allocator.free(raw);
+    const cost_budget_usd = if (cost_budget_env) |raw| parseCostBudgetUsd(raw) else null;
 
     // A headless caller owns stdin and cannot answer an interactive permission
     // prompt.  This must be set on the session PermissionContext itself (rather
@@ -249,15 +348,25 @@ pub fn run(
 
     var wb = writer_backend.WriterBackend.initNullWithUsage(&app.usage);
     var wb_be = wb.backend();
+    var notice_be = NotificationStderrBackend{ .inner = &wb_be };
+    var notice_ui = notice_be.backend();
     // --stream-json:实时 NDJSON 事件流(运行中止损/定位)。tee 挂在 usage 记账
     // 的 null writer 之上;下游 eval tee 组合拿到的 `be` 已含流式腿,零感知。
     // c_allocator:emit 可能来自工具线程,App arena 非线程安全(WebUI 同则)。
     var sjb = stream_json_mod.StreamJsonBackend.init(std.heap.c_allocator, stdoutStreamSink());
+    sjb.abort = &app.abort;
     var sjb_be = sjb.backend();
-    var stream_tee = tee_backend_mod.TeeBackend{ .primary = &wb_be, .secondary = &sjb_be };
-    var be = if (app.config.stream_json) stream_tee.backend() else wb_be;
+    var stream_tee = tee_backend_mod.TeeBackend{ .primary = &notice_ui, .secondary = &sjb_be };
+    var be = if (app.config.stream_json) stream_tee.backend() else notice_ui;
+    var deadline_timer = DeadlineTimer.init(app, app.config.timeout_seconds);
+    try deadline_timer.start();
+    defer deadline_timer.stop();
     const run_control: ?*project_activation.RunControl = if (app.sessionDir()) |dir|
-        openRunControl(app, allocator, dir) orelse return 1
+        openRunControl(app, allocator, dir) orelse {
+            deadline_timer.stop();
+            try emitEarlyTimeout(app, allocator, json_output, app.config.stream_json);
+            return 1;
+        }
     else if (rulesNeedMissingSessionDir(app, allocator))
         return 1
     else
@@ -397,7 +506,10 @@ pub fn run(
     );
     if (run_options.learning_turn) |*learning| learning.task_hint = task_hint_env orelse "";
     run_options.obligations = obligation_runtime;
-    run_options.model_error_out = model_error_out;
+    run_options.cost_budget_usd = cost_budget_usd;
+    var local_model_error: ?@import("metacodes-internal").api.model_error.Detail = null;
+    const detail_slot = model_error_out orelse &local_model_error;
+    run_options.model_error_out = detail_slot;
     // Lesson headers name the run by its journal id (stable for the Run).
     run_options.learning_turn = learning_turn_mod.labelled(run_options.learning_turn, run_control);
     // 输出语义账本:最终结果由 core 定性并组装。取代旧的 lastAssistantText 猜测——那个只看
@@ -413,6 +525,7 @@ pub fn run(
     if (run_options.test_integrity) |*integrity| integrity.report = &integrity_report;
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
     printMissingSandboxNotice(app.sandboxPtr());
+    printUnsentOverridesNotice(app);
     const result = agent_loop.run(
         &app.conversation,
         app.provider(),
@@ -422,12 +535,14 @@ pub fn run(
         effective_be,
         allocator,
     ) catch |err| {
+        deadline_timer.stop();
         // --stream-json:run 报错提前返回没走到 diag_run_end 收口,悬挂的半个字符也要落地(U+FFFD)。
         if (app.config.stream_json) sjb.flush();
         if (run_control) |control| try control.finishRun(@errorName(err));
-        std.debug.print("error: {s}\n", .{@errorName(err)});
+        std.debug.print("error: {s}\n", .{describeIoFailure(err)});
         return 1;
     };
+    deadline_timer.stop();
     // --stream-json:正常路径 diag_run_end 已触发同一收口;这里幂等兜底,保证 result 行
     // 之前时间线已封口,不留半个字符悬在内存里。
     if (app.config.stream_json) sjb.flush();
@@ -529,10 +644,11 @@ pub fn run(
         const control = run_control orelse break :evolve;
         const binding = control.journal.runBinding() catch break :evolve;
         var identity_buffer: [512]u8 = undefined;
-        const base_url: []const u8 = if (std.c.getenv("METACODES_BASE_URL")) |raw|
-            std.mem.span(raw)
-        else
-            "unknown-endpoint";
+        const base_url: []const u8 = switch (@import("metacodes-internal").platform.paths.envInterned("METACODES_BASE_URL")) {
+            .value => |v| v,
+            .table_full => |last| last orelse "unknown-endpoint",
+            .unset => "unknown-endpoint",
+        };
         const actor_identity = std.fmt.bufPrint(
             &identity_buffer,
             "{s}|{s}",
@@ -588,16 +704,24 @@ pub fn run(
     const text_kind = if (projected.text != null) projected.kind else fallbackTextKind(final_text);
     defer if (final_text_owned and final_text.len > 0) allocator.free(final_text);
     const abort_reason = app.abort.reason();
+    const timed_out_seconds: ?u64 = if (result.stop_reason == .aborted and abort_reason == .timeout)
+        app.config.timeout_seconds
+    else
+        null;
 
-    if (json_output) {
-        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), result, &app.usage, app.activeModel());
+    if (json_output or (app.config.stream_json and timed_out_seconds != null)) {
+        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), timed_out_seconds, result, &app.usage, app.activeModel());
     } else {
         // 纯文本：直接打模型最终回复 + 结尾换行
         writeStdout(final_text);
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
         printIntegrityNotice(allocator, &integrity_report);
-        printStopNotice(result, abort_reason);
+        if (timed_out_seconds == null) {
+            printStopNotice(result, abort_reason);
+            if (result.stop_reason == .api_error) printApiErrorNotice(detail_slot.*);
+        }
     }
+    if (timed_out_seconds) |seconds| std.debug.print("timed out after {d} s\n", .{seconds});
     // stdout carries the answer (or the result line); the stall notice goes to
     // stderr, where a person running the command still sees it.
     if (result.stall) |report| printStallNotice(allocator, report);
@@ -736,6 +860,7 @@ pub fn buildOptions(
         .synthetic_user_input = scoped_recall,
         .dyn_registry = &app.dyn_registry,
         .hide_deferred_tools = true,
+        .host_notifications = true,
         .host_services = app.hostServices(),
         .project_dir = app.project_dir_or_empty(),
         .sandbox = app.sandboxPtr(),
@@ -786,8 +911,7 @@ pub fn resumeSuspended(
         return 1;
     }
     if (app.transcript_meta_error) |err| {
-        const reason = if (err == error.MigrationLockBusy) @import("metacodes-internal").core.session_migrate.moving_elsewhere else @errorName(err);
-        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), reason });
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), describeIoFailure(err) });
         return 1;
     }
     const previous_no_interactive = enterNonInteractivePermissionBoundary(&app.permission_ctx);
@@ -836,8 +960,17 @@ pub fn resumeSuspended(
     };
 
     var wb = writer_backend.WriterBackend.initNullWithUsage(&app.usage);
-    const be = wb.backend();
-    var run_control = openRunControl(app, allocator, dir) orelse return 1;
+    var wb_be = wb.backend();
+    var notice_be = NotificationStderrBackend{ .inner = &wb_be };
+    const be = notice_be.backend();
+    var deadline_timer = DeadlineTimer.init(app, app.config.timeout_seconds);
+    try deadline_timer.start();
+    defer deadline_timer.stop();
+    var run_control = openRunControl(app, allocator, dir) orelse {
+        deadline_timer.stop();
+        try emitEarlyTimeout(app, allocator, json_output, false);
+        return 1;
+    };
     defer run_control.deinit();
     run_control.requireDetachedIdle(
         (if (app.jobs) |*jobs| jobs.runningCountForOwner(app.session_id) else 0) +|
@@ -880,12 +1013,18 @@ pub fn resumeSuspended(
     resume_options.output_ledger = &output_ledger;
     const task_hint_env = try platform_paths.envUtf8(allocator, learning_turn_mod.TASK_HINT_ENV);
     defer if (task_hint_env) |hint| allocator.free(hint);
+    const cost_budget_env = try platform_paths.envUtf8(allocator, "METACODES_COST_BUDGET");
+    defer if (cost_budget_env) |raw| allocator.free(raw);
+    resume_options.cost_budget_usd = if (cost_budget_env) |raw| parseCostBudgetUsd(raw) else null;
+    var local_model_error: ?@import("metacodes-internal").api.model_error.Detail = null;
+    resume_options.model_error_out = &local_model_error;
     if (resume_options.learning_turn) |*learning| learning.task_hint = task_hint_env orelse "";
     var integrity_report = test_integrity_mod.Report.init(allocator);
     defer integrity_report.deinit();
     if (resume_options.test_integrity) |*integrity| integrity.report = &integrity_report;
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
     printMissingSandboxNotice(app.sandboxPtr());
+    printUnsentOverridesNotice(app);
     const result = agent_loop.resumeRun(
         &app.conversation,
         app.provider(),
@@ -898,10 +1037,12 @@ pub fn resumeSuspended(
         &be,
         allocator,
     ) catch |err| {
+        deadline_timer.stop();
         try run_control.finishRun(@errorName(err));
         std.debug.print("error: resuming the run failed ({s})\n", .{@errorName(err)});
         return 1;
     };
+    deadline_timer.stop();
     try run_control.finishRun(@tagName(result.stop_reason));
 
     saveTurn(app);
@@ -923,14 +1064,23 @@ pub fn resumeSuspended(
     const text_kind = if (projected.text != null) projected.kind else fallbackTextKind(final_text);
     defer if (final_text_owned and final_text.len > 0) allocator.free(final_text);
     const abort_reason = app.abort.reason();
+    const timed_out_seconds: ?u64 = if (result.stop_reason == .aborted and abort_reason == .timeout)
+        app.config.timeout_seconds
+    else
+        null;
     if (json_output) {
-        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), result, &app.usage, app.activeModel());
+        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), timed_out_seconds, result, &app.usage, app.activeModel());
     } else {
         writeStdout(final_text);
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
         printIntegrityNotice(allocator, &integrity_report);
-        printStopNotice(result, abort_reason);
+        if (timed_out_seconds == null) {
+            printStopNotice(result, abort_reason);
+            if (result.stop_reason == .api_error) printApiErrorNotice(local_model_error);
+        }
     }
+    if (timed_out_seconds) |seconds| std.debug.print("timed out after {d} s\n", .{seconds});
+    if (result.stall) |report| printStallNotice(allocator, report);
     return runExitCode(result.stop_reason, abort_reason);
 }
 
@@ -962,7 +1112,7 @@ fn ensureRunControlLean(
         .project_root = project_root,
         .cwd = project_root,
         .legacy_root = null,
-    }, require_state_root, abort, lean_opts_override, write_ctx, write_fn);
+    }, require_state_root, abort, lean_opts_override, write_ctx, write_fn, null);
 }
 
 fn ensureRunControlLeanFor(
@@ -973,6 +1123,7 @@ fn ensureRunControlLeanFor(
     lean_opts_override: ?lean_trigger.EnsureOptions,
     write_ctx: ?*anyopaque,
     write_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void,
+    rules_directory_out: ?*?[]u8,
 ) bool {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -1007,6 +1158,7 @@ fn ensureRunControlLeanFor(
     };
     if (project_activation.shadowNotice(a, rules) catch null) |notice| write_fn(write_ctx, notice);
     const rules_dir = rules.directory;
+    if (rules_directory_out) |slot| slot.* = allocator.dupe(u8, rules_dir) catch null;
 
     const state_root = state_root_opt orelse "";
     var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1036,9 +1188,9 @@ fn ensureRunControlLeanFor(
     ) catch |err| switch (err) {
         error.KernelEnvInvalid => return true,
         else => |lean_err| {
+            if (opts.abort) |sig| if (sig.reason() == .timeout) return false;
             var msg_buf: [256]u8 = undefined;
-            var line_buf: [280]u8 = undefined;
-            const msg = std.fmt.bufPrint(&line_buf, "error: {s}", .{lean_trigger.formatFailure(&msg_buf, lean_err)}) catch lean_trigger.formatFailure(&msg_buf, lean_err);
+            const msg = std.fmt.allocPrint(a, "error: project rule activation refused for {s}: {s}; run metacodes doctor", .{ rules_dir, lean_trigger.formatFailure(&msg_buf, lean_err) }) catch "error: project rule activation refused; run metacodes doctor";
             write_fn(write_ctx, msg);
             return false;
         },
@@ -1079,34 +1231,72 @@ fn openRunControl(app: *app_mod.App, allocator: std.mem.Allocator, dir: []const 
     const project_root = if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs();
     const state_root_opt: ?[]const u8 = if (app.stateRoot().len > 0) app.stateRoot() else null;
     const legacy_root = @import("metacodes-internal").util.state_root.legacySessionsRoot();
-    if (!ensureRunControlLeanFor(allocator, .{
+    return openRunControlFor(allocator, .{
         .session_dir = dir,
         .state_root = state_root_opt,
         .project_root = project_root,
         .cwd = app.cwdAbs(),
         .legacy_root = legacy_root,
-    }, true, &app.abort, null, null, defaultStderrLine)) return null;
+    }, app.session_id, &app.abort, null, defaultStderrLine);
+}
+
+fn openRunControlFor(
+    allocator: std.mem.Allocator,
+    lookup: project_activation.RulesLookup,
+    session_id: @import("metacodes-internal").core.session_id.SessionId,
+    abort: ?*const @import("metacodes-internal").util.abort.AbortSignal,
+    write_ctx: ?*anyopaque,
+    write_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void,
+) ?*project_activation.RunControl {
+    var rules_directory: ?[]u8 = null;
+    defer if (rules_directory) |path| allocator.free(path);
+    if (!ensureRunControlLeanFor(allocator, lookup, true, abort, null, write_ctx, write_fn, &rules_directory)) return null;
     var report: run_journal.OpenReport = .{};
     var text_buf: [512]u8 = undefined;
     const control = project_activation.RunControl.initWithOptions(
         allocator,
-        dir,
-        app.session_id,
+        lookup.session_dir,
+        session_id,
         .{
-            .project_root = project_root,
+            .project_root = lookup.project_root,
             .abandoned_run = .record_abandoned,
-            .abort = &app.abort,
+            .abort = abort,
             .report = &report,
-            .state_root = state_root_opt,
+            .state_root = lookup.state_root,
             .require_state_root = true,
-            .cwd = app.cwdAbs(),
-            .legacy_root = legacy_root,
+            .cwd = lookup.cwd,
+            .legacy_root = lookup.legacy_root,
         },
     ) catch |err| {
-        std.debug.print("error: {s}\n", .{run_journal.describeRefusal(&text_buf, err, &report) orelse @errorName(err)});
+        if (abort) |sig| if (sig.reason() == .timeout) return null;
+        if (err == error.ProjectKernelDigestMismatch or err == error.PromotionReattestationFailed or
+            err == error.ProjectKernelConfigurationMissing or err == error.ProjectKernelConfigurationInvalid)
+        {
+            const reason: []const u8 = switch (err) {
+                error.ProjectKernelDigestMismatch => "the Lean component digest does not match the active rules or this installation",
+                error.PromotionReattestationFailed => "Lean could not confirm the saved rule check",
+                error.ProjectKernelConfigurationMissing => "the Lean component is missing",
+                error.ProjectKernelConfigurationInvalid => "the Lean component configuration is invalid",
+                else => unreachable,
+            };
+            var line_buf: [std.fs.max_path_bytes + 512]u8 = undefined;
+            const line = if (rules_directory) |path|
+                std.fmt.bufPrint(&line_buf, "error: project rule activation refused for {s}: {s}; run metacodes doctor, then metacodes lean install if the Lean component needs repair", .{ path, reason }) catch "error: project rule activation refused; run metacodes doctor"
+            else
+                std.fmt.bufPrint(&line_buf, "error: project rule activation refused: {s}; run metacodes doctor, then metacodes lean install if the Lean component needs repair", .{reason}) catch "error: project rule activation refused; run metacodes doctor";
+            write_fn(write_ctx, line);
+        } else {
+            var line_buf: [600]u8 = undefined;
+            const line = std.fmt.bufPrint(&line_buf, "error: {s}", .{run_journal.describeRefusal(&text_buf, err, &report) orelse @errorName(err)}) catch "error: project rule activation failed";
+            write_fn(write_ctx, line);
+        }
         return null;
     };
-    if (report.unfinished) |abandoned| std.debug.print("note: {s}\n", .{run_journal.describeAbandoned(&text_buf, &abandoned)});
+    if (report.unfinished) |abandoned| {
+        var line_buf: [600]u8 = undefined;
+        const line = std.fmt.bufPrint(&line_buf, "note: {s}", .{run_journal.describeAbandoned(&text_buf, &abandoned)}) catch "note: previous run was abandoned";
+        write_fn(write_ctx, line);
+    }
     return control;
 }
 
@@ -1127,6 +1317,224 @@ fn enterNonInteractivePermissionBoundary(ctx: *permission_mod.PermissionContext)
     const previous = ctx.no_interactive_prompt;
     ctx.no_interactive_prompt = true;
     return previous;
+}
+
+const OverrideFields = @import("metacodes-internal").api.request_overrides.OverrideFields;
+
+pub fn parseCostBudgetUsd(raw: []const u8) ?f64 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const value = std.fmt.parseFloat(f64, trimmed) catch return null;
+    if (!std.math.isFinite(value) or value <= 0) return null;
+    return value;
+}
+
+fn unsentWireLabel(app: *const app_mod.App) []const u8 {
+    return switch (app.config.provider_kind) {
+        .anthropic => "Anthropic Messages",
+        .openai => switch (app.config.openai_protocol) {
+            .chat_completions => "OpenAI Chat Completions",
+            .responses => "OpenAI Responses",
+        },
+        .gemini => "Gemini",
+        .bedrock => "Bedrock Converse",
+    };
+}
+
+pub fn formatUnsentOverridesNotice(buf: []u8, label: []const u8, unsent: OverrideFields) ?[]const u8 {
+    if (unsent.isEmpty()) return null;
+    var pos: usize = 0;
+    const Append = struct {
+        fn slice(out: []u8, cursor: *usize, text: []const u8) bool {
+            if (cursor.* + text.len > out.len) return false;
+            @memcpy(out[cursor.* .. cursor.* + text.len], text);
+            cursor.* += text.len;
+            return true;
+        }
+    };
+    if (!Append.slice(buf, &pos, "warning: Not sent on ")) return null;
+    if (!Append.slice(buf, &pos, label)) return null;
+    if (!Append.slice(buf, &pos, ": ")) return null;
+    var wrote_any = false;
+    inline for (comptime std.meta.tags(OverrideFields.Field)) |field| {
+        if (unsent.has(field)) {
+            if (wrote_any) {
+                if (!Append.slice(buf, &pos, ", ")) return null;
+            }
+            if (!Append.slice(buf, &pos, @tagName(field))) return null;
+            wrote_any = true;
+        }
+    }
+    if (!Append.slice(buf, &pos, ".")) return null;
+    return buf[0..pos];
+}
+
+fn unsentOverridesForHeadlessNotice(
+    provider_kind: @import("metacodes-internal").types.ProviderKind,
+    response_format: ?[]const u8,
+    unsent: OverrideFields,
+) OverrideFields {
+    var filtered = unsent;
+    if (response_format != null and (provider_kind == .anthropic or provider_kind == .bedrock)) {
+        filtered.response_format = false;
+    }
+    return filtered;
+}
+
+fn notificationPrefix(message: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, message, "warning: ")) "" else "warning: ";
+}
+
+const NotificationStderrBackend = struct {
+    inner: *const ui_backend_mod.UiBackend,
+    emit_line: ?*const fn (ctx: *anyopaque, prefix: []const u8, message: []const u8) void = null,
+    emit_line_ctx: ?*anyopaque = null,
+
+    fn backend(self: *const NotificationStderrBackend) ui_backend_mod.UiBackend {
+        return .{
+            .ctx = @ptrCast(@constCast(self)),
+            .emit = &emitFn,
+            .poll = &pollFn,
+            .supports_async_wait_notice = self.inner.supports_async_wait_notice,
+        };
+    }
+
+    fn pollFn(raw: *anyopaque, sess: ui_backend_mod.SessionId) ?ui_backend_mod.UiEvent {
+        const self: *const NotificationStderrBackend = @ptrCast(@alignCast(raw));
+        return self.inner.pollEvent(sess);
+    }
+
+    fn emitFn(raw: *anyopaque, sess: ui_backend_mod.SessionId, ev: ui_backend_mod.CoreEvent) void {
+        const self: *const NotificationStderrBackend = @ptrCast(@alignCast(raw));
+        if (ev == .notification) {
+            const prefix = notificationPrefix(ev.notification.message);
+            if (self.emit_line) |sink| {
+                sink(self.emit_line_ctx.?, prefix, ev.notification.message);
+            } else {
+                std.debug.print("{s}{s}\n", .{ prefix, ev.notification.message });
+            }
+        }
+        self.inner.emitEvent(sess, ev);
+    }
+};
+
+test "NotificationStderrBackend emits unsent-override and image-limit notifications once without double warning prefix" {
+    const a = std.testing.allocator;
+    const Capture = struct {
+        lines: std.ArrayList([]u8) = .empty,
+        forwarded: usize = 0,
+        allocator: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            for (self.lines.items) |line| self.allocator.free(line);
+            self.lines.deinit(self.allocator);
+        }
+
+        fn recordLine(raw: *anyopaque, prefix: []const u8, message: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const line = std.fmt.allocPrint(self.allocator, "{s}{s}\n", .{ prefix, message }) catch return;
+            self.lines.append(self.allocator, line) catch self.allocator.free(line);
+        }
+
+        fn innerEmit(raw: *anyopaque, _: ui_backend_mod.SessionId, _: ui_backend_mod.CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.forwarded += 1;
+        }
+
+        fn innerPoll(_: *anyopaque, _: ui_backend_mod.SessionId) ?ui_backend_mod.UiEvent {
+            return null;
+        }
+    };
+
+    var cap = Capture{ .allocator = a };
+    defer cap.deinit();
+    const inner_be = ui_backend_mod.UiBackend{
+        .ctx = @ptrCast(&cap),
+        .emit = &Capture.innerEmit,
+        .poll = &Capture.innerPoll,
+        .supports_async_wait_notice = false,
+    };
+    const notice_be = NotificationStderrBackend{
+        .inner = &inner_be,
+        .emit_line = &Capture.recordLine,
+        .emit_line_ctx = @ptrCast(&cap),
+    };
+    const be = notice_be.backend();
+    try std.testing.expect(!be.supports_async_wait_notice);
+
+    const async_inner_be = ui_backend_mod.UiBackend{
+        .ctx = @ptrCast(&cap),
+        .emit = &Capture.innerEmit,
+        .poll = &Capture.innerPoll,
+        .supports_async_wait_notice = true,
+    };
+    const async_notice_be = NotificationStderrBackend{
+        .inner = &async_inner_be,
+        .emit_line = &Capture.recordLine,
+        .emit_line_ctx = @ptrCast(&cap),
+    };
+    try std.testing.expect(async_notice_be.backend().supports_async_wait_notice);
+
+    be.emitEvent(.single, .{ .notification = .{ .message = "subagent request overrides not sent on this provider/model: temperature" } });
+    be.emitEvent(.single, .{ .notification = .{ .message = "image limit: omitted image 1 of 1 (image/png, 4500000 bytes); exceeded remaining image budget of 4063232 bytes (request cap 4194304 bytes)" } });
+    be.emitEvent(.single, .{ .notification = .{ .message = "warning: already prefixed" } });
+
+    try std.testing.expectEqual(@as(usize, 3), cap.lines.items.len);
+    try std.testing.expectEqual(@as(usize, 3), cap.forwarded);
+    try std.testing.expectEqualStrings("warning: subagent request overrides not sent on this provider/model: temperature\n", cap.lines.items[0]);
+    try std.testing.expectEqualStrings("warning: image limit: omitted image 1 of 1 (image/png, 4500000 bytes); exceeded remaining image budget of 4063232 bytes (request cap 4194304 bytes)\n", cap.lines.items[1]);
+    try std.testing.expectEqualStrings("warning: already prefixed\n", cap.lines.items[2]);
+}
+
+fn printUnsentOverridesNotice(app: *app_mod.App) void {
+    const unsent = unsentOverridesForHeadlessNotice(
+        app.config.provider_kind,
+        app.config.response_format,
+        app.provider().unsentOverrides(app.requestOverrides()),
+    );
+    var buf: [256]u8 = undefined;
+    if (formatUnsentOverridesNotice(&buf, unsentWireLabel(app), unsent)) |notice| {
+        std.debug.print("{s}\n", .{notice});
+    }
+}
+
+test "unsentOverridesForHeadlessNotice deduplicates response_format already warned at startup" {
+    const both: OverrideFields = .{ .temperature = true, .response_format = true };
+    const anthropic = unsentOverridesForHeadlessNotice(.anthropic, "json_object", both);
+    try std.testing.expect(anthropic.temperature);
+    try std.testing.expect(!anthropic.response_format);
+    const bedrock = unsentOverridesForHeadlessNotice(.bedrock, "json_schema", both);
+    try std.testing.expect(bedrock.temperature);
+    try std.testing.expect(!bedrock.response_format);
+    const openai = unsentOverridesForHeadlessNotice(.openai, "json_object", both);
+    try std.testing.expect(openai.temperature);
+    try std.testing.expect(openai.response_format);
+    const no_flag = unsentOverridesForHeadlessNotice(.anthropic, null, both);
+    try std.testing.expect(no_flag.response_format);
+}
+
+test "parseCostBudgetUsd accepts positive finite numbers and rejects invalid values" {
+    try std.testing.expectEqual(@as(?f64, 0.5), parseCostBudgetUsd("0.5"));
+    try std.testing.expectEqual(@as(?f64, 1.25), parseCostBudgetUsd(" 1.25\n"));
+    try std.testing.expect(parseCostBudgetUsd("") == null);
+    try std.testing.expect(parseCostBudgetUsd("0") == null);
+    try std.testing.expect(parseCostBudgetUsd("-2") == null);
+    try std.testing.expect(parseCostBudgetUsd("nan") == null);
+    try std.testing.expect(parseCostBudgetUsd("inf") == null);
+    try std.testing.expect(parseCostBudgetUsd("abc") == null);
+}
+
+test "formatUnsentOverridesNotice formats unsent fields in order and skips empty sets" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expect(formatUnsentOverridesNotice(&buf, "Anthropic Messages", .{}) == null);
+    try std.testing.expectEqualStrings(
+        "warning: Not sent on Anthropic Messages: temperature, top_p.",
+        formatUnsentOverridesNotice(&buf, "Anthropic Messages", .{ .top_p = true, .temperature = true }).?,
+    );
+    try std.testing.expectEqualStrings(
+        "warning: Not sent on Bedrock Converse: temperature, response_format.",
+        formatUnsentOverridesNotice(&buf, "Bedrock Converse", .{ .temperature = true, .response_format = true }).?,
+    );
 }
 
 fn restoreInteractivePermissionBoundary(ctx: *permission_mod.PermissionContext, previous: bool) void {
@@ -1229,11 +1637,12 @@ fn emitJson(
     integrity: ?*const test_integrity_mod.Report,
     mcp_unavailable: []const McpUnavailable,
     sandbox: ?sandbox_exec.Presence,
+    timed_out_seconds: ?u64,
     result: agent_loop.RunResult,
     usage: *const app_mod.UsageTotals,
     model: []const u8,
 ) !void {
-    const plain = try buildResultLine(allocator, final_text, text_kind, changes, integrity, mcp_unavailable, result, usage, model);
+    const plain = try buildResultLineWithTimeout(allocator, final_text, text_kind, changes, integrity, mcp_unavailable, timed_out_seconds, result, usage, model);
     defer allocator.free(plain);
     const line = try withSandbox(allocator, plain, sandbox);
     defer allocator.free(line);
@@ -1264,7 +1673,22 @@ pub fn buildResultLine(
     usage: *const app_mod.UsageTotals,
     model: []const u8,
 ) ![]u8 {
-    const stop = switch (result.stop_reason) {
+    return buildResultLineWithTimeout(allocator, final_text, text_kind, changes, integrity, mcp_unavailable, null, result, usage, model);
+}
+
+pub fn buildResultLineWithTimeout(
+    allocator: std.mem.Allocator,
+    final_text: []const u8,
+    text_kind: []const u8,
+    changes: ?*@import("metacodes-internal").core.file_change.Journal,
+    integrity: ?*const test_integrity_mod.Report,
+    mcp_unavailable: []const McpUnavailable,
+    timed_out_seconds: ?u64,
+    result: agent_loop.RunResult,
+    usage: *const app_mod.UsageTotals,
+    model: []const u8,
+) ![]u8 {
+    const stop = if (timed_out_seconds != null) "timeout" else switch (result.stop_reason) {
         .end_turn => "end_turn",
         .max_turns => "max_turns",
         .aborted => "aborted",
@@ -1328,6 +1752,9 @@ pub fn buildResultLine(
             try aw.writer.writeByte('}');
         }
         try aw.writer.writeByte(']');
+    }
+    if (timed_out_seconds) |seconds| {
+        try aw.writer.print(",\"timeout_seconds\":{d},\"error\":\"timed out after {d} s\"", .{ seconds, seconds });
     }
     try aw.writer.writeAll("}\n");
     return try aw.toOwnedSlice();
@@ -1399,6 +1826,80 @@ fn printStopNotice(result: agent_loop.RunResult, abort_reason: AbortReason) void
     }
     var buf: [STOP_NOTICE_BUF_LEN]u8 = undefined;
     if (runStopNotice(&buf, result.stop_reason, abort_reason, result.continuations)) |notice| std.debug.print("{s}\n", .{notice});
+}
+
+const API_ERROR_NOTICE_BUF_LEN = 1280;
+
+pub fn formatApiErrorNotice(buf: []u8, detail: @import("metacodes-internal").api.model_error.Detail) ?[]const u8 {
+    const show = switch (detail.category) {
+        .stream_interrupted, .connection => true,
+        .timeout => detail.http_status == null,
+        else => false,
+    };
+    if (!show) return null;
+    const view = detail.view();
+    const attempt_word = if (view.attempts == 1) "attempt" else "attempts";
+    const msg = if (view.message.len > 0) view.message else "The model request failed without further detail.";
+    return std.fmt.bufPrint(
+        buf,
+        "error: stopped (api_error, {s}, {d} {s}): {s}",
+        .{ @tagName(view.category), view.attempts, attempt_word, msg },
+    ) catch std.fmt.bufPrint(
+        buf,
+        "error: stopped (api_error, {s}, {d} {s})",
+        .{ @tagName(view.category), view.attempts, attempt_word },
+    ) catch null;
+}
+
+fn printApiErrorNotice(detail_opt: ?@import("metacodes-internal").api.model_error.Detail) void {
+    const detail = detail_opt orelse return;
+    var buf: [API_ERROR_NOTICE_BUF_LEN]u8 = undefined;
+    if (formatApiErrorNotice(&buf, detail)) |notice| std.debug.print("{s}\n", .{notice});
+}
+
+test "formatApiErrorNotice renders readable cause and attempt count for stream drops and connection failures" {
+    const model_error = @import("metacodes-internal").api.model_error;
+    var buf: [API_ERROR_NOTICE_BUF_LEN]u8 = undefined;
+
+    var capture = model_error.Capture{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
+
+    model_error.noteAttempt();
+    model_error.noteResponseHead(200, "req_1", null, "");
+    model_error.noteStreamReadError(error.RequestFailed);
+    var detail: model_error.Detail = .{};
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings(
+        "error: stopped (api_error, stream_interrupted, 1 attempt): The connection dropped while the response was streaming.",
+        formatApiErrorNotice(&buf, detail).?,
+    );
+
+    model_error.noteAttempt();
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings(
+        "error: stopped (api_error, stream_interrupted, 2 attempts): The connection dropped while the response was streaming.",
+        formatApiErrorNotice(&buf, detail).?,
+    );
+
+    model_error.noteTransportFailure(.connection, .retryable, "Could not reach the model endpoint: ConnectionRefused.");
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings(
+        "error: stopped (api_error, connection, 2 attempts): Could not reach the model endpoint: ConnectionRefused.",
+        formatApiErrorNotice(&buf, detail).?,
+    );
+
+    model_error.noteTransportFailure(.timeout, .retryable, "No response head within 30000 ms.");
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings(
+        "error: stopped (api_error, timeout, 2 attempts): No response head within 30000 ms.",
+        formatApiErrorNotice(&buf, detail).?,
+    );
+
+    model_error.noteResponseHead(529, "req_529", null, "");
+    model_error.noteHttpFailure(529, "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}");
+    capture.finish(&detail);
+    try std.testing.expect(formatApiErrorNotice(&buf, detail) == null);
 }
 
 const AbortReason = @import("metacodes-internal").util.abort.Reason;
@@ -1612,7 +2113,7 @@ test "headless ensureRunControlLean skips when no active rules and writes stderr
 
     const Capture = struct {
         lines: usize = 0,
-        last: [280]u8 = undefined,
+        last: [std.fs.max_path_bytes + 512]u8 = undefined,
         last_len: usize = 0,
         fn write(ctx: ?*anyopaque, line: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -1656,6 +2157,9 @@ test "headless ensureRunControlLean skips when no active rules and writes stderr
     try std.testing.expectEqual(@as(usize, 1), fail_cap.lines);
     const err_line = fail_cap.last[0..fail_cap.last_len];
     try std.testing.expect(std.mem.indexOfScalar(u8, err_line, '\n') == null);
+    try std.testing.expect(std.mem.indexOf(u8, err_line, "project rule activation") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_line, "metacodes doctor") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_line, root) != null);
     try std.testing.expect(std.mem.indexOf(u8, err_line, "metacodes lean install --from") != null);
 
     const split_state = try std.fs.path.join(a, &.{ root, "split-state" });
@@ -1689,7 +2193,63 @@ test "headless ensureRunControlLean skips when no active rules and writes stderr
         .inject_fallback_path = false,
     }, &split_cap, Capture.write));
     try std.testing.expectEqual(@as(usize, 1), split_cap.lines);
+    try std.testing.expect(std.mem.indexOf(u8, split_cap.last[0..split_cap.last_len], split_rules_dir) != null);
     try std.testing.expect(std.mem.indexOf(u8, split_cap.last[0..split_cap.last_len], "metacodes lean install --from") != null);
+}
+
+test "headless openRunControl names the resolved active rules directory on activation refusal" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const project_root = try std.fs.path.join(allocator, &.{ root, "workspace" });
+    defer allocator.free(project_root);
+    const state_root = try std.fs.path.join(allocator, &.{ root, "state" });
+    defer allocator.free(state_root);
+    const session_dir = try std.fs.path.join(allocator, &.{ root, "session" });
+    defer allocator.free(session_dir);
+    try @import("metacodes-internal").util.fs.mkdirParents(project_root);
+    try @import("metacodes-internal").util.fs.mkdirParents(state_root);
+    try @import("metacodes-internal").util.fs.mkdirParents(session_dir);
+    const hash = try @import("metacodes-internal").core.transcript.sessionCwdHash(allocator, project_root);
+    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer allocator.free(rules_dir);
+    try @import("metacodes-internal").util.fs.mkdirParents(rules_dir);
+    const active_path = try std.fs.path.join(allocator, &.{ rules_dir, "active.json" });
+    defer allocator.free(active_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active_path, .data = "{}" });
+    try platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", "relative-kernel");
+    defer platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+
+    const Capture = struct {
+        last: [std.fs.max_path_bytes + 512]u8 = undefined,
+        len: usize = 0,
+        fn write(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.len = @min(line.len, self.last.len);
+            @memcpy(self.last[0..self.len], line[0..self.len]);
+        }
+    };
+    var capture = Capture{};
+    const sid = @import("metacodes-internal").core.session_id.SessionId.fromSlice("0123456789abcdef0123456c").?;
+    const control = openRunControlFor(allocator, .{
+        .session_dir = session_dir,
+        .state_root = state_root,
+        .project_root = project_root,
+        .cwd = project_root,
+        .legacy_root = null,
+    }, sid, null, &capture, Capture.write);
+    if (control) |value| {
+        value.deinit();
+        return error.TestUnexpectedResult;
+    }
+    const notice = capture.last[0..capture.len];
+    try std.testing.expect(std.mem.indexOf(u8, notice, rules_dir) != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, project_root) == null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "Lean component configuration is invalid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "metacodes doctor") != null);
 }
 
 test "headless ensureRunControlLeanFor names the other active rules it does not enforce" {
@@ -1756,7 +2316,7 @@ test "headless ensureRunControlLeanFor names the other active rules it does not 
         .state_root = state,
         .use_env_overrides = false,
         .inject_fallback_path = false,
-    }, &lines, Lines.write);
+    }, &lines, Lines.write, null);
     try std.testing.expect(lines.count >= 1);
     const notice = lines.items[0][0..lines.lens[0]];
     try std.testing.expect(std.mem.indexOf(u8, notice, "not enforced") != null);
@@ -1831,11 +2391,113 @@ test "headless ensureRunControlLeanFor says which other rules location it could 
         .state_root = state,
         .use_env_overrides = false,
         .inject_fallback_path = false,
-    }, &lines, Lines.write);
+    }, &lines, Lines.write, null);
     try std.testing.expect(lines.count >= 1);
     const notice = lines.items[0][0..lines.lens[0]];
     try std.testing.expect(std.mem.indexOf(u8, notice, "could not be checked") != null);
     try std.testing.expect(std.mem.indexOf(u8, notice, "not enforced") == null);
     try std.testing.expect(std.mem.indexOf(u8, notice, repo_hash[0..]) != null);
     try std.testing.expect(std.mem.indexOf(u8, notice, sub_hash[0..]) != null);
+}
+
+test "headless I/O failure formatter explains full disk and missing directory" {
+    try std.testing.expect(std.mem.indexOf(u8, describeIoFailure(error.NoSpace), "disk space") != null);
+    try std.testing.expect(std.mem.indexOf(u8, describeIoFailure(error.NoParentDir), "directory does not exist") != null);
+    try std.testing.expectEqualStrings("OutOfMemory", describeIoFailure(error.OutOfMemory));
+}
+
+test "headless openRunControl and ensureRunControlLeanFor suppress refusal errors on timeout" {
+    const allocator = std.testing.allocator;
+    const lean_config = @import("metacodes-internal").formal.lean_config;
+    const AbortSignal = @import("metacodes-internal").util.abort.AbortSignal;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const project_root = try std.fs.path.join(allocator, &.{ root, "workspace" });
+    defer allocator.free(project_root);
+    const state_root = try std.fs.path.join(allocator, &.{ root, "state" });
+    defer allocator.free(state_root);
+    const session_dir = try std.fs.path.join(allocator, &.{ root, "session" });
+    defer allocator.free(session_dir);
+    try @import("metacodes-internal").util.fs.mkdirParents(project_root);
+    try @import("metacodes-internal").util.fs.mkdirParents(state_root);
+    try @import("metacodes-internal").util.fs.mkdirParents(session_dir);
+    const hash = try @import("metacodes-internal").core.transcript.sessionCwdHash(allocator, project_root);
+    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer allocator.free(rules_dir);
+    try @import("metacodes-internal").util.fs.mkdirParents(rules_dir);
+    const active_path = try std.fs.path.join(allocator, &.{ rules_dir, "active.json" });
+    defer allocator.free(active_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active_path, .data = "{}" });
+    const cfg_path = try std.fs.path.join(allocator, &.{ state_root, "config.json" });
+    defer allocator.free(cfg_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+
+    platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    platform_paths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    defer {
+        platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+        platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+        platform_paths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    }
+
+    const Capture = struct {
+        lines: usize = 0,
+        last: [std.fs.max_path_bytes + 512]u8 = undefined,
+        last_len: usize = 0,
+        fn write(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.lines += 1;
+            const n = @min(line.len, self.last.len);
+            @memcpy(self.last[0..n], line[0..n]);
+            self.last_len = n;
+        }
+    };
+
+    const lookup: project_activation.RulesLookup = .{
+        .session_dir = session_dir,
+        .state_root = state_root,
+        .project_root = project_root,
+        .cwd = project_root,
+        .legacy_root = null,
+    };
+    const sid = @import("metacodes-internal").core.session_id.SessionId.fromSlice("0123456789abcdef0123456f").?;
+
+    var timeout_abort = AbortSignal.init();
+    timeout_abort.abort(.timeout);
+
+    var lean_timeout_cap = Capture{};
+    try std.testing.expect(!ensureRunControlLeanFor(allocator, lookup, true, &timeout_abort, .{
+        .prefix_dir = root,
+        .state_root = state_root,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    }, &lean_timeout_cap, Capture.write, null));
+    try std.testing.expectEqual(@as(usize, 0), lean_timeout_cap.lines);
+    writeTimeoutNotice(2, &timeout_abort, &lean_timeout_cap, Capture.write);
+    try std.testing.expectEqual(@as(usize, 1), lean_timeout_cap.lines);
+    try std.testing.expectEqualStrings("timed out after 2 s", lean_timeout_cap.last[0..lean_timeout_cap.last_len]);
+
+    try platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", "relative-kernel");
+    var open_timeout_cap = Capture{};
+    if (openRunControlFor(allocator, lookup, sid, &timeout_abort, &open_timeout_cap, Capture.write)) |value| {
+        value.deinit();
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(usize, 0), open_timeout_cap.lines);
+    writeTimeoutNotice(5, &timeout_abort, &open_timeout_cap, Capture.write);
+    try std.testing.expectEqual(@as(usize, 1), open_timeout_cap.lines);
+    try std.testing.expectEqualStrings("timed out after 5 s", open_timeout_cap.last[0..open_timeout_cap.last_len]);
+
+    var ctrl_c_abort = AbortSignal.init();
+    ctrl_c_abort.abort(.user_ctrl_c);
+    var open_ctrl_c_cap = Capture{};
+    if (openRunControlFor(allocator, lookup, sid, &ctrl_c_abort, &open_ctrl_c_cap, Capture.write)) |value| {
+        value.deinit();
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(open_ctrl_c_cap.lines >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, open_ctrl_c_cap.last[0..open_ctrl_c_cap.last_len], "project rule activation refused") != null);
 }

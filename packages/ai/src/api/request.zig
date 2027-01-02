@@ -827,7 +827,7 @@ pub fn serializeInputSchema(schema: InputSchema, buf: *std.ArrayList(u8), alloca
             first = false;
             try util_json.serializeString(entry.key_ptr.*, buf, allocator);
             try buf.append(allocator, ':');
-            try serializeJsonValue(entry.value_ptr.*, buf, allocator);
+            try serializeSchemaValue(entry.value_ptr.*, buf, allocator, 0);
         }
         try buf.append(allocator, '}');
     } else {
@@ -910,6 +910,100 @@ fn serializeRequired(req: ?[]const []const u8, buf: *std.ArrayList(u8), allocato
         try util_json.serializeString(name, buf, allocator);
     }
     try buf.append(allocator, ']');
+}
+
+const MAX_SCHEMA_NORMALIZE_DEPTH: u32 = 100;
+
+fn schemaTypeIncludesArray(object: std.json.ObjectMap) bool {
+    const ty = object.get("type") orelse return false;
+    return switch (ty) {
+        .string => |s| std.mem.eql(u8, s, "array"),
+        .array => |type_list| for (type_list.items) |t| {
+            if (t == .string and std.mem.eql(u8, t.string, "array")) break true;
+        } else false,
+        else => false,
+    };
+}
+
+fn isSubschemaMapKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "properties") or
+        std.mem.eql(u8, key, "patternProperties") or
+        std.mem.eql(u8, key, "$defs") or
+        std.mem.eql(u8, key, "definitions") or
+        std.mem.eql(u8, key, "dependentSchemas");
+}
+
+fn isSingleSubschemaKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "additionalProperties") or
+        std.mem.eql(u8, key, "not") or
+        std.mem.eql(u8, key, "if") or
+        std.mem.eql(u8, key, "then") or
+        std.mem.eql(u8, key, "else") or
+        std.mem.eql(u8, key, "contains") or
+        std.mem.eql(u8, key, "propertyNames") or
+        std.mem.eql(u8, key, "unevaluatedItems") or
+        std.mem.eql(u8, key, "unevaluatedProperties");
+}
+
+fn isSubschemaArrayKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "prefixItems") or
+        std.mem.eql(u8, key, "anyOf") or
+        std.mem.eql(u8, key, "oneOf") or
+        std.mem.eql(u8, key, "allOf");
+}
+
+fn serializeSchemaValue(value: std.json.Value, buf: *std.ArrayList(u8), allocator: std.mem.Allocator, depth: u32) std.mem.Allocator.Error!void {
+    if (depth >= MAX_SCHEMA_NORMALIZE_DEPTH or value != .object) {
+        return serializeJsonValue(value, buf, allocator);
+    }
+    const obj = value.object;
+    const add_items = schemaTypeIncludesArray(obj) and obj.get("items") == null;
+    try buf.append(allocator, '{');
+    var first = true;
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        if (!first) try buf.append(allocator, ',');
+        first = false;
+        const key = entry.key_ptr.*;
+        const child = entry.value_ptr.*;
+        try util_json.serializeString(key, buf, allocator);
+        try buf.append(allocator, ':');
+        if (child == .object and isSubschemaMapKeyword(key)) {
+            try buf.append(allocator, '{');
+            var map_first = true;
+            var map_it = child.object.iterator();
+            while (map_it.next()) |map_entry| {
+                if (!map_first) try buf.append(allocator, ',');
+                map_first = false;
+                try util_json.serializeString(map_entry.key_ptr.*, buf, allocator);
+                try buf.append(allocator, ':');
+                try serializeSchemaValue(map_entry.value_ptr.*, buf, allocator, depth + 1);
+            }
+            try buf.append(allocator, '}');
+        } else if (child == .object and isSingleSubschemaKeyword(key)) {
+            try serializeSchemaValue(child, buf, allocator, depth + 1);
+        } else if (child == .array and isSubschemaArrayKeyword(key)) {
+            try buf.append(allocator, '[');
+            for (child.array.items, 0..) |item, i| {
+                if (i > 0) try buf.append(allocator, ',');
+                if (item == .object) {
+                    try serializeSchemaValue(item, buf, allocator, depth + 1);
+                } else {
+                    try serializeJsonValue(item, buf, allocator);
+                }
+            }
+            try buf.append(allocator, ']');
+        } else {
+            try serializeJsonValue(child, buf, allocator);
+        }
+    }
+    if (add_items) {
+        if (!first) try buf.append(allocator, ',');
+        try buf.appendSlice(allocator, "\"items\":{}");
+    }
+    try buf.append(allocator, '}');
 }
 
 fn serializeJsonValue(value: std.json.Value, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
@@ -1725,4 +1819,43 @@ test "an item whose rebuilt answer would hold a text block of whitespace alone i
         try std.testing.expectEqual(case[3], placed != null);
         try std.testing.expectEqual(case[3], out.items.len > 0);
     }
+}
+
+test "serializeInputSchema synthesizes items for nested external arrays without touching literal keys or complete schemas" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const missing_raw =
+        \\{"tags":{"type":"array"},"matrix":{"type":"array","items":{"type":"array"}},"opt":{"type":["array","null"]},"choice":{"anyOf":[{"type":"array"},{"type":"string"}]},"all":{"allOf":[{"type":"array"}]},"one":{"oneOf":[{"type":"array"}]},"defs":{"type":"object","$defs":{"nested":{"type":"array"}}},"extra":{"type":"object","additionalProperties":{"type":"array"}},"trap":{"type":"object","properties":{"type":{"type":"string"},"items":{"type":"number"}}},"enum_trap":{"type":"string","enum":["array"]}}
+    ;
+    const missing_props = (try std.json.parseFromSliceLeaky(std.json.Value, a, missing_raw, .{})).object;
+    var missing_buf: std.ArrayList(u8) = .empty;
+    defer missing_buf.deinit(std.testing.allocator);
+    try serializeInputSchema(.{ .type = "object", .properties = missing_props }, &missing_buf, std.testing.allocator);
+    const parsed = (try std.json.parseFromSliceLeaky(std.json.Value, a, missing_buf.items, .{})).object.get("properties").?.object;
+
+    try std.testing.expect(parsed.get("tags").?.object.get("items") != null);
+    try std.testing.expect(parsed.get("matrix").?.object.get("items").?.object.get("items") != null);
+    try std.testing.expect(parsed.get("opt").?.object.get("items") != null);
+    try std.testing.expect(parsed.get("choice").?.object.get("anyOf").?.array.items[0].object.get("items") != null);
+    try std.testing.expect(parsed.get("all").?.object.get("allOf").?.array.items[0].object.get("items") != null);
+    try std.testing.expect(parsed.get("one").?.object.get("oneOf").?.array.items[0].object.get("items") != null);
+    try std.testing.expect(parsed.get("defs").?.object.get("$defs").?.object.get("nested").?.object.get("items") != null);
+    try std.testing.expect(parsed.get("extra").?.object.get("additionalProperties").?.object.get("items") != null);
+    try std.testing.expect(parsed.get("trap").?.object.get("items") == null);
+    try std.testing.expect(parsed.get("trap").?.object.get("properties").?.object.get("type").?.object.get("items") == null);
+    try std.testing.expect(parsed.get("enum_trap").?.object.get("items") == null);
+
+    const complete_raw =
+        \\{"tags":{"type":"array","items":{"type":"string"}},"matrix":{"type":"array","items":{"type":"array","items":{"type":"number"}}}}
+    ;
+    const complete_props = (try std.json.parseFromSliceLeaky(std.json.Value, a, complete_raw, .{})).object;
+    var complete_buf: std.ArrayList(u8) = .empty;
+    defer complete_buf.deinit(std.testing.allocator);
+    try serializeInputSchema(.{ .type = "object", .properties = complete_props }, &complete_buf, std.testing.allocator);
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":" ++ complete_raw ++ "}",
+        complete_buf.items,
+    );
 }

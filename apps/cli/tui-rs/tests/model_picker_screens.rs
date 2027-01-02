@@ -150,7 +150,7 @@ fn the_key_line_shows_on_short_and_narrow_terminals() {
         let rendered = screen(&d);
         assert_screen_width(&rendered, w as usize);
         assert!(rendered.contains("esc cancel"), "{w}x{h}\n{rendered}");
-        assert!(rendered.contains("4/12"), "{w}x{h}\n{rendered}");
+        assert!(rendered.contains("5/12"), "{w}x{h}\n{rendered}");
         assert!(rendered.contains("Search:"), "{w}x{h}\n{rendered}");
         let overlay = metacodes_tui::view::overlay_lines(&d.state, w).unwrap();
         assert!(

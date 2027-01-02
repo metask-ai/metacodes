@@ -198,7 +198,8 @@ pub const Client = struct {
         if (params != .object) return;
         const uri = (params.object.get("uri") orelse return);
         if (uri != .string) return;
-        const path = uriToPath(uri.string);
+        const path = uriToPath(self.allocator, uri.string) catch return;
+        defer self.allocator.free(path);
         const version: i64 = if (params.object.get("version")) |v| (if (v == .integer) v.integer else -1) else -1;
 
         // 解析诊断数组 → DiagSet(arena owned)。
@@ -320,15 +321,23 @@ pub const Client = struct {
     /// **返回 wait_token = 发送前的 push_counter 快照**——waitForDiagnostics 等 counter 涨过它,
     /// 即"本次 didOpen/didChange 之后到达的新 publishDiagnostics"。不靠 version(zls 等 server 不带 version)。
     /// text 是文件当前全文。
-    pub fn openFile(self: *Client, path: []const u8, text: []const u8) !WaitToken {
-        self.lock();
-        const wait_token: WaitToken = .{ .pushes = self.push_counter, .received = self.received_counter }; // 发送前快照:之后任何 push 都涨过它
-        const existing = self.files.get(path);
-        self.unlock();
-
+    fn normalizePathKey(self: *Client, path: []const u8) ![]u8 {
         const uri = try pathToUri(self.allocator, path);
         defer self.allocator.free(uri);
-        const lang_id = languageIdForPath(path);
+        return uriToPath(self.allocator, uri);
+    }
+
+    pub fn openFile(self: *Client, path: []const u8, text: []const u8) !WaitToken {
+        const key = try self.normalizePathKey(path);
+        defer self.allocator.free(key);
+        self.lock();
+        const wait_token: WaitToken = .{ .pushes = self.push_counter, .received = self.received_counter }; // 发送前快照:之后任何 push 都涨过它
+        const existing = self.files.get(key);
+        self.unlock();
+
+        const uri = try pathToUri(self.allocator, key);
+        defer self.allocator.free(uri);
+        const lang_id = languageIdForPath(key);
 
         if (existing) |ver| {
             const new_ver = ver + 1;
@@ -345,7 +354,7 @@ pub const Client = struct {
             try params.appendSlice(self.allocator, "}]}");
             try self.sendNotification("textDocument/didChange", params.items);
             self.lock();
-            self.files.getEntry(path).?.value_ptr.* = new_ver;
+            self.files.getEntry(key).?.value_ptr.* = new_ver;
             self.unlock();
             return wait_token;
         } else {
@@ -359,7 +368,7 @@ pub const Client = struct {
             try appendJsonStr(&params, self.allocator, text);
             try params.appendSlice(self.allocator, "}}");
             try self.sendNotification("textDocument/didOpen", params.items);
-            const k = try self.allocator.dupe(u8, path);
+            const k = try self.allocator.dupe(u8, key);
             self.lock();
             self.files.put(k, 0) catch self.allocator.free(k);
             self.unlock();
@@ -411,9 +420,12 @@ pub const Client = struct {
     /// **不靠 version**——zls 等 server 的 publishDiagnostics 不带 version,version 谓词会误命中旧诊断。
     /// 单文件 Edit 场景 push 都是本文件的,counter 即足够;多文件并发是 v1 已知局限(登记)。
     pub fn waitForDiagnostics(self: *Client, path: []const u8, wait_token: WaitToken, timeout_ms: u64) DiagnosticsWait {
+        const owned_key = self.normalizePathKey(path) catch null;
+        defer if (owned_key) |k| self.allocator.free(k);
+        const key = owned_key orelse path;
         self.lock();
         defer self.unlock();
-        if (self.server_silent or self.silent_paths.contains(path)) return .skipped_silent;
+        if (self.server_silent or self.silent_paths.contains(key)) return .skipped_silent;
         const deadline = WaitDeadline.after(timeout_ms);
         var slept: SleptTime = .{};
         while (self.running and self.push_counter <= wait_token.pushes and !self.abortedDuringWait()) {
@@ -424,7 +436,7 @@ pub const Client = struct {
         if (self.push_counter > wait_token.pushes) return .published;
         if (!self.running) return .server_exited;
         if (self.abortedDuringWait()) return .aborted;
-        if (!self.receivedSince(path, wait_token)) self.markSilent(path);
+        if (!self.receivedSince(key, wait_token)) self.markSilent(key);
         return .timed_out;
     }
 
@@ -443,9 +455,11 @@ pub const Client = struct {
     /// 拷贝 path 当前诊断到 caller allocator(owned;调用方 free 每条的 message/code/source + 外层)。
     /// 无 → 空 slice。
     pub fn diagnosticsFor(self: *Client, alloc: std.mem.Allocator, path: []const u8) ![]reporter.Diagnostic {
+        const key = try self.normalizePathKey(path);
+        defer self.allocator.free(key);
         self.lock();
         defer self.unlock();
-        const ds = self.diagnostics.get(path) orelse return try alloc.alloc(reporter.Diagnostic, 0);
+        const ds = self.diagnostics.get(key) orelse return try alloc.alloc(reporter.Diagnostic, 0);
         const out = try alloc.alloc(reporter.Diagnostic, ds.diags.len);
         var filled: usize = 0;
         errdefer {
@@ -574,21 +588,130 @@ fn codeToStr(v: ?std.json.Value) []const u8 {
     return "";
 }
 
-/// file:// URI → 本地路径(简化:剥 "file://" 前缀;不处理 % 编码,LSP server 一般不编码常规路径)。
-///
-/// **POSIX 形状,Windows 未支持**(与 `pathToUri` 成对,登记在 `lsp.zig` 的 Windows 状态表)。
-fn uriToPath(uri: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, uri, "file://")) return uri["file://".len..];
-    return uri;
+fn isUriUnreserved(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~';
 }
 
-/// 本地绝对路径 → file:// URI(owned)。简化不做 % 编码。
-///
-/// **POSIX 形状,Windows 未支持**:`C:\proj\a.zig` 会出成 `file://C:\proj\a.zig`,而 LSP
-/// 规范要的是 `file:///c%3A/proj/a.zig`(盘符前多一个斜杠 + `:` 百分号编码 + 反斜杠转正斜杠)。
-/// 改这里必须同时改 `uriToPath` 并补往返测试。见 `lsp.zig` 的 Windows 状态表。
-fn pathToUri(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
-    return std.fmt.allocPrint(alloc, "file://{s}", .{path});
+fn isWindowsSlash(c: u8) bool {
+    return c == '\\' or c == '/';
+}
+
+fn appendPercentEncoded(out: *std.ArrayList(u8), alloc: std.mem.Allocator, bytes: []const u8, map_backslash: bool) !void {
+    const hex = "0123456789ABCDEF";
+    for (bytes) |raw| {
+        const c = if (map_backslash and raw == '\\') '/' else raw;
+        if (isUriUnreserved(c) or c == '/') {
+            try out.append(alloc, c);
+        } else {
+            try out.appendSlice(alloc, &.{ '%', hex[c >> 4], hex[c & 0x0F] });
+        }
+    }
+}
+
+fn percentDecodeAlloc(alloc: std.mem.Allocator, raw: []const u8, map_slash_to_backslash: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '%' and i + 2 < raw.len) {
+            const hi = std.fmt.charToDigit(raw[i + 1], 16) catch null;
+            const lo = std.fmt.charToDigit(raw[i + 2], 16) catch null;
+            if (hi != null and lo != null) {
+                const b = (hi.? << 4) | lo.?;
+                try out.append(alloc, if (map_slash_to_backslash and b == '/') '\\' else b);
+                i += 3;
+                continue;
+            }
+        }
+        try out.append(alloc, if (map_slash_to_backslash and raw[i] == '/') '\\' else raw[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn isWindowsDrivePrefix(path: []const u8) bool {
+    return path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and
+        (path.len == 2 or isWindowsSlash(path[2]));
+}
+
+fn hasUncVerbatimPrefix(path: []const u8) bool {
+    return path.len >= 8 and isWindowsSlash(path[0]) and isWindowsSlash(path[1]) and path[2] == '?' and
+        isWindowsSlash(path[3]) and std.ascii.eqlIgnoreCase(path[4..7], "UNC") and isWindowsSlash(path[7]);
+}
+
+fn hasDriveVerbatimPrefix(path: []const u8) bool {
+    return path.len >= 6 and isWindowsSlash(path[0]) and isWindowsSlash(path[1]) and path[2] == '?' and
+        isWindowsSlash(path[3]) and isWindowsDrivePrefix(path[4..]);
+}
+
+pub fn uriToPath(alloc: std.mem.Allocator, uri: []const u8) ![]u8 {
+    if (!std.mem.startsWith(u8, uri, "file://")) return alloc.dupe(u8, uri);
+    const rest = uri["file://".len..];
+    var authority: []const u8 = "";
+    var raw_path: []const u8 = rest;
+    if (rest.len > 0 and rest[0] != '/') {
+        if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+            authority = rest[0..slash];
+            raw_path = rest[slash..];
+        } else {
+            authority = rest;
+            raw_path = "";
+        }
+    }
+    const decoded = try percentDecodeAlloc(alloc, raw_path, false);
+    defer alloc.free(decoded);
+    if (authority.len > 0 and !std.ascii.eqlIgnoreCase(authority, "localhost")) {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        try out.appendSlice(alloc, "\\\\");
+        try out.appendSlice(alloc, authority);
+        for (decoded) |c| try out.append(alloc, if (c == '/') '\\' else c);
+        return out.toOwnedSlice(alloc);
+    }
+    if (decoded.len >= 3 and decoded[0] == '/' and std.ascii.isAlphabetic(decoded[1]) and decoded[2] == ':' and
+        (decoded.len == 3 or decoded[3] == '/'))
+    {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        try out.append(alloc, std.ascii.toUpper(decoded[1]));
+        try out.append(alloc, ':');
+        for (decoded[3..]) |c| try out.append(alloc, if (c == '/') '\\' else c);
+        return out.toOwnedSlice(alloc);
+    }
+    return alloc.dupe(u8, decoded);
+}
+
+pub fn pathToUri(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    if (hasUncVerbatimPrefix(path)) {
+        try out.appendSlice(alloc, "file://");
+        try appendPercentEncoded(&out, alloc, path[8..], true);
+        return out.toOwnedSlice(alloc);
+    }
+    if (hasDriveVerbatimPrefix(path)) {
+        const drive = path[4..];
+        try out.appendSlice(alloc, "file:///");
+        try out.append(alloc, std.ascii.toLower(drive[0]));
+        try out.appendSlice(alloc, "%3A");
+        try appendPercentEncoded(&out, alloc, drive[2..], true);
+        return out.toOwnedSlice(alloc);
+    }
+    if (path.len >= 2 and isWindowsSlash(path[0]) and isWindowsSlash(path[1])) {
+        try out.appendSlice(alloc, "file://");
+        try appendPercentEncoded(&out, alloc, path[2..], true);
+        return out.toOwnedSlice(alloc);
+    }
+    if (isWindowsDrivePrefix(path)) {
+        try out.appendSlice(alloc, "file:///");
+        try out.append(alloc, std.ascii.toLower(path[0]));
+        try out.appendSlice(alloc, "%3A");
+        try appendPercentEncoded(&out, alloc, path[2..], true);
+        return out.toOwnedSlice(alloc);
+    }
+    try out.appendSlice(alloc, "file://");
+    try appendPercentEncoded(&out, alloc, path, false);
+    return out.toOwnedSlice(alloc);
 }
 
 fn languageIdForPath(path: []const u8) []const u8 {
@@ -938,4 +1061,93 @@ test "Client: an abort still ends a wait at its next poll slice (#741)" {
     const answer = cl.sendRequest("mock/unanswered", null, 10 * WAIT_POLL_MS);
     try testing.expectError(error.Timeout, answer);
     try abort.expectEnded(request_started);
+}
+
+test "pathToUri and uriToPath handle POSIX, Windows drive, UNC, and verbatim paths" {
+    const a = testing.allocator;
+    const cases = [_]struct { input: []const u8, uri: []const u8, roundtrip: []const u8 }{
+        .{ .input = "/tmp/proj/a.zig", .uri = "file:///tmp/proj/a.zig", .roundtrip = "/tmp/proj/a.zig" },
+        .{ .input = "/tmp/my proj/a#1.zig", .uri = "file:///tmp/my%20proj/a%231.zig", .roundtrip = "/tmp/my proj/a#1.zig" },
+        .{ .input = "C:\\proj\\a.zig", .uri = "file:///c%3A/proj/a.zig", .roundtrip = "C:\\proj\\a.zig" },
+        .{ .input = "c:/proj/my file.zig", .uri = "file:///c%3A/proj/my%20file.zig", .roundtrip = "C:\\proj\\my file.zig" },
+        .{ .input = "\\\\?\\C:\\proj\\a.zig", .uri = "file:///c%3A/proj/a.zig", .roundtrip = "C:\\proj\\a.zig" },
+        .{ .input = "\\\\server\\share\\dir\\a.zig", .uri = "file://server/share/dir/a.zig", .roundtrip = "\\\\server\\share\\dir\\a.zig" },
+        .{ .input = "\\\\?\\UNC\\server\\share\\dir\\my file.zig", .uri = "file://server/share/dir/my%20file.zig", .roundtrip = "\\\\server\\share\\dir\\my file.zig" },
+        .{ .input = "//server/share/a.zig", .uri = "file://server/share/a.zig", .roundtrip = "\\\\server\\share\\a.zig" },
+        .{ .input = "C:", .uri = "file:///c%3A", .roundtrip = "C:" },
+    };
+    for (cases) |c| {
+        const uri = try pathToUri(a, c.input);
+        defer a.free(uri);
+        try testing.expectEqualStrings(c.uri, uri);
+        const decoded = try uriToPath(a, uri);
+        defer a.free(decoded);
+        try testing.expectEqualStrings(c.roundtrip, decoded);
+    }
+    const local_drive = try uriToPath(a, "file://localhost/c%3a/proj/a.zig");
+    defer a.free(local_drive);
+    try testing.expectEqualStrings("C:\\proj\\a.zig", local_drive);
+    const local_posix = try uriToPath(a, "file://localhost/tmp/a.zig");
+    defer a.free(local_posix);
+    try testing.expectEqualStrings("/tmp/a.zig", local_posix);
+    const raw_drive = try uriToPath(a, "file:///C:/proj/a.zig");
+    defer a.free(raw_drive);
+    try testing.expectEqualStrings("C:\\proj\\a.zig", raw_drive);
+    const passthrough = try uriToPath(a, "untitled:buffer-1");
+    defer a.free(passthrough);
+    try testing.expectEqualStrings("untitled:buffer-1", passthrough);
+
+    const oom_check = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const p1 = try uriToPath(alloc, "file://server/share/a.zig");
+            alloc.free(p1);
+            const p2 = try uriToPath(alloc, "file:///c%3A/proj/a.zig");
+            alloc.free(p2);
+        }
+    };
+    try testing.checkAllAllocationFailures(a, oom_check.run, .{});
+}
+
+test "Client normalizes Windows path variants across publish, diagnosticsFor, and waitForDiagnostics" {
+    const cl = try startMock(testing.allocator, null);
+    defer cl.shutdown();
+
+    const canonical = "C:\\proj\\a.zig";
+    const alt_slash = "c:/proj/a.zig";
+    const alt_verbatim = "\\\\?\\C:\\proj\\a.zig";
+
+    const json_msg =
+        \\{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///c%3A/proj/a.zig","version":1,"diagnostics":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"severity":1,"message":"boom"}]}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json_msg, .{});
+    defer parsed.deinit();
+
+    const before_token: WaitToken = blk: {
+        cl.lock();
+        defer cl.unlock();
+        break :blk .{ .pushes = cl.push_counter, .received = cl.received_counter };
+    };
+    cl.handleNotification("textDocument/publishDiagnostics", parsed.value);
+
+    for ([_][]const u8{ canonical, alt_slash, alt_verbatim }) |variant| {
+        const diags = try cl.diagnosticsFor(testing.allocator, variant);
+        defer {
+            for (diags) |d| freeDiag(testing.allocator, d);
+            testing.allocator.free(diags);
+        }
+        try testing.expectEqual(@as(usize, 1), diags.len);
+        try testing.expectEqualStrings("boom", diags[0].message);
+
+        const outcome = cl.waitForDiagnostics(variant, before_token, 50);
+        try testing.expectEqual(DiagnosticsWait.published, outcome);
+    }
+
+    const token_a = try cl.openFile(alt_slash, "const x = 1;\n");
+    _ = token_a;
+    const token_b = try cl.openFile(alt_verbatim, "const x = 2;\n");
+    _ = token_b;
+    cl.lock();
+    defer cl.unlock();
+    try testing.expectEqual(@as(usize, 1), cl.files.count());
+    try testing.expectEqual(@as(i64, 1), cl.files.get(canonical).?);
 }

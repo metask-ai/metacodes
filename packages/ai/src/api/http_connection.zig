@@ -95,6 +95,12 @@ pub fn lastTlsAttemptObsForTest() TlsAttemptObs {
     return last_tls_attempt_obs;
 }
 
+pub fn clearLastTlsAttemptObsForTest() void {
+    last_tls_attempt_obs_mutex.lock();
+    defer last_tls_attempt_obs_mutex.unlock();
+    last_tls_attempt_obs = .{};
+}
+
 pub fn printTlsObsDiagnostic(expected: anyerror, actual: ?anyerror) void {
     const obs = lastTlsAttemptObsForTest();
     const first_byte_val: i32 = if (obs.first_byte) |b| @as(i32, b) else -1;
@@ -433,10 +439,28 @@ fn classifyTlsTransportError(
     return err;
 }
 
-fn shouldObserveTls(transport: *const std.http.Client, uri: std.Uri) bool {
-    return std.ascii.eqlIgnoreCase(uri.scheme, "https") and
+var tunnel_io_vtable: std.atomic.Value(?*const std.Io.VTable) = .init(null);
+
+pub fn noteTunnelVtable(vt: *const std.Io.VTable) void {
+    tunnel_io_vtable.store(vt, .release);
+}
+
+fn isRegisteredTunnelIo(io_val: std.Io) bool {
+    const vt = tunnel_io_vtable.load(.acquire) orelse return false;
+    return io_val.vtable == vt;
+}
+
+pub fn shouldObserveTlsMode(transport: *const std.http.Client, uri: std.Uri, is_proxied: bool) bool {
+    return !is_proxied and
+        std.ascii.eqlIgnoreCase(uri.scheme, "https") and
         transport.http_proxy == null and
-        transport.https_proxy == null;
+        transport.https_proxy == null and
+        !isRegisteredTunnelIo(transport.io) and
+        !isRegisteredTunnelIo(ObservedIo.unwrap(transport.io));
+}
+
+fn shouldObserveTls(transport: *const std.http.Client, uri: std.Uri) bool {
+    return shouldObserveTlsMode(transport, uri, false);
 }
 
 pub fn callTransportRequest(
@@ -445,7 +469,17 @@ pub fn callTransportRequest(
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
 ) std.http.Client.RequestError!Request {
-    if (!shouldObserveTls(transport, uri)) return transport.request(method, uri, options);
+    return callTransportRequestMode(transport, method, uri, options, false);
+}
+
+pub fn callTransportRequestMode(
+    transport: *std.http.Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+    is_proxied: bool,
+) std.http.Client.RequestError!Request {
+    if (!shouldObserveTlsMode(transport, uri, is_proxied)) return transport.request(method, uri, options);
 
     tls_attempt_obs = .{ .active = true };
     defer {
@@ -502,17 +536,29 @@ pub fn openRequestWithTimeout(
     abort: ?*const AbortSignal,
     timeout_ms: u64,
 ) OpenRequestTimeoutError!Request {
+    return openTransportRequestWithTimeout(transport, method, uri, options, abort, timeout_ms, false);
+}
+
+pub fn openTransportRequestWithTimeout(
+    transport: *std.http.Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+    abort: ?*const AbortSignal,
+    timeout_ms: u64,
+    is_proxied: bool,
+) OpenRequestTimeoutError!Request {
     if (abort) |signal| try signal.throwIfAborted();
-    if (abort == null and timeout_ms == 0) return callTransportRequest(transport, method, uri, options);
+    if (abort == null and timeout_ms == 0) return callTransportRequestMode(transport, method, uri, options, is_proxied);
 
     var results: [2]OpenRace = undefined;
     var race = std.Io.Select(OpenRace).init(transport.io, &results);
     race.concurrent(.stopped, waitForAbortOrTimeout, .{ transport.io, abort, timeout_ms }) catch {
-        return openRequestDirect(transport, method, uri, options, abort);
+        return openRequestDirect(transport, method, uri, options, abort, is_proxied);
     };
-    race.concurrent(.request, openRequestTask, .{ transport, method, uri, options }) catch {
+    race.concurrent(.request, openRequestTask, .{ transport, method, uri, options, is_proxied }) catch {
         race.cancelDiscard();
-        return openRequestDirect(transport, method, uri, options, abort);
+        return openRequestDirect(transport, method, uri, options, abort, is_proxied);
     };
 
     const first = race.await() catch |err| {
@@ -551,8 +597,9 @@ fn openRequestTask(
     method: std.http.Method,
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
+    is_proxied: bool,
 ) std.http.Client.RequestError!Request {
-    return callTransportRequest(transport, method, uri, options);
+    return callTransportRequestMode(transport, method, uri, options, is_proxied);
 }
 
 fn openRequestDirect(
@@ -561,9 +608,10 @@ fn openRequestDirect(
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
     abort: ?*const AbortSignal,
+    is_proxied: bool,
 ) OpenRequestError!Request {
     if (abort) |signal| try signal.throwIfAborted();
-    const req = callTransportRequest(transport, method, uri, options) catch |err| {
+    const req = callTransportRequestMode(transport, method, uri, options, is_proxied) catch |err| {
         if (abort) |signal| if (signal.isAborted()) return error.Aborted;
         return err;
     };

@@ -48,14 +48,17 @@ pub const Bundle = struct {
     }
 };
 
-const ReadError = error{ ReadFailed, FileTooLarge, OutOfMemory };
+const ReadError = error{ AccessDenied, ReadFailed, FileTooLarge, OutOfMemory };
 
 fn readPresent(gpa: std.mem.Allocator, dir: []const u8, name: []const u8, limit: usize) ReadError!?[]u8 {
     const path = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, name }, 0);
     defer gpa.free(path);
-    if (!pfs.exists(path.ptr)) return null;
+    if (pfs.presence(path.ptr) == .absent) return null;
     const fd = pfs.openReadShared(path.ptr);
-    if (fd < 0) return error.ReadFailed;
+    if (fd < 0) {
+        if (pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM)) return error.AccessDenied;
+        return error.ReadFailed;
+    }
     defer pfs.close(fd);
     var bytes: std.ArrayList(u8) = .empty;
     errdefer bytes.deinit(gpa);
@@ -74,7 +77,7 @@ fn readPresent(gpa: std.mem.Allocator, dir: []const u8, name: []const u8, limit:
     return try bytes.toOwnedSlice(gpa);
 }
 
-pub const CollectError = error{ LockBusy, ReadFailed, FileTooLarge, OutOfMemory };
+pub const CollectError = error{ AccessDenied, LockBusy, ReadFailed, FileTooLarge, OutOfMemory };
 
 const RawFiles = [session_files.len]?[]u8;
 
@@ -129,7 +132,7 @@ pub fn collect(gpa: std.mem.Allocator, session_dir: []const u8) CollectError!Bun
     return .{ .files = try files.toOwnedSlice(gpa) };
 }
 
-pub const WriteError = error{ DestinationOccupied, WriteFailed, OutOfMemory };
+pub const WriteError = error{ DestinationOccupied, NoSpace, WriteFailed, OutOfMemory };
 
 fn removeWritten(gpa: std.mem.Allocator, dest_dir: []const u8, files: []const File) void {
     for (files) |file| {
@@ -141,17 +144,20 @@ fn removeWritten(gpa: std.mem.Allocator, dest_dir: []const u8, files: []const Fi
 
 fn writeNewFile(path: [*:0]const u8, bytes: []const u8) WriteError!void {
     const fd = pfs.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600);
-    if (fd < 0) return if (pfs.lastErrnoIs(.EXIST)) error.DestinationOccupied else error.WriteFailed;
+    if (fd < 0) {
+        if (pfs.lastErrnoIs(.EXIST)) return error.DestinationOccupied;
+        return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
+    }
     errdefer pfs.unlinkPath(path) catch {};
     {
         defer pfs.close(fd);
         var written: usize = 0;
         while (written < bytes.len) {
             const n = pfs.write(fd, bytes[written..]);
-            if (n <= 0) return error.WriteFailed;
+            if (n <= 0) return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
             written += @intCast(n);
         }
-        pfs.fsyncChecked(fd) catch return error.WriteFailed;
+        pfs.fsyncChecked(fd) catch return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
     }
 }
 
@@ -373,6 +379,7 @@ pub fn restoreCopy(
     const dir = try transcript.sessionDir(arena, state_root, session_cwd, sid);
     if (std.fs.path.dirname(dir)) |project_dir| _ = try session_copy.removeAbandoned(gpa, project_dir);
     util_fs.mkdirParents(dir) catch return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
+    transcript.ensureFolderRecord(arena, state_root, session_cwd);
     errdefer discard(gpa, dir, sid);
     var held = session_lock.SessionLock.acquire(dir) catch return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
     defer held.release();
@@ -435,7 +442,7 @@ fn readSource(gpa: std.mem.Allocator, source_dir: []const u8, transcript_path: [
 fn readSourceMeta(gpa: std.mem.Allocator, source_dir: []const u8) RestoreError!?[]u8 {
     return readPresent(gpa, source_dir, meta_name, max_meta_bytes) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.ReadFailed => error.FileNotReadable,
+        error.AccessDenied, error.ReadFailed => error.FileNotReadable,
         error.FileTooLarge => error.InvalidSession,
     };
 }

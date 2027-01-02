@@ -17,7 +17,8 @@ else:
 
 
 SOURCES = 'tests/test_ids/linux-sources.tsv'
-LEGS = ('units', 'product', 'checks')
+LEGS = ('units', 'product', 'checks', 'core')
+VALID_LEG_SETS = (frozenset(('units', 'product', 'checks')), frozenset(LEGS))
 META = 'test-ids-meta.json'
 TSV = 'test-ids.tsv'
 PRE_INVENTORY_WIRING = {
@@ -55,7 +56,7 @@ def expected_sources(rev, event):
             leg = 'checks'
         require(leg in LEGS and int(count) > 0, f'invalid Linux source: {line}')
         expected[leg, source, root] += int(count)
-    require(set(leg for leg, _, _ in expected) == set(LEGS), 'incomplete Linux inventory')
+    require(frozenset(leg for leg, _, _ in expected) in VALID_LEG_SETS, 'incomplete Linux inventory')
     return expected
 
 
@@ -216,7 +217,9 @@ def compare(args):
 
 
 def attest(args):
-    check_raw(args.raw, expected_sources('HEAD', os.environ['GITHUB_EVENT_NAME']))
+    expected = expected_sources('HEAD', os.environ['GITHUB_EVENT_NAME'])
+    require(frozenset(leg for leg, _, _ in expected) == frozenset(LEGS), 'incomplete Linux inventory')
+    check_raw(args.raw, expected)
     path = args.directory / META
     meta = json.loads(path.read_text())
     require(meta['tree'] == git('rev-parse', 'HEAD^{tree}') and meta['commit'] == git('rev-parse', 'HEAD'), 'wrong head artifact')

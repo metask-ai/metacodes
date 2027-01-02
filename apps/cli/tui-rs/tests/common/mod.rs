@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -21,7 +22,6 @@ use portable_pty::MasterPty;
 use portable_pty::PtySize;
 use portable_pty::native_pty_system;
 
-pub const BIN: &str = env!("CARGO_BIN_EXE_metacodes-tui");
 pub const F12: &[u8] = b"\x1b[24~";
 pub const PLAY_SPLASH: &str = "TUI_RS_TEST_PLAY_SPLASH";
 pub const F9: &[u8] = b"\x1b[20~";
@@ -122,7 +122,7 @@ impl<'a> Spawn<'a> {
         std::fs::write(&path, script).expect("write script");
         (
             Self {
-                program: BIN,
+                program: bin(),
                 args: vec![
                     "--fake-script".to_string(),
                     path.to_string_lossy().into_owned(),
@@ -653,8 +653,25 @@ pub fn count(hay: &[u8], needle: &[u8]) -> usize {
     hay.windows(needle.len()).filter(|w| *w == needle).count()
 }
 
+pub fn bin() -> &'static str {
+    static PROGRAM: OnceLock<String> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        std::env::var("CARGO_BIN_EXE_metacodes-tui")
+            .expect("cargo sets CARGO_BIN_EXE_metacodes-tui")
+    })
+}
+
+pub fn manifest_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+        )
+    })
+}
+
 pub fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    manifest_dir()
         .ancestors()
         .nth(3)
         .expect("repo root")
@@ -914,14 +931,15 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::RunShell(command) => {
-                    let result = self.kernel.run_shell(&command);
-                    let now = self.state.clock;
-                    let fx = metacodes_tui::app::dispatch(
-                        &mut self.state,
-                        metacodes_tui::app::Event::ShellDone(result),
-                        now,
-                    );
-                    self.apply(fx);
+                    if let Err(err) = self.kernel.start_shell(&command) {
+                        let now = self.state.clock;
+                        let fx = metacodes_tui::app::dispatch(
+                            &mut self.state,
+                            metacodes_tui::app::Event::ShellDone(Err(err)),
+                            now,
+                        );
+                        self.apply(fx);
+                    }
                 }
                 Effect::PersistAllowRule { places, rule } => {
                     let result = metacodes_tui::app::settings::add_allow_rule(&places, &rule)
@@ -964,6 +982,7 @@ impl Driver {
                 }
                 Effect::InterviewFinished => self.kernel.interview_finished(),
                 Effect::CompactFinished => self.kernel.compact_finished(),
+                Effect::ShellFinished => self.kernel.shell_finished(),
                 Effect::MarkUnbound(why) => self.kernel.mark_unbound(&why),
                 Effect::RefreshOpenRouter(trigger) => {
                     let started = self.kernel.refresh_openrouter(trigger.when());
@@ -1072,6 +1091,26 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::ListAllSessions { seq, query } => {
+                    self.kernel.start_all_sessions_list(seq, &query);
+                    self.drain();
+                }
+                Effect::SwitchFolder {
+                    folder,
+                    folder_label,
+                    target,
+                } => {
+                    let event = metacodes_tui::app::calls::perform_switch_folder(
+                        &self.state,
+                        &mut self.kernel,
+                        &folder,
+                        folder_label,
+                        target,
+                    );
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(&mut self.state, event, now);
+                    self.apply(fx);
+                }
                 Effect::PollEvents => {
                     let _ = self.kernel.poll_events();
                 }
@@ -1120,6 +1159,8 @@ impl Driver {
                 self.apply(fx);
             }
         }
+        self.kernel
+            .set_pending_input(self.state.queued.iter().any(|q| !q.sent));
     }
 
     pub fn notice(&self) -> Option<String> {

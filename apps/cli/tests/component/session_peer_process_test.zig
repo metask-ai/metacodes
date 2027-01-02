@@ -4,6 +4,7 @@ const platform = @import("platform");
 const sdk = @import("agentcore-sdk");
 const harness = @import("harness");
 const core = @import("test_core");
+const file_lock = @import("metacodes-base").util.file_lock;
 const session_peer = @import("../helpers/session_peer.zig");
 const released_0_18_2 = @import("../_harness/session_lock_0_18_2.zig");
 
@@ -239,9 +240,432 @@ test "L2 session peers: two AgentCore processes with separate state roots take t
         try std.testing.expect(std.mem.indexOf(u8, request, "remember cedar") != null);
         try std.testing.expect(std.mem.indexOf(u8, request, "first reply") != null);
         try std.testing.expect(std.mem.indexOf(u8, request, "which tree?") != null);
-        try std.testing.expect(std.mem.indexOf(u8, request, "never answered") == null);
+        try std.testing.expectEqual(ending == .is_killed_running, std.mem.indexOf(u8, request, "never answered") != null);
         try second.quit();
     }
+}
+
+const NO_RECORDED_RESULT = "No result was recorded for this tool call.";
+
+const Call = struct { id: []const u8, name: []const u8 = "Bash", input: []const u8 };
+
+fn callReply(comptime calls: []const Call) []const u8 {
+    comptime var events: []const u8 = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"test-model\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n";
+    inline for (calls, 0..) |call, index| {
+        const at = std.fmt.comptimePrint("{d}", .{index});
+        events = events ++ "data: {\"type\":\"content_block_start\",\"index\":" ++ at ++ ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"" ++ call.id ++ "\",\"name\":\"" ++ call.name ++ "\",\"input\":{}}}\n\n" ++
+            "data: {\"type\":\"content_block_delta\",\"index\":" ++ at ++ ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" ++ call.input ++ "\"}}\n\n" ++
+            "data: {\"type\":\"content_block_stop\",\"index\":" ++ at ++ "}\n\n";
+    }
+    return events ++ "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+fn heldCall(comptime name: []const u8) Call {
+    return .{ .id = "toolu_" ++ name, .input = "{\\\"command\\\":\\\"touch " ++ name ++ "; while [ -e " ++ name ++ " ]; do sleep 0.05; done; echo " ++ name ++ "-output\\\"}" };
+}
+
+const Saving = struct {
+    case: Case,
+    server: *harness.MockServer,
+    peer: Peer,
+    dir: []const u8,
+    model: []const u8,
+
+    const id = "5e551011aaaabbbbccccdddf";
+
+    fn init(self: *Saving, replies: []const []const u8) !void {
+        return self.initWith("test-model", replies);
+    }
+
+    fn initWith(self: *Saving, model: []const u8, replies: []const []const u8) !void {
+        self.model = model;
+        try self.case.init();
+        errdefer self.case.deinit();
+        self.server = try harness.MockServer.startCassette(replies, 0);
+        errdefer self.server.stop();
+        self.peer = try Peer.start(self.case.arena());
+        errdefer self.peer.deinit();
+        self.dir = try self.case.sessionDir(id);
+        try std.testing.expectEqual(session_peer.OpenAttempt.opened, try self.peer.open(try self.opening("state-a", "metacodes", .{ .new = id })));
+    }
+
+    fn opening(self: *Saving, state: []const u8, product: []const u8, session: @FieldType(session_peer.Open, "session")) !session_peer.Open {
+        var open = try self.case.open(state, product, try self.server.urlOwned(self.case.arena()), session);
+        open.roots.tools = true;
+        open.model = self.model;
+        return open;
+    }
+
+    fn deinit(self: *Saving) void {
+        self.peer.deinit();
+        self.server.stop();
+        self.case.deinit();
+    }
+
+    fn file(self: *Saving, name: []const u8) ![]const u8 {
+        return std.fs.path.join(self.case.arena(), &.{ self.dir, name });
+    }
+
+    fn awaitCall(self: *Saving, name: []const u8) !void {
+        const started = try std.fs.path.join(self.case.arena(), &.{ try self.case.path("work"), name });
+        const deadline = core.util_time.nowMs() + RELEASE_TIMEOUT_MS;
+        while (true) {
+            std.Io.Dir.cwd().access(std.testing.io, started, .{}) catch {
+                if (core.util_time.nowMs() >= deadline) return error.ToolNeverStarted;
+                platform.sync.sleepMs(5);
+                continue;
+            };
+            return;
+        }
+    }
+
+    fn finishCall(self: *Saving, name: []const u8) !void {
+        try std.Io.Dir.cwd().deleteFile(std.testing.io, try std.fs.path.join(self.case.arena(), &.{ try self.case.path("work"), name }));
+    }
+
+    fn transcript(self: *Saving) ![]const u8 {
+        return std.Io.Dir.cwd().readFileAlloc(std.testing.io, try self.file("transcript.jsonl"), self.case.arena(), .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => err,
+        };
+    }
+
+    fn expectLines(self: *Saving, count: usize) ![]const u8 {
+        const saved = try self.transcript();
+        errdefer std.debug.print("transcript.jsonl holds:\n{s}\n", .{saved});
+        try std.testing.expectEqual(count, std.mem.count(u8, saved, "\n"));
+        return saved;
+    }
+
+    fn identity(self: *Saving) !std.Io.File.INode {
+        return (try std.Io.Dir.cwd().statFile(std.testing.io, try self.file("transcript.jsonl"), .{})).inode;
+    }
+
+    fn expectSettled(self: *Saving) !void {
+        const settled = try self.peer.settle();
+        try std.testing.expectEqual(wire.STATUS_OK, settled.status);
+        try std.testing.expectEqual(wire.STOP_END_TURN, settled.stop_reason);
+    }
+
+    fn requestBody(self: *Saving, index: usize) ![]const u8 {
+        return (self.server.requestAt(index) orelse return error.NoRequestCaptured).body();
+    }
+
+    fn expectOnce(saved: []const u8, said: []const []const u8) !void {
+        for (said) |once| {
+            errdefer std.debug.print("not there once: {s}\n", .{once});
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, saved, once));
+        }
+    }
+
+    fn goesOn(self: *Saving, second: *Peer, prompt: []const u8) ![]const u8 {
+        try second.openWithin(try self.opening("state-b", "metawork", .{ .saved = id }), wire.STATUS_LOGICAL_SESSION_CONFLICT, RELEASE_TIMEOUT_MS);
+        try second.run(prompt);
+        const settled = try second.settle();
+        try std.testing.expectEqual(wire.STATUS_OK, settled.status);
+        try std.testing.expectEqual(wire.STOP_END_TURN, settled.stop_reason);
+        return (self.server.lastRequest() orelse return error.NoRequestCaptured).body();
+    }
+};
+
+test "L2 session peers: a turn is on disk as it goes, and every other process reads it there" {
+    var saving: Saving = undefined;
+    try saving.init(&.{ callReply(&.{heldCall("cedar")}), reply("all done") });
+    defer saving.deinit();
+    var onlooker = try Peer.start(saving.case.arena());
+    defer onlooker.deinit();
+    try onlooker.look(try saving.case.roots("state-b", "metawork"));
+    const seen: Shared = .{ .case = &saving.case, .peer = &onlooker, .id = Saving.id };
+
+    saving.server.gateResponseAt(1);
+    try saving.peer.run("plant a tree");
+    try saving.awaitCall("cedar");
+    const called = try saving.expectLines(2);
+    try std.testing.expect(std.mem.indexOf(u8, called, "plant a tree") != null);
+    try std.testing.expect(std.mem.indexOf(u8, called, "\"id\":\"toolu_cedar\"") != null);
+    const called_as = try seen.contentId();
+    try saving.finishCall("cedar");
+    try saving.server.waitUntilResponseGated();
+    const answered = try saving.expectLines(3);
+    try std.testing.expect(std.mem.startsWith(u8, answered, called));
+    try std.testing.expect(std.mem.indexOf(u8, answered, "\"tool_use_id\":\"toolu_cedar\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, answered, "cedar-output") != null);
+    try std.testing.expect(!std.mem.eql(u8, called_as, try seen.contentId()));
+    try seen.expectHeld("metacodes", saving.peer.pid, "busy");
+    saving.server.releaseGatedResponse();
+    try saving.expectSettled();
+    try std.testing.expect(std.mem.startsWith(u8, try saving.expectLines(4), answered));
+    try std.testing.expect(std.mem.indexOf(u8, try saving.requestBody(1), NO_RECORDED_RESULT) == null);
+    try saving.peer.quit();
+}
+
+test "L2 session peers: a process killed inside a tool leaves its call on disk, and the next one tells the model that no result was recorded" {
+    var saving: Saving = undefined;
+    try saving.init(&.{ callReply(&.{ .{ .id = "toolu_oak", .input = "{\\\"command\\\":\\\"echo oak-output\\\"}" }, heldCall("cedar") }), reply("checked") });
+    defer saving.deinit();
+    try saving.peer.run("plant two trees");
+    try saving.awaitCall("cedar");
+    try saving.peer.kill();
+    try saving.finishCall("cedar");
+
+    var second = try Peer.start(saving.case.arena());
+    defer second.deinit();
+    const request = try saving.goesOn(&second, "how far did you get?");
+    for ([_][]const u8{ "plant two trees", "toolu_oak", "toolu_cedar", "how far did you get?" }) |said| {
+        errdefer std.debug.print("missing from the request: {s}\n", .{said});
+        try std.testing.expect(std.mem.indexOf(u8, request, said) != null);
+    }
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, request, NO_RECORDED_RESULT));
+    try second.quit();
+}
+
+test "L2 session peers: a save that finds the session file locked is left out, and the next one adds what is missing" {
+    var saving: Saving = undefined;
+    try saving.init(&.{ callReply(&.{heldCall("cedar")}), callReply(&.{heldCall("maple")}), reply("all done") });
+    defer saving.deinit();
+    saving.server.gateResponseAt(2);
+    try saving.peer.run("plant two trees");
+    try saving.awaitCall("cedar");
+    const called = try saving.expectLines(2);
+    const file = try saving.identity();
+    {
+        var lock = try file_lock.acquire(try saving.file("transcript.jsonl"), .{});
+        defer lock.release();
+        const held_since = core.util_time.nowMs();
+        try saving.finishCall("cedar");
+        try saving.awaitCall("maple");
+        try std.testing.expect(core.util_time.nowMs() - held_since < 5_000);
+        try std.testing.expectEqualStrings(called, try saving.expectLines(2));
+    }
+    try saving.finishCall("maple");
+    try saving.server.waitUntilResponseGated();
+    const caught_up = try saving.expectLines(5);
+    try std.testing.expect(std.mem.startsWith(u8, caught_up, called));
+    try std.testing.expectEqual(file, try saving.identity());
+    saving.server.releaseGatedResponse();
+    try saving.expectSettled();
+    const whole = try saving.expectLines(6);
+    try std.testing.expect(std.mem.startsWith(u8, whole, caught_up));
+    try std.testing.expectEqual(file, try saving.identity());
+    try Saving.expectOnce(whole, &TWO_TREES);
+    try saving.peer.quit();
+}
+
+test "L2 session peers: the save that ends a turn waits for the session file, however long it stays locked" {
+    var saving: Saving = undefined;
+    try saving.init(&.{reply("all done")});
+    defer saving.deinit();
+    saving.server.gateResponseAt(0);
+    try saving.peer.run("plant a tree");
+    try saving.server.waitUntilResponseGated();
+    {
+        var lock = try file_lock.acquire(try saving.file("transcript.jsonl"), .{});
+        defer lock.release();
+        saving.server.releaseGatedResponse();
+        platform.sync.sleepMs(2_000);
+        try std.testing.expectEqual(.running, (try saving.peer.report()).phase);
+    }
+    try saving.expectSettled();
+    try std.testing.expect(std.mem.indexOf(u8, try saving.expectLines(2), "all done") != null);
+    try saving.peer.quit();
+}
+
+test "L2 session peers: a save that fails during a turn is the last one before the turn ends, and the next turn saves as it goes again" {
+    var saving: Saving = undefined;
+    try saving.init(&.{ callReply(&.{heldCall("cedar")}), callReply(&.{heldCall("maple")}), reply("all done"), reply("and again") });
+    defer saving.deinit();
+    const blocker = try saving.file("meta.json.tmp");
+    saving.server.gateResponseAt(2);
+    try saving.peer.run("plant two trees");
+    try saving.awaitCall("cedar");
+    _ = try saving.expectLines(2);
+    try std.Io.Dir.cwd().createDir(std.testing.io, blocker, .default_dir);
+    try saving.finishCall("cedar");
+    try saving.awaitCall("maple");
+    const failed = try saving.expectLines(3);
+    try std.Io.Dir.cwd().deleteDir(std.testing.io, blocker);
+    try saving.finishCall("maple");
+    try saving.server.waitUntilResponseGated();
+    try std.testing.expectEqualStrings(failed, try saving.expectLines(3));
+    saving.server.releaseGatedResponse();
+    try saving.expectSettled();
+    const whole = try saving.expectLines(6);
+    try std.testing.expect(std.mem.startsWith(u8, whole, failed));
+    try Saving.expectOnce(whole, &TWO_TREES);
+
+    saving.server.gateResponseAt(3);
+    try saving.peer.run("and one more");
+    try saving.server.waitUntilResponseGated();
+    try std.testing.expect(std.mem.indexOf(u8, try saving.expectLines(7), "and one more") != null);
+    saving.server.releaseGatedResponse();
+    try saving.expectSettled();
+    _ = try saving.expectLines(8);
+    try saving.peer.quit();
+}
+
+test "L2 session peers: a picture is saved once the request that carries it is accepted" {
+    const png = [_]u8{ 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc, 0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 };
+    const looks = comptime callReply(&.{ .{ .id = "toolu_look", .name = "Read", .input = "{\\\"file_path\\\":\\\"tree.png\\\"}" }, heldCall("cedar") });
+    for ([_]bool{ false, true }) |accepted| {
+        errdefer std.debug.print("request accepted: {}\n", .{accepted});
+        var saving: Saving = undefined;
+        try saving.initWith("claude-sonnet-4-6", &.{ looks, reply("a tree") });
+        defer saving.deinit();
+        try saving.case.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "work/tree.png", .data = &png });
+        if (!accepted) saving.server.gateResponseAt(1);
+        try saving.peer.run("look at the tree");
+        try saving.awaitCall("cedar");
+        if (accepted) saving.server.gateNextResponse();
+        try saving.finishCall("cedar");
+        try saving.server.waitUntilResponseGated();
+        try std.testing.expect(std.mem.indexOf(u8, try saving.requestBody(1), "\"media_type\":\"image/png\"") != null);
+        if (accepted) {
+            const deadline = core.util_time.nowMs() + RELEASE_TIMEOUT_MS;
+            while (std.mem.count(u8, try saving.transcript(), "\n") < 3 and core.util_time.nowMs() < deadline) platform.sync.sleepMs(20);
+            const saved = try saving.expectLines(3);
+            try std.testing.expect(std.mem.indexOf(u8, saved, "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_look\"") != null);
+        } else {
+            _ = try saving.expectLines(2);
+        }
+        saving.server.releaseGatedResponse();
+        try saving.expectSettled();
+        const whole = try saving.expectLines(4);
+        try std.testing.expect(std.mem.indexOf(u8, whole, "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_look\"") != null);
+        try saving.peer.quit();
+    }
+}
+
+test "L2 session peers: what a child agent says is not saved into the conversation that started it" {
+    var saving: Saving = undefined;
+    try saving.init(&.{
+        callReply(&.{.{ .id = "toolu_child", .name = "Agent", .input = "{\\\"description\\\":\\\"plant\\\",\\\"prompt\\\":\\\"plant it for me\\\",\\\"subagent_type\\\":\\\"general-purpose\\\"}" }}),
+        callReply(&.{heldCall("cedar")}),
+        reply("planted by the child"),
+        reply("all done"),
+    });
+    defer saving.deinit();
+    saving.server.gateResponseAt(3);
+    try saving.peer.run("have a tree planted");
+    try saving.awaitCall("cedar");
+    const called = try saving.expectLines(2);
+    try std.testing.expect(std.mem.indexOf(u8, called, "\"id\":\"toolu_child\"") != null);
+    try saving.finishCall("cedar");
+    try saving.server.waitUntilResponseGated();
+    const answered = try saving.expectLines(3);
+    try std.testing.expect(std.mem.startsWith(u8, answered, called));
+    try std.testing.expect(std.mem.indexOf(u8, answered, "\"tool_use_id\":\"toolu_child\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, answered, "toolu_cedar") == null);
+    saving.server.releaseGatedResponse();
+    try saving.expectSettled();
+    try std.testing.expect(std.mem.indexOf(u8, try saving.expectLines(4), "toolu_cedar") == null);
+    try saving.peer.quit();
+}
+
+const TWO_TREES = [_][]const u8{ "plant two trees", "\"id\":\"toolu_cedar\"", "\"tool_use_id\":\"toolu_cedar\"", "\"id\":\"toolu_maple\"", "\"tool_use_id\":\"toolu_maple\"", "all done" };
+
+test "L2 session peers: a process killed halfway through a save leaves half a line and a lock, and the next one goes on from the last whole line" {
+    const half_a_line = "{\"role\":\"user\",\"delivered\":false,\"blocks\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_cedar\",\"content\":\"half a result";
+    const LOCKED_BEFORE_S = 5;
+    var saving: Saving = undefined;
+    try saving.init(&.{ callReply(&.{heldCall("cedar")}), reply("checked") });
+    defer saving.deinit();
+    try saving.peer.run("plant a tree");
+    try saving.awaitCall("cedar");
+    const called = try saving.expectLines(2);
+    try saving.peer.kill();
+    try saving.finishCall("cedar");
+    const arena = saving.case.arena();
+    const lock = try saving.file("transcript.jsonl.lock");
+    const locked_at = std.Io.Timestamp.now(std.testing.io, .real).subDuration(.fromSeconds(LOCKED_BEFORE_S));
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try saving.file("transcript.jsonl"), .data = try std.mem.concat(arena, u8, &.{ called, half_a_line }) });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = lock, .data = try std.fmt.allocPrint(arena, "{d} {d}", .{ saving.peer.pid, locked_at.toMilliseconds() }) });
+    {
+        const left = try std.Io.Dir.cwd().openFile(std.testing.io, lock, .{ .mode = .read_write });
+        defer left.close(std.testing.io);
+        try left.setTimestamps(std.testing.io, .{ .modify_timestamp = .{ .new = locked_at } });
+    }
+
+    var second = try Peer.start(arena);
+    defer second.deinit();
+    const request = try saving.goesOn(&second, "how far did you get?");
+    try Saving.expectOnce(request, &.{ "plant a tree", "\"id\":\"toolu_cedar\"", "how far did you get?", NO_RECORDED_RESULT });
+    try std.testing.expect(std.mem.indexOf(u8, request, "half a result") == null);
+    const whole = try saving.expectLines(4);
+    try std.testing.expect(std.mem.startsWith(u8, whole, called));
+    try Saving.expectOnce(whole, &.{ "plant a tree", "\"id\":\"toolu_cedar\"", "how far did you get?", "checked" });
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, lock, .{}));
+    try second.quit();
+}
+
+test "L2 session peers: a new session killed before its first save wrote meta.json opens by its id, and the next turn writes one" {
+    var saving: Saving = undefined;
+    try saving.init(&.{ callReply(&.{heldCall("cedar")}), reply("checked") });
+    defer saving.deinit();
+    const meta = try saving.file("meta.json");
+    const unfinished = try saving.file("meta.json.tmp");
+    try std.Io.Dir.cwd().createDir(std.testing.io, unfinished, .default_dir);
+    try saving.peer.run("plant a tree");
+    try saving.awaitCall("cedar");
+    const asked = try saving.expectLines(1);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, meta, .{}));
+    try saving.peer.kill();
+    try saving.finishCall("cedar");
+    try std.Io.Dir.cwd().deleteDir(std.testing.io, unfinished);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = unfinished, .data = "{\"format_version\":1,\"writer_pro" });
+
+    var second = try Peer.start(saving.case.arena());
+    defer second.deinit();
+    const request = try saving.goesOn(&second, "how far did you get?");
+    try Saving.expectOnce(request, &.{ "plant a tree", "how far did you get?" });
+    try std.testing.expect(std.mem.startsWith(u8, try saving.expectLines(3), asked));
+    try second.quit();
+    try std.Io.Dir.cwd().access(std.testing.io, meta, .{});
+    var onlooker = try Peer.start(saving.case.arena());
+    defer onlooker.deinit();
+    try onlooker.look(try saving.case.roots("state-b", "metawork"));
+    const seen: Shared = .{ .case = &saving.case, .peer = &onlooker, .id = Saving.id };
+    const listed = try seen.object(try onlooker.shared(.list_sessions, .{ .cwd = try saving.case.path("work") }));
+    try std.testing.expectEqual(@as(usize, 1), listed.get("sessions").?.array.items.len);
+    try onlooker.quit();
+}
+
+test "L2 session peers: a session that 0.18.2 or 0.19.4 left opens, goes on and keeps what it held, with their note in it and with a call that has no result" {
+    const earlier_note = "[tool_use had no result";
+    const result = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_cedar\",\"content\":\"     1\\t[tool_use had no result — omitted to keep the conversation valid]\\n\",\"is_error\":false,\"delivered\":true}]}\n";
+    const up_to_the_call =
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"remember cedar and read the note\"}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"tool_use\",\"id\":\"toolu_oak\",\"name\":\"Read\",\"input\":\"{\\\"file_path\\\": \\\"note.txt\\\"}\"}]}\n" ++
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_oak\",\"content\":\"     1\\t[tool_use had no result — omitted to keep the conversation valid]\\n\",\"is_error\":false,\"delivered\":true}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":false,\"blocks\":[{\"type\":\"text\",\"text\":\"the note says: [tool_use had no result — omitted to keep the conversation valid]\"}]}\n" ++
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"read it again\"}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"tool_use\",\"id\":\"toolu_cedar\",\"name\":\"Read\",\"input\":\"{\\\"file_path\\\": \\\"note.txt\\\"}\"}]}\n";
+    const answered = up_to_the_call ++ result ++ "{\"role\":\"assistant\",\"delivered\":false,\"blocks\":[{\"type\":\"text\",\"text\":\"same as before\"}]}\n";
+    const metas = [_][]const u8{
+        "{\"format_version\":1,\"writer_product\":\"metacodes\",\"kernel_version\":\"0.18.2\",\"model\":\"test-model\",\"last_modified_ns\":1798777291731507000,\"message_count\":4,\"title_guess\":\"read it again\",\"compact_boundary\":0,\"compact_summary\":null}",
+        "{\"format_version\":1,\"writer_product\":\"metacodes\",\"creator_product\":\"metacodes\",\"kernel_version\":\"0.19.4\",\"model\":\"test-model\",\"created_at_ms\":1798777291057,\"last_modified_ns\":1798777291074559000,\"message_count\":8,\"title_guess\":\"remember cedar and read the note\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}",
+    };
+    for (metas) |meta| for ([_]bool{ true, false }) |whole| {
+        errdefer std.debug.print("with every result: {}, meta.json {s}\n", .{ whole, meta });
+        var saving: Saving = undefined;
+        try saving.init(&.{reply("here again")});
+        defer saving.deinit();
+        try saving.peer.quit();
+        const kept: []const u8 = if (whole) answered else up_to_the_call;
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try saving.file("transcript.jsonl"), .data = if (whole) answered else up_to_the_call ++ result[0 .. result.len / 2] });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try saving.file("meta.json"), .data = meta });
+
+        var second = try Peer.start(saving.case.arena());
+        defer second.deinit();
+        const request = try saving.goesOn(&second, "and once more");
+        try Saving.expectOnce(request, &.{ "remember cedar", "read it again", "\"id\":\"toolu_oak\"", "\"id\":\"toolu_cedar\"", "and once more" });
+        try std.testing.expectEqual(std.mem.count(u8, kept, earlier_note), std.mem.count(u8, request, earlier_note));
+        try std.testing.expectEqual(@as(usize, if (whole) 0 else 1), std.mem.count(u8, request, NO_RECORDED_RESULT));
+        const after = try saving.expectLines(std.mem.count(u8, kept, "\n") + 2);
+        try std.testing.expectStringStartsWith(after, kept);
+        try Saving.expectOnce(after, &.{ "and once more", "here again" });
+        try second.quit();
+    };
 }
 
 test "L2 session peers: looking at a session may make 0.18.2 say it is open, and never lets two hold it" {

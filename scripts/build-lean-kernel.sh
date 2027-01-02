@@ -536,7 +536,8 @@ run_phase_finalize() {
     codesign --verify --strict "$output"
   elif [[ "$host_os" == "Windows" ]]; then
     if [[ -n "${SIGNTOOL_PATH:-}" && -n "${SIGNTOOL_CERT:-}" ]]; then
-      "$SIGNTOOL_PATH" sign /f "$SIGNTOOL_CERT" /fd SHA256 "$output"
+      timestamp_url="${SIGNTOOL_TIMESTAMP_URL:-http://timestamp.digicert.com}"
+      "$SIGNTOOL_PATH" sign /f "$SIGNTOOL_CERT" /fd SHA256 /tr "$timestamp_url" /td SHA256 "$output"
       signature_mode="authenticode"
     else
       signature_mode="unsigned"

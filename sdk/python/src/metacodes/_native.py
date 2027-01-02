@@ -787,6 +787,46 @@ assert TranscriptApi.import_progress.offset == 96
 assert RuntimeApi.describe_directories.offset == 40
 
 
+def _format_refusal_detail(refusal: Optional[dict]) -> str:
+    if not isinstance(refusal, dict):
+        return ""
+    kind = refusal.get("error") or refusal.get("kind")
+    if kind == "ambiguous_session":
+        raw_candidates = refusal.get("candidates")
+        if isinstance(raw_candidates, list) and raw_candidates:
+            rendered = []
+            for item in raw_candidates:
+                if not isinstance(item, dict):
+                    continue
+                sid = item.get("session_id")
+                if not sid:
+                    continue
+                label = item.get("display_label") or item.get("title") or ""
+                reason = item.get("match_reason") or ""
+                parts = [p for p in (label, reason) if p]
+                rendered.append(f"{sid} ({', '.join(parts)})" if parts else str(sid))
+            if rendered:
+                extra = refusal.get("truncated_count")
+                suffix = f" (+{extra} more)" if isinstance(extra, int) and extra > 0 else ""
+                return "candidates: " + ", ".join(rendered) + suffix
+    if kind == "no_matching_session":
+        query = refusal.get("query")
+        total = refusal.get("total")
+        parts = []
+        if query is not None:
+            parts.append(f"query={query!r}")
+        if total is not None:
+            parts.append(f"total={total}")
+        raw_candidates = refusal.get("candidates")
+        if isinstance(raw_candidates, list) and raw_candidates:
+            ids = [str(item.get("session_id")) for item in raw_candidates if isinstance(item, dict) and item.get("session_id")]
+            if ids:
+                parts.append("candidates: " + ", ".join(ids))
+        if parts:
+            return ", ".join(parts)
+    return ""
+
+
 class AgentCoreError(RuntimeError):
     """An AgentCore call returned a non-OK status."""
 
@@ -799,6 +839,9 @@ class AgentCoreError(RuntimeError):
         message = "%s failed: %s" % (operation, self.status_name)
         if diagnostic:
             message += ": " + diagnostic
+        refusal_detail = _format_refusal_detail(refusal)
+        if refusal_detail:
+            message += " (" + refusal_detail + ")"
         super().__init__(message)
 
 

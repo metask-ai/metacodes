@@ -1,0 +1,470 @@
+{
+  "match_cases": [
+    {
+      "name": "yyyymmdd_single_successor",
+      "retired": "claude-sonnet-4-20250514",
+      "candidates": [
+        { "id": "claude-sonnet-4-20250929", "supports_chat": true },
+        { "id": "glm-5", "supports_chat": true }
+      ],
+      "expected": "claude-sonnet-4-20250929"
+    },
+    {
+      "name": "yyyy_mm_dd_single_successor",
+      "retired": "gpt-4o-2024-08-06",
+      "candidates": [
+        { "id": "gpt-4o-2024-11-20", "supports_chat": true }
+      ],
+      "expected": "gpt-4o-2024-11-20"
+    },
+    {
+      "name": "mmdd_single_successor",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true },
+        { "id": "glm-5", "supports_chat": true }
+      ],
+      "expected": "DeepSeek-V4.1-Flash-1214"
+    },
+    {
+      "name": "mmdd_single_cross_year_allowed",
+      "retired": "DeepSeek-V4.1-Flash-1214",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-0105", "supports_chat": true }
+      ],
+      "expected": "DeepSeek-V4.1-Flash-0105"
+    },
+    {
+      "name": "mmdd_multiple_cross_year_ambiguous",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true },
+        { "id": "DeepSeek-V4.1-Flash-0105", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "mmdd_multiple_same_year_ambiguous",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1101", "supports_chat": true },
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "yyyymmdd_multiple_picks_unique_latest",
+      "retired": "claude-sonnet-4-20250514",
+      "candidates": [
+        { "id": "claude-sonnet-4-20250801", "supports_chat": true },
+        { "id": "claude-sonnet-4-20251015", "supports_chat": true },
+        { "id": "claude-sonnet-4-20250920", "supports_chat": true }
+      ],
+      "expected": "claude-sonnet-4-20251015"
+    },
+    {
+      "name": "yyyymmdd_and_dashed_picks_unique_latest",
+      "retired": "claude-sonnet-4-20250514",
+      "candidates": [
+        { "id": "claude-sonnet-4-2025-08-01", "supports_chat": true },
+        { "id": "claude-sonnet-4-20251015", "supports_chat": true }
+      ],
+      "expected": "claude-sonnet-4-20251015"
+    },
+    {
+      "name": "full_date_same_day_tie_rejected",
+      "retired": "claude-sonnet-4-20250514",
+      "candidates": [
+        { "id": "claude-sonnet-4-20251015", "supports_chat": true },
+        { "id": "claude-sonnet-4-2025-10-15", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "dated_to_sole_undated_allowed",
+      "retired": "claude-haiku-4-5-20251001",
+      "candidates": [
+        { "id": "claude-haiku-4-5", "supports_chat": true },
+        { "id": "claude-opus-4-6", "supports_chat": true }
+      ],
+      "expected": "claude-haiku-4-5"
+    },
+    {
+      "name": "dated_and_undated_coexist_ambiguous",
+      "retired": "claude-haiku-4-5-20251001",
+      "candidates": [
+        { "id": "claude-haiku-4-5", "supports_chat": true },
+        { "id": "claude-haiku-4-5-20260115", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "full_date_and_mmdd_mixed_ambiguous",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-20260115", "supports_chat": true },
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "case_insensitive_stem_match",
+      "retired": "deepseek-v4.1-flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true }
+      ],
+      "expected": "DeepSeek-V4.1-Flash-1214"
+    },
+    {
+      "name": "duplicate_wire_entries_deduplicated",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true },
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true }
+      ],
+      "expected": "DeepSeek-V4.1-Flash-1214"
+    },
+    {
+      "name": "minor_version_dot_not_replaced",
+      "retired": "glm-5.3",
+      "candidates": [
+        { "id": "glm-5.4", "supports_chat": true },
+        { "id": "glm-5", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "minor_version_dash_not_replaced",
+      "retired": "claude-sonnet-4-5",
+      "candidates": [
+        { "id": "claude-sonnet-4-6", "supports_chat": true },
+        { "id": "claude-opus-4-6", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "parameter_size_not_replaced",
+      "retired": "qwen3-32b",
+      "candidates": [
+        { "id": "qwen3-72b", "supports_chat": true },
+        { "id": "qwen3-14b", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "v_suffix_not_replaced",
+      "retired": "claude-opus-4-6-v1",
+      "candidates": [
+        { "id": "claude-opus-4-6-v2", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "tier_suffix_not_replaced",
+      "retired": "glm-5-flash",
+      "candidates": [
+        { "id": "glm-5-pro", "supports_chat": true },
+        { "id": "glm-5-air", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "year_only_four_digits_not_mmdd",
+      "retired": "model-2025",
+      "candidates": [
+        { "id": "model-2026", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "invalid_calendar_date_not_stripped",
+      "retired": "model-20260230",
+      "candidates": [
+        { "id": "model-20260301", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "empty_candidates_no_match",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [],
+      "expected": null
+    },
+    {
+      "name": "original_still_listed_returns_null",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1017", "supports_chat": true },
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "non_chat_candidate_excluded",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": false }
+      ],
+      "expected": null
+    },
+    {
+      "name": "non_chat_excluded_leaves_sole_chat_candidate",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": false },
+        { "id": "DeepSeek-V4.1-Flash-0105", "supports_chat": true }
+      ],
+      "expected": "DeepSeek-V4.1-Flash-0105"
+    },
+    {
+      "name": "original_non_chat_still_matches_chat_successor",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1017", "supports_chat": false },
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true }
+      ],
+      "expected": "DeepSeek-V4.1-Flash-1214"
+    },
+    {
+      "name": "undated_to_mmdd_rejected",
+      "retired": "DeepSeek-V4.1-Flash",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1017", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "undated_to_full_date_rejected",
+      "retired": "claude-sonnet-4",
+      "candidates": [
+        { "id": "claude-sonnet-4-20250929", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "full_date_older_only_not_downgraded",
+      "retired": "claude-sonnet-4-20260301",
+      "candidates": [
+        { "id": "claude-sonnet-4-20250514", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "full_date_multiple_older_not_downgraded",
+      "retired": "claude-sonnet-4-20260301",
+      "candidates": [
+        { "id": "claude-sonnet-4-20250514", "supports_chat": true },
+        { "id": "claude-sonnet-4-20250929", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "full_date_filters_older_and_picks_sole_newer",
+      "retired": "claude-sonnet-4-20250514",
+      "candidates": [
+        { "id": "claude-sonnet-4-20250101", "supports_chat": true },
+        { "id": "claude-sonnet-4-20250929", "supports_chat": true }
+      ],
+      "expected": "claude-sonnet-4-20250929"
+    },
+    {
+      "name": "full_date_filters_older_leaves_sole_undated",
+      "retired": "claude-sonnet-4-20250514",
+      "candidates": [
+        { "id": "claude-sonnet-4-20250101", "supports_chat": true },
+        { "id": "claude-sonnet-4", "supports_chat": true }
+      ],
+      "expected": "claude-sonnet-4"
+    },
+    {
+      "name": "full_date_to_sole_mmdd_rejected",
+      "retired": "claude-sonnet-4-20250514",
+      "candidates": [
+        { "id": "claude-sonnet-4-1214", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "mmdd_to_sole_full_date_rejected",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-20260115", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "mmdd_backward_10_months_rejected",
+      "retired": "DeepSeek-V4.1-Flash-1214",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1017", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "mmdd_filters_older_leaves_sole_newer",
+      "retired": "DeepSeek-V4.1-Flash-1214",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1017", "supports_chat": true },
+        { "id": "DeepSeek-V4.1-Flash-0105", "supports_chat": true }
+      ],
+      "expected": "DeepSeek-V4.1-Flash-0105"
+    },
+    {
+      "name": "mmdd_boundary_8_months_allowed",
+      "retired": "DeepSeek-V4.1-Flash-0115",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-0915", "supports_chat": true }
+      ],
+      "expected": "DeepSeek-V4.1-Flash-0915"
+    },
+    {
+      "name": "mmdd_over_8_months_rejected",
+      "retired": "DeepSeek-V4.1-Flash-0115",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-0916", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "mmdd_cross_year_boundary_8_months_allowed",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-0617", "supports_chat": true }
+      ],
+      "expected": "DeepSeek-V4.1-Flash-0617"
+    },
+    {
+      "name": "mmdd_cross_year_over_8_months_rejected",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-0618", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "mmdd_feb_clamp_boundary_allowed",
+      "retired": "DeepSeek-V4.1-Flash-0630",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-0229", "supports_chat": true }
+      ],
+      "expected": "DeepSeek-V4.1-Flash-0229"
+    },
+    {
+      "name": "mmdd_feb_clamp_over_rejected",
+      "retired": "DeepSeek-V4.1-Flash-0630",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-0301", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "mmdd_to_sole_undated_allowed",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash", "supports_chat": true }
+      ],
+      "expected": "DeepSeek-V4.1-Flash"
+    },
+    {
+      "name": "mmdd_and_undated_coexist_ambiguous",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true },
+        { "id": "DeepSeek-V4.1-Flash", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "mmdd_same_date_not_replaced",
+      "retired": "DeepSeek-V4.1-Flash-1214",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "case_insensitive_is_listed_not_replaced",
+      "retired": "deepseek-v4.1-flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1017", "supports_chat": true },
+        { "id": "DeepSeek-V4.1-Flash-1214", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "context_length_1024_not_mmdd_retired",
+      "retired": "model-1024",
+      "candidates": [
+        { "id": "model-1214", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "context_length_1024_not_mmdd_candidate",
+      "retired": "model-0915",
+      "candidates": [
+        { "id": "model-1024", "supports_chat": true }
+      ],
+      "expected": null
+    },
+    {
+      "name": "mmdd_same_month_earlier_day_rejected",
+      "retired": "DeepSeek-V4.1-Flash-1017",
+      "candidates": [
+        { "id": "DeepSeek-V4.1-Flash-1005", "supports_chat": true }
+      ],
+      "expected": null
+    }
+  ],
+  "effort_cases": [
+    {
+      "name": "preserves_supported_effort",
+      "previous": "high",
+      "allowed": ["low", "medium", "high"],
+      "default_effort": "medium",
+      "expected": "high"
+    },
+    {
+      "name": "preserves_case_normalized_effort",
+      "previous": "HIGH",
+      "allowed": ["low", "high"],
+      "default_effort": "low",
+      "expected": "high"
+    },
+    {
+      "name": "falls_back_to_default_when_unsupported",
+      "previous": "xhigh",
+      "allowed": ["low", "medium", "high"],
+      "default_effort": "medium",
+      "expected": "medium"
+    },
+    {
+      "name": "clears_when_unsupported_and_no_default",
+      "previous": "xhigh",
+      "allowed": ["low", "high"],
+      "default_effort": null,
+      "expected": null
+    },
+    {
+      "name": "clears_when_model_has_no_reasoning_controls",
+      "previous": "high",
+      "allowed": [],
+      "default_effort": null,
+      "expected": null
+    },
+    {
+      "name": "keeps_null_when_previous_is_null",
+      "previous": null,
+      "allowed": ["low", "medium", "high"],
+      "default_effort": "medium",
+      "expected": null
+    },
+    {
+      "name": "clears_when_default_not_in_allowed",
+      "previous": "xhigh",
+      "allowed": ["low", "high"],
+      "default_effort": "medium",
+      "expected": null
+    }
+  ]
+}

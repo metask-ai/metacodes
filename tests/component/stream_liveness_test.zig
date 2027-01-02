@@ -1842,3 +1842,839 @@ test "L2 slow callback preserves consecutive 30s leave_recovery_note events for 
     try std.testing.expectEqual(@as(u64, 34_000), first_outage);
     try std.testing.expectEqual(@as(u64, 34_000), second_outage);
 }
+
+test "L2 wait_notice, retry_attempt, and retry_notice never enter prompts or change a single model request byte" {
+    const a = std.testing.allocator;
+    const pnet = @import("platform").net;
+    const psync = @import("platform").sync;
+
+    const StepAction = union(enum) {
+        delay_head_503: u32,
+        tool_with_body_pause: u32,
+        drop_before_head,
+        ok_final,
+    };
+
+    const CaptureServer = struct {
+        listener: pnet.Listener,
+        alloc: std.mem.Allocator,
+        steps: []const StepAction,
+        mutex: psync.Mutex = .{},
+        bodies: std.ArrayList([]u8) = .empty,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        thread: std.Thread = undefined,
+
+        fn start(alloc: std.mem.Allocator, steps: []const StepAction) !*@This() {
+            const listener = try pnet.listenLoopback(0, 16);
+            errdefer pnet.closeSocket(listener.sock);
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.* = .{
+                .listener = listener,
+                .alloc = alloc,
+                .steps = steps,
+            };
+            self.thread = try std.Thread.spawn(.{}, serve, .{self});
+            return self;
+        }
+
+        fn stop(self: *@This()) void {
+            self.stop_flag.store(true, .release);
+            pnet.shutdownSocket(self.listener.sock);
+            self.thread.join();
+            pnet.closeSocket(self.listener.sock);
+            for (self.bodies.items) |body| self.alloc.free(body);
+            self.bodies.deinit(self.alloc);
+            self.alloc.destroy(self);
+        }
+
+        fn urlOwned(self: *const @This()) ![]u8 {
+            return std.fmt.allocPrint(self.alloc, "http://127.0.0.1:{d}/v1/messages", .{self.listener.port});
+        }
+
+        fn sendAll(sock: pnet.Socket, bytes: []const u8) bool {
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const n = pnet.send(sock, bytes[off..]);
+                if (n <= 0) return false;
+                off += @intCast(n);
+            }
+            return true;
+        }
+
+        fn readBody(alloc: std.mem.Allocator, conn: pnet.Socket) ?[]u8 {
+            var head_buf: [16 * 1024]u8 = undefined;
+            var total: usize = 0;
+            var head_end: ?usize = null;
+            var content_len: usize = 0;
+            while (total < head_buf.len and head_end == null) {
+                const n = pnet.recv(conn, head_buf[total..]);
+                if (n <= 0) return null;
+                total += @intCast(n);
+                if (std.mem.indexOf(u8, head_buf[0..total], "\r\n\r\n")) |idx| {
+                    head_end = idx + 4;
+                    var lines = std.mem.splitSequence(u8, head_buf[0..idx], "\r\n");
+                    while (lines.next()) |line| {
+                        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "content-length")) {
+                            content_len = std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch 0;
+                        }
+                    }
+                }
+            }
+            const he = head_end orelse return null;
+            const out = alloc.alloc(u8, content_len) catch return null;
+            const initial = @min(content_len, total - he);
+            @memcpy(out[0..initial], head_buf[he .. he + initial]);
+            var filled = initial;
+            while (filled < content_len) {
+                const n = pnet.recv(conn, out[filled..content_len]);
+                if (n <= 0) {
+                    alloc.free(out);
+                    return null;
+                }
+                filled += @intCast(n);
+            }
+            return out;
+        }
+
+        fn serve(self: *@This()) void {
+            const tool_prefix =
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+            const tool_tail =
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_fixed_1\",\"name\":\"noop_probe\",\"input\":{}}}\n\n" ++
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" ++
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+                "data: {\"type\":\"message_stop\"}\n\n";
+
+            var step_idx: usize = 0;
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                if (self.stop_flag.load(.acquire)) break;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                defer pnet.closeSocket(conn);
+                const req_body = readBody(self.alloc, conn) orelse continue;
+                self.mutex.lock();
+                self.bodies.append(self.alloc, req_body) catch {
+                    self.mutex.unlock();
+                    self.alloc.free(req_body);
+                    continue;
+                };
+                const idx = step_idx;
+                step_idx += 1;
+                self.mutex.unlock();
+
+                const action = if (idx < self.steps.len) self.steps[idx] else StepAction.ok_final;
+                switch (action) {
+                    .delay_head_503 => |ms| {
+                        psync.sleepMs(ms);
+                        const err_body = "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}";
+                        var hdr: [256]u8 = undefined;
+                        const head = std.fmt.bufPrint(
+                            &hdr,
+                            "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
+                            .{ err_body.len, err_body },
+                        ) catch continue;
+                        _ = sendAll(conn, head);
+                    },
+                    .tool_with_body_pause => |ms| {
+                        const total_len = tool_prefix.len + tool_tail.len;
+                        var hdr: [256]u8 = undefined;
+                        const head = std.fmt.bufPrint(
+                            &hdr,
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n",
+                            .{total_len},
+                        ) catch continue;
+                        if (!sendAll(conn, head)) continue;
+                        if (!sendAll(conn, tool_prefix)) continue;
+                        psync.sleepMs(ms);
+                        _ = sendAll(conn, tool_tail);
+                    },
+                    .drop_before_head => {
+                        psync.sleepMs(15);
+                    },
+                    .ok_final => {
+                        var hdr: [256]u8 = undefined;
+                        const head = std.fmt.bufPrint(
+                            &hdr,
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n",
+                            .{OK_SSE.len},
+                        ) catch continue;
+                        if (sendAll(conn, head)) _ = sendAll(conn, OK_SSE);
+                    },
+                }
+            }
+        }
+    };
+
+    const EventTally = struct {
+        mutex: psync.Mutex = .{},
+        wait_head: usize = 0,
+        wait_body: usize = 0,
+        wait_busy: usize = 0,
+        wait_unreachable: usize = 0,
+        wait_recovery: usize = 0,
+        wait_total: usize = 0,
+        retry_notices: usize = 0,
+        retry_attempts: usize = 0,
+
+        fn emit(ctx: *anyopaque, _: cc.ui_backend.SessionId, ev: cc.ui_event.CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            switch (ev) {
+                .wait_notice => |w| {
+                    self.wait_total += 1;
+                    if (w.active and w.kind == .waiting_head) self.wait_head += 1;
+                    if (w.active and w.kind == .waiting_body) self.wait_body += 1;
+                    if (w.active and w.kind == .service_busy) self.wait_busy += 1;
+                    if (w.active and w.kind == .@"unreachable") self.wait_unreachable += 1;
+                    if (!w.active and w.leave_recovery_note) self.wait_recovery += 1;
+                },
+                .retry_notice => self.retry_notices += 1,
+                .retry_attempt => self.retry_attempts += 1,
+                else => {},
+            }
+        }
+
+        fn poll(_: *anyopaque, _: cc.ui_backend.SessionId) ?cc.ui_event.UiEvent {
+            return null;
+        }
+
+        fn backend(self: *@This(), async_wait: bool) cc.ui_backend.UiBackend {
+            return .{
+                .ctx = @ptrCast(self),
+                .emit = emit,
+                .poll = poll,
+                .supports_async_wait_notice = async_wait,
+            };
+        }
+    };
+
+    const NoopTool = struct {
+        fn exec(ctx: *const cc.tools.ToolContext, _: []const u8, _: ?*anyopaque) anyerror![]u8 {
+            return ctx.allocator.dupe(u8, "{\"ok\":true}");
+        }
+    };
+
+    const steps = [_]StepAction{
+        .{ .delay_head_503 = 380 },
+        .{ .tool_with_body_pause = 380 },
+        .drop_before_head,
+        .ok_final,
+    };
+
+    const runArm = struct {
+        fn go(alloc: std.mem.Allocator, srv: *CaptureServer, async_wait: bool) !EventTally {
+            const url = try srv.urlOwned();
+            defer alloc.free(url);
+            var io_rt = @import("platform").signal.threadedIo(alloc, .{});
+            defer io_rt.deinit();
+            var client = mkClient(alloc, io_rt.io(), url, 5_000, 5_000);
+            defer client.deinit();
+            client.retry_base_ms = 40;
+            client.abort_registry.wait_tuning = .{
+                .head_notice_ms = 25,
+                .body_notice_ms = 30,
+                .repeat_interval_ms = 60_000,
+                .outage_debounce_ms = 0,
+                .recovery_note_ms = 1,
+            };
+
+            var dyn = cc.tools_dynamic.DynRegistry.init(alloc);
+            defer dyn.deinit();
+            try dyn.register("noop_probe", "probe", &.{}, NoopTool.exec, null, false);
+            const defs = try cc.tools.toToolDefinitionsFull(alloc, &dyn, null);
+            defer alloc.free(defs);
+
+            var conv = cc.conversation.Conversation.init(alloc);
+            defer conv.deinit();
+            try conv.appendText(.user, "verify prompt byte invariance");
+            var perm = cc.permission.createContext(.bypass_permissions, alloc);
+            perm.no_interactive_prompt = true;
+
+            var tally = EventTally{};
+            const be = tally.backend(async_wait);
+            const res = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 4,
+                .system_prompt = "stable-system-contract",
+                .dyn_registry = &dyn,
+                .auto_compact_threshold = std.math.maxInt(usize),
+            }, &be, alloc);
+            try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+            return tally;
+        }
+    }.go;
+
+    var srv_on = try CaptureServer.start(a, &steps);
+    defer srv_on.stop();
+    const tally_on = try runArm(a, srv_on, true);
+
+    var srv_off = try CaptureServer.start(a, &steps);
+    defer srv_off.stop();
+    const tally_off = try runArm(a, srv_off, false);
+
+    try std.testing.expect(tally_on.wait_head >= 1);
+    try std.testing.expect(tally_on.wait_body >= 1);
+    try std.testing.expect(tally_on.wait_busy >= 1);
+    try std.testing.expect(tally_on.wait_unreachable >= 1);
+    try std.testing.expect(tally_on.wait_recovery >= 1);
+    try std.testing.expectEqual(@as(usize, 2), tally_on.retry_notices);
+    try std.testing.expectEqual(@as(usize, 2), tally_on.retry_attempts);
+
+    try std.testing.expectEqual(@as(usize, 0), tally_off.wait_total);
+    try std.testing.expectEqual(@as(usize, 2), tally_off.retry_notices);
+    try std.testing.expectEqual(@as(usize, 2), tally_off.retry_attempts);
+
+    try std.testing.expectEqual(@as(usize, 4), srv_on.bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 4), srv_off.bodies.items.len);
+    try std.testing.expectEqualStrings(srv_on.bodies.items[0], srv_on.bodies.items[1]);
+    try std.testing.expectEqualStrings(srv_on.bodies.items[2], srv_on.bodies.items[3]);
+
+    const forbidden = [_][]const u8{
+        "wait_notice",
+        "waiting_head",
+        "waiting_body",
+        "service_busy",
+        "retry_notice",
+        "retry_attempt",
+        "leave_recovery_note",
+    };
+    for (srv_on.bodies.items, srv_off.bodies.items) |body_on, body_off| {
+        try std.testing.expectEqualStrings(body_off, body_on);
+        for (forbidden) |needle| {
+            try std.testing.expect(std.mem.indexOf(u8, body_on, needle) == null);
+        }
+    }
+}
+
+test "L2 early exit on cancel or body timeout drains wait watch before diag_run_end so no wait_notice arrives after run end" {
+    const a = std.testing.allocator;
+    const psync = @import("platform").sync;
+
+    const OrderProbe = struct {
+        mutex: psync.Mutex = .{},
+        cond: psync.Condition = .{},
+        saw_active_wait: bool = false,
+        saw_clear_wait: bool = false,
+        run_ended: bool = false,
+        wait_after_run_end: usize = 0,
+
+        fn emit(ctx: *anyopaque, _: cc.ui_backend.SessionId, ev: cc.ui_event.CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .wait_notice => |w| {
+                    if (!w.active) psync.sleepMs(20);
+                    self.mutex.lock();
+                    defer self.mutex.unlock();
+                    if (self.run_ended) self.wait_after_run_end += 1;
+                    if (w.active) {
+                        self.saw_active_wait = true;
+                        self.cond.broadcast();
+                    } else {
+                        self.saw_clear_wait = true;
+                    }
+                },
+                .diag_run_end => {
+                    self.mutex.lock();
+                    defer self.mutex.unlock();
+                    self.run_ended = true;
+                },
+                else => {},
+            }
+        }
+
+        fn poll(_: *anyopaque, _: cc.ui_backend.SessionId) ?cc.ui_event.UiEvent {
+            return null;
+        }
+
+        fn backend(self: *@This()) cc.ui_backend.UiBackend {
+            return .{
+                .ctx = @ptrCast(self),
+                .emit = emit,
+                .poll = poll,
+                .supports_async_wait_notice = true,
+            };
+        }
+    };
+
+    {
+        var srv = try harness.MockServer.startCassetteSilent(&[_][]const u8{OK_SSE}, 0, 0);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = mkClient(a, io_rt.io(), url, 10_000, 10_000);
+        defer client.deinit();
+        client.abort_registry.wait_tuning = .{
+            .head_notice_ms = 30,
+            .body_notice_ms = 60_000,
+            .repeat_interval_ms = 60_000,
+            .outage_debounce_ms = 2_000,
+            .recovery_note_ms = 30_000,
+        };
+
+        var signal = cc.util_abort.AbortSignal.init();
+        var probe = OrderProbe{};
+        const be = probe.backend();
+
+        const Canceller = struct {
+            probe: *OrderProbe,
+            sig: *cc.util_abort.AbortSignal,
+            client: *cc.client_mod.Client,
+
+            fn run(self: *@This()) void {
+                self.probe.mutex.lock();
+                while (!self.probe.saw_active_wait) self.probe.cond.wait(&self.probe.mutex);
+                self.probe.mutex.unlock();
+                self.sig.abort(.user_ctrl_c);
+                self.client.provider().cancel(self.sig);
+            }
+        };
+        var canceller_ctx = Canceller{ .probe = &probe, .sig = &signal, .client = &client };
+        const canceller = try std.Thread.spawn(.{}, Canceller.run, .{&canceller_ctx});
+
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+        const res = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .abort = &signal,
+            .auto_compact_threshold = std.math.maxInt(usize),
+        }, &be, a);
+        canceller.join();
+        clearLastError();
+
+        try std.testing.expectEqual(cc.agent_loop.StopReason.aborted, res.stop_reason);
+        probe.mutex.lock();
+        defer probe.mutex.unlock();
+        try std.testing.expect(probe.saw_active_wait);
+        try std.testing.expect(probe.saw_clear_wait);
+        try std.testing.expect(probe.run_ended);
+        try std.testing.expectEqual(@as(usize, 0), probe.wait_after_run_end);
+    }
+
+    {
+        const tool_started_prefix =
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{}}}\n\n";
+        var srv = try harness.MockServer.startCassetteSilent(&[_][]const u8{tool_started_prefix}, 0, tool_started_prefix.len);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = mkClient(a, io_rt.io(), url, 2_000, 620);
+        defer client.deinit();
+        client.abort_registry.wait_tuning = .{
+            .head_notice_ms = 5_000,
+            .body_notice_ms = 40,
+            .repeat_interval_ms = 60_000,
+            .outage_debounce_ms = 2_000,
+            .recovery_note_ms = 30_000,
+        };
+
+        var probe = OrderProbe{};
+        const be = probe.backend();
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+        const res = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .auto_compact_threshold = std.math.maxInt(usize),
+        }, &be, a);
+        clearLastError();
+
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        probe.mutex.lock();
+        defer probe.mutex.unlock();
+        try std.testing.expect(probe.saw_active_wait);
+        try std.testing.expect(probe.saw_clear_wait);
+        try std.testing.expect(probe.run_ended);
+        try std.testing.expectEqual(@as(usize, 0), probe.wait_after_run_end);
+    }
+}
+
+test "L2 retry_attempt fires only after boundary and request_gate admission and keeps physical attempt numbers monotonic across connect and stream retries" {
+    const a = std.testing.allocator;
+    const pnet = @import("platform").net;
+    const RetryNoticePayload = @FieldType(cc.ui_event.CoreEvent, "retry_notice");
+    const RetryAttemptPayload = @FieldType(cc.ui_event.CoreEvent, "retry_attempt");
+
+    const Recorder = struct {
+        notices: std.ArrayList(RetryNoticePayload) = .empty,
+        attempts: std.ArrayList(RetryAttemptPayload) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            self.notices.deinit(self.alloc);
+            self.attempts.deinit(self.alloc);
+        }
+        fn emit(ctx: *anyopaque, _: cc.ui_backend.SessionId, ev: cc.ui_event.CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .retry_notice => |r| self.notices.append(self.alloc, r) catch {},
+                .retry_attempt => |r| self.attempts.append(self.alloc, r) catch {},
+                else => {},
+            }
+        }
+        fn poll(_: *anyopaque, _: cc.ui_backend.SessionId) ?cc.ui_event.UiEvent {
+            return null;
+        }
+        fn backend(self: *@This()) cc.ui_backend.UiBackend {
+            return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = true };
+        }
+    };
+
+    {
+        const Boundary = struct {
+            before_calls: usize = 0,
+            fn onEvent(raw: *anyopaque, ev: cc.execution_effect.BoundaryEvent) bool {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                switch (ev) {
+                    .before => |b| switch (b) {
+                        .provider_request => {
+                            self.before_calls += 1;
+                            return self.before_calls <= 1;
+                        },
+                        else => return true,
+                    },
+                    .after => return true,
+                }
+            }
+        };
+
+        var srv = try harness.MockServer.startRepeatingStatus(
+            "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}",
+            "HTTP/1.1 503 Service Unavailable",
+            "retry-after: 0\r\n",
+        );
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = mkClient(a, io_rt.io(), url, 5_000, 5_000);
+        defer client.deinit();
+        client.retry_base_ms = 5;
+
+        var boundary_state = Boundary{};
+        var rec = Recorder{ .alloc = a };
+        defer rec.deinit();
+        const be = rec.backend();
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+        const res = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .execution_boundary = .{ .ctx = @ptrCast(&boundary_state), .emitFn = Boundary.onEvent },
+            .auto_compact_threshold = std.math.maxInt(usize),
+        }, &be, a);
+        clearLastError();
+
+        try std.testing.expectEqual(cc.agent_loop.StopReason.aborted, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 2), boundary_state.before_calls);
+        try std.testing.expectEqual(@as(usize, 1), rec.notices.items.len);
+        try std.testing.expectEqual(@as(usize, 0), rec.attempts.items.len);
+    }
+
+    {
+        const Gate = struct {
+            calls: usize = 0,
+            fn allow(raw: *anyopaque) bool {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.calls += 1;
+                return self.calls <= 1;
+            }
+        };
+
+        var srv = try harness.MockServer.startCassetteSilent(&[_][]const u8{ OK_SSE, OK_SSE }, 0, MID_STREAM_PREFIX_WITH_TEXT);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = mkClient(a, io_rt.io(), url, 300, 150);
+        defer client.deinit();
+
+        var gate_state = Gate{};
+        var rec = Recorder{ .alloc = a };
+        defer rec.deinit();
+        const be = rec.backend();
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+        const res = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .stream_retry_backoff_ms = 5,
+            .request_gate = .{ .ctx = @ptrCast(&gate_state), .allows_fn = Gate.allow },
+            .auto_compact_threshold = std.math.maxInt(usize),
+        }, &be, a);
+        clearLastError();
+
+        try std.testing.expectEqual(cc.agent_loop.StopReason.budget, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), rec.notices.items.len);
+        try std.testing.expectEqual(@as(usize, 0), rec.attempts.items.len);
+    }
+
+    {
+        const MixedServer = struct {
+            listener: pnet.Listener,
+            requests: std.atomic.Value(usize) = .init(0),
+            stop_flag: std.atomic.Value(bool) = .init(false),
+            thread: std.Thread = undefined,
+
+            fn sendAll(sock: pnet.Socket, bytes: []const u8) bool {
+                var off: usize = 0;
+                while (off < bytes.len) {
+                    const n = pnet.send(sock, bytes[off..]);
+                    if (n <= 0) return false;
+                    off += @intCast(n);
+                }
+                return true;
+            }
+
+            fn drainReq(conn: pnet.Socket) void {
+                var buf: [8192]u8 = undefined;
+                var total: usize = 0;
+                var head_end: ?usize = null;
+                var content_len: usize = 0;
+                while (total < buf.len and head_end == null) {
+                    const n = pnet.recv(conn, buf[total..]);
+                    if (n <= 0) return;
+                    total += @intCast(n);
+                    if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n")) |idx| {
+                        head_end = idx + 4;
+                        var lines = std.mem.splitSequence(u8, buf[0..idx], "\r\n");
+                        while (lines.next()) |line| {
+                            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "content-length")) {
+                                content_len = std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch 0;
+                            }
+                        }
+                    }
+                }
+                const he = head_end orelse return;
+                var rem = content_len -| (total - he);
+                while (rem > 0) {
+                    const n = pnet.recv(conn, buf[0..@min(rem, buf.len)]);
+                    if (n <= 0) return;
+                    rem -= @intCast(n);
+                }
+            }
+
+            fn serve(self: *@This()) void {
+                while (!self.stop_flag.load(.acquire)) {
+                    if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                    if (self.stop_flag.load(.acquire)) break;
+                    const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                    defer pnet.closeSocket(conn);
+                    drainReq(conn);
+                    const n = self.requests.fetchAdd(1, .acq_rel);
+                    if (n == 0) {
+                        continue;
+                    } else if (n == 1) {
+                        const cut = OK_SSE[0..MID_STREAM_PREFIX_WITH_TEXT];
+                        const head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+                        if (!sendAll(conn, head)) continue;
+                        var chunk_hdr: [32]u8 = undefined;
+                        const ch = std.fmt.bufPrint(&chunk_hdr, "{x}\r\n", .{cut.len}) catch continue;
+                        if (sendAll(conn, ch)) {
+                            _ = sendAll(conn, cut);
+                            _ = sendAll(conn, "\r\n");
+                        }
+                    } else {
+                        var hdr: [256]u8 = undefined;
+                        const head = std.fmt.bufPrint(
+                            &hdr,
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n",
+                            .{OK_SSE.len},
+                        ) catch continue;
+                        if (sendAll(conn, head)) _ = sendAll(conn, OK_SSE);
+                    }
+                }
+            }
+        };
+
+        const listener = try pnet.listenLoopback(0, 16);
+        var srv = MixedServer{ .listener = listener };
+        srv.thread = try std.Thread.spawn(.{}, MixedServer.serve, .{&srv});
+        defer {
+            srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(srv.listener.sock);
+            srv.thread.join();
+            pnet.closeSocket(srv.listener.sock);
+        }
+
+        const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/messages", .{srv.listener.port});
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = mkClient(a, io_rt.io(), url, 5_000, 5_000);
+        defer client.deinit();
+        client.retry_base_ms = 5;
+
+        var rec = Recorder{ .alloc = a };
+        defer rec.deinit();
+        const be = rec.backend();
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+        const res = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .stream_retry_backoff_ms = 5,
+            .auto_compact_threshold = std.math.maxInt(usize),
+        }, &be, a);
+        clearLastError();
+
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 3), srv.requests.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 2), rec.notices.items.len);
+        try std.testing.expectEqual(@as(usize, 2), rec.attempts.items.len);
+
+        try std.testing.expectEqual(@as(u32, 1), rec.notices.items[0].attempt);
+        try std.testing.expectEqual(@as(u32, 2), rec.notices.items[0].next_attempt);
+        try std.testing.expectEqual(@as(u32, 2), rec.attempts.items[0].attempt);
+
+        try std.testing.expectEqual(@as(u32, 1), rec.notices.items[1].attempt);
+        try std.testing.expectEqual(@as(u32, 3), rec.notices.items[1].next_attempt);
+        try std.testing.expectEqual(@as(u32, 3), rec.attempts.items[1].attempt);
+    }
+}
+
+test "L2 40s service_busy backoff does not inflate subsequent network outage_elapsed_ms or trigger false 30s recovery note" {
+    const a = std.testing.allocator;
+    const Reg = cc.api_provider.RequestAbortRegistry;
+    const psync = @import("platform").sync;
+
+    const Clock = struct {
+        var now: std.atomic.Value(u64) = std.atomic.Value(u64).init(1_000);
+        fn read() u64 {
+            return now.load(.acquire);
+        }
+        fn set(ms: u64) void {
+            now.store(ms, .release);
+        }
+    };
+
+    const Sink = struct {
+        mutex: psync.Mutex = .{},
+        events: std.ArrayList(cc.api_provider.WaitNotice) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            self.events.deinit(self.alloc);
+        }
+        fn emit(raw: *anyopaque, n: cc.api_provider.WaitNotice) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.events.append(self.alloc, n) catch {};
+        }
+    };
+
+    Clock.set(1_000);
+    var reg = Reg{
+        .awake_clock_ms = Clock.read,
+        .wait_tuning = .{
+            .head_notice_ms = 20_000,
+            .body_notice_ms = 60_000,
+            .repeat_interval_ms = 60_000,
+            .outage_debounce_ms = 2_000,
+            .recovery_note_ms = 30_000,
+        },
+    };
+    defer reg.deinit(a);
+
+    var sink = Sink{ .alloc = a };
+    defer sink.deinit();
+    var key: u8 = 0;
+
+    try reg.beginWaitWatch(a, @ptrCast(&key), .{ .ctx = @ptrCast(&sink), .emit_fn = Sink.emit }, true);
+    Clock.set(1_200);
+    reg.noteWaitRetryScheduled(@ptrCast(&key), .overloaded, 2, 10, 40_000, false);
+    Clock.set(4_000);
+    reg.tickWaitWatchesForTest(4_000);
+    reg.flushWaitDispatchForTest();
+
+    Clock.set(41_200);
+    reg.noteWaitRetryAttemptStart(@ptrCast(&key), 2, 10);
+    reg.flushWaitDispatchForTest();
+
+    Clock.set(41_300);
+    reg.noteWaitRetryScheduled(@ptrCast(&key), .connection_failed, 3, 10, 1_000, true);
+    Clock.set(42_000);
+    reg.tickWaitWatchesForTest(42_000);
+    reg.flushWaitDispatchForTest();
+
+    Clock.set(42_300);
+    reg.noteWaitHeadAccepted(@ptrCast(&key));
+    reg.endWaitWatch(@ptrCast(&key));
+
+    sink.mutex.lock();
+    var saw_busy = false;
+    var saw_unreachable_short = false;
+    var saw_false_recovery = false;
+    for (sink.events.items) |ev| {
+        if (ev.active and ev.kind == .service_busy) {
+            saw_busy = true;
+            try std.testing.expectEqual(@as(u64, 0), ev.outage_elapsed_ms);
+        }
+        if (ev.active and ev.kind == .@"unreachable") saw_unreachable_short = true;
+        if (!ev.active and ev.leave_recovery_note) saw_false_recovery = true;
+    }
+    sink.events.clearRetainingCapacity();
+    sink.mutex.unlock();
+
+    try std.testing.expect(saw_busy);
+    try std.testing.expect(!saw_unreachable_short);
+    try std.testing.expect(!saw_false_recovery);
+
+    Clock.set(100_000);
+    try reg.beginWaitWatch(a, @ptrCast(&key), .{ .ctx = @ptrCast(&sink), .emit_fn = Sink.emit }, true);
+    Clock.set(100_200);
+    reg.noteWaitRetryScheduled(@ptrCast(&key), .overloaded, 2, 10, 40_000, false);
+    Clock.set(103_000);
+    reg.tickWaitWatchesForTest(103_000);
+    reg.flushWaitDispatchForTest();
+
+    Clock.set(140_200);
+    reg.noteWaitRetryAttemptStart(@ptrCast(&key), 2, 10);
+    Clock.set(140_500);
+    reg.noteWaitRetryScheduled(@ptrCast(&key), .connection_failed, 3, 10, 32_000, true);
+    Clock.set(143_000);
+    reg.tickWaitWatchesForTest(143_000);
+    reg.flushWaitDispatchForTest();
+
+    Clock.set(172_200);
+    reg.noteWaitHeadAccepted(@ptrCast(&key));
+    reg.endWaitWatch(@ptrCast(&key));
+
+    sink.mutex.lock();
+    defer sink.mutex.unlock();
+    var saw_true_recovery = false;
+    for (sink.events.items) |ev| {
+        if (!ev.active and ev.leave_recovery_note) {
+            saw_true_recovery = true;
+            try std.testing.expectEqual(@as(u64, 32_000), ev.outage_elapsed_ms);
+        }
+    }
+    try std.testing.expect(saw_true_recovery);
+}

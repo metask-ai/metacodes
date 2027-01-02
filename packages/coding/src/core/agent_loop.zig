@@ -41,6 +41,7 @@ const context_caps = @import("context_caps.zig");
 const error_class = @import("metacodes-ai").api.error_class;
 const compact_kernel = @import("compact_kernel.zig");
 const compaction_control = @import("compaction_control.zig");
+const run_save = @import("run_save.zig");
 const result_projection = @import("result_projection.zig");
 const rejected_image = @import("rejected_image.zig");
 const rejected_thinking = @import("rejected_thinking.zig");
@@ -57,6 +58,7 @@ const learning_turn_mod = @import("learning_turn.zig");
 const lesson_mod = @import("../kg/lesson.zig");
 const util_time = @import("metacodes-base").util.time;
 const util_json = @import("metacodes-base").util.json;
+const json_depth = @import("metacodes-base").util.json_depth;
 const log = @import("metacodes-base").util.log;
 const output_semantics = @import("metacodes-guard").core.output_semantics;
 const telemetry = @import("metacodes-telemetry").telemetry;
@@ -287,8 +289,12 @@ pub fn providerAttemptLimit(evaluation_gated: bool) u32 {
 /// 能在短对话里触发真实压缩+投影(否则 glm 262K 窗口下要灌 ~200K token 才够)。
 /// 生产默认不设此 env → null → 走正常 formula+floor,行为不变。非法/0/空 → null(坏 env 不改行为)。
 pub fn forcedAutoCompactThreshold() ?usize {
-    const raw = std.c.getenv("METACODES_FORCE_COMPACT_AT") orelse return null;
-    return parseForcedAutoCompactThreshold(std.mem.span(raw));
+    var buf: [64]u8 = undefined;
+    const raw = switch (@import("platform").paths.envRaw("METACODES_FORCE_COMPACT_AT", &buf)) {
+        .value => |v| v,
+        else => return null,
+    };
+    return parseForcedAutoCompactThreshold(raw);
 }
 
 /// 纯解析(可单测,不碰 env):非法/0/空 → null。
@@ -302,8 +308,12 @@ fn parseForcedAutoCompactThreshold(raw: []const u8) ?usize {
 /// 消息才有可丢的;调小它让"大的早期消息 + 几轮小追问"就能触发真实 summary 压缩(e2e 用)。
 /// 生产默认不设 → null → 用正常 keep_recent。非法/0/空 → null。
 pub fn forcedAutoCompactKeep() ?usize {
-    const raw = std.c.getenv("METACODES_FORCE_COMPACT_KEEP") orelse return null;
-    return parseForcedAutoCompactThreshold(std.mem.span(raw)); // 同款解析:非法/0/空 → null
+    var buf: [64]u8 = undefined;
+    const raw = switch (@import("platform").paths.envRaw("METACODES_FORCE_COMPACT_KEEP", &buf)) {
+        .value => |v| v,
+        else => return null,
+    };
+    return parseForcedAutoCompactThreshold(raw);
 }
 
 /// L3 挂起信息:stop_reason==.suspended 时非空,带出挂起点供调用方落盘 + 恢复。
@@ -472,6 +482,7 @@ pub const Options = struct {
     /// Like `response_observer`, never passed to a subagent: a child compacts
     /// its own discarded Conversation, which is not durable state.
     compaction_control: ?compaction_control.Control = null,
+    run_save: ?run_save.Hook = null,
     /// 本次 run 归属的会话(emit/poll 路由用)。默认 .single(N=1/TUI);M6 多 Session 时
     /// 由 SessionContext 传各自的 id。所有 backend.emitEvent 用它路由到对应 UI 视图。
     session: @import("metacodes-kernel").session_id.SessionId = @import("metacodes-kernel").session_id.SessionId.single,
@@ -529,6 +540,7 @@ pub const Options = struct {
     /// non-image bytes and a headroom. Defaults to
     /// types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST; tests lower it.
     image_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST,
+    provider_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST,
     /// 自动 compact 保留的消息数（最新的 N 条）
     auto_compact_keep_recent: usize = 10,
     /// Bash 后台作业注册表（给 ToolContext 用，工具侧 Bash/BashOutput/KillShell 用）
@@ -1504,6 +1516,189 @@ const ArgsAdmission = union(enum) {
     rejected: []u8,
 };
 
+fn parseHex4Surrogate(slice: []const u8) ?u16 {
+    if (slice.len < 4) return null;
+    var val: u16 = 0;
+    for (slice[0..4]) |c| {
+        const digit: u16 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
+        val = (val << 4) | digit;
+    }
+    return val;
+}
+
+fn hasUnpairedSurrogateEscape(input: []const u8) bool {
+    var i: usize = 0;
+    while (i + 5 < input.len) : (i += 1) {
+        if (input[i] != '\\' or input[i + 1] != 'u') continue;
+        var backslashes: usize = 0;
+        var j = i;
+        while (j > 0 and input[j - 1] == '\\') : (j -= 1) backslashes += 1;
+        if (backslashes % 2 == 1) continue;
+        const unit = parseHex4Surrogate(input[i + 2 .. i + 6]) orelse continue;
+        if (unit >= 0xDC00 and unit <= 0xDFFF) return true;
+        if (unit >= 0xD800 and unit <= 0xDBFF) {
+            if (i + 11 >= input.len or input[i + 6] != '\\' or input[i + 7] != 'u') return true;
+            const low = parseHex4Surrogate(input[i + 8 .. i + 12]) orelse return true;
+            if (low < 0xDC00 or low > 0xDFFF) return true;
+            i += 11;
+        }
+    }
+    return false;
+}
+
+fn pathTooLongJson(allocator: std.mem.Allocator, path: []const u8) error{OutOfMemory}![]u8 {
+    var trunc_buf: [write_target.max_error_path_bytes + 3]u8 = undefined;
+    const shown = write_target.truncatePathForError(path, &trunc_buf);
+    return tool_error.errorToJson(
+        "PathTooLong",
+        "path is too long ({d} bytes, max {d}) for '{s}': shorten directory/file names or use a shallower directory.",
+        .{ path.len, std.fs.max_path_bytes - 1, shown },
+        allocator,
+    ) catch return error.OutOfMemory;
+}
+
+fn checkOneCandidatePath(allocator: std.mem.Allocator, ctx: *const tools_mod.ToolContext, raw_path: []const u8) error{OutOfMemory}!?[]u8 {
+    if (raw_path.len == 0) return null;
+    if (raw_path.len >= std.fs.max_path_bytes) return try pathTooLongJson(allocator, raw_path);
+    const path_mod = @import("metacodes-base").util.path;
+    const normalized = path_mod.normalizeChecked(allocator, raw_path, .{
+        .home = ctx.home_dir,
+        .base_dir = ctx.cwd_abs,
+        .resolve_relative = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathTooLong => return try pathTooLongJson(allocator, raw_path),
+        else => return null,
+    };
+    defer allocator.free(normalized);
+    const abs = write_target.absolutePath(ctx, allocator, normalized) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer allocator.free(abs);
+    if (abs.len >= std.fs.max_path_bytes) return try pathTooLongJson(allocator, abs);
+    return null;
+}
+
+fn nextRawEscapedLine(raw: []const u8, start: usize) struct { line: []const u8, next: usize } {
+    var i = start;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] == '\n') return .{ .line = raw[start..i], .next = i + 1 };
+        if (raw[i] == '\\' and i + 1 < raw.len) {
+            if (raw[i + 1] == 'n') return .{ .line = raw[start..i], .next = i + 2 };
+            i += 1;
+        }
+    }
+    return .{ .line = raw[start..raw.len], .next = raw.len };
+}
+
+fn trimRawPatchLine(line: []const u8) []const u8 {
+    var s = line;
+    while (s.len > 0) {
+        if (s[0] == ' ' or s[0] == '\t' or s[0] == '\r') {
+            s = s[1..];
+        } else if (s.len >= 2 and s[0] == '\\' and (s[1] == 't' or s[1] == 'r')) {
+            s = s[2..];
+        } else break;
+    }
+    while (s.len > 0) {
+        const last = s[s.len - 1];
+        if (last == ' ' or last == '\t' or last == '\r') {
+            s = s[0 .. s.len - 1];
+        } else if (s.len >= 2 and (last == 't' or last == 'r')) {
+            var backslashes: usize = 0;
+            var j = s.len - 1;
+            while (j > 0 and s[j - 1] == '\\') : (j -= 1) backslashes += 1;
+            if (backslashes % 2 == 1) {
+                s = s[0 .. s.len - 2];
+            } else break;
+        } else break;
+    }
+    return s;
+}
+
+fn checkApplyPatchRawPaths(
+    allocator: std.mem.Allocator,
+    ctx: *const tools_mod.ToolContext,
+    patch_raw: []const u8,
+) error{OutOfMemory}!?[]u8 {
+    if (std.mem.indexOf(u8, patch_raw, "\\u") != null) {
+        const patch_text = util_json.unescapeString(patch_raw, allocator) catch return error.OutOfMemory;
+        defer allocator.free(patch_text);
+        var lines = std.mem.splitScalar(u8, patch_text, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            const prefix: []const u8 = if (std.mem.startsWith(u8, trimmed, "*** Add File: "))
+                "*** Add File: "
+            else if (std.mem.startsWith(u8, trimmed, "*** Update File: "))
+                "*** Update File: "
+            else if (std.mem.startsWith(u8, trimmed, "*** Delete File: "))
+                "*** Delete File: "
+            else if (std.mem.startsWith(u8, trimmed, "*** Move to: "))
+                "*** Move to: "
+            else
+                continue;
+            const target = std.mem.trim(u8, trimmed[prefix.len..], " \t\r");
+            if (try checkOneCandidatePath(allocator, ctx, target)) |rejected| return rejected;
+        }
+        return null;
+    }
+    var pos: usize = 0;
+    while (pos < patch_raw.len) {
+        const part = nextRawEscapedLine(patch_raw, pos);
+        pos = part.next;
+        const trimmed = trimRawPatchLine(part.line);
+        const prefix: []const u8 = if (std.mem.startsWith(u8, trimmed, "*** Add File: "))
+            "*** Add File: "
+        else if (std.mem.startsWith(u8, trimmed, "*** Update File: "))
+            "*** Update File: "
+        else if (std.mem.startsWith(u8, trimmed, "*** Delete File: "))
+            "*** Delete File: "
+        else if (std.mem.startsWith(u8, trimmed, "*** Move to: "))
+            "*** Move to: "
+        else
+            continue;
+        const raw_target = trimRawPatchLine(trimmed[prefix.len..]);
+        const target = util_json.unescapeString(raw_target, allocator) catch return error.OutOfMemory;
+        defer allocator.free(target);
+        if (try checkOneCandidatePath(allocator, ctx, target)) |rejected| return rejected;
+    }
+    return null;
+}
+
+fn rejectOverlongToolPath(
+    allocator: std.mem.Allocator,
+    ctx: *const tools_mod.ToolContext,
+    canonical_name: []const u8,
+    input: []const u8,
+) error{OutOfMemory}!?[]u8 {
+    const base_len = @max(ctx.cwd_abs.len, ctx.home_dir.len);
+    const prefix_len = if (base_len > 0) base_len + 1 else 0;
+    if (prefix_len +| input.len < std.fs.max_path_bytes) return null;
+    if (std.mem.eql(u8, canonical_name, "ApplyPatch")) {
+        const patch_raw = tools_common.extractJsonArg(input, "patch") orelse
+            tools_common.extractJsonArg(input, "input") orelse return null;
+        return checkApplyPatchRawPaths(allocator, ctx, patch_raw);
+    }
+    const raw_opt: ?[]const u8 = if (std.mem.eql(u8, canonical_name, "Read") or
+        std.mem.eql(u8, canonical_name, "Write") or
+        std.mem.eql(u8, canonical_name, "Edit"))
+        tools_common.extractJsonArg(input, "file_path") orelse tools_common.extractJsonArg(input, "path")
+    else if (std.mem.eql(u8, canonical_name, "NotebookEdit"))
+        tools_common.extractJsonArg(input, "notebook_path")
+    else
+        return null;
+    const raw = raw_opt orelse return null;
+    const unescaped = util_json.unescapeString(raw, allocator) catch return error.OutOfMemory;
+    defer allocator.free(unescaped);
+    return checkOneCandidatePath(allocator, ctx, unescaped);
+}
+
 /// Admit one tool call's arguments (issue #494) through
 /// `tools/common.canonicalizeArgs`. The bytes the provider sent stay in the
 /// Conversation unchanged; only what the hook, the permission check and the
@@ -1521,10 +1716,24 @@ fn admitToolArgs(
             .{},
             allocator,
         ),
-        error.InvalidArgumentsJson => try tool_error.errorToJson(
-            "InvalidArgumentsJson",
-            "the arguments are not one well-formed JSON object; send the call again with a JSON object of the tool's parameters",
-            .{},
+        error.InvalidArgumentsJson => if (hasUnpairedSurrogateEscape(input))
+            try tool_error.errorToJson(
+                "InvalidArgumentsJson",
+                "arguments are not valid JSON (unpaired UTF-16 surrogate escape; lone \\uD800-\\uDFFF is invalid): resend valid JSON using raw UTF-8 characters or a valid surrogate pair.",
+                .{},
+                allocator,
+            )
+        else
+            try tool_error.errorToJson(
+                "InvalidArgumentsJson",
+                "arguments are not valid JSON: resend one well-formed JSON object of the tool's parameters.",
+                .{},
+                allocator,
+            ),
+        error.ArgumentsTooDeep => try tool_error.errorToJson(
+            "ArgumentsTooDeep",
+            "the arguments nest arrays and objects more than {d} levels deep; send the call again with a flatter JSON object",
+            .{json_depth.max_depth},
             allocator,
         ),
     } };
@@ -1830,6 +2039,17 @@ const ToolAdmission = struct {
         if (opts.host_services) |hs| if (hs.workingRoot()) |root| {
             bind_ctx.cwd_abs = root;
         };
+        if (try rejectOverlongToolPath(allocator, &bind_ctx, canonical_name, eff_input)) |rejected| {
+            return .{
+                .decision = .denied,
+                .name = tu.name,
+                .id = tu.id,
+                .input = eff_input,
+                .admitted_input = eff_input,
+                .content = rejected,
+                .is_error = true,
+            };
+        }
         var write_binding = try write_target.bindWriteTarget(&bind_ctx, canonical_name, eff_input, allocator);
         var binding_moved = false;
         const rule_spec = @import("metacodes-guard").permission.rule_spec;
@@ -2905,8 +3125,150 @@ fn runCounted(
 
 const IMAGE_REQUEST_HEADROOM_BYTES: usize = 128 * 1024;
 
-fn imageAllowance(image_cap: usize, non_image_bytes: usize) usize {
-    return @min(image_cap, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST -| non_image_bytes -| IMAGE_REQUEST_HEADROOM_BYTES);
+fn wireImageBytes(api_messages: []const types.ApiMessage) usize {
+    var total: usize = 0;
+    for (api_messages) |m| {
+        if (m.role != .user) continue;
+        for (m.content) |part| switch (part) {
+            .tool_result => |tr| if (json_mod.extractImageResult(tr.content) != null) {
+                total +|= tr.content.len;
+            },
+            .image => |img| total +|= img.data.len,
+            else => {},
+        };
+    }
+    return total;
+}
+
+fn replaceToolImageOnWire(allocator: std.mem.Allocator, api_messages: []types.ApiMessage, tool_use_id: []const u8, content: []const u8) !bool {
+    for (api_messages) |*m| {
+        if (m.role != .user) continue;
+        for (m.content, 0..) |part, i| {
+            if (part != .tool_result) continue;
+            if (part.tool_result.content.ptr == content.ptr and std.mem.eql(u8, part.tool_result.tool_use_id, tool_use_id)) {
+                const mutable = try allocator.dupe(types.ApiContent, m.content);
+                mutable[i].tool_result.content = conversation_mod.TOOL_RESULT_CLEARED_STUB;
+                allocator.free(m.content);
+                m.content = mutable;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn replaceUserImageOnWire(allocator: std.mem.Allocator, api_messages: []types.ApiMessage, data: []const u8) !bool {
+    for (api_messages) |*m| {
+        if (m.role != .user) continue;
+        for (m.content, 0..) |part, i| {
+            if (part != .image) continue;
+            if (part.image.data.ptr == data.ptr) {
+                const mutable = try allocator.dupe(types.ApiContent, m.content);
+                mutable[i] = .{ .text = conversation_mod.USER_IMAGE_CLEARED_STUB };
+                allocator.free(m.content);
+                m.content = mutable;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn projectDeliveredImages(
+    allocator: std.mem.Allocator,
+    conversation: *const Conversation,
+    api_messages: []types.ApiMessage,
+    cap: usize,
+) !Conversation.ImageTrim {
+    var out = Conversation.ImageTrim{};
+    var total = wireImageBytes(api_messages);
+    if (total <= cap) return out;
+    const active_start = conversation.activeStart();
+    var mi = active_start;
+    while (mi < conversation.messages.items.len and total > cap) : (mi += 1) {
+        const m = conversation.messages.items[mi];
+        if (m.role != .user) continue;
+        for (m.blocks) |b| {
+            if (total <= cap) break;
+            switch (b) {
+                .tool_result => |tr| {
+                    if (!tr.delivered or json_mod.extractImageResult(tr.content) == null) continue;
+                    if (result_projection.hasRecoverableArtifact(tr.content)) continue;
+                    if (try replaceToolImageOnWire(allocator, api_messages, tr.tool_use_id, tr.content)) {
+                        const before = tr.content.len;
+                        out.reduction.cleared += 1;
+                        out.reduction.bytes_before += before;
+                        out.reduction.bytes_after += conversation_mod.TOOL_RESULT_CLEARED_STUB.len;
+                        total -|= before;
+                    }
+                },
+                .image => |img| {
+                    if (!m.delivered) continue;
+                    if (try replaceUserImageOnWire(allocator, api_messages, img.data)) {
+                        const before = img.data.len;
+                        out.reduction.cleared += 1;
+                        out.reduction.bytes_before += before;
+                        out.reduction.bytes_after += conversation_mod.USER_IMAGE_CLEARED_STUB.len;
+                        total -|= before;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    out.remaining_over_cap = total -| cap;
+    return out;
+}
+
+fn imageAllowance(image_cap: usize, request_cap: usize, non_image_bytes: usize) usize {
+    const effective_request_cap = @min(request_cap, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+    return @min(image_cap, effective_request_cap -| non_image_bytes -| IMAGE_REQUEST_HEADROOM_BYTES);
+}
+
+fn formatDegradedImageNotice(
+    buf: []u8,
+    fallback: *const result_projection.UndeliveredImageFallback,
+    image_cap: usize,
+    request_cap: usize,
+) []const u8 {
+    if (fallback.degraded == 1) {
+        if (fallback.firstToolUseId()) |tid| {
+            return std.fmt.bufPrint(
+                buf,
+                "image limit: omitted image {d} of {d} (tool_use_id={s}, {s}, {d} bytes); exceeded remaining image budget of {d} bytes (request cap {d} bytes)",
+                .{ fallback.first_ordinal, fallback.total_undelivered, tid, fallback.firstMediaType(), fallback.first_bytes, image_cap, request_cap },
+            ) catch "image limit: omitted 1 image exceeding the request cap";
+        }
+        return std.fmt.bufPrint(
+            buf,
+            "image limit: omitted image {d} of {d} ({s}, {d} bytes); exceeded remaining image budget of {d} bytes (request cap {d} bytes)",
+            .{ fallback.first_ordinal, fallback.total_undelivered, fallback.firstMediaType(), fallback.first_bytes, image_cap, request_cap },
+        ) catch "image limit: omitted 1 image exceeding the request cap";
+    }
+    return std.fmt.bufPrint(
+        buf,
+        "image limit: omitted {d} of {d} new images ({d} bytes total, first omitted: image {d} {s}); exceeded remaining image budget of {d} bytes (request cap {d} bytes)",
+        .{ fallback.degraded, fallback.total_undelivered, fallback.bytes_before, fallback.first_ordinal, fallback.firstMediaType(), image_cap, request_cap },
+    ) catch "image limit: omitted images exceeding the request cap";
+}
+
+fn formatClearedDeliveredImagesNotice(
+    buf: []u8,
+    reduction: Conversation.ToolResultReduction,
+    image_cap: usize,
+) []const u8 {
+    if (reduction.cleared == 1) {
+        return std.fmt.bufPrint(
+            buf,
+            "image limit: replaced 1 earlier image in conversation history with a placeholder ({d} bytes) to fit the {d}-byte image budget",
+            .{ reduction.bytes_before, image_cap },
+        ) catch "image limit: replaced 1 earlier image in conversation history with a placeholder to fit the image budget";
+    }
+    return std.fmt.bufPrint(
+        buf,
+        "image limit: replaced {d} earlier images in conversation history with placeholders ({d} bytes total) to fit the {d}-byte image budget",
+        .{ reduction.cleared, reduction.bytes_before, image_cap },
+    ) catch "image limit: replaced earlier images in conversation history with placeholders to fit the image budget";
 }
 
 fn lastAssistantBytes(conversation: *const Conversation) usize {
@@ -3001,7 +3363,7 @@ const TurnDriver = struct {
             if (json_mod.extractImageResult(item.content.*) == null) pending +|= item.content.*.len;
         }
         const non_image = driver.last_request_non_image_bytes +| lastAssistantBytes(driver.conversation) +| pending;
-        return imageAllowance(driver.opts.image_request_bytes_cap, non_image +| non_image / 8) -| driver.conversation.nonTrimmableImageBytes();
+        return imageAllowance(driver.opts.image_request_bytes_cap, driver.opts.provider_request_bytes_cap, non_image +| non_image / 8) -| driver.conversation.nonTrimmableImageBytes();
     }
 
     fn turnLimit(driver: *@This()) u32 {
@@ -3535,8 +3897,46 @@ const TurnDriver = struct {
             provider.waitRegistry()
         else
             null;
-        var wait_watch_active = false;
-        defer if (wait_watch_active) if (wait_registry) |reg| reg.endWaitWatch(@ptrCast(&wait_sink_ctx));
+        const WaitWatchGuard = struct {
+            reg: ?*provider_mod.RequestAbortRegistry,
+            key: *anyopaque,
+            active: bool = false,
+
+            fn start(
+                self: *@This(),
+                gpa: std.mem.Allocator,
+                sink: provider_mod.WaitNoticeSink,
+                body_wait_enabled: bool,
+            ) void {
+                if (self.reg) |reg| {
+                    reg.beginWaitWatch(gpa, self.key, sink, body_wait_enabled) catch return;
+                    self.active = true;
+                }
+            }
+
+            fn stop(self: *@This()) void {
+                if (!self.active) return;
+                self.active = false;
+                if (self.reg) |reg| reg.endWaitWatch(self.key);
+            }
+
+            fn stopAndFinish(
+                self: *@This(),
+                be: *const UiBackend,
+                s: @import("metacodes-kernel").session_id.SessionId,
+                tid: [12]u8,
+                d: u8,
+                res: RunResult,
+            ) kernel.StepOutcome(RunResult) {
+                self.stop();
+                return .{ .stop = finishRun(be, s, tid, d, res) };
+            }
+        };
+        var wait_watch = WaitWatchGuard{
+            .reg = wait_registry,
+            .key = @ptrCast(&wait_sink_ctx),
+        };
+        defer wait_watch.stop();
 
         const RetryUi = struct {
             be: *const UiBackend,
@@ -3585,7 +3985,18 @@ const TurnDriver = struct {
                 return @intCast(@max(util_time.awakeNowMs(), 0));
             }
 
-            fn noteOutageStart(self: *@This(), pre_send: bool) u64 {
+            fn isNetworkOutageReason(reason: provider_mod.RetryReason) bool {
+                return switch (reason) {
+                    .connection_failed, .dns_failed, .tls_failed, .stream_interrupted => true,
+                    .rate_limited, .overloaded, .server_error, .head_timeout => false,
+                };
+            }
+
+            fn noteOutageStart(self: *@This(), reason: provider_mod.RetryReason, pre_send: bool) u64 {
+                if (!isNetworkOutageReason(reason) and !pre_send) {
+                    self.outage_started_ms = null;
+                    return 0;
+                }
                 const now = awakeMs();
                 if (self.outage_started_ms == null) {
                     self.outage_started_ms = if (pre_send) self.attempt_connect_started_ms else now;
@@ -3612,7 +4023,7 @@ const TurnDriver = struct {
                 const reason = provider_mod.classifyRetryReason(self.last_failure);
                 const pre_send = provider_mod.isPreSendConnectFailureName(self.last_failure);
                 self.last_retry_reason = reason;
-                const outage_ms = self.noteOutageStart(pre_send);
+                const outage_ms = self.noteOutageStart(reason, pre_send);
                 if (self.wait_registry) |reg| {
                     if (self.wait_key) |key| {
                         reg.noteWaitRetryScheduled(key, reason, attempt + 1, max, delay_ms, pre_send);
@@ -3647,6 +4058,7 @@ const TurnDriver = struct {
                 if (self.active_attempt != 0 or max == 0 or max > self.max_attempts_ceiling)
                     return false;
                 self.max_attempts = max;
+                if (!self.startAttempt(attempt)) return false;
                 if (attempt >= 2) {
                     if (self.wait_registry) |reg| {
                         if (self.wait_key) |key| reg.noteWaitRetryAttemptStart(key, attempt, max);
@@ -3658,7 +4070,7 @@ const TurnDriver = struct {
                         .reason = self.last_retry_reason,
                     } });
                 }
-                return self.startAttempt(attempt);
+                return true;
             }
 
             fn startAttempt(self: *@This(), physical_attempt: u32) bool {
@@ -3722,6 +4134,11 @@ const TurnDriver = struct {
             .wait_registry = wait_registry,
             .wait_key = if (wait_registry != null) @ptrCast(&wait_sink_ctx) else null,
         };
+        const PendingStreamRetry = struct {
+            max: u32,
+            reason: provider_mod.RetryReason,
+        };
+        var pending_stream_retry: ?PendingStreamRetry = null;
         var resuming_retry_watch = false;
         var reporter = provider_mod.RetryReporter{
             .state = @ptrCast(&retry_ui),
@@ -3742,6 +4159,7 @@ const TurnDriver = struct {
         var request_overload_retries: u32 = 0;
         var request_image_retries: u8 = 0;
         var request_thinking_retries: u8 = 0;
+        var malformed_call_retries: u8 = 0;
         var suspected_replay: model_error.ReplayedReasoning = .none;
         var request_attempts_spent: u32 = 0;
         var physical_attempts_spent: u32 = 0;
@@ -3870,8 +4288,9 @@ const TurnDriver = struct {
             // respect the same dollar cap as the next logical turn.
             if (opts.cost_budget_usd) |budget| {
                 if (run_cost_usd >= budget)
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }) };
+                    return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls });
             }
+            if (opts.run_save) |hook| hook.save(conversation, .before_request);
             const model_request_started_ns = util_time.nowNs();
             var stream: api_stream.StreamHandle = undefined;
             const history_images: HistoryImages = if (provider.imageInput(opts.model_override).supported) .native else .omitted;
@@ -3880,23 +4299,118 @@ const TurnDriver = struct {
                 .rsi = opts.rsi,
             }, history_images);
             defer freeApiMessages(&api_messages, allocator);
+            const explicit_small_request_cap = opts.provider_request_bytes_cap < types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST;
+            const effective_request_cap = @min(opts.provider_request_bytes_cap, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+            var pre_non_image_bytes: usize = 0;
             const image_cap = image_cap: {
                 const est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
                 defer allocator.free(est.body);
+                pre_non_image_bytes = est.body.len;
                 driver.last_request_non_image_bytes = est.body.len;
-                break :image_cap if (history_images == .native) imageAllowance(opts.image_request_bytes_cap, est.body.len) else opts.image_request_bytes_cap;
+                break :image_cap if (history_images == .native) imageAllowance(opts.image_request_bytes_cap, opts.provider_request_bytes_cap, est.body.len) else opts.image_request_bytes_cap;
             };
-            const image_trim = result_projection.trimDeliveredImageBytes(conversation, image_cap);
+            const request_image_cap = if (history_images == .native)
+                imageAllowance(types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, opts.provider_request_bytes_cap, pre_non_image_bytes)
+            else
+                types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST;
+            var image_trim = try projectDeliveredImages(allocator, conversation, api_messages.items, image_cap);
             if (image_trim.reduction.changed()) {
-                log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, image_cap });
+                log.info("agent", "image wire cap: projected out {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, image_cap });
+            }
+            var fallback = if (history_images == .native and wireImageBytes(api_messages.items) > request_image_cap)
+                try result_projection.trimUndeliveredImageBytes(conversation, .{
+                    .image_cap = request_image_cap +| image_trim.reduction.bytes_before,
+                    .request_cap = effective_request_cap,
+                    .max_extra_placeholder_bytes = (effective_request_cap -| pre_non_image_bytes) / 2,
+                })
+            else
+                result_projection.UndeliveredImageFallback{};
+            if (fallback.degraded > 0) {
+                log.warn("agent", "image wire cap: degraded {d} undelivered image(s) compact={d} bytes={d}->{d} image_cap={d} request_cap={d}", .{
+                    fallback.degraded,
+                    fallback.compact_degraded,
+                    fallback.bytes_before,
+                    fallback.bytes_after,
+                    request_image_cap,
+                    effective_request_cap,
+                });
                 const rebuilt = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
                     .harnessmm = harnessmm_enabled,
                     .rsi = opts.rsi,
                 }, history_images);
                 freeApiMessages(&api_messages, allocator);
                 api_messages = rebuilt;
+                image_trim = try projectDeliveredImages(allocator, conversation, api_messages.items, image_cap);
             }
-            if (image_trim.remaining_over_cap > 0) {
+            var final_est_bytes = pre_non_image_bytes;
+            if (history_images == .native and (explicit_small_request_cap or fallback.degraded > 0) and (image_trim.reduction.changed() or fallback.degraded > 0)) {
+                const post_est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
+                defer allocator.free(post_est.body);
+                final_est_bytes = post_est.body.len;
+                driver.last_request_non_image_bytes = final_est_bytes;
+                const remaining_for_images = effective_request_cap -| final_est_bytes;
+                if (wireImageBytes(api_messages.items) > remaining_for_images) {
+                    const tightened = try result_projection.trimUndeliveredImageBytes(conversation, .{
+                        .image_cap = remaining_for_images +| image_trim.reduction.bytes_before,
+                        .request_cap = effective_request_cap,
+                        .max_extra_placeholder_bytes = 0,
+                        .max_descriptive_placeholders = 0,
+                    });
+                    if (tightened.degraded > 0) {
+                        const rebuilt = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
+                            .harnessmm = harnessmm_enabled,
+                            .rsi = opts.rsi,
+                        }, history_images);
+                        freeApiMessages(&api_messages, allocator);
+                        api_messages = rebuilt;
+                        image_trim = try projectDeliveredImages(allocator, conversation, api_messages.items, image_cap);
+                        const final_est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
+                        defer allocator.free(final_est.body);
+                        final_est_bytes = final_est.body.len;
+                        driver.last_request_non_image_bytes = final_est_bytes;
+                        fallback.degraded +|= tightened.degraded;
+                        fallback.compact_degraded +|= tightened.compact_degraded;
+                        fallback.bytes_before +|= tightened.bytes_before;
+                        fallback.bytes_after +|= tightened.bytes_after;
+                        fallback.remaining_over_cap = tightened.remaining_over_cap;
+                        if (fallback.first_ordinal == 0) {
+                            fallback.first_ordinal = tightened.first_ordinal;
+                            fallback.first_bytes = tightened.first_bytes;
+                            fallback.first_media_type_buf = tightened.first_media_type_buf;
+                            fallback.first_media_type_len = tightened.first_media_type_len;
+                            fallback.first_tool_use_id_buf = tightened.first_tool_use_id_buf;
+                            fallback.first_tool_use_id_len = tightened.first_tool_use_id_len;
+                        }
+                    }
+                }
+            }
+            if (fallback.degraded > 0) {
+                var notice_buf: [512]u8 = undefined;
+                const notice = formatDegradedImageNotice(&notice_buf, &fallback, request_image_cap, effective_request_cap);
+                backend.emitEvent(sess, .{ .notification = .{ .message = notice } });
+            }
+            if (history_images == .native and explicit_small_request_cap and (image_trim.reduction.changed() or fallback.degraded > 0)) {
+                const total_after = final_est_bytes +| wireImageBytes(api_messages.items);
+                if (total_after > effective_request_cap) {
+                    log.err("agent", "request still exceeds cap after image clearing: est_bytes={d} cap={d}", .{ total_after, effective_request_cap });
+                    var cap_buf: [256]u8 = undefined;
+                    const cap_notice = std.fmt.bufPrint(
+                        &cap_buf,
+                        "request aborted: message history still exceeds request cap after clearing images ({d} bytes > {d} bytes)",
+                        .{ total_after, effective_request_cap },
+                    ) catch "request aborted: message history still exceeds request cap after clearing images";
+                    backend.emitEvent(sess, .{ .notification = .{ .message = cap_notice } });
+                    return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
+                }
+            }
+            if (image_trim.reduction.cleared > 0) {
+                var cleared_buf: [256]u8 = undefined;
+                const cleared_notice = formatClearedDeliveredImagesNotice(&cleared_buf, image_trim.reduction, image_cap);
+                backend.emitEvent(sess, .{ .notification = .{ .message = cleared_notice } });
+            }
+            if (fallback.remaining_over_cap > 0) {
+                log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ fallback.remaining_over_cap, request_image_cap });
+            } else if (image_trim.remaining_over_cap > 0) {
                 log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, image_cap });
             }
             const signed_route = conversation_mod.SignedReplays.Route.of(provider.endpointId(), opts.model_override orelse provider.model());
@@ -3918,7 +4432,7 @@ const TurnDriver = struct {
                     // admits or refuses a child request on the wrong number.
                     .max_output_tokens = provider.maxTokensFor(opts.model_override),
                 }))
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = if (suspected_replay != .none) .api_error else .budget, .turns = turns, .tool_calls = total_tool_calls }) };
+                    return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = if (suspected_replay != .none) .api_error else .budget, .turns = turns, .tool_calls = total_tool_calls });
             }
 
             // 击穿检测必须跟真实 provider 前缀走：swarm addendum 会改变 effective
@@ -3962,31 +4476,20 @@ const TurnDriver = struct {
                     effective_system_prompt,
                     provider_tool_defs,
                     opts.model_override,
-                ) catch return .{ .stop = finishRun(backend, sess, trace_id, depth, .{
+                ) catch return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{
                     .stop_reason = .api_error,
                     .turns = turns,
                     .tool_calls = total_tool_calls,
-                }) }
+                })
             else
                 [_]u8{'0'} ** 64;
-            // The provider attempt id must be unique within a Run. A mid-stream
-            // failure re-issues the same request bytes (same request_sha256,
-            // same logical turn) and `prepare` restarts the provider retry
-            // budget at physical_attempt 1, so without a per-re-issue
-            // discriminator the second attempt's id collides with the first's
-            // — and a later resume's journal validation rejects the duplicate.
-            // Fold every same-turn re-issue (context recovery, bounded
-            // mid-stream retry, overload retry and the rejected-image and
-            // rejected-thinking retries)
-            // into the recorded generation; each outer
-            // `continue :request_recovery` advances exactly one of these
-            // counters, so the sum strictly increases per turn.
             const attempt_generation = context_recovery.attempts +
                 @as(usize, stream_turn_retries) +
                 @as(usize, request_stream_retries) +
                 @as(usize, request_overload_retries) +
                 @as(usize, request_image_retries) +
-                @as(usize, request_thinking_retries);
+                @as(usize, request_thinking_retries) +
+                @as(usize, malformed_call_retries);
             if (!retry_ui.prepare(
                 request_sha256,
                 turns + 1,
@@ -3994,22 +4497,32 @@ const TurnDriver = struct {
                 initial_max_attempts,
                 max_provider_attempts_ceiling,
                 physical_attempts_spent + 1,
-            )) return .{ .stop = finishRun(backend, sess, trace_id, depth, .{
+            )) return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{
                 .stop_reason = .api_error,
                 .turns = turns,
                 .tool_calls = total_tool_calls,
-            }) };
+            });
 
+            if (pending_stream_retry) |pending| {
+                pending_stream_retry = null;
+                const next_attempt = physical_attempts_spent + 1;
+                const reported_max = @max(pending.max, next_attempt);
+                if (wait_watch.active) if (wait_registry) |reg| {
+                    reg.noteWaitRetryAttemptStart(@ptrCast(&wait_sink_ctx), next_attempt, reported_max);
+                };
+                backend.emitEvent(sess, .{ .retry_attempt = .{
+                    .attempt = next_attempt,
+                    .max = reported_max,
+                    .outage_elapsed_ms = retry_ui.currentOutageMs(),
+                    .reason = pending.reason,
+                } });
+            }
             if (!resuming_retry_watch) {
-                if (wait_registry) |reg| {
-                    reg.beginWaitWatch(
-                        allocator,
-                        @ptrCast(&wait_sink_ctx),
-                        .{ .ctx = @ptrCast(&wait_sink_ctx), .emit_fn = WaitSinkCtx.emit },
-                        provider.bodyWaitEnabled(),
-                    ) catch {};
-                    wait_watch_active = true;
-                }
+                wait_watch.start(
+                    allocator,
+                    .{ .ctx = @ptrCast(&wait_sink_ctx), .emit_fn = WaitSinkCtx.emit },
+                    provider.bodyWaitEnabled(),
+                );
             }
             resuming_retry_watch = false;
 
@@ -4049,7 +4562,7 @@ const TurnDriver = struct {
                 };
                 if (retry_ui.hasActiveAttempt() and
                     !retry_ui.finishAttempt(attempt_outcome, .unknown))
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                    return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
                 noteRequestSends(driver.span_recorder);
                 backend.emitEvent(sess, .{ .diag_model_request = .{
                     .trace_id = trace_id,
@@ -4069,7 +4582,7 @@ const TurnDriver = struct {
                     else => {
                         log.err("agent", "request without replayed reasoning failed too turn={d}: {s}; keeping the reasoning and the first failure", .{ turns + 1, @errorName(err) });
                         model_error.restoreHeldFailure();
-                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                        return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
                     },
                 };
                 switch (err) {
@@ -4102,12 +4615,9 @@ const TurnDriver = struct {
                         .control = opts.compaction_control,
                     })) {
                         .retry => continue :request_recovery,
-                        .budget => return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }) },
-                        .aborted => return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls }) },
-                        // The owner recorded its terminal (a refused
-                        // replacement, or the deferred request abandoned):
-                        // its outcome, not a model failure, explains the stop.
-                        .owner_terminal => return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) },
+                        .budget => return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }),
+                        .aborted => return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls }),
+                        .owner_terminal => return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }),
                     },
                     error.ContextWindowExceeded => {
                         if (recoverContextWindowExceeded(.{
@@ -4136,13 +4646,13 @@ const TurnDriver = struct {
                             .goal_meter = opts.goal_meter,
                             .control = opts.compaction_control,
                         })) |stop_reason| {
-                            return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls }) };
+                            return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls });
                         }
                         continue :request_recovery;
                     },
                     error.Aborted => {
                         log.warn("agent", "sendMessageStream aborted turn={d}", .{turns + 1});
-                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls }) };
+                        return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls });
                     },
                     else => |e| {
                         if (e == error.HttpError and history_images == .native and request_image_retries == 0) {
@@ -4155,7 +4665,7 @@ const TurnDriver = struct {
                                 .stop => log.warn("agent", "provider rejected an undelivered user image turn={d}: replaced with a stub", .{turns + 1}),
                             };
                         }
-                        if (request_thinking_retries == 0) {
+                        if (e != error.UnexpectedHtmlResponse and request_thinking_retries == 0) {
                             const removed = try rejected_thinking.recover(conversation, signed_route);
                             if (removed > 0) {
                                 request_thinking_retries += 1;
@@ -4172,7 +4682,7 @@ const TurnDriver = struct {
                         }
                         log.err("agent", "sendMessageStream failed turn={d}: {s}", .{ turns + 1, @errorName(e) });
                         model_error.noteRequestError(e);
-                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                        return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
                     },
                 }
             };
@@ -4190,11 +4700,12 @@ const TurnDriver = struct {
                 .user_images_omitted = history_images == .omitted,
             });
             defer stream.deinit();
+            if (opts.run_save) |hook| hook.save(conversation, .request_accepted);
             // Every provider, not only the HTTP clients: an accepted request
             // ends what the attempts before it failed with.
             model_error.clearFailure();
             retry_ui.clearOutage();
-            if (wait_watch_active) if (wait_registry) |reg| reg.noteWaitHeadAccepted(@ptrCast(&wait_sink_ctx));
+            if (wait_watch.active) if (wait_registry) |reg| reg.noteWaitHeadAccepted(@ptrCast(&wait_sink_ctx));
 
             rid_for_turn = stream.requestId();
             const rid = rid_for_turn;
@@ -4469,7 +4980,7 @@ const TurnDriver = struct {
             }
             ledger_outcome = if (aborted_during_stream) "client_disconnect" else if (stream_error) "failed" else "completed";
             if (!retry_ui.finishAttempt(provider_outcome, provider_metering))
-                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
 
             // message_start/message_delta usage 是同一个 provider response 的片段，而不是
             // 两个请求。只在成功收完整条响应后更新 token anchor 和 cache detector；否则
@@ -4558,11 +5069,10 @@ const TurnDriver = struct {
             if (candidate_rejected) {
                 log.warnId("agent", rid, "candidate response rejected by runtime policy at turn {d}", .{turns + 1});
                 output_channel.close(.discarded, assistant_text.items);
-                // Join before freeing: a prefetch thread borrows the tool_use
-                // bytes about to be released.
                 prefetch.joinAll();
                 draft.clear();
                 visible_model_text_bytes = 0;
+                wait_watch.stop();
                 return .{ .stop = rejectedCandidateRun(
                     backend,
                     sess,
@@ -4583,12 +5093,7 @@ const TurnDriver = struct {
                     candidate,
                     .{ .discarded = .aborted },
                 );
-                // 保留已流出的 partial assistant text（对齐 TS 原版 `onCancel` 行为）：
-                // 让用户看到已生成的内容；下次用 /retry 能继续。**语义**:可见但未完成 → partial,
-                // 绝不能被上层当成最终结果。
                 output_channel.close(.partial, assistant_text.items);
-                // **先 join 预取线程**:它们 borrow tool_uses 的 id/name/input 字节,必须在下面 free
-                // 之前 join,否则在飞 Read/Grep 读已释放内存(Linus HIGH-1 UAF)。
                 prefetch.joinAll();
                 if (try draft.finishPartialText()) |blocks_slice| {
                     var blocks_owned = true;
@@ -4599,7 +5104,7 @@ const TurnDriver = struct {
                     try conversation.append(.{ .role = .assistant, .blocks = blocks_slice });
                     blocks_owned = false;
                 }
-                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls });
             }
 
             // Stream error：不把残缺的 assistant_text / tool_uses commit 到 conversation
@@ -4626,6 +5131,7 @@ const TurnDriver = struct {
                 // The response began a tool call: one the loop received, or
                 // one the parser saw open whose arguments never finished.
                 const tool_call_started = draft.tool_uses.items.len != 0 or stream.toolCallStarted();
+                const tool_executed = prefetch.entries.items.len != 0;
                 // See STREAM_RETRIES_PER_REQUEST.
                 const request_retry_eligible = connection_failure and !tool_call_started;
                 const overloaded = if (stream_failure) |failure| failure == error.ServiceUnavailable else false;
@@ -4638,7 +5144,7 @@ const TurnDriver = struct {
                 visible_model_text_bytes = 0;
                 if (suspected_replay != .none) {
                     model_error.restoreHeldFailure();
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                    return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls });
                 }
                 if (can_recover_context_error) {
                     if (recoverContextWindowExceeded(.{
@@ -4670,11 +5176,12 @@ const TurnDriver = struct {
                         .goal_meter = opts.goal_meter,
                         .control = opts.compaction_control,
                     })) |stop_reason| {
-                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                        return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns + 1, .tool_calls = total_tool_calls });
                     }
                     continue :request_recovery;
                 }
-                if (request_thinking_retries == 0 and !showed_output and !tool_call_started) {
+                const unexpected_html = if (stream_failure) |failure| failure == error.UnexpectedHtmlResponse else false;
+                if (!unexpected_html and request_thinking_retries == 0 and !showed_output and !tool_call_started) {
                     const removed = try rejected_thinking.recover(conversation, signed_route);
                     if (removed > 0) {
                         request_thinking_retries += 1;
@@ -4689,20 +5196,13 @@ const TurnDriver = struct {
                         continue :request_recovery;
                     }
                 }
-                // Mid-stream transient (connection drop, malformed tail):
-                // the partial turn was fully discarded above, so a bounded
-                // re-issue of the same request is safe. Aborts keep their
-                // own path; context-window exhaustion was handled before.
                 const abort_pending = if (opts.abort) |a| a.isAborted() else false;
-                // The Run's allowance: a host that can take back what it
-                // showed (#452) extends it for a connection that gave no
-                // answer only.
                 const retractable_cap: u8 = if (connection_failure) opts.retractable_stream_retries else 0;
                 const run_retry_cap = @max(opts.max_stream_turn_retries, retractable_cap);
-                const reissue: ?enum { request, overload, run } = if (abort_pending)
+                const reissue: ?enum { request, overload, run } = if (abort_pending or unexpected_html)
                     null
                 else if (overloaded)
-                    (if (!tool_call_started and attempts_used < overload_attempts) .overload else null)
+                    (if (!tool_executed and attempts_used < overload_attempts) .overload else null)
                 else if (request_retry_eligible and request_stream_retries < STREAM_RETRIES_PER_REQUEST)
                     .request
                 else if (stream_turn_retries < run_retry_cap)
@@ -4726,27 +5226,19 @@ const TurnDriver = struct {
                             stream_cut_nudged = true;
                             try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                         }
-                        const outage_ms = retry_ui.noteOutageStart(false);
+                        const outage_ms = retry_ui.noteOutageStart(.overloaded, false);
                         retry_ui.last_retry_reason = .overloaded;
-                        announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, display_attempt, display_max, @intCast(delay_ms), outage_ms, retracted_visible_output, .overloaded);
-                        if (wait_watch_active) if (wait_registry) |reg| {
+                        announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, display_attempt, display_attempt + 1, display_max, @intCast(delay_ms), outage_ms, retracted_visible_output, .overloaded);
+                        if (wait_watch.active) if (wait_registry) |reg| {
                             reg.noteWaitRetryScheduled(@ptrCast(&wait_sink_ctx), .overloaded, display_attempt + 1, display_max, delay_ms, false);
                         };
                         retry_ui.announce(display_attempt, display_max, streamFailureName(stream_failure), delay_ms);
                         if (!client_mod.interruptibleSleepMs(delay_ms, opts.abort)) {
                             log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
-                            return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                            return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls });
                         }
-                        if (wait_watch_active) if (wait_registry) |reg| {
-                            reg.noteWaitRetryAttemptStart(@ptrCast(&wait_sink_ctx), display_attempt + 1, display_max);
-                            resuming_retry_watch = true;
-                        };
-                        backend.emitEvent(sess, .{ .retry_attempt = .{
-                            .attempt = display_attempt + 1,
-                            .max = display_max,
-                            .outage_elapsed_ms = retry_ui.currentOutageMs(),
-                            .reason = .overloaded,
-                        } });
+                        pending_stream_retry = .{ .max = display_max, .reason = .overloaded };
+                        resuming_retry_watch = wait_watch.active;
                         continue :request_recovery;
                     }
                     const run_used: u32 = stream_turn_retries - run_stream_retries_at_request;
@@ -4760,21 +5252,21 @@ const TurnDriver = struct {
                         stream_cut_nudged = true;
                         try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                     }
-                    // Every attempt this request may make: the first, its
-                    // own re-issue (when this failure qualifies for it or
-                    // it was spent), and what is left of the Run's.
                     const own: u8 = if (request_retry_eligible) STREAM_RETRIES_PER_REQUEST else request_stream_retries;
                     const max_streams: u32 = 1 + @as(u32, own) +
                         @as(u32, run_retry_cap -| run_stream_retries_at_request);
                     const retry_max = @max(max_streams, failed_streams + 1);
                     const retry_delay_ms = streamRetryDelayMs(opts.stream_retry_backoff_ms, failed_streams);
+                    physical_attempts_spent = stream_physical_attempts;
+                    const next_physical_attempt = stream_physical_attempts + 1;
+                    const physical_retry_max = stream_physical_attempts +| (retry_max -| failed_streams);
                     retry_ui.announce(
                         failed_streams,
                         retry_max,
                         streamFailureName(stream_failure),
                         retry_delay_ms,
                     );
-                    const outage_ms = retry_ui.noteOutageStart(false);
+                    const outage_ms = retry_ui.noteOutageStart(.stream_interrupted, false);
                     retry_ui.last_retry_reason = .stream_interrupted;
                     announceRetractedAttempt(
                         backend,
@@ -4782,55 +5274,70 @@ const TurnDriver = struct {
                         discarded_segment,
                         if (showed_output) thinking_bytes else 0,
                         failed_streams,
+                        next_physical_attempt,
                         retry_max,
                         retry_delay_ms,
                         outage_ms,
                         retracted_visible_output,
                         .stream_interrupted,
                     );
-                    if (wait_watch_active) if (wait_registry) |reg| {
-                        reg.noteWaitRetryScheduled(@ptrCast(&wait_sink_ctx), .stream_interrupted, failed_streams + 1, retry_max, retry_delay_ms, false);
+                    if (wait_watch.active) if (wait_registry) |reg| {
+                        reg.noteWaitRetryScheduled(@ptrCast(&wait_sink_ctx), .stream_interrupted, next_physical_attempt, physical_retry_max, retry_delay_ms, false);
                     };
                     if (!waitStreamRetryBackoff(opts.abort, retry_delay_ms)) {
                         log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
-                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                        return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls });
                     }
-                    if (wait_watch_active) if (wait_registry) |reg| {
-                        reg.noteWaitRetryAttemptStart(@ptrCast(&wait_sink_ctx), failed_streams + 1, retry_max);
-                        resuming_retry_watch = true;
-                    };
-                    backend.emitEvent(sess, .{ .retry_attempt = .{
-                        .attempt = failed_streams + 1,
-                        .max = retry_max,
-                        .outage_elapsed_ms = retry_ui.currentOutageMs(),
-                        .reason = .stream_interrupted,
-                    } });
+                    pending_stream_retry = .{ .max = physical_retry_max, .reason = .stream_interrupted };
+                    resuming_retry_watch = wait_watch.active;
                     continue :request_recovery;
                 }
                 if (overloaded and !abort_pending) {
                     log.errId("agent", rid_for_turn, "stream failed after {d} attempt(s): {s}", .{ stream_physical_attempts, @errorName(error.ServiceUnavailable) });
                     last_error.noteAttempts(stream_physical_attempts);
                 }
-                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls });
             }
 
             const malformed_unexplained_stop = turn_stop_reason == .unknown and repaired_calls.items.len != 0;
             if (malformed_unexplained_stop) turn_stop_reason = .malformed_tool_call;
             if (turn_stop_reason.isAbnormalTerminal()) {
+                const retry_malformed_call = turn_stop_reason == .malformed_tool_call and
+                    !malformed_unexplained_stop and
+                    malformed_call_retries < 1 and
+                    !draft.hasSubstantiveOutput() and
+                    !stream.toolCallStarted() and
+                    !(if (opts.abort) |a| a.isAborted() else false) and
+                    model_error.isAbnormalStopCode("MALFORMED_FUNCTION_CALL");
+                if (retry_malformed_call) {
+                    malformed_call_retries += 1;
+                    settleCandidate(
+                        opts.response_observer,
+                        &candidate_open,
+                        candidate,
+                        .{ .discarded = .stream_error },
+                    );
+                    output_channel.close(.discarded, assistant_text.items);
+                    prefetch.joinAll();
+                    draft.clear();
+                    visible_model_text_bytes = 0;
+                    log.warnId("agent", rid, "provider stopped with MALFORMED_FUNCTION_CALL and no visible output; retrying once", .{});
+                    continue :request_recovery;
+                }
                 settleCandidate(
                     opts.response_observer,
                     &candidate_open,
                     candidate,
                     .{ .discarded = .stream_error },
                 );
-                // 非正常协议终止(refusal/content_filtered/pause_turn/context_window_exceeded
-                // /malformed_tool_call/cancelled):已流出字节只是未完成残片 → partial(不进 final
-                // text),绝不 commit 进 Conversation 污染后续轮次,也不触发后置宿主门控(#1731)。
                 output_channel.close(.partial, assistant_text.items);
                 prefetch.joinAll();
                 const partial_bytes = assistant_text.items.len;
                 draft.clear();
                 visible_model_text_bytes = 0;
+                if (turn_stop_reason == .refusal) {
+                    _ = try conversation.markLastTurnRefused();
+                }
                 model_error.ensureAbnormalStop(
                     if (turn_stop_reason == .context_window_exceeded) .context_window else .unknown,
                     if (turn_stop_reason == .context_window_exceeded) "model_context_window_exceeded" else @tagName(turn_stop_reason),
@@ -4838,15 +5345,12 @@ const TurnDriver = struct {
                 );
                 log.warnId("agent", rid, "provider stopped abnormally with {s} at turn {d} ({d} partial bytes)", .{ @tagName(turn_stop_reason), turns + 1, partial_bytes });
                 backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
-                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls });
             }
 
             break :request_recovery;
         }
-        if (wait_watch_active) {
-            wait_watch_active = false;
-            if (wait_registry) |reg| reg.endWaitWatch(@ptrCast(&wait_sink_ctx));
-        }
+        wait_watch.stop();
         const rid = rid_for_turn;
 
         const assembled_blocks = try draft.finishBlocks(
@@ -5461,6 +5965,8 @@ const TurnDriver = struct {
             return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .end_turn, .turns = turns + 1, .tool_calls = total_tool_calls }) };
         }
 
+        if (opts.run_save) |hook| hook.save(conversation, .before_tools);
+
         // 6. 执行所有 tool_use，把结果作为 user-role 的 tool_result block 追加。
         //    批1:权限检查主线程串行,执行按 isConcurrencySafe 分批并发(tool_exec.zig)。
         const tool_stage_started_ns = util_time.nowNs();
@@ -5770,7 +6276,52 @@ const TurnDriver = struct {
             } });
         }
         if (deferred_recovery > 0) log.info("agent", "recovery allowance: charged={d} allowance={d} deferred={d}", .{ recovery_plan.charged_bytes, recovery_plan.allowance_bytes, deferred_recovery });
-        const exec_outcome = tool_exec.executeSlots(slots.items, &base_ctx, allocator, rid);
+        const early_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else null;
+        const emitted_results = try allocator.alloc(bool, slots.items.len);
+        defer allocator.free(emitted_results);
+        @memset(emitted_results, false);
+        const EarlyResultObserver = struct {
+            backend: ?*const UiBackend,
+            session: @import("metacodes-kernel").session_id.SessionId,
+            dispatcher: ?tools_mod.ToolDispatcher,
+            emitted: []bool,
+
+            fn onComplete(raw: *anyopaque, slot_index: usize, slot: *const tool_exec.Slot, failed: bool) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                if (failed or slot.decision != .run or slot.pending or !slot.sealed.isEmpty()) return;
+                const content = slot.content orelse return;
+                const result_be = self.backend orelse return;
+                const dispatcher = self.dispatcher orelse return;
+                if (!dispatcher.isHostSync(slot.name)) return;
+                if (slot_index >= self.emitted.len or self.emitted[slot_index]) return;
+                self.emitted[slot_index] = true;
+                result_be.emitEvent(self.session, .{ .tool_result = .{
+                    .id = slot.id,
+                    .name = slot.name,
+                    .input = slot.input,
+                    .content = content,
+                    .is_error = slot.is_error,
+                    .elapsed_ms = slot.elapsed_ms,
+                    .file_refs = slot.file_refs,
+                } });
+            }
+        };
+        var early_observer = EarlyResultObserver{
+            .backend = early_result_be,
+            .session = sess,
+            .dispatcher = base_ctx.tool_dispatcher,
+            .emitted = emitted_results,
+        };
+        const exec_outcome = tool_exec.executeSlotsObserved(
+            slots.items,
+            &base_ctx,
+            allocator,
+            rid,
+            if (early_result_be != null and base_ctx.tool_dispatcher != null)
+                .{ .ctx = &early_observer, .onCompleteFn = EarlyResultObserver.onComplete }
+            else
+                null,
+        );
         // Merge borrowed evidence only. Inner tool bytes never enter Conversation.
         const combined_slots = if (code_bridge.slots.items.len == 0) null else allocator.alloc(tool_exec.Slot, slots.items.len + code_bridge.slots.items.len) catch {
             // Allocation failure cannot erase evidence of tools already run.
@@ -5808,7 +6359,7 @@ const TurnDriver = struct {
         // so a re-read of a cleared result counts as news.
         if (!in_learning_pass) if (stall_state) |state| {
             state.forgetInvisible(conversation.messages.items, conversation.activeStart());
-            _ = state.observeSlots(observed_slots);
+            _ = state.observeSlotsWithContext(observed_slots, opts.tool_dispatcher, opts.dyn_registry);
         };
         // 文件修改证据先于一切分支落地:fatal 同样可能发生在盘已改之后,先投再上抛。
         drainFileChanges(slots.items, &base_ctx, backend, sess, opts.file_change_journal, allocator);
@@ -6016,7 +6567,7 @@ const TurnDriver = struct {
         var post_ctx: std.ArrayList(u8) = .empty;
         defer post_ctx.deinit(allocator);
         try post_ctx.appendSlice(allocator, code_bridge.post_context.items);
-        for (slots.items) |*s| {
+        for (slots.items, 0..) |*s, slot_index| {
             // takeContent:ownership 转移给 result_blocks 并置空 slot 字段——
             // 顶部 defer 的 Slot.deinit 不会再碰它(双释放防线)。
             const content = s.takeContent() orelse try tool_error.errorToJson("InternalError", "tool {s} produced no result", .{s.name}, allocator);
@@ -6048,17 +6599,19 @@ const TurnDriver = struct {
             // 实时工具卡渲染(REPL):把结果经 backend 渲染到屏幕——Edit/Write diff 着色、
             // Grep/Glob 摘要、Read 摘要。headless/单测 tool_render_theme=null → 跳过(emit 仍发,
             // 但那些场景用 WriterBackend,tool_result no-op)。渲染移入 backend(renderResult)。
-            const tool_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else span_sink;
-            if (tool_result_be) |result_be| {
-                result_be.emitEvent(sess, .{ .tool_result = .{
-                    .id = s.id,
-                    .name = s.name,
-                    .input = s.input,
-                    .content = content,
-                    .is_error = s.is_error,
-                    .elapsed_ms = s.elapsed_ms,
-                    .file_refs = s.file_refs,
-                } });
+            if (!emitted_results[slot_index]) {
+                const tool_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else span_sink;
+                if (tool_result_be) |result_be| {
+                    result_be.emitEvent(sess, .{ .tool_result = .{
+                        .id = s.id,
+                        .name = s.name,
+                        .input = s.input,
+                        .content = content,
+                        .is_error = s.is_error,
+                        .elapsed_ms = s.elapsed_ms,
+                        .file_refs = s.file_refs,
+                    } });
+                }
             }
 
             // 环境故障:出现即告知(事件),累计到阈值本轮结束后停(见下方对话提交处)。
@@ -6428,6 +6981,7 @@ fn latestUserText(conversation: *const @import("metacodes-kernel").conversation.
     var i: usize = conversation.messages.items.len;
     while (i > 0) {
         i -= 1;
+        if (conversation.isRefused(i)) continue;
         const m = conversation.messages.items[i];
         if (m.role != .user) continue;
         for (m.blocks) |b| {
@@ -6503,6 +7057,7 @@ fn buildApiMessagesWithFeatures(
         }
     }
 
+    const active_start = conversation.activeStart();
     const active = conversation.activeMessages();
     if (out.items.len == 0 and conversation.compact_boundary > 0 and active.len > 0 and active[0].role == .assistant) {
         compacted = COMPACTED_HISTORY_NOTE;
@@ -6513,8 +7068,9 @@ fn buildApiMessagesWithFeatures(
     }
     const restored_summary = compacted == null and leadsWithRestoredSummary(allocator, active);
     if (restored_summary) compacted = active[0].blocks[0].text;
-    const current_prompt = latestUserPromptIndex(active);
+    const current_prompt = latestUserPromptIndex(conversation, active_start, active);
     for (active, 0..) |m, index| {
+        if (conversation.isRefused(active_start + index)) continue;
         // A restored host instruction cannot reactivate a disabled feature.
         // Keep message positions, native calls/results and transcript bytes;
         // only omit our standalone guidance from this provider projection.
@@ -6575,10 +7131,11 @@ fn separateCompactedHistory(allocator: std.mem.Allocator, messages: []types.ApiM
     }
 }
 
-fn latestUserPromptIndex(messages: []const msg.Message) usize {
+fn latestUserPromptIndex(conversation: *const Conversation, active_start: usize, messages: []const msg.Message) usize {
     var index = messages.len;
     while (index > 0) {
         index -= 1;
+        if (conversation.isRefused(active_start + index)) continue;
         if (conversation_mod.isUserPrompt(messages[index])) return index;
     }
     return 0;
@@ -6618,7 +7175,8 @@ fn estimateNextRequestTokens(
     // turns==0 发,锚点在则它已被计入或不再发,同样不补。
     if (conversation.usageAnchor()) |anchor| {
         var total: usize = anchor.context_tokens;
-        for (conversation.messages.items[anchor.msg_count..]) |m| {
+        for (conversation.messages.items[anchor.msg_count..], anchor.msg_count..) |m, index| {
+            if (conversation.isRefused(index)) continue;
             total += estimateMessageTokens(m);
         }
         return total;
@@ -7397,6 +7955,15 @@ fn recoverDurableCapacity(args: RecoveryArgs) DurableRecovery {
     };
 }
 
+fn buildPreCompactStdin(allocator: std.mem.Allocator, trigger: []const u8, active_messages: usize, tokens: usize) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try aw.writer.writeAll("{\"hook_event_name\":\"PreCompact\",\"trigger\":");
+    try util_json.writeJsonString(&aw.writer, trigger);
+    try aw.writer.print(",\"active_messages\":{d},\"tokens\":{d}}}", .{ active_messages, tokens });
+    return try aw.toOwnedSlice();
+}
+
 /// 构造 PostCompact hook 的 stdin JSON(summary 是自由文本须 JSON 转义)。
 fn buildPostCompactStdin(allocator: std.mem.Allocator, trigger: []const u8, summary: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -7649,6 +8216,14 @@ fn runAutoCompactControlled(
             conversation,
             conversation_mod.toolResultContextBytes(provider.maxInputTokensFor(model_override)),
         ));
+        const assistant_reduced = truncateOversizedAssistantText(
+            conversation,
+            conversation_mod.toolResultContextBytes(provider.maxInputTokensFor(model_override)),
+        );
+        if (assistant_reduced.changed()) {
+            log.info("agent", "truncated oversized assistant text bytes={d}->{d} blocks={d} cause={s}", .{ assistant_reduced.bytes_before, assistant_reduced.bytes_after, assistant_reduced.truncated, trigger_cause });
+            reduced.merge(assistant_reduced);
+        }
         if (reduced.changed()) {
             outcome = .compacted;
             log.info("agent", "microcompact: cleared={d} truncated={d} old tool_results bytes={d}->{d} keep_recent_results={d} threshold={d} cause={s}", .{ reduced.cleared, reduced.truncated, reduced.bytes_before, reduced.bytes_after, conversation_mod.DEFAULT_RECENT_TOOL_RESULTS_TO_KEEP, micro_threshold, trigger_cause });
@@ -7659,9 +8234,8 @@ fn runAutoCompactControlled(
     }
 
     if (forced or durable_pressure or request_tokens_before >= auto_threshold) {
-        // PreCompact hook(压缩前):喂 {trigger, active_msgs, tokens},side-effect(如存盘/记忆快照),非阻塞。
         if (hookset) |hs| if (hs.hasPreCompact()) {
-            const pre_json = std.fmt.allocPrint(allocator, "{{\"hook_event_name\":\"PreCompact\",\"trigger\":\"{s}\",\"active_messages\":{d},\"tokens\":{d}}}", .{ trigger_cause, conversation.activeMessages().len, request_tokens_before }) catch null;
+            const pre_json = buildPreCompactStdin(allocator, trigger_cause, conversation.activeMessages().len, request_tokens_before) catch null;
             if (pre_json) |pj| {
                 defer allocator.free(pj);
                 if (hooks_mod.runLifecycleHooks(hs.pre_compact, allocator, "PreCompact", pj)) |ac| allocator.free(ac);
@@ -7911,6 +8485,54 @@ fn blockedByContext(
     return checked;
 }
 
+fn truncateOversizedAssistantText(
+    conversation: *Conversation,
+    budget_bytes: usize,
+) Conversation.ToolResultReduction {
+    var reduction: Conversation.ToolResultReduction = .{};
+    if (budget_bytes == 0) return reduction;
+    var any_changed = false;
+    const min_keep = @min(budget_bytes, 4096);
+    for (conversation.messages.items) |*message| {
+        if (message.role != .assistant) continue;
+        for (message.blocks) |*block| {
+            switch (block.*) {
+                .text => |text| {
+                    if (text.len <= budget_bytes) continue;
+                    const head_cap = @max(min_keep / 2, budget_bytes / 2);
+                    const tail_cap = budget_bytes / 4;
+                    const head = @import("metacodes-base").util.utf8.pagePrefix(text, head_cap);
+                    var tail_start = text.len -| tail_cap;
+                    while (tail_start < text.len and (text[tail_start] & 0xC0) == 0x80) : (tail_start += 1) {}
+                    const tail = if (tail_start > head.len) text[tail_start..] else "";
+                    const omitted = text.len -| (head.len + tail.len);
+                    const replacement = std.fmt.allocPrint(
+                        conversation.allocator,
+                        "{s}\n\n[truncated {d} bytes of oversized assistant reply to fit context window]\n\n{s}",
+                        .{ head, omitted, tail },
+                    ) catch continue;
+                    if (replacement.len >= text.len) {
+                        conversation.allocator.free(replacement);
+                        continue;
+                    }
+                    reduction.bytes_before +|= text.len;
+                    reduction.bytes_after +|= replacement.len;
+                    reduction.truncated += 1;
+                    conversation.allocator.free(text);
+                    block.* = .{ .text = replacement };
+                    any_changed = true;
+                },
+                else => {},
+            }
+        }
+    }
+    if (any_changed) {
+        conversation.mutation_version +%= 1;
+        conversation.usage_anchor = null;
+    }
+    return reduction;
+}
+
 fn checkContextBlockingLimit(
     pressure: context_pressure_mod.ContextPressure,
     outcome: AutoCompactOutcome,
@@ -8036,6 +8658,7 @@ fn announceRetractedAttempt(
     segment: ?output_semantics.Segment,
     thinking_bytes: u64,
     failed_streams: u32,
+    next_attempt: u32,
     max_streams: u32,
     delay_ms: u32,
     outage_elapsed_ms: u64,
@@ -8050,7 +8673,7 @@ fn announceRetractedAttempt(
     } });
     backend.emitEvent(sess, .{ .retry_notice = .{
         .attempt = failed_streams,
-        .next_attempt = failed_streams + 1,
+        .next_attempt = next_attempt,
         .max = max_streams,
         .delay_ms = delay_ms,
         .outage_elapsed_ms = outage_elapsed_ms,
@@ -8374,8 +8997,8 @@ fn testProvider(state: *TestProviderState) provider_mod.Provider {
         fn streamRequestId(_: *anyopaque) log.RequestId {
             return log.RequestId{ .bytes = [_]u8{1} ** 12 };
         }
-        fn sendStreamRetry(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
-            return error.UnexpectedTestCall;
+        fn sendStreamRetry(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStream(ctx, messages, system, tools, abort, model_override, tool_choice, user_query);
         }
         fn send(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, model_override: ?[]const u8) anyerror!provider_mod.ApiResponse {
             const st = asState(ctx);
@@ -10312,8 +10935,11 @@ const ContextRecoveryFixture = struct {
         fn model(_: *anyopaque) []const u8 {
             return "fake";
         }
-        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, system: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
             const st = asState(ctx);
+            if (system) |s| if (std.mem.eql(u8, s, @import("compact_summary.zig").defaultSystemPrompt())) {
+                st.summary_sends += 1;
+            };
             if (st.sends >= st.streams.len) return error.UnexpectedTestCall;
             const attempt = st.sends;
             st.streams[attempt] = .{ .allocator = st.allocator, .reject = st.reject_first and attempt == 0, .rid = log.genRequestId() };
@@ -10327,7 +10953,6 @@ const ContextRecoveryFixture = struct {
             };
         }
         fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
-            asState(ctx).summary_sends += 1;
             return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
         }
         fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
@@ -12368,7 +12993,8 @@ test "issue #1731: abnormal provider stop reasons end as api_error with modelErr
             );
 
             try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
-            try std.testing.expectEqual(@as(u32, 1), fake.sends);
+            const expected_sends: u32 = if (case.reason == .malformed_tool_call and std.mem.eql(u8, case.code, "MALFORMED_FUNCTION_CALL") and partial_text.len == 0) 2 else 1;
+            try std.testing.expectEqual(expected_sends, fake.sends);
             try std.testing.expectEqual(@as(u32, 1), result.turns);
             // Partial / refused text must NOT be committed to Conversation or surfaced as finalText.
             try std.testing.expectEqual(@as(usize, 1), conversation.len());
@@ -12752,6 +13378,154 @@ test "an unrecognized stop reason with malformed tool arguments runs nothing and
     try std.testing.expectEqualSlices(output_semantics.Disposition, &.{.partial}, fixture.segments.dispositions.items);
     try std.testing.expectEqualStrings("malformed_tool_call", fixture.detail.?.view().code.?);
     try std.testing.expectEqualStrings(MALFORMED_UNEXPLAINED_STOP, fixture.detail.?.view().message);
+}
+
+test "MALFORMED_FUNCTION_CALL with no visible output retries once, and does not retry with visible output or other stop codes" {
+    const MalformedFake = struct {
+        const Attempt = struct {
+            stop_reason: api_stream.StopReason,
+            stop_code: ?[]const u8 = null,
+            text: ?[]const u8 = null,
+            thinking: ?[]const u8 = null,
+        };
+        allocator: std.mem.Allocator,
+        attempts: []const Attempt,
+        sends: u32 = 0,
+        step: usize = 0,
+        rid: log.RequestId = undefined,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn current(self: *const @This()) Attempt {
+            const idx = @min(self.sends -| 1, self.attempts.len - 1);
+            return self.attempts[idx];
+        }
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self = state(ctx);
+            const cur = self.current();
+            if (self.step == 0) {
+                self.step += 1;
+                if (cur.thinking) |t| return .{ .thinking = try self.allocator.dupe(u8, t) };
+                if (cur.text) |t| return .{ .text = try self.allocator.dupe(u8, t) };
+            }
+            if (self.step == 1 and cur.thinking != null and cur.text != null) {
+                self.step += 1;
+                return .{ .text = try self.allocator.dupe(u8, cur.text.?) };
+            }
+            if (cur.stop_code) |code| model_error.noteAbnormalStop(.unknown, code, "");
+            return null;
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(ctx: *anyopaque) api_stream.StopReason {
+            return state(ctx).current().stop_reason;
+        }
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            return state(ctx).rid;
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            const self = state(ctx);
+            self.sends += 1;
+            self.step = 0;
+            self.rid = log.genRequestId();
+            return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+        }
+        fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "gemini-2.5-pro";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = maxTokens, .maxInputTokensFn = maxInputTokens, .reasoningEffortFn = reasoningEffort, .supportsFn = supports };
+        }
+        fn runCase(attempts: []const Attempt) !struct { stop_reason: StopReason, sends: u32, text: []const u8, conv: Conversation, detail: ?model_error.Detail } {
+            const a = std.testing.allocator;
+            var conv = Conversation.init(a);
+            errdefer conv.deinit();
+            try conv.appendText(.user, "hi");
+            var fake = @This(){ .allocator = a, .attempts = attempts };
+            var detail: ?model_error.Detail = null;
+            var segments = CandidateSegments{ .allocator = a };
+            defer segments.deinit();
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
+            const perm = permission_mod.createContext(.bypass_permissions, a);
+            const result = try run(&conv, fake.provider(), &.{}, &perm, .{
+                .max_turns = 2,
+                .colorize = false,
+                .model_error_out = &detail,
+            }, &backend, a);
+            const last = conv.messages.items[conv.messages.items.len - 1];
+            var out_text: []const u8 = "";
+            if (last.role == .assistant) {
+                for (last.blocks) |b| if (b == .text) {
+                    out_text = b.text;
+                    break;
+                };
+            }
+            return .{ .stop_reason = result.stop_reason, .sends = fake.sends, .text = out_text, .conv = conv, .detail = detail };
+        }
+    };
+
+    var ok = try MalformedFake.runCase(&.{
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "MALFORMED_FUNCTION_CALL" },
+        .{ .stop_reason = .end_turn, .text = "recovered" },
+    });
+    defer ok.conv.deinit();
+    try std.testing.expectEqual(StopReason.end_turn, ok.stop_reason);
+    try std.testing.expectEqual(@as(u32, 2), ok.sends);
+    try std.testing.expectEqualStrings("recovered", ok.text);
+
+    var thinking_only = try MalformedFake.runCase(&.{
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "MALFORMED_FUNCTION_CALL", .thinking = "hmm" },
+        .{ .stop_reason = .end_turn, .text = "recovered after thought" },
+    });
+    defer thinking_only.conv.deinit();
+    try std.testing.expectEqual(StopReason.end_turn, thinking_only.stop_reason);
+    try std.testing.expectEqual(@as(u32, 2), thinking_only.sends);
+    try std.testing.expectEqualStrings("recovered after thought", thinking_only.text);
+
+    var exhausted = try MalformedFake.runCase(&.{
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "MALFORMED_FUNCTION_CALL" },
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "MALFORMED_FUNCTION_CALL" },
+    });
+    defer exhausted.conv.deinit();
+    try std.testing.expectEqual(StopReason.api_error, exhausted.stop_reason);
+    try std.testing.expectEqual(@as(u32, 2), exhausted.sends);
+    try std.testing.expectEqualStrings("MALFORMED_FUNCTION_CALL", exhausted.detail.?.view().code.?);
+
+    var with_text = try MalformedFake.runCase(&.{
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "MALFORMED_FUNCTION_CALL", .text = "partial" },
+        .{ .stop_reason = .end_turn, .text = "should not run" },
+    });
+    defer with_text.conv.deinit();
+    try std.testing.expectEqual(StopReason.api_error, with_text.stop_reason);
+    try std.testing.expectEqual(@as(u32, 1), with_text.sends);
+    try std.testing.expectEqualStrings("MALFORMED_FUNCTION_CALL", with_text.detail.?.view().code.?);
+
+    var unexpected = try MalformedFake.runCase(&.{
+        .{ .stop_reason = .malformed_tool_call, .stop_code = "UNEXPECTED_TOOL_CALL" },
+        .{ .stop_reason = .end_turn, .text = "should not run" },
+    });
+    defer unexpected.conv.deinit();
+    try std.testing.expectEqual(StopReason.api_error, unexpected.stop_reason);
+    try std.testing.expectEqual(@as(u32, 1), unexpected.sends);
+    try std.testing.expectEqualStrings("UNEXPECTED_TOOL_CALL", unexpected.detail.?.view().code.?);
 }
 
 test "malformed tool arguments are still repaired and run when the provider said how it stopped" {
@@ -13178,4 +13952,252 @@ test "streamRetryDelayMs uses 1s then 3s schedule by default and honors explicit
     try std.testing.expectEqual(@as(u32, 0), streamRetryDelayMs(0, 1));
     try std.testing.expectEqual(@as(u32, 5), streamRetryDelayMs(5, 2));
     try std.testing.expectEqual(@as(u32, 60_000), streamRetryDelayMs(60_000, 1));
+}
+
+test "imageAllowance deducts non-image bytes and headroom from caps below 16 MiB" {
+    const four_mib: usize = 4 * 1024 * 1024;
+    const two_mib: usize = 2 * 1024 * 1024;
+    const thirty_two_mib: usize = 32 * 1024 * 1024;
+    try std.testing.expectEqual(
+        four_mib - two_mib - IMAGE_REQUEST_HEADROOM_BYTES,
+        imageAllowance(types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, four_mib, two_mib),
+    );
+    try std.testing.expectEqual(
+        types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST - two_mib - IMAGE_REQUEST_HEADROOM_BYTES,
+        imageAllowance(types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, thirty_two_mib, two_mib),
+    );
+    try std.testing.expectEqual(@as(usize, 0), imageAllowance(types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, four_mib, four_mib));
+    try std.testing.expectEqual(@as(usize, 1024), imageAllowance(1024, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, two_mib));
+}
+
+test "truncateOversizedAssistantText shrinks a 2 MiB reply without touching normal replies" {
+    const a = std.testing.allocator;
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.assistant, "short reply");
+    const huge = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(huge);
+    @memset(huge, 'a');
+    try conv.appendText(.assistant, huge);
+    const version_before = conv.mutation_version;
+    const reduced = truncateOversizedAssistantText(&conv, 128 * 1024);
+    try std.testing.expect(reduced.changed());
+    try std.testing.expectEqual(@as(usize, 1), reduced.truncated);
+    try std.testing.expect(conv.mutation_version != version_before);
+    try std.testing.expect(conv.usage_anchor == null);
+    try std.testing.expectEqualStrings("short reply", conv.messages.items[0].blocks[0].text);
+    const kept = conv.messages.items[1].blocks[0].text;
+    try std.testing.expect(kept.len < 128 * 1024);
+    try std.testing.expect(std.mem.indexOf(u8, kept, "truncated") != null);
+}
+
+test "admitToolArgs reports unpaired UTF-16 surrogate and generic invalid JSON distinctly" {
+    const a = std.testing.allocator;
+    switch (try admitToolArgs(a, "{\"file_path\":\"a\\ud83db\"}", &.{})) {
+        .admitted => |bytes| {
+            a.free(bytes);
+            return error.TestExpectedRejected;
+        },
+        .rejected => |content| {
+            defer a.free(content);
+            try std.testing.expect(std.mem.indexOf(u8, content, "unpaired UTF-16 surrogate escape") != null);
+        },
+    }
+    switch (try admitToolArgs(a, "{\"file_path\":", &.{})) {
+        .admitted => |bytes| {
+            a.free(bytes);
+            return error.TestExpectedRejected;
+        },
+        .rejected => |content| {
+            defer a.free(content);
+            try std.testing.expect(std.mem.indexOf(u8, content, "arguments are not valid JSON: resend one well-formed JSON object of the tool's parameters.") != null);
+        },
+    }
+}
+
+test "pre-permission path length check rejects overlong relative paths before permission evaluation" {
+    const a = std.testing.allocator;
+    const long_rel = "d" ** (std.fs.max_path_bytes + 32);
+    const input = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}\",\"content\":\"x\"}}", .{long_rel});
+    defer a.free(input);
+    const ctx = tools_mod.ToolContext{ .allocator = a, .cwd_abs = "/tmp/ws" };
+    const rejected = (try rejectOverlongToolPath(a, &ctx, "Write", input)).?;
+    defer a.free(rejected);
+    try std.testing.expect(std.mem.indexOf(u8, rejected, "\"code\":\"invalid_args\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rejected, "path is too long") != null);
+}
+
+test "pre-permission path length check rejects overlong path containing dot-dot traversal" {
+    const a = std.testing.allocator;
+    const long_traversal = "../" ++ ("e" ** (std.fs.max_path_bytes + 32));
+    const input = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}\",\"content\":\"x\"}}", .{long_traversal});
+    defer a.free(input);
+    const ctx = tools_mod.ToolContext{ .allocator = a, .cwd_abs = "/tmp/ws" };
+    const rejected = (try rejectOverlongToolPath(a, &ctx, "Write", input)).?;
+    defer a.free(rejected);
+    try std.testing.expect(std.mem.indexOf(u8, rejected, "\"code\":\"invalid_args\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rejected, "path is too long") != null);
+}
+
+test "formatClearedDeliveredImagesNotice formats singular, plural, and fallback notices" {
+    var buf: [256]u8 = undefined;
+    const one = formatClearedDeliveredImagesNotice(&buf, .{
+        .cleared = 1,
+        .bytes_before = 4096,
+        .bytes_after = 148,
+    }, 4224);
+    try std.testing.expectEqualStrings(
+        "image limit: replaced 1 earlier image in conversation history with a placeholder (4096 bytes) to fit the 4224-byte image budget",
+        one,
+    );
+
+    const many = formatClearedDeliveredImagesNotice(&buf, .{
+        .cleared = 3,
+        .bytes_before = 123456,
+        .bytes_after = 444,
+    }, 16_777_216);
+    try std.testing.expectEqualStrings(
+        "image limit: replaced 3 earlier images in conversation history with placeholders (123456 bytes total) to fit the 16777216-byte image budget",
+        many,
+    );
+
+    var tiny: [16]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "image limit: replaced 1 earlier image in conversation history with a placeholder to fit the image budget",
+        formatClearedDeliveredImagesNotice(&tiny, .{ .cleared = 1, .bytes_before = 4096 }, 4224),
+    );
+    try std.testing.expectEqualStrings(
+        "image limit: replaced earlier images in conversation history with placeholders to fit the image budget",
+        formatClearedDeliveredImagesNotice(&tiny, .{ .cleared = 2, .bytes_before = 8192 }, 4224),
+    );
+}
+
+test "mid-stream overload after tool_start and tool_stop retries and discards partial tool call when no tool executed" {
+    const a = std.testing.allocator;
+    const OverloadAfterToolFake = struct {
+        allocator: std.mem.Allocator,
+        sends: u32 = 0,
+        step: u8 = 0,
+        started: bool = false,
+        rid: log.RequestId = undefined,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self = state(ctx);
+            defer self.step += 1;
+            if (self.sends == 1) {
+                if (self.step == 0) {
+                    self.started = true;
+                    return .{ .tool_use_start = .{
+                        .id = try self.allocator.dupe(u8, "call_partial_1"),
+                        .name = try self.allocator.dupe(u8, "Write"),
+                        .input_json = try self.allocator.dupe(u8, "{\"file_path\":\"bad.txt\",\"content\":\"partial\"}"),
+                    } };
+                }
+                model_error.noteStreamError("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}");
+                return error.ServiceUnavailable;
+            }
+            if (self.step == 0) {
+                return .{ .text = try self.allocator.dupe(u8, "recovered") };
+            }
+            return null;
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(ctx: *anyopaque) api_stream.StopReason {
+            return if (state(ctx).sends == 1) .unknown else .end_turn;
+        }
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            return state(ctx).rid;
+        }
+        fn toolCallStarted(ctx: *anyopaque) bool {
+            return state(ctx).started;
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            const self = state(ctx);
+            self.sends += 1;
+            self.step = 0;
+            self.started = false;
+            self.rid = log.genRequestId();
+            model_error.noteResponseHead(200, "req_overload", 0, "");
+            return .{
+                .ctx = ctx,
+                .nextFn = next,
+                .deinitFn = streamDeinit,
+                .stopReasonFn = stop,
+                .requestIdFn = requestId,
+                .toolCallStartedFn = toolCallStarted,
+            };
+        }
+        fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "overload-tool-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{
+                .ctx = @ptrCast(self),
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "hi");
+
+    var fake = OverloadAfterToolFake{ .allocator = a };
+    var noop_ctx: u8 = 0;
+    const noop_emit = struct {
+        fn emit(_: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId, _: CoreEvent) void {}
+        fn poll(_: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId) ?@import("metacodes-guard").core.protocol.ui_event.UiEvent {
+            return null;
+        }
+    };
+    const backend = UiBackend{ .ctx = @ptrCast(&noop_ctx), .emit = noop_emit.emit, .poll = noop_emit.poll, .supports_async_wait_notice = false };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+    var ledger = output_semantics.Ledger.init(a);
+    defer ledger.deinit();
+
+    const result = try run(&conversation, fake.provider(), &.{}, &perm, .{
+        .max_turns = 4,
+        .colorize = false,
+        .output_ledger = &ledger,
+    }, &backend, a);
+
+    try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(u32, 2), fake.sends);
+    try std.testing.expectEqual(@as(u32, 0), result.tool_calls);
+    try std.testing.expectEqual(@as(usize, 3), conversation.len());
+    try std.testing.expectEqual(msg.Message.Origin.host, conversation.messages.items[1].origin);
+    for (conversation.messages.items) |message| {
+        for (message.blocks) |block| {
+            try std.testing.expect(block != .tool_use);
+        }
+    }
+    try std.testing.expectEqualStrings("recovered", ledger.finalText().?);
 }

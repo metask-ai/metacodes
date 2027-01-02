@@ -21,9 +21,9 @@ Usage:
   metacodes runner --version [--verbose | --json]
 
 It takes the print-mode options of `metacodes`, among them --provider,
---model, --permission, --preview, --no-theme, --json and --stream-json
-(`metacodes --help` lists them all), and prints the same output: with
---json --stream-json, one NDJSON event per line on stdout.
+--model, --permission, --preview, --no-theme, --timeout, --json and
+--stream-json (`metacodes --help` lists them all), and prints the same
+output: with --json --stream-json, one NDJSON event per line on stdout.
 
 doctor, feedback, import, kg, kgd, lean, ledger, sealed and teamwork take the same arguments and
 print the same output as the `metacodes` subcommands of the same name.

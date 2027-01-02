@@ -1392,10 +1392,11 @@ use and none it could. `App.MetaskKeyRoute` records the route at startup, and
 every `/v1/models` answer from that gateway — the startup probe (fetched, read
 from the `/v1/models` cache, or refreshed in the background) and a `/models`
 key switch (not in `metacodes-tui`) — goes through one seam (`App.adoptMetaskKeyModels`) into
-`Host.ingestMetask(..., .messages)`: one Messages offer per listed model at the
-session's own endpoint, no Chat Completions offer (the session's transport is
-Messages, the key was never shown to serve Chat, and two wires per model would
-make `/model use <id>` ambiguous). The host stays lazy; it ingests the newest
+`Host.ingestMetask(..., .messages_and_chat)`: a model served on Messages keeps
+its Messages offer at the session's gateway, a model served only on Chat
+Completions is offered on `<gateway>/v1/chat/completions`, and `/model use <id>`
+prefers the Messages offer when one Metask model is offered on both wires on
+the same channel. The host stays lazy; it ingests the newest
 document when it is built, and a document that arrives after that re-ingests at
 once. The running model's offer on that endpoint is seeded as the session
 selection, so the picker, `/providers`, and `/alias pin` see the current route.

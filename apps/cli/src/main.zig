@@ -53,6 +53,7 @@ const platform_fs = @import("platform").fs;
 // Integration binds the MCP server here; all preparation and lifecycle
 // ownership remain in teamwork_command (stdin/stdout belong to the callback).
 pub const app_install = @import("app/install.zig");
+pub const app_metacode_alias = @import("app/metacode_alias.zig");
 pub const app_update = @import("app/update.zig");
 pub const app_uninstall = @import("app/uninstall.zig");
 pub const app_release_source = @import("app/release_source.zig");
@@ -176,7 +177,7 @@ const install_usage =
     \\                         [--link <bin-dir> [--link-name <name>]] [--upgrade]
     \\                         [--allow-downgrade] [--force]
     \\                         [--release-base <url> | --checkout <dir>] [--verbose]
-    \\                         [--skip-lean]
+    \\                         [--skip-lean] [--no-alias] [--no-path] [--ensure-path]
     \\
     \\Installs the release unit this executable belongs to at <dir> as one isolated
     \\install: its own state root (default <dir>/state), kernels, TinyKG and, with
@@ -184,6 +185,13 @@ const install_usage =
     \\a previous install left there, unless a link or a running process uses it.
     \\--link writes a launcher into a directory on PATH. Ends with the installed
     \\`doctor --strict`.
+    \\For standard release installs, also installs a `metacode` command (`metacode.cmd`
+    \\on Windows; --no-alias skips it). Use `metacode` only for interactive typing;
+    \\scripts and other programs should call `metacodes` directly (on Windows, an
+    \\argument with quotes nested in quotes plus `&` or `|` inside `metacode.cmd`
+    \\can cause cmd to run the rest as a command). On Windows, --no-path leaves the
+    \\user PATH untouched and --ensure-path places <dir>\bin ahead of a verified
+    \\previous MetaCode CLI entry in the user PATH.
     \\A release install prints only its version, how to run it, whether
     \\--shared-state moved earlier state, what it copied back from <dir>/state
     \\into the home .metacodes directory an earlier script switched to (one line;
@@ -251,6 +259,12 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
             options.force = true;
         } else if (std.mem.eql(u8, arg, "--skip-lean")) {
             options.skip_lean = true;
+        } else if (std.mem.eql(u8, arg, "--no-alias")) {
+            options.no_alias = true;
+        } else if (std.mem.eql(u8, arg, "--no-path")) {
+            options.no_path = true;
+        } else if (std.mem.eql(u8, arg, "--ensure-path")) {
+            options.ensure_user_path = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
             options.verbose = true;
         } else if (std.mem.eql(u8, arg, "--release-base") or std.mem.eql(u8, arg, "--checkout")) {
@@ -300,6 +314,7 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
     options.bundled_models = defaults.models;
     options.local_config_template = defaults.template;
     options.blocks_migration = @import("app/update.zig").blocksMigration;
+    options.has_sign_in = installation.has_sign_in;
     var log: std.Io.Writer.Allocating = .init(allocator);
     defer log.deinit();
     const outcome = install.run(allocator, io, source_root, options, &log.writer) catch |err| {
@@ -532,6 +547,7 @@ fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator,
                 sessions_root,
                 sandbox_unused,
             ) catch platform_term.exitProcess(2);
+            tui_handoff.setCliBinEnv();
             platform_term.restoreConsoleCp();
             const code = entry(&opts);
             platform_term.exitProcess(tui_entry.exitCodeFromC(code));
@@ -564,11 +580,15 @@ fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, stat
             .repl_session = true,
             .stdin_tty = platform_term.isatty(0),
             .stdout_tty = platform_term.isatty(1),
-            .term = if (std.c.getenv("TERM")) |term| std.mem.span(term) else null,
+            .term = switch (platform_paths.envInterned("TERM")) {
+                .value => |term| term,
+                .unset => null,
+                .table_full => |last| last,
+            },
         },
         .stderr_tty = platform_term.isatty(2),
         .ssh_session = terminal_prompt.sshSession(),
-        .opted_out = std.c.getenv(offer.opt_out_env) != null,
+        .opted_out = platform_paths.envIsPresent(offer.opt_out_env),
     };
     const session = offer.Session.here(allocator, init.io, state_root, invokedCommand(allocator)) catch return .{ .backslash = null };
     return offer.atStart(allocator, launch, session, .{}).state;
@@ -577,7 +597,7 @@ fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, stat
 fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
     const update_notice = @import("app/update_notice.zig");
     if (state_root.len == 0 or !terminal_prompt.interactive()) return;
-    if (std.c.getenv("METACODES_NO_PROBE") != null or std.c.getenv(update_notice.opt_out_env) != null) return;
+    if (platform_paths.envIsPresent("METACODES_NO_PROBE") or platform_paths.envIsPresent(update_notice.opt_out_env)) return;
     const found = update_notice.releaseInstall(allocator, init.io) orelse return;
     var cache = update_notice.readCache(allocator, init.io, state_root);
     if (update_notice.offered(found, cache)) |latest| {
@@ -2129,6 +2149,7 @@ const core_help =
     \\Headless:
     \\  -p, --print <prompt>      Run one prompt and exit (no REPL)
     \\  -                         Read prompt from stdin
+    \\  --timeout <seconds>       Stop the run after <seconds> wall-clock seconds
     \\  --json                    Emit NDJSON result event (also with --version/--dump-plugins/--check-providers)
     \\  --stream-json             Stream per-event NDJSON lines live (text/tool/usage/turn)
     \\  --image <path>            Attach an image (png/jpg/jpeg/gif/webp; repeatable)
@@ -2243,6 +2264,7 @@ test "Metask login dispatch uses JSON device flow except token import" {
 
 test {
     _ = &@import("app/install.zig");
+    _ = &@import("app/metacode_alias.zig");
     _ = &@import("app/release_source.zig");
     _ = &@import("app/release_fetch.zig");
     _ = &@import("app/update.zig");

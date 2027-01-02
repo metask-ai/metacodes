@@ -1,0 +1,17 @@
+---
+source: tests/l10n_batch5.rs
+expression: "render(view::metask::kept_lines(&kept, 80))"
+---
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  登录 Metask
+
+  已登录 Metask · deepseek-v4-pro
+
+  ❯ 1. 保留当前登录
+    2. 重新登录（换账号或重新授权）
+    3. 退出登录
+
+  重新登录会结束 Metask 上当前的登录状态，把这台电脑上其他 metacodes 窗口切到新
+  登录，并清除 /model 默认模型。
+
+  ↑/↓ 移动 · Enter 选择 · Esc 保留当前登录

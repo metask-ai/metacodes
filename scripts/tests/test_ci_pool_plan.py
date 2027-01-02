@@ -22,7 +22,7 @@ import ci_pool_plan as plan  # noqa: E402
 NOW = 1_800_000_000.0
 MACOS, WINDOWS = plan.PLATFORMS["macos"], plan.PLATFORMS["windows"]
 ON = plan.Switch(self_hosted=True, label="metacodes-macos-vm", slots=2, pickup_timeout_minutes=5,
-                 zig_build_jobs=8, timeout_minutes=60)
+                 zig_build_jobs=8, timeout_minutes=90)
 LABEL = ON.label
 # ci.yml's job ids per platform.
 SDK_HOSTED = "sdk-bindings-macos"
@@ -48,6 +48,7 @@ def decide(pool=plan.Occupancy(0, 0, 0.0), switch=ON, **kwargs):
 
 
 SWITCHES = {name: {**limits.__dict__, "self_hosted": True} for name, limits in plan.FALLBACK_LIMITS.items()}
+SWITCHES["macos"] = ON.__dict__
 
 
 class SwitchTest(unittest.TestCase):
@@ -109,7 +110,7 @@ class DecideTest(unittest.TestCase):
                                      doubt="bad json"),
             "not a member's pull request": decide(member_pr=False, author="someone is CONTRIBUTOR"),
             "release fast path": decide(fast_path="true"),
-            "documentation only": decide(suites="false"),
+            "no suite on this platform": decide(suites="false"),
             "unknown occupancy": decide(pool=None, doubt="HTTP 500"),
             "full": decide(plan.Occupancy(2, 0, 0.0)),
             "full with a waiter": decide(plan.Occupancy(1, 1, 10.0)),
@@ -175,18 +176,18 @@ class DecideTest(unittest.TestCase):
     def test_behind_a_full_pool_the_pickup_timeout_covers_the_running_jobs_time_limit(self) -> None:
         self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(1, 0, 0.0, 50 * 60.0)), 5)
         self.assertEqual(plan.pickup_minutes(ON, None), 5)
-        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 20 * 60.0 + 1)), 5 + 40)
-        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 0.0)), 5 + 60)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 20 * 60.0 + 1)), 5 + 70)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 0.0)), 5 + 90)
         self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 90 * 60.0)), 5)
         # Each run queued ahead may hold the next free VM for its whole limit.
         one = replace(ON, slots=1)
-        self.assertEqual(plan.pickup_minutes(one, plan.Occupancy(1, 1, 60.0, 20 * 60.0)), 5 + 40 + 60)
-        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 2, 60.0, 20 * 60.0)), 5 + 40 + 60)
+        self.assertEqual(plan.pickup_minutes(one, plan.Occupancy(1, 1, 60.0, 20 * 60.0)), 5 + 70 + 90)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 2, 60.0, 20 * 60.0)), 5 + 70 + 90)
         # Two slots, jobs 20 and 10 minutes in, one run queued: the queued run
-        # takes the slot freed at 40, the other frees at 50, past 5 + 40. A
+        # takes the slot freed at 70, the other frees at 80, past 5 + 70. A
         # partial round counts as a whole one.
-        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 1, 60.0, 20 * 60.0)), 5 + 40 + 60)
-        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 3, 60.0, 20 * 60.0)), 5 + 40 + 2 * 60)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 1, 60.0, 20 * 60.0)), 5 + 70 + 90)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 3, 60.0, 20 * 60.0)), 5 + 70 + 2 * 90)
 
     def test_mains_warm_run_fills_both_cache_lines(self) -> None:
         self.assertEqual(decide(warm_cache="true", pool=None)[0], "both")
@@ -370,7 +371,7 @@ class CommandTest(unittest.TestCase):
         got = self.outputs()
         self.assertEqual((got["macos_mode"], got["windows_mode"]), ("self-hosted", "hosted"))
         self.assertEqual((got["macos_label"], got["macos_zig_build_jobs"], got["macos_timeout_minutes"],
-                          got["macos_pickup_timeout_minutes"]), ("metacodes-macos-vm", "8", "60", "5"))
+                          got["macos_pickup_timeout_minutes"]), ("metacodes-macos-vm", "8", "90", "5"))
         self.assertEqual(got["windows_label"], "metacodes-windows-vm")
         self.assertIn("switched off", got["windows_reason"])
         paths = [path for path, _ in api.seen]
@@ -423,7 +424,7 @@ class CommandTest(unittest.TestCase):
         got = self.outputs()
         self.assertEqual(got["macos_mode"], "self-hosted")
         self.assertIn("queued behind the pool", got["macos_reason"])
-        self.assertEqual(got["macos_pickup_timeout_minutes"], str(5 + 35))
+        self.assertEqual(got["macos_pickup_timeout_minutes"], str(5 + 65))
         self.output.unlink()
         self.plan(FakeAPI(self.plan_routes(busy + hosted[1:])))
         got = self.outputs()
@@ -440,7 +441,7 @@ class CommandTest(unittest.TestCase):
         got = self.outputs()
         self.assertEqual(got["macos_mode"], "self-hosted")
         self.assertIn("queued behind the pool (1 running, 1 waiting", got["macos_reason"])
-        self.assertEqual(got["macos_pickup_timeout_minutes"], str(5 + 35 + 60))
+        self.assertEqual(got["macos_pickup_timeout_minutes"], str(5 + 65 + 90))
         self.output.unlink()
         self.plan(FakeAPI(self.plan_routes(pool + hosted[1:])))
         self.assertEqual(self.outputs()["macos_mode"], "hosted")
@@ -564,7 +565,7 @@ class WorkflowTest(unittest.TestCase):
         step = next(s for s in spec["steps"] if s.get("id") == "plan")
         self.assertTrue(step["run"].startswith("python3 scripts/ci_pool_plan.py plan "))
         self.assertEqual(step["env"]["FAST_PATH"], "${{ needs.release-fast-path.outputs.fast }}")
-        self.assertEqual(step["env"]["SUITES"], "${{ needs.scope.outputs.suites }}")
+        self.assertEqual(step["env"]["SUITES"], "${{ needs.scope.outputs.platform_gates }}")
         self.assertEqual(step["env"]["AUTHOR_ASSOCIATION"], "${{ github.event.pull_request.author_association }}")
         for platform in plan.PLATFORMS:
             for name in ("mode", "label", "zig_build_jobs", "timeout_minutes", "pickup_timeout_minutes", "reason"):
@@ -660,7 +661,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(sorted(hosted["needs"]), ["gates-macos-watch", "runner-plan", "scope"])
         self.assertEqual(hosted["if"], "${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' "
                                        "|| needs.gates-macos-watch.outputs.fallback == 'true') }}")
-        self.assertEqual(hosted["steps"], self.jobs["sdk-bindings"]["steps"])
+        self.assertEqual(hosted["timeout-minutes"], 60)
+        rows = hosted["strategy"]["matrix"]["include"]
+        self.assertEqual([row["leg"] for row in rows], ["agentcore-test", "packages-rehearsal"])
+        self.assertEqual([row["leg"] for row in rows if row["save_cache"]], ["packages-rehearsal"])
+        self.assertEqual([row["leg"] for row in rows if row["need_lean"]], ["packages-rehearsal"])
+        self.assertTrue(all(row["os"] == "macOS" and row["target"] == "aarch64-macos" for row in rows))
+        run_step = next(s for s in hosted["steps"] if s.get("name") == "SDK bindings (${{ matrix.leg }})")
+        self.assertEqual(run_step["run"], "scripts/ci_sdk_bindings.sh ${{ matrix.target }} ${{ matrix.leg }}")
         self.assertNotIn("macOS", {row["os"] for row in self.jobs["sdk-bindings"]["strategy"]["matrix"]["include"]})
         result = self.jobs["sdk-bindings-macos-result"]
         self.assertEqual(result["name"], "SDK bindings (macOS)")

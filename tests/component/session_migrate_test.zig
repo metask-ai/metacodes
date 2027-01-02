@@ -809,6 +809,211 @@ test "L2 session_migrate: App resume falls back to legacy dir with full history 
     }
 }
 
+test "L2 session_migrate: resuming a session deleted after lookup fails without clearing the deletion marker or recreating its directory" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+
+    const cwd = try util_fs.getCwd(a);
+    defer a.free(cwd);
+    const sid = transcript.genSessionId();
+    const old_dir = try transcript.sessionDir(a, .{ .path = old_root }, cwd, sid);
+    defer a.free(old_dir);
+    const new_dir = try transcript.sessionDir(a, .{ .path = new_root }, cwd, sid);
+    defer a.free(new_dir);
+
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"deleted\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr =
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"first\"}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"second\"}]}\n";
+    try writeFile(a, old_dir, "meta.json", meta);
+    try writeFile(a, old_dir, "transcript.jsonl", tr);
+    try writeFile(a, new_dir, "meta.json", meta);
+    try writeFile(a, new_dir, "transcript.jsonl", tr);
+
+    var outcome = try transcript.deleteSessionEverywhere(a, .{ .path = new_root }, null, cwd, sid);
+    outcome.deinit(a);
+    try std.testing.expect(transcript.isSessionDeleted(new_root, sid.asSlice()));
+    try std.testing.expect(!try pathExists(a, new_dir));
+
+    util_state_root.resetForTest();
+    defer util_state_root.resetForTest();
+    try util_state_root.setLegacySessionsRoot(old_root);
+
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var config = runner.startup.parseArgsForTest(&.{
+            "metacodes",
+            "--base-url",
+            "http://127.0.0.1:9/v1/messages",
+            "--model",
+            "test-model",
+            "--no-lsp",
+        }, arena, noHelpFn);
+        config.state_root = old_root;
+        config.sessions_root = new_root;
+        config.session_id = sid.asSlice();
+        config.resume_session = .{ .query = sid.asSlice() };
+        const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
+        defer app.deinit();
+
+        try std.testing.expectError(error.TranscriptNotFound, app.resumePersistedConversation());
+        try std.testing.expect(transcript.isSessionDeleted(new_root, sid.asSlice()));
+        try std.testing.expect(!try pathExists(a, new_dir));
+    }
+
+    var mig = try session_migrate.runStartupMigration(a, old_root, new_root);
+    defer mig.deinit(a);
+    try std.testing.expect(transcript.isSessionDeleted(new_root, sid.asSlice()));
+    try std.testing.expect(!try pathExists(a, new_dir));
+}
+
+test "L2 session_migrate: clearing after --resume opens and persists a new session directory" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const state_root = try std.fmt.allocPrint(a, "{s}/state", .{base});
+    defer a.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_root);
+
+    const cwd = try util_fs.getCwd(a);
+    defer a.free(cwd);
+    const sid = transcript.genSessionId();
+    const original_dir = try transcript.sessionDir(a, .{ .path = sessions_root }, cwd, sid);
+    defer a.free(original_dir);
+
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"resumed\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr =
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"first\"}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"second\"}]}\n";
+    try writeFile(a, original_dir, "meta.json", meta);
+    try writeFile(a, original_dir, "transcript.jsonl", tr);
+
+    util_state_root.resetForTest();
+    defer util_state_root.resetForTest();
+
+    var rotated_dir_owned: ?[]u8 = null;
+    defer if (rotated_dir_owned) |d| a.free(d);
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var config = runner.startup.parseArgsForTest(&.{
+            "metacodes",
+            "--base-url",
+            "http://127.0.0.1:9/v1/messages",
+            "--model",
+            "test-model",
+            "--no-lsp",
+        }, arena, noHelpFn);
+        config.state_root = state_root;
+        config.sessions_root = sessions_root;
+        config.session_id = sid.asSlice();
+        config.resume_session = .{ .query = sid.asSlice() };
+        const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
+        defer app.deinit();
+
+        const resumed = try app.resumePersistedConversation();
+        try std.testing.expectEqual(@as(usize, 2), resumed.messages);
+
+        app.clearConversation();
+        try std.testing.expect(!std.mem.eql(u8, app.session_id.asSlice(), sid.asSlice()));
+        try std.testing.expect(app.transcript_writer != null);
+        try std.testing.expect(app.transcript_meta_error == null);
+        const next_dir = app.sessionDir() orelse return error.TestUnexpectedResult;
+        rotated_dir_owned = try a.dupe(u8, next_dir);
+
+        try app.conversation.appendText(.user, "after clear");
+        app.persistTranscript();
+    }
+
+    const rotated_tr = try readFile(a, rotated_dir_owned.?, "transcript.jsonl");
+    defer a.free(rotated_tr);
+    try std.testing.expect(std.mem.indexOf(u8, rotated_tr, "after clear") != null);
+
+    const original_tr = try readFile(a, original_dir, "transcript.jsonl");
+    defer a.free(original_tr);
+    try std.testing.expectEqualStrings(tr, original_tr);
+}
+
+test "L2 session_migrate: resuming a legacy session concurrently deleted while staying in place fails with TranscriptNotFound" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+
+    const cwd = try util_fs.getCwd(a);
+    defer a.free(cwd);
+    const sid = transcript.genSessionId();
+    const old_dir = try transcript.sessionDir(a, .{ .path = old_root }, cwd, sid);
+    defer a.free(old_dir);
+
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"race-del\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr =
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"first\"}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"second\"}]}\n";
+    try writeFile(a, old_dir, "meta.json", meta);
+    try writeFile(a, old_dir, "transcript.jsonl", tr);
+    try writeFile(a, new_root, "projects", "not a directory");
+
+    const Race = struct {
+        var sessions_root: []const u8 = "";
+        var sid_text: []const u8 = "";
+        fn markDeleted() void {
+            const markers = std.fmt.allocPrint(std.heap.c_allocator, "{s}/{s}", .{ sessions_root, transcript.DELETED_MARKERS_DIR }) catch unreachable;
+            defer std.heap.c_allocator.free(markers);
+            writeFile(std.heap.c_allocator, markers, sid_text, "") catch unreachable;
+        }
+    };
+    Race.sessions_root = new_root;
+    Race.sid_text = sid.asSlice();
+    session_migrate.resume_testing.once_it_stays = &Race.markDeleted;
+    defer session_migrate.resume_testing.once_it_stays = null;
+
+    util_state_root.resetForTest();
+    defer util_state_root.resetForTest();
+    try util_state_root.setLegacySessionsRoot(old_root);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var config = runner.startup.parseArgsForTest(&.{
+        "metacodes",
+        "--base-url",
+        "http://127.0.0.1:9/v1/messages",
+        "--model",
+        "test-model",
+        "--no-lsp",
+    }, arena, noHelpFn);
+    config.state_root = old_root;
+    config.sessions_root = new_root;
+    config.session_id = sid.asSlice();
+    config.resume_session = .{ .query = sid.asSlice() };
+    const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
+    defer app.deinit();
+
+    try std.testing.expectError(error.TranscriptNotFound, app.resumePersistedConversation());
+    try std.testing.expect(app.transcript_writer == null);
+    try std.testing.expect(transcript.isSessionDeleted(new_root, sid.asSlice()));
+    try std.testing.expect(try session_lock.probe(old_dir) == .free);
+}
+
 test "L2 session_migrate: SessionHost resume enforces SessionLocked as SessionAlreadyOpen and falls back cleanly to legacy dir on migration failure" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1212,7 +1417,7 @@ test "L2 session_migrate: next startup cleans SIGKILL-leftover empty target dir 
 
     var report = try session_migrate.migrate(a, old_root, new_root, .{});
     defer report.deinit(a);
-    try std.testing.expectEqual(@as(usize, 2), report.cleaned_stale_staging);
+    try std.testing.expectEqual(@as(usize, 1), report.cleaned_stale_staging);
     try std.testing.expectEqual(@as(usize, 1), report.migrated.len);
     try std.testing.expectEqualStrings(sid_empty_target.asSlice(), report.migrated[0].session_id);
     try std.testing.expectEqual(@as(usize, 1), report.skipped_existing);
@@ -1248,6 +1453,49 @@ test "L2 session_migrate: next startup cleans SIGKILL-leftover empty target dir 
     const preserved_again = try readFile(a, dst_nonempty, "meta.json");
     defer a.free(preserved_again);
     try std.testing.expectEqualStrings(meta_new_nonempty, preserved_again);
+}
+
+test "L2 session_migrate: cleanStaleStagingDirs preserves a newly created empty session dir while removing .migrating-* leftovers" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/fresh-empty-race");
+    const fresh_sid = transcript.genSessionId();
+    const other_sid = transcript.genSessionId();
+
+    const dst_proj = try std.fmt.allocPrint(a, "{s}/projects/{s}", .{ new_root, cwd_hash[0..] });
+    defer a.free(dst_proj);
+    const fresh_dir = try transcript.sessionDirForHash(a, .{ .path = new_root }, cwd_hash[0..], fresh_sid);
+    defer a.free(fresh_dir);
+    try util_fs.mkdirParents(fresh_dir);
+
+    const stale_staging = try std.fmt.allocPrint(a, "{s}/.migrating-{s}-99999-1", .{ dst_proj, other_sid.asSlice() });
+    defer a.free(stale_staging);
+    try writeFile(a, stale_staging, "meta.json", "stale");
+
+    var report = try session_migrate.migrate(a, old_root, new_root, .{});
+    defer report.deinit(a);
+    try std.testing.expect(!try pathExists(a, stale_staging));
+    try std.testing.expect(try pathExists(a, fresh_dir));
+    try std.testing.expectEqual(@as(usize, 1), report.cleaned_stale_staging);
+
+    var held = try session_lock.SessionLock.acquire(fresh_dir);
+    defer held.release();
+    const meta_path = try std.fmt.allocPrintSentinel(a, "{s}/meta.json", .{fresh_dir}, 0);
+    defer a.free(meta_path);
+    const fd = pfs.open(meta_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(fd >= 0);
+    defer pfs.close(fd);
+    const meta_bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":0,\"title_guess\":\"\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    try std.testing.expect(pfs.writeAll(fd, meta_bytes));
 }
 
 const RULE_FINAL_SSE =
@@ -3752,4 +4000,450 @@ test "PR-3b N1 L2 session_migrate: a fallback run that rewrote the legacy meta w
     try std.testing.expectEqualStrings("named in the shared copy", parsed.value.object.get("custom_title").?.string);
     try std.testing.expect(parsed.value.object.get("archived").?.bool);
     try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("message_count").?.integer);
+}
+
+test "L2 transcript: renameSessionDir and setArchivedDir retry briefly on transient lock contention (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const sid = transcript.genSessionId();
+    const h = transcript.hashCwd("/work/lock-retry");
+    const dir = try transcript.sessionDirForHash(a, .{ .path = base }, h[0..], sid);
+    defer a.free(dir);
+    try writeFile(a, dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1000,\"message_count\":1,\"title_guess\":\"orig\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try writeFile(a, dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"orig\"}]}\n");
+
+    const Holder = struct {
+        path: []const u8,
+        hold_ms: i64,
+        acquired: std.atomic.Value(bool) = .init(false),
+        release_now: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var lock = session_lock.SessionLock.acquire(self.path) catch return;
+            self.acquired.store(true, .release);
+            const until = core.util_time.nowMs() + self.hold_ms;
+            while (!self.release_now.load(.acquire) and core.util_time.nowMs() < until) {
+                core.util_time.sleepMs(5);
+            }
+            lock.release();
+        }
+    };
+
+    var short_holder = Holder{ .path = dir, .hold_ms = 60 };
+    const t1 = try pthread.spawn(.full, Holder.run, .{&short_holder});
+    while (!short_holder.acquired.load(.acquire)) core.util_time.sleepMs(2);
+    try transcript.renameSessionDir(a, dir, "renamed after brief lock");
+    t1.join();
+
+    var long_holder = Holder{ .path = dir, .hold_ms = 2_000 };
+    const t2 = try pthread.spawn(.full, Holder.run, .{&long_holder});
+    while (!long_holder.acquired.load(.acquire)) core.util_time.sleepMs(2);
+    try std.testing.expectError(error.SessionOpen, transcript.setArchivedDir(a, dir, true));
+    long_holder.release_now.store(true, .release);
+    t2.join();
+
+    const meta = try transcript.readSessionMeta(dir, a);
+    defer meta.deinit(a);
+    try std.testing.expectEqualStrings("renamed after brief lock", meta.custom_title);
+    try std.testing.expect(!meta.archived);
+}
+
+test "L2 transcript: deleteSessionWithLegacyRoot cleans leftover agentcore/sessions blobs (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
+    defer a.free(legacy);
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared);
+    const cwd = "/work/del-blobs";
+    const h = transcript.hashCwd(cwd);
+    const sid = transcript.genSessionId();
+
+    const legacy_dir = try transcript.sessionDirForHash(a, .{ .path = legacy }, h[0..], sid);
+    defer a.free(legacy_dir);
+    try writeFile(a, legacy_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1000,\"message_count\":1,\"title_guess\":\"del\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try writeFile(a, legacy_dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"del\"}]}\n");
+
+    const blob_dir = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ legacy, sid.asSlice() });
+    defer a.free(blob_dir);
+    try writeFile(a, blob_dir, "abc.blob", "leftover");
+
+    const legacy_session_blobs = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}", .{ legacy, sid.asSlice() });
+    defer a.free(legacy_session_blobs);
+    try std.testing.expect(try pathExists(a, legacy_session_blobs));
+
+    const outcome = try transcript.deleteSessionEverywhere(a, .{ .path = shared }, .{ .path = legacy }, cwd, sid);
+    try std.testing.expect(outcome.legacy_retained == null);
+    try std.testing.expect(!try pathExists(a, legacy_dir));
+    try std.testing.expect(!try pathExists(a, legacy_session_blobs));
+}
+
+test "L2 session_migrate: diverged status persists across restarts and clears once resolved (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var roots = try Pr3bRoots.init(a, try pr3bTmpBase(&tmp, &root_buf));
+    defer roots.deinit(a);
+
+    const sid = transcript.genSessionId();
+    const old_dir = try roots.oldDir(a, sid);
+    defer a.free(old_dir);
+    const new_dir = try roots.newDir(a, sid);
+    defer a.free(new_dir);
+    try writeFile(a, old_dir, "meta.json", pr3b_meta);
+    try writeFile(a, old_dir, "transcript.jsonl", pr3b_tr);
+
+    var first = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    first.deinit(a);
+    try std.testing.expect((try session_migrate.divergedLegacyPath(a, roots.new_root, sid.asSlice())) == null);
+
+    try writeFile(a, new_dir, "transcript.jsonl", pr3b_tr_shared_more);
+    try writeFile(a, old_dir, "transcript.jsonl", pr3b_tr_legacy_more);
+    try writeFile(a, old_dir, "meta.json", pr3b_meta4);
+
+    var second = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer second.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), second.report.diverged.len);
+
+    const persisted_path = (try session_migrate.divergedLegacyPath(a, roots.new_root, sid.asSlice())) orelse return error.TestExpectedDiverged;
+    defer a.free(persisted_path);
+    try std.testing.expectEqualStrings(old_dir, persisted_path);
+
+    const all_diverged = try session_migrate.readDivergedSessions(a, roots.new_root);
+    defer {
+        for (all_diverged) |e| {
+            a.free(e.session_id);
+            a.free(e.legacy_path);
+        }
+        a.free(all_diverged);
+    }
+    try std.testing.expectEqual(@as(usize, 1), all_diverged.len);
+    try std.testing.expectEqualStrings(sid.asSlice(), all_diverged[0].session_id);
+    try std.testing.expectEqualStrings(old_dir, all_diverged[0].legacy_path);
+
+    var third = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer third.deinit(a);
+    try std.testing.expect(third.skipped_unchanged);
+    try std.testing.expect(third.notice == null);
+
+    const still_diverged = (try session_migrate.divergedLegacyPath(a, roots.new_root, sid.asSlice())) orelse return error.TestExpectedDiverged;
+    defer a.free(still_diverged);
+    try std.testing.expectEqualStrings(old_dir, still_diverged);
+
+    try writeFile(a, old_dir, "transcript.jsonl", pr3b_tr_shared_more);
+    var fourth = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer fourth.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), fourth.report.diverged.len);
+    try std.testing.expect((try session_migrate.divergedLegacyPath(a, roots.new_root, sid.asSlice())) == null);
+}
+
+test "L2 session_migrate: unrelated legacy change keeps unchanged diverged session marker and clears it when shared copy reconciles (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var roots = try Pr3bRoots.init(a, try pr3bTmpBase(&tmp, &root_buf));
+    defer roots.deinit(a);
+
+    const sid_div = transcript.genSessionId();
+    const div_old = try roots.oldDir(a, sid_div);
+    defer a.free(div_old);
+    const div_new = try roots.newDir(a, sid_div);
+    defer a.free(div_new);
+    try writeFile(a, div_old, "meta.json", pr3b_meta);
+    try writeFile(a, div_old, "transcript.jsonl", pr3b_tr);
+
+    const sid_other = transcript.genSessionId();
+    const other_old = try roots.oldDir(a, sid_other);
+    defer a.free(other_old);
+    try writeFile(a, other_old, "meta.json", pr3b_meta);
+    try writeFile(a, other_old, "transcript.jsonl", pr3b_tr);
+
+    var first = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    first.deinit(a);
+
+    try writeFile(a, div_new, "transcript.jsonl", pr3b_tr_shared_more);
+    try writeFile(a, div_old, "transcript.jsonl", pr3b_tr_legacy_more);
+    try writeFile(a, div_old, "meta.json", pr3b_meta4);
+
+    var second = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer second.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), second.report.diverged.len);
+    try std.testing.expect(second.notice != null);
+
+    try writeFile(a, other_old, "transcript.jsonl", pr3b_tr_legacy_more);
+    try writeFile(a, other_old, "meta.json", pr3b_meta4);
+
+    var third = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer third.deinit(a);
+    try std.testing.expect(!third.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), third.report.refreshed.len);
+    try std.testing.expectEqual(@as(usize, 1), third.report.diverged.len);
+    try std.testing.expect(third.notice == null);
+
+    const still_marked = (try session_migrate.divergedLegacyPath(a, roots.new_root, sid_div.asSlice())) orelse return error.TestExpectedDiverged;
+    defer a.free(still_marked);
+    try std.testing.expectEqualStrings(div_old, still_marked);
+
+    try writeFile(a, div_new, "transcript.jsonl", pr3b_tr_legacy_more);
+    try writeFile(a, other_old, "transcript.jsonl", pr3b_tr_legacy_more ++ "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"bump\"}]}\n");
+
+    var fourth = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer fourth.deinit(a);
+    try std.testing.expect(!fourth.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 0), fourth.report.diverged.len);
+    try std.testing.expect((try session_migrate.divergedLegacyPath(a, roots.new_root, sid_div.asSlice())) == null);
+}
+
+test "L2 session_migrate: readDivergedSessions handles all allocation failures cleanly without double-free (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = try pr3bTmpBase(&tmp, &root_buf);
+
+    const sid1 = transcript.genSessionId();
+    const sid2 = transcript.genSessionId();
+    const state_bytes = try std.fmt.allocPrint(
+        a,
+        "metacodes-session-migration-v1\nlegacy={s}/old\nfingerprint=0000000000000001\nnotified_unmoved=0000000000000000\nnotified_diverged=0000000000000000\ndiverged={s}:{s}/old/a\ndiverged={s}:{s}/old/dup\ndiverged={s}:C:\\Users\\Alice\\old\\b\n",
+        .{ base, sid1.asSlice(), base, sid1.asSlice(), base, sid2.asSlice() },
+    );
+    defer a.free(state_bytes);
+    try writeFile(a, base, session_migrate.STATE_FILE_NAME, state_bytes);
+
+    const Runner = struct {
+        fn run(alloc: std.mem.Allocator, root: []const u8) !void {
+            const entries = try session_migrate.readDivergedSessions(alloc, root);
+            defer {
+                for (entries) |e| {
+                    alloc.free(e.session_id);
+                    alloc.free(e.legacy_path);
+                }
+                alloc.free(entries);
+            }
+            try std.testing.expectEqual(@as(usize, 2), entries.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Runner.run, .{base});
+}
+
+test "L2 session_migrate: meta.json merges user fields by per-field timestamps instead of file mtime (#1796)" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var roots = try Pr3bRoots.init(a, try pr3bTmpBase(&tmp, &root_buf));
+    defer roots.deinit(a);
+
+    const sid = transcript.genSessionId();
+    const old_dir = try roots.oldDir(a, sid);
+    defer a.free(old_dir);
+    const new_dir = try roots.newDir(a, sid);
+    defer a.free(new_dir);
+    try writeFile(a, old_dir, "meta.json", pr3b_meta);
+    try writeFile(a, old_dir, "transcript.jsonl", pr3b_tr);
+    var first = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    first.deinit(a);
+
+    try transcript.renameSessionDir(a, new_dir, "shared rename");
+    try transcript.setArchivedDir(a, old_dir, true);
+    const shared_meta_path = try std.fmt.allocPrint(a, "{s}/meta.json", .{new_dir});
+    defer a.free(shared_meta_path);
+    try setMtimeSeconds(a, shared_meta_path, try modifiedSeconds(a, shared_meta_path) - 600);
+    try writeFile(a, old_dir, "transcript.jsonl", pr3b_tr_legacy_more);
+
+    var second = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer second.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), second.report.refreshed.len);
+
+    const merged_meta = try transcript.readSessionMeta(new_dir, a);
+    defer merged_meta.deinit(a);
+    try std.testing.expectEqualStrings("shared rename", merged_meta.custom_title);
+    try std.testing.expect(merged_meta.archived);
+
+    const explicit_unarchive = try transcript.mergeRefreshedMeta(
+        a,
+        "{\"format_version\":1,\"model\":\"m\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"t\",\"custom_title\":\"old\",\"custom_title_updated_at_ns\":100,\"archived\":true,\"archived_updated_at_ns\":200,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"format_version\":1,\"model\":\"m\",\"last_modified_ns\":5,\"message_count\":1,\"title_guess\":\"t\",\"custom_title\":\"\",\"custom_title_updated_at_ns\":300,\"archived\":false,\"archived_updated_at_ns\":400,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        true,
+    );
+    defer a.free(explicit_unarchive);
+    const parsed_unarchive = try std.json.parseFromSlice(std.json.Value, a, explicit_unarchive, .{});
+    defer parsed_unarchive.deinit();
+    try std.testing.expectEqualStrings("", parsed_unarchive.value.object.get("custom_title").?.string);
+    try std.testing.expect(!parsed_unarchive.value.object.get("archived").?.bool);
+    try std.testing.expectEqual(@as(i64, 300), parsed_unarchive.value.object.get("custom_title_updated_at_ns").?.integer);
+    try std.testing.expectEqual(@as(i64, 400), parsed_unarchive.value.object.get("archived_updated_at_ns").?.integer);
+
+    const legacy_newer_ts = try transcript.mergeRefreshedMeta(
+        a,
+        "{\"format_version\":1,\"model\":\"m\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"t\",\"custom_title\":\"legacy newest\",\"custom_title_updated_at_ns\":500,\"archived\":true,\"archived_updated_at_ns\":600,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"format_version\":1,\"model\":\"m\",\"last_modified_ns\":5,\"message_count\":1,\"title_guess\":\"t\",\"custom_title\":\"shared older\",\"custom_title_updated_at_ns\":100,\"archived\":false,\"archived_updated_at_ns\":200,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        false,
+    );
+    defer a.free(legacy_newer_ts);
+    const parsed_legacy = try std.json.parseFromSlice(std.json.Value, a, legacy_newer_ts, .{});
+    defer parsed_legacy.deinit();
+    try std.testing.expectEqualStrings("legacy newest", parsed_legacy.value.object.get("custom_title").?.string);
+    try std.testing.expect(parsed_legacy.value.object.get("archived").?.bool);
+}
+
+test "L2 session_migrate: Windows legacy-hash copy refreshed during downgrade updates canonical-hash copy on upgrade back (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = try pr3bTmpBase(&tmp, &root_buf);
+    const old_root = try std.fmt.allocPrint(a, "{s}/legacy-root", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/shared-root", .{base});
+    defer a.free(new_root);
+
+    const win_cwd = "C:\\Users\\Alice\\repo\\";
+    const hashes = try transcript.sessionCwdHashesForStyle(a, win_cwd, null, true);
+    try std.testing.expect(hashes.legacySlice().len >= 1);
+    const legacy_hash = hashes.legacySlice()[0];
+    const canon_hash = hashes.canonical;
+    try std.testing.expect(!std.mem.eql(u8, canon_hash[0..], legacy_hash[0..]));
+
+    const sid = transcript.genSessionId();
+    const old_legacy_dir = try transcript.sessionDirForHash(a, .{ .path = old_root }, legacy_hash[0..], sid);
+    defer a.free(old_legacy_dir);
+    const new_legacy_dir = try transcript.sessionDirForHash(a, .{ .path = new_root }, legacy_hash[0..], sid);
+    defer a.free(new_legacy_dir);
+    const new_canon_dir = try transcript.sessionDirForHash(a, .{ .path = new_root }, canon_hash[0..], sid);
+    defer a.free(new_canon_dir);
+
+    try writeFile(a, old_legacy_dir, "meta.json", pr3b_meta);
+    try writeFile(a, old_legacy_dir, "transcript.jsonl", pr3b_tr);
+    try writeFile(a, new_legacy_dir, "meta.json", pr3b_meta);
+    try writeFile(a, new_legacy_dir, "transcript.jsonl", pr3b_tr);
+    try writeFile(a, new_canon_dir, "meta.json", pr3b_meta);
+    try writeFile(a, new_canon_dir, "transcript.jsonl", pr3b_tr);
+
+    var initial = try session_migrate.runStartupMigration(a, old_root, new_root);
+    initial.deinit(a);
+
+    try writeFile(a, old_legacy_dir, "meta.json", pr3b_meta4);
+    try writeFile(a, old_legacy_dir, "transcript.jsonl", pr3b_tr_legacy_more);
+    try writeFile(a, new_legacy_dir, "meta.json", pr3b_meta4);
+    try writeFile(a, new_legacy_dir, "transcript.jsonl", pr3b_tr_legacy_more);
+
+    var upgraded = try session_migrate.runStartupMigration(a, old_root, new_root);
+    defer upgraded.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), upgraded.report.refreshed.len);
+    try std.testing.expectEqual(@as(usize, 0), upgraded.report.diverged.len);
+    try expectFileBytes(a, new_canon_dir, "transcript.jsonl", pr3b_tr_legacy_more);
+    try expectFileBytes(a, new_legacy_dir, "transcript.jsonl", pr3b_tr_legacy_more);
+    const canon_meta = try transcript.readSessionMeta(new_canon_dir, a);
+    defer canon_meta.deinit(a);
+    try std.testing.expectEqual(@as(usize, 4), canon_meta.message_count);
+
+    var repeat = try session_migrate.runStartupMigration(a, old_root, new_root);
+    defer repeat.deinit(a);
+    try std.testing.expect(repeat.skipped_unchanged);
+}
+
+test "L2 transcript: readSessionMeta caches rederived legacy title_guess in memory without mutating meta.json (#1795)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const root: transcript.StateRoot = .{ .path = base };
+    const sid = transcript.genSessionId();
+    const dir = try transcript.sessionDir(a, root, "/work/legacy-title", sid);
+    defer a.free(dir);
+
+    const skill_lead = "{\\\"type\\\":\\\"metask.skill-invocation/v1\\\",\\\"invocation_name\\\":\\\"review\\\",\\\"arguments\\\":{\\\"values\\\":[\\\"pr42\\\"]}}";
+    const meta_raw = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":12345,\"message_count\":1,\"title_guess\":\"{\\\"type\\\":\\\"metask.skill-invocation/v1\\\",\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr_raw = try std.fmt.allocPrint(a, "{{\"role\":\"user\",\"blocks\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}\n", .{skill_lead});
+    defer a.free(tr_raw);
+    try writeFile(a, dir, "meta.json", meta_raw);
+    try writeFile(a, dir, "transcript.jsonl", tr_raw);
+
+    const first = try transcript.readSessionMeta(dir, a);
+    defer first.deinit(a);
+    try std.testing.expectEqualStrings("/review pr42", first.title_guess);
+    try std.testing.expectEqual(@as(i128, 12345), first.last_modified_ns);
+
+    const after_first = try readFile(a, dir, "meta.json");
+    defer a.free(after_first);
+    try std.testing.expectEqualStrings(meta_raw, after_first);
+
+    const second = try transcript.readSessionMeta(dir, a);
+    defer second.deinit(a);
+    try std.testing.expectEqualStrings("/review pr42", second.title_guess);
+
+    const tr_path = try std.fs.path.join(a, &.{ dir, "transcript.jsonl" });
+    defer a.free(tr_path);
+    const same_size_raw = try a.dupe(u8, tr_raw);
+    defer a.free(same_size_raw);
+    const needle_idx = std.mem.indexOf(u8, same_size_raw, "pr42") orelse return error.TestUnexpectedResult;
+    @memcpy(same_size_raw[needle_idx .. needle_idx + 4], "pr99");
+    try std.testing.expectEqual(tr_raw.len, same_size_raw.len);
+    const old_stat = try std.Io.Dir.cwd().statFile(std.testing.io, tr_path, .{});
+    const replaced_tmp = try std.fs.path.join(a, &.{ dir, "transcript.jsonl.new" });
+    defer a.free(replaced_tmp);
+    try writeFile(a, dir, "transcript.jsonl.new", same_size_raw);
+    {
+        var f = try std.Io.Dir.cwd().openFile(std.testing.io, replaced_tmp, .{ .mode = .read_write });
+        defer f.close(std.testing.io);
+        try f.setTimestamps(std.testing.io, .{ .access_timestamp = .{ .new = old_stat.atime orelse old_stat.mtime }, .modify_timestamp = .{ .new = old_stat.mtime } });
+    }
+    try std.Io.Dir.rename(std.Io.Dir.cwd(), replaced_tmp, std.Io.Dir.cwd(), tr_path, std.testing.io);
+    const same_size_updated = try transcript.readSessionMeta(dir, a);
+    defer same_size_updated.deinit(a);
+    try std.testing.expectEqualStrings("/review pr99", same_size_updated.title_guess);
+
+    try writeFile(a, dir, "transcript.jsonl", "{not json\n");
+    const invalidated = try transcript.readSessionMeta(dir, a);
+    defer invalidated.deinit(a);
+    try std.testing.expectEqualStrings("{\"type\":\"metask.skill-invocation/v1\",", invalidated.title_guess);
+
+    const after_invalidated = try readFile(a, dir, "meta.json");
+    defer a.free(after_invalidated);
+    try std.testing.expectEqualStrings(meta_raw, after_invalidated);
+}
+
+test "L2 transcript: oversized transcript (>128 MiB) fails fast with actionable recovery diagnostic (#1795)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const root: transcript.StateRoot = .{ .path = base };
+    const sid = transcript.genSessionId();
+    const dir = try transcript.sessionDir(a, root, "/work/huge", sid);
+    defer a.free(dir);
+    try util_fs.mkdirParents(dir);
+
+    const over_bytes: u64 = 128 * 1024 * 1024 + 512 * 1024;
+    const tr_path = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{dir}, 0);
+    defer a.free(tr_path);
+    const fd = pfs.open(tr_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(fd >= 0);
+    defer pfs.close(fd);
+    try std.testing.expect(pfs.lseek(fd, @intCast(over_bytes - 1), .set) >= 0);
+    try std.testing.expect(pfs.writeAll(fd, "\n"));
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try std.testing.expectError(error.TranscriptTooLarge, transcript.loadTranscript(&conv, dir, a));
+
+    const diag = try transcript.transcriptTooLargeDiagnostic(a, dir, over_bytes);
+    defer a.free(diag);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "transcript.jsonl") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "128.5 MiB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "128 MiB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "trim older lines") != null);
 }

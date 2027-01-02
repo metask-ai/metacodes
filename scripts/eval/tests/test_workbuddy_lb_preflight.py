@@ -5,7 +5,7 @@ import json
 import os
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 try:
@@ -24,6 +24,7 @@ from scripts.eval.workbuddy.mock_provider import (
     _leaderboard_sse,
 )
 from scripts.eval.workbuddy.run_w05 import _wire_json_sha256
+from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer
 from scripts.eval.tests.posix_only import POSIX
 from scripts.eval.tests.test_workbuddy_adapter import _replay_adapter
 
@@ -200,7 +201,7 @@ def _scenario_server():
         def log_message(self, *_args):
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = BoundedThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
     thread.daemon = True
     thread.start()

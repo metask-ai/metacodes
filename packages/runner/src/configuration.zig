@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const launch = @import("metacodes-base").app.startup;
 const pfs = @import("metacodes-internal").platform.fs;
 const state_env_mod = @import("app/state_env.zig");
@@ -77,7 +78,7 @@ fn namesAuthorization(headers: anytype) bool {
 }
 
 fn countTools(arena: std.mem.Allocator, tools_json: []const u8) usize {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, tools_json, .{}) catch return 0;
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, arena, tools_json, .{}) catch return 0;
     if (root != .object) return 0;
     const tools = root.object.get("tools") orelse return 0;
     return if (tools == .array) tools.array.items.len else 0;
@@ -97,6 +98,56 @@ pub fn pendingLocalSetup(root: []const u8, buffer: []u8) ?launch.LocalSetup {
     const path = std.fmt.bufPrintZ(buffer, "{s}{c}{s}", .{ root, std.fs.path.sep, state_env_mod.file_name }) catch return null;
     if (pfs.exists(path.ptr)) return null;
     return .{ .path = path, .example = state_env_mod.example_file_name };
+}
+
+pub fn hasUsableSignIn(allocator: std.mem.Allocator, root: []const u8) bool {
+    if (root.len == 0) return false;
+    if (provider_oauth_mod.Session.initHome(allocator, root, provider_ids.Slug.lit("metask"))) |s| {
+        var session = s;
+        defer session.deinit();
+        if (session.load() catch false) return true;
+    } else |_| {}
+    if (@import("metacodes-internal").core.auth.loadDefault(allocator, root)) |s| {
+        var stored = s;
+        defer stored.deinit(allocator);
+        const has_key = if (stored.api_key) |k| std.mem.trim(u8, k, " \t\r\n").len > 0 else false;
+        if (has_key or stored.oauth != null) return true;
+    } else |_| {}
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const host = provider_host.Host.create(a) catch return false;
+    defer host.destroy();
+    var store_opt: ?provider_config_store.Store = provider_config_store.Store.initHome(a, root) catch null;
+    defer if (store_opt) |*store| store.deinit();
+    if (store_opt) |*store| host.adoptDurableState(store);
+    for (host.registry.profiles.items) |*profile| {
+        if (providerSignInStored(allocator, root, profile)) return true;
+        if (provider_api_key_store.load(allocator, root, profile.id) catch null) |k| {
+            var stored = k;
+            stored.deinit();
+            return true;
+        }
+    }
+    if (state_env_mod.exists(root)) {
+        const text: ?[]u8 = if (store_opt) |*store| (store.readText() catch null) else null;
+        defer if (text) |bytes| a.free(bytes);
+        var document: ?provider_config_doc.Document = if (store_opt) |*store| (store.load() catch null) else null;
+        defer if (document) |*doc| doc.deinit();
+        const allowlist = state_env_mod.allowlistFrom(
+            a,
+            host.registry.profiles.items,
+            if (document) |*doc| doc else null,
+            text,
+        ) catch state_env_mod.Allowlist{};
+        var loaded = state_env_mod.load(allocator, root, allowlist) catch return false;
+        defer loaded.deinit();
+        if (loaded.key_providers.len > 0) return true;
+        for (allowlist.others) |other| {
+            if (loaded.get(other) != null) return true;
+        }
+    }
+    return false;
 }
 
 /// Set once the configuration warning has been shown.
@@ -426,9 +477,7 @@ fn probeKey(arena: std.mem.Allocator, root: []const u8, request: keys.Request) ?
 }
 
 fn shellKey(arena: std.mem.Allocator, name: []const u8) ?keys.Probe {
-    const raw = std.c.getenv(arena.dupeZ(u8, name) catch return null) orelse return null;
-    const value = std.mem.span(raw);
-    if (value.len == 0) return null;
+    const value = (@import("metacodes-internal").platform.paths.envOwnedZ(arena, name) catch return null) orelse return null;
     return .{ .variable = .{ .source = .{ .name = name, .local = false }, .secret = value } };
 }
 
@@ -533,6 +582,9 @@ pub fn resolveProfileCredential(
     };
     defer if (stored_key) |*key| key.deinit();
 
+    var process_env = credential_mod.ProcessEnv.init(allocator);
+    defer process_env.deinit();
+
     var reference_buffer: [provider_ids_local.MAX_SLUG_LEN]u8 = undefined;
     const resolved = credential_mod.resolve(.{
         .provider_id = profile.id,
@@ -540,7 +592,7 @@ pub fn resolveProfileCredential(
         .env_aliases = profile.env_aliases,
         .cli_api_key = config.api_key,
         .stored_api_key = if (stored_key) |*key| key.entry() else null,
-        .env = credential_mod.EnvLookup.process(),
+        .env = process_env.lookup(),
         // `<state root>/.env` (#486), below the process environment.
         .env_fallback = config.credential_env_fallback orelse credential_mod.EnvLookup.empty(),
     }, &reference_buffer) catch |err| {
@@ -571,7 +623,7 @@ pub fn resolveProfileCredential(
         .stored => .saved_key,
         // The process environment wins over `.env` (#486): an alias it does
         // not set came from the file.
-        .env => if (resolved.alias_used) |name| (if (credential_mod.EnvLookup.process().get(name) != null) .environment else .local_config) else .unknown,
+        .env => if (resolved.alias_used) |name| (if (paths.envIsSet(name)) .environment else .local_config) else .unknown,
         .interactive, .unknown => .unknown,
     };
     return .{ .secret = try allocator.dupe(u8, resolved.secret), .origin = origin };
@@ -585,6 +637,8 @@ pub fn storedKeyRegion(
     var stored_key = (provider_api_key_store.load(allocator, config.state_root, profile.id) catch return null) orelse return null;
     defer stored_key.deinit();
     const region = profile.keyRegion(stored_key.page) orelse return null;
+    var process_env = provider_credential.ProcessEnv.init(allocator);
+    defer process_env.deinit();
     var reference_buffer: [provider_ids.MAX_SLUG_LEN]u8 = undefined;
     const resolved = provider_credential.resolve(.{
         .provider_id = profile.id,
@@ -592,7 +646,7 @@ pub fn storedKeyRegion(
         .env_aliases = profile.env_aliases,
         .cli_api_key = config.api_key,
         .stored_api_key = stored_key.entry(),
-        .env = provider_credential.EnvLookup.process(),
+        .env = process_env.lookup(),
         .env_fallback = config.credential_env_fallback orelse provider_credential.EnvLookup.empty(),
     }, &reference_buffer) catch return null;
     return if (resolved.ref.source == .stored) region else null;
@@ -650,4 +704,65 @@ fn printProviderCredentialHelp(
             std.debug.print("No token value was printed.\n", .{});
         },
     }
+}
+
+test "countTools ignores a tools document nested 300 levels deep" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "{\"tools\":[{\"name\":\"t\"}],\"x\":", 300, "}");
+    try std.testing.expectEqual(@as(usize, 0), countTools(arena, deep));
+}
+
+test "hasUsableSignIn detects auth.json, oauth, keys, and .env without reading empty files as signed in" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const cwd = std.Io.Dir.cwd();
+
+    try std.testing.expect(!hasUsableSignIn(a, ""));
+    try std.testing.expect(!hasUsableSignIn(a, root));
+
+    const auth_path = try std.fs.path.join(a, &.{ root, "auth.json" });
+    try cwd.writeFile(io, .{ .sub_path = auth_path, .data = "{}" });
+    if (@import("builtin").os.tag != .windows) _ = pfs.chmod((try a.dupeZ(u8, auth_path)).ptr, 0o600);
+    try std.testing.expect(!hasUsableSignIn(a, root));
+
+    try cwd.writeFile(io, .{ .sub_path = auth_path, .data = "{\"api_key\":\"sk-test-123\"}" });
+    if (@import("builtin").os.tag != .windows) _ = pfs.chmod((try a.dupeZ(u8, auth_path)).ptr, 0o600);
+    try std.testing.expect(hasUsableSignIn(a, root));
+    try cwd.deleteFile(io, auth_path);
+
+    const oauth_dir = try std.fs.path.join(a, &.{ root, "oauth" });
+    try cwd.createDirPath(io, oauth_dir);
+    const metask_oauth = try std.fs.path.join(a, &.{ oauth_dir, "metask.json" });
+    try cwd.writeFile(io, .{
+        .sub_path = metask_oauth,
+        .data = "{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\",\"expires_at\":2000000000,\"token_type\":\"Bearer\"}",
+    });
+    if (@import("builtin").os.tag != .windows) _ = pfs.chmod((try a.dupeZ(u8, metask_oauth)).ptr, 0o600);
+    try std.testing.expect(hasUsableSignIn(a, root));
+    try cwd.deleteFile(io, metask_oauth);
+
+    const keys_dir = try std.fs.path.join(a, &.{ root, "keys" });
+    try cwd.createDirPath(io, keys_dir);
+    const or_key = try std.fs.path.join(a, &.{ keys_dir, "openrouter.json" });
+    try cwd.writeFile(io, .{
+        .sub_path = or_key,
+        .data = "{\"schema_version\":1,\"kind\":\"api_key\",\"key\":\"sk-or-test\"}",
+    });
+    if (@import("builtin").os.tag != .windows) _ = pfs.chmod((try a.dupeZ(u8, or_key)).ptr, 0o600);
+    try std.testing.expect(hasUsableSignIn(a, root));
+    try cwd.deleteFile(io, or_key);
+
+    const env_path = try std.fs.path.join(a, &.{ root, ".env" });
+    try cwd.writeFile(io, .{ .sub_path = env_path, .data = "# comment only\n" });
+    try std.testing.expect(!hasUsableSignIn(a, root));
+    try cwd.writeFile(io, .{ .sub_path = env_path, .data = "OPENAI_API_KEY=sk-test\n" });
+    try std.testing.expect(hasUsableSignIn(a, root));
 }

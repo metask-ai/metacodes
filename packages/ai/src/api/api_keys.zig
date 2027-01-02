@@ -177,11 +177,14 @@ pub fn bearerFor(login_token: ?[]const u8, api_key: []const u8, endpoint_named: 
 
 /// Whether `METACODE_API_KEYS_URL` names the endpoint.
 pub fn endpointNamed() bool {
-    return std.c.getenv(API_KEYS_URL_ENV) != null;
+    return platform.paths.envIsPresent(API_KEYS_URL_ENV);
 }
 
 pub fn endpointForMessagesUrl(allocator: std.mem.Allocator, messages_url: []const u8) ![]u8 {
-    if (std.c.getenv(API_KEYS_URL_ENV)) |u| return allocator.dupe(u8, std.mem.span(u));
+    if (try platform.paths.envUtf8(allocator, API_KEYS_URL_ENV)) |u| {
+        defer allocator.free(u);
+        return allocator.dupe(u8, u);
+    }
     const suffix = "/v1/messages";
     if (!std.mem.endsWith(u8, messages_url, suffix)) return error.UnexpectedUrl;
     const base = messages_url[0 .. messages_url.len - suffix.len];

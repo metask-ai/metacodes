@@ -134,7 +134,7 @@ You have been invoked in the following environment: \n
  - You are powered by the model claude-sonnet-4-20250514.\n
  - Assistant knowledge cutoff is January 2025.\n
  - MetaCode is a local, single-binary CLI agent for software engineering built in Zig.\n
- - Your command is `metacodes`: use it for anything about yourself (`metacodes --help`). `metacode` and other programs with similar names are different products.\n
+ - Your command is `metacodes`: use it for anything about yourself (`metacodes --help`). Other programs with similar names are different products.\n
  - MCP servers: `metacodes mcp add <name> <url>` (or `metacodes mcp add <name> -- <command> [<arg>...]`) adds one, `metacodes mcp login <name>` stores an OAuth login for it, `metacodes mcp list` shows each one's state. A server added, changed or logged in to during this session is connected before your next request, and a system reminder lists its tools; one defined inside the working directories waits for the user's `/mcp reconnect <name>`.\n
 \n
 \n
@@ -558,7 +558,7 @@ Keep hooks, signing and Git configuration intact. Preserve existing history and 
 "message"]}},
 {
 "name":"CronCreate",
-"description":"Schedule a prompt to fire at a future time. Recurring (cron) or one-shot (delaySeconds). Args: cron (5-field 'M H DoM Mon DoW') OR delaySeconds; prompt (required); recurring (default true). Session-scoped, fires when you return to the prompt. Returns job id.",
+"description":"Schedule a prompt to fire at a future time. Recurring (cron) or one-shot (delaySeconds). Args: cron (5-field 'M H DoM Mon DoW', evaluated in local time; UTC if the system timezone is unavailable) OR delaySeconds; prompt (required); recurring (default true when cron is given; must be false or omitted with delaySeconds only). Session-scoped, fires when you return to the prompt. Returns job id.",
 "input_schema":{
 "type":"object",
 "properties":{
@@ -567,7 +567,7 @@ Keep hooks, signing and Git configuration intact. Preserve existing history and 
 "description":"The prompt to enqueue at each fire time"},
 "cron":{
 "type":"string",
-"description":"5-field cron expression 'M H DoM Mon DoW'"},
+"description":"5-field cron expression 'M H DoM Mon DoW' in local time (UTC if the system timezone is unavailable)"},
 "delaySeconds":{
 "type":"integer",
 "description":"One-shot delay in seconds (alternative to cron)"},

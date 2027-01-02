@@ -24,6 +24,7 @@ from scripts.eval.memory_agent_runtime import (
     run_memory_agent_schedule,
 )
 from scripts.eval.memory_benchmark import file_sha256
+from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer
 from scripts.eval.memory_budget_journal import (
     BudgetAuthority,
     BudgetJournal,
@@ -88,7 +89,7 @@ class _AuthorizationObservingServer:
             def log_message(self, _format, *_args):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = BoundedThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
     @property

@@ -5,7 +5,7 @@ use std::time::Duration;
 use common::*;
 
 fn first_frame(answers: Answers) -> Duration {
-    let program = std::env::var("TUI_RS_MEASURE_BIN").unwrap_or_else(|_| BIN.to_string());
+    let program = std::env::var("TUI_RS_MEASURE_BIN").unwrap_or_else(|_| bin().to_string());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("demo.script");
     std::fs::write(&path, "user hi\n").unwrap();

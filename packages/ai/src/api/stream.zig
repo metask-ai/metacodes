@@ -2700,7 +2700,7 @@ test "renderWebSearchResults: empty array → 不打噪音(回归:旧版误显�
 }
 
 test "EventIterator: 真后端形态(空数组 + 占位 query)不打噪音" {
-    // 复刻 napi.metask-ai.com 真实响应:server_tool_use query 占位 "web search",
+    // 复刻 Metask 网关的真实响应:server_tool_use query 占位 "web search",
     // web_search_tool_result content:[]。旧版会吐 [Web search: "web search"] + [Web search: 0 results]
     // 这两行噪音。修复后:搜索标记不含 query 字面、空结果不打 "0 results"。
     const sse =

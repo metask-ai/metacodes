@@ -9,7 +9,7 @@ const std = @import("std");
 const cc = @import("metacodes-core");
 
 const MODEL = "glm-5.2";
-const PROVIDER_IDENTITY = "napi.metask-ai.com/anthropic-protocol/rule-author";
+const PROVIDER_IDENTITY = "www.metask-ai.com/anthropic-protocol/rule-author";
 const CAPS = cc.rule_author.CallCaps{
     .max_cost_microusd = 200_000,
     .max_input_tokens = 32_000,

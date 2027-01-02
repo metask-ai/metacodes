@@ -874,7 +874,7 @@ test "L2 #446 SessionHost suspend mode: a question asked beside other calls; acr
     for ([_][]const u8{ "tu_q", "tu_w", "tu_r", "Read did not run" }) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, resumed, needle) != null);
     }
-    try std.testing.expect(std.mem.indexOf(u8, resumed, "tool_use had no result") == null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed, "No result was recorded for this tool call.") == null);
     // So does the transcript: one result for each call.
     const transcript = try readFileIn(a, dir, "transcript.jsonl");
     defer a.free(transcript);

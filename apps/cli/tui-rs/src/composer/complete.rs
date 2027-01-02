@@ -16,9 +16,30 @@ pub enum Args {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Desc {
+    Key(&'static str),
+    Raw(&'static str),
+}
+
+impl Desc {
+    pub fn shown(self) -> &'static str {
+        match self {
+            Self::Key(english) => crate::l10n::here(english),
+            Self::Raw(text) => text,
+        }
+    }
+
+    pub const fn english(self) -> &'static str {
+        match self {
+            Self::Key(s) | Self::Raw(s) => s,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlashCmd {
     pub name: &'static str,
-    pub desc: &'static str,
+    pub desc: Desc,
     pub hint: &'static str,
     pub args: Args,
     pub hidden: bool,

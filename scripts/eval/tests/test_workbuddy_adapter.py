@@ -5551,7 +5551,8 @@ def _scripted_turn(number, tool_round_input_tokens):
 @contextlib.contextmanager
 def _scripted_provider(tool_round_input_tokens):
     import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
+    from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer
 
     bodies = []
     lock = threading.Lock()
@@ -5575,7 +5576,7 @@ def _scripted_provider(tool_round_input_tokens):
         def log_message(self, *_args):
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = BoundedThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
     thread.daemon = True
     thread.start()

@@ -2,6 +2,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEvent;
 use crossterm::event::MouseEventKind;
@@ -101,6 +103,21 @@ fn wheel_hits_model_picker(state: &UiState, row: u16) -> bool {
     row >= dialog.y && row < dialog.y.saturating_add(dialog.height)
 }
 
+fn wheel_hits_resume_picker(state: &UiState, row: u16) -> bool {
+    if state.resume_picker.is_none()
+        || state.dialog.is_some()
+        || state.help_dialog.is_some()
+        || state.login_dialog.is_some()
+        || state.metask_kept.is_some()
+        || state.metask_dialog.is_some()
+        || state.skills_dialog.is_some()
+    {
+        return false;
+    }
+    let dialog = crate::view::layout(state).dialog;
+    row >= dialog.y && row < dialog.y.saturating_add(dialog.height)
+}
+
 pub fn mouse(state: &mut UiState, ev: MouseEvent) -> Vec<Effect> {
     if !state.mouse {
         return Vec::new();
@@ -143,6 +160,23 @@ pub fn mouse(state: &mut UiState, ev: MouseEvent) -> Vec<Effect> {
             picker.wheel(down);
         }
         return vec![Effect::Redraw];
+    }
+    if matches!(
+        ev.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    ) && wheel_hits_resume_picker(state, ev.row)
+    {
+        let code = if ev.kind == MouseEventKind::ScrollDown {
+            KeyCode::Down
+        } else {
+            KeyCode::Up
+        };
+        let cleared = state.clear_kept_selection();
+        let fx = super::sessions::key(state, KeyEvent::from(code));
+        if fx.is_empty() && cleared {
+            return vec![Effect::Redraw];
+        }
+        return fx;
     }
     if matches!(
         ev.kind,

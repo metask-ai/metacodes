@@ -6,6 +6,7 @@ use super::theme;
 use crate::app::AgentJob;
 use crate::app::TaskRow;
 use crate::app::UiState;
+use crate::l10n;
 use crate::text::truncate_to_width;
 
 pub const MAX_AGENTS_SHOWN: usize = 3;
@@ -32,10 +33,6 @@ pub fn lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     out
 }
 
-fn plural(n: u64) -> &'static str {
-    if n == 1 { "" } else { "s" }
-}
-
 pub fn format_tokens(n: u64) -> String {
     if n < 1000 {
         n.to_string()
@@ -52,19 +49,15 @@ pub fn agent_tree(state: &UiState) -> Vec<Line<'static>> {
     let running: Vec<&AgentJob> = jobs.iter().filter(|j| j.running()).collect();
     let mut out = Vec::new();
     let title = if running.is_empty() {
-        format!(
-            "{} subagent{} finished",
-            jobs.len(),
-            plural(jobs.len() as u64)
-        )
+        l10n::agent_finished(jobs.len() as u64)
     } else {
         let kind = &running[0].agent_type;
         let same = running.iter().all(|j| &j.agent_type == kind);
         let n = running.len() as u64;
         if same && !kind.is_empty() {
-            format!("Running {n} {kind} agent{}…", plural(n))
+            l10n::agent_running_kind(n, kind)
         } else {
-            format!("Running {n} agent{}…", plural(n))
+            l10n::agent_running(n)
         }
     };
     out.push(Line::from(vec![
@@ -80,7 +73,7 @@ pub fn agent_tree(state: &UiState) -> Vec<Line<'static>> {
         out.push(Line::from(vec![
             Span::raw("   "),
             Span::styled(
-                format!("… +{} more", jobs.len() - MAX_AGENTS_SHOWN),
+                l10n::agent_more(&(jobs.len() - MAX_AGENTS_SHOWN)),
                 theme::dim(),
             ),
         ]));
@@ -97,14 +90,14 @@ fn job_lines(job: &AgentJob, last: bool) -> [Line<'static>; 2] {
         _ => Style::default(),
     };
     let calls = job.tool_calls as u64;
-    let mut meta = format!(" · {calls} tool use{}", plural(calls));
+    let mut meta = l10n::agent_tool_uses(calls);
     if calls > 0 && job.tokens > 0 {
-        meta.push_str(&format!(" · {} tokens", format_tokens(job.tokens)));
+        meta.push_str(&l10n::agent_tokens(&format_tokens(job.tokens)));
     }
     let action = if job.running() {
-        "Initializing…"
+        l10n::agent_working()
     } else {
-        "Done"
+        l10n::agent_done()
     };
     [
         Line::from(vec![
@@ -206,7 +199,7 @@ pub fn task_list(state: &UiState, width: u16, max_lines: usize) -> Vec<Line<'sta
     if visible > rows.len() && out.len() < max_lines {
         out.push(Line::from(vec![
             Span::raw("  "),
-            Span::styled(format!("… +{} more", visible - rows.len()), theme::dim()),
+            Span::styled(l10n::agent_more(&(visible - rows.len())), theme::dim()),
         ]));
     }
     out

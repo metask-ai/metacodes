@@ -60,6 +60,7 @@ var g_stderr_enabled: bool = true;
 /// 16-hex-char 字符串，格式 {seed16:x}{seq8:x}，seed 取 clock_gettime 低 32 位。
 var g_reqid_seed: u32 = 0;
 var g_reqid_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+var g_log_spec_buf: [512]u8 = undefined;
 
 fn lock() void {
     _ = g_mutex.lock();
@@ -91,9 +92,9 @@ pub fn initFromEnv() void {
 fn initFromEnvLocked() void {
     g_initialized = true;
 
-    if (std.c.getenv("METACODES_LOG")) |env_c| {
-        const spec = std.mem.span(env_c);
-        parseLogSpec(spec) catch {};
+    switch (platform_paths.envRaw("METACODES_LOG", &g_log_spec_buf)) {
+        .value => |spec| parseLogSpec(spec) catch {},
+        .unset, .empty, .too_long => {},
     }
 
     var log_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;

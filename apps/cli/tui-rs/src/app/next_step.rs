@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::l10n;
+
 pub const METASK_SITE_URL: &str = "https://www.metask-ai.com";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -51,18 +53,18 @@ pub fn situation(category: &str, code: Option<&str>) -> Option<Situation> {
 
 pub fn wait_text(seconds: u64) -> String {
     if seconds < 60 {
-        return "in under a minute".to_string();
+        return l10n::advice_under_a_minute().to_string();
     }
     let minutes = seconds / 60 + u64::from(!seconds.is_multiple_of(60));
     if minutes < 60 {
-        return format!("in about {minutes} min");
+        return l10n::advice_minutes(&minutes);
     }
     let hours = minutes / 60;
     let rest = minutes % 60;
     if rest == 0 {
-        format!("in about {hours} h")
+        l10n::advice_hours(&hours)
     } else {
-        format!("in about {hours} h {rest} min")
+        l10n::advice_hours_minutes(&hours, &rest)
     }
 }
 
@@ -127,15 +129,9 @@ fn route_name(route: &Route) -> &str {
 fn key_rejected(route: &Route, env_path: &str) -> String {
     let name = &route.name;
     match &route.key_variable {
-        None => {
-            format!("{name} rejected the API key. Check the key configured for it, then restart.")
-        }
-        Some(variable) if env_path.is_empty() => {
-            format!("{name} rejected the API key. Check {variable} in your shell, then restart.")
-        }
-        Some(variable) => format!(
-            "{name} rejected the API key. Check {variable} in {env_path} or your shell, then restart."
-        ),
+        None => l10n::advice_key_rejected(name),
+        Some(variable) if env_path.is_empty() => l10n::advice_key_rejected_shell(name, variable),
+        Some(variable) => l10n::advice_key_rejected_file(name, variable, &env_path),
     }
 }
 
@@ -151,9 +147,7 @@ pub fn render(
     match which {
         Situation::CredentialRejected => {
             if route.metask {
-                return Some(
-                    "Your Metask sign-in is no longer valid. Sign in again: /login".to_string(),
-                );
+                return Some(l10n::advice_metask_signed_out().to_string());
             }
             let Some(id) = &route.sign_in else {
                 return Some(key_rejected(route, env_path));
@@ -162,51 +156,32 @@ pub fn render(
                 if category == "permission" {
                     return None;
                 }
-                return Some(format!(
-                    "{} no longer accepts this key. Sign in again: /login {id}",
-                    route.name
-                ));
+                return Some(l10n::advice_key_expired(&route.name, id));
             }
-            Some(format!(
-                "Your {} sign-in is no longer valid. Sign in again: /login {id}",
-                route.name
-            ))
+            Some(l10n::advice_signed_out(&route.name, id))
         }
         Situation::UsageLimit => {
             let name = route_name(route);
             Some(match retry_after_ms {
-                None => format!(
-                    "{name} reports the plan's usage limit is reached. Wait for it to reset, or switch provider: {switch_provider}"
-                ),
-                Some(ms) => format!(
-                    "{name} reports the plan's usage limit is reached; it resets {}. Wait until then, or switch provider: {switch_provider}",
-                    wait_text(ms / 1000)
-                ),
+                None => l10n::advice_usage_limit(&name, &switch_provider),
+                Some(ms) => {
+                    l10n::advice_usage_limit_until(&name, &wait_text(ms / 1000), &switch_provider)
+                }
             })
         }
-        Situation::PlanExcludes => Some(format!(
-            "{} reports that the plan does not include it. Switch provider: {switch_provider}",
-            route_name(route)
+        Situation::PlanExcludes => Some(l10n::advice_not_in_plan(
+            &route_name(route),
+            &switch_provider,
         )),
         Situation::BalanceExhausted => Some(if route.metask {
-            format!(
-                "Your Metask balance has run out. Top up your Metask account, or switch provider: {switch_provider}"
-            )
+            l10n::advice_metask_no_balance(&switch_provider)
         } else {
-            format!(
-                "{0} reports no balance or quota left. Top up with {0}, or switch provider: {switch_provider}",
-                route.name
-            )
+            l10n::advice_no_balance(&route.name, &switch_provider)
         }),
         Situation::AccountSuspended => Some(if route.metask {
-            format!(
-                "Your Metask account is suspended. See to it at {METASK_SITE_URL}, or switch provider: {switch_provider}"
-            )
+            l10n::advice_metask_suspended(&METASK_SITE_URL, &switch_provider)
         } else {
-            format!(
-                "{0} reports the account is suspended. See to it with {0}, or switch provider: {switch_provider}",
-                route.name
-            )
+            l10n::advice_suspended(&route.name, &switch_provider)
         }),
     }
 }

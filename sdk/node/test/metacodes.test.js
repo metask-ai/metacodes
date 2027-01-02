@@ -5,6 +5,7 @@
 
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { createHash, randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -12,6 +13,7 @@ const test = require('node:test');
 
 const metacodes = require('..');
 const { startMockProvider } = require('./mock_provider');
+const { mcpFixture } = require('./mock_mcp');
 
 const addon = path.join(__dirname, '..', 'prebuilds', `${process.platform}-${process.arch}`, 'metacodes.node');
 const available = fs.existsSync(addon) && metacodes.candidateLibraryPaths().some((candidate) => fs.existsSync(candidate));
@@ -132,6 +134,250 @@ test('state initialization preserves Goal usage and a rejected import leaves the
   assert.equal(updated.tokens_used, 10 + result.usage.input_tokens + result.usage.output_tokens - result.usage.cache_read_input_tokens);
   assert.ok(updated.time_used_ms >= 42);
   assert.equal(provider.requests.length, 1);
+});
+
+function writeSkill(root, name, content, source = '.agents') {
+  const directory = path.join(root, source, 'skills', name);
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, 'SKILL.md'),
+    `---\nname: ${name}\ndescription: Test ${name}\narguments: [target]\n---\n${content} $target\n`);
+}
+
+function coreError(code) {
+  return (error) => error instanceof metacodes.AgentCoreError && error.code === code;
+}
+
+test('a Skill Run uses the granted snapshot until an idle rebind replaces it', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'reviewed'], ['text', 'updated'], ['text', 'restored']]);
+  const root = workspace(t);
+  writeSkill(root, 'review', 'FIRST_REVIEW');
+  writeSkill(root, 'deploy', 'NEVER_DEPLOY');
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const query = { workspaceRoot: root, workspaceHome: root };
+  const { catalog, descriptor } = await runtime.resolveWorkspaceSkillCatalog(query);
+  assert.equal(descriptor.schema, 'metask.skill-catalog/v1');
+  assert.equal(descriptor.health, 'healthy');
+  assert.equal(descriptor.skills.length, 2);
+  const invocation = (menu, name) => ({
+    skillId: menu.skills.find((skill) => skill.invocation_name === name).skill_id,
+    catalogRevision: menu.catalog_revision,
+    argumentsJson: JSON.stringify({ values: ['main.zig'] }),
+  });
+  const review = invocation(descriptor, 'review');
+  const deploy = invocation(descriptor, 'deploy');
+  const policy = { grantedSkillIds: [review.skillId], grantedSkillStates: ['user_invocable_only'] };
+  const options = { apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root, workspaceHome: root };
+  assert.throws(() => runtime.session('mock-model', { ...options, skillCatalog: catalog }), coreError('INVALID_ARGUMENT'));
+  assert.throws(() => runtime.session('mock-model', { ...options, skillPolicy: policy }), coreError('INVALID_ARGUMENT'));
+  const session = runtime.session('mock-model', { ...options, skillCatalog: catalog, skillPolicy: policy });
+  runtime.releaseSkillCatalog(catalog);
+  assert.throws(() => runtime.releaseSkillCatalog(catalog), coreError('INVALID_STATE'));
+  assert.throws(() => session.bindSkillPolicy(policy, catalog), coreError('INVALID_STATE'));
+  await assert.rejects(session.runSkill(deploy, { runId: 7n }), coreError('SKILL_POLICY_VIOLATION'));
+  await assert.rejects(session.runSkill({ ...review, argumentsJson: '{' }, { runId: 7n }), coreError('INVALID_SKILL_ARGUMENTS'));
+  assert.equal(provider.requests.length, 0);
+  const first = await session.runSkill(review, {
+    runId: 7n, contextBlocks: [{ label: 'branch', text: 'feature-17' }], requestGate: () => true,
+  });
+  assert.equal(first.runId, 7n);
+  assert.equal(first.text, 'reviewed');
+  const request = JSON.stringify(provider.requests[0].messages);
+  assert.match(request, /FIRST_REVIEW main\.zig/);
+  assert.match(request, /feature-17/);
+  assert.doesNotMatch(request, /NEVER_DEPLOY/);
+  assert.ok(!provider.requests[0].tools?.some((tool) => tool.name === 'Skill'));
+  session.bindSkillPolicy({ ...policy, grantedSkillStates: ['off'] });
+  await assert.rejects(session.runSkill(review, { runId: 8n }), coreError('SKILL_POLICY_VIOLATION'));
+  session.bindSkillPolicy({ grantedSkillIds: [review.skillId] });
+  writeSkill(root, 'review', 'SECOND_REVIEW');
+  const next = await runtime.resolveWorkspaceSkillCatalog(query);
+  const updated = invocation(next.descriptor, 'review');
+  assert.notEqual(review.catalogRevision, updated.catalogRevision);
+  assert.notEqual(review.skillId, updated.skillId);
+  assert.throws(() => session.bindSkillPolicy(policy, next.catalog), coreError('INVALID_ARGUMENT'));
+  await assert.rejects(session.runSkill(updated, { runId: 8n }), coreError('STALE_CATALOG'));
+  assert.equal(provider.requests.length, 1);
+  const skillPolicy = { grantedSkillIds: [updated.skillId], grantedSkillStates: ['name_only'] };
+  session.bindSkillPolicy(skillPolicy, next.catalog);
+  runtime.releaseSkillCatalog(next.catalog);
+  assert.equal((await session.runSkill(updated, { runId: 8n })).text, 'updated');
+  assert.match(JSON.stringify(provider.requests[1].messages.at(-1)), /SECOND_REVIEW main\.zig/);
+  const listing = provider.requests[1].tools.find((tool) => tool.name === 'Skill').description;
+  assert.match(listing, /review/);
+  assert.doesNotMatch(listing, /Test review/);
+  const checkpoint = session.exportCheckpoint().data;
+  session.close();
+  const restoredCatalog = await runtime.resolveWorkspaceSkillCatalog(query);
+  const restored = runtime.restoreSession({
+    ...options, checkpoint, skillCatalog: restoredCatalog.catalog, skillPolicy: { ...skillPolicy, grantedSkillStates: ['off'] },
+  });
+  runtime.releaseSkillCatalog(restoredCatalog.catalog);
+  assert.equal(restored.restoreReport.skill.disposition, 'narrowed');
+  await assert.rejects(restored.runSkill(updated), coreError('SKILL_POLICY_VIOLATION'));
+  restored.bindSkillPolicy({ ...skillPolicy, grantedSkillStates: ['on'] });
+  assert.equal((await restored.runSkill(updated)).text, 'restored');
+  assert.match(JSON.stringify(provider.requests[2].messages.at(-1)), /SECOND_REVIEW main\.zig/);
+  assert.match(provider.requests[2].tools.find((tool) => tool.name === 'Skill').description, /Test review/);
+});
+
+test('catalog queries carry source priorities, namespace and epoch and keep the Runtime busy', { skip }, async (t) => {
+  const root = workspace(t);
+  const home = workspace(t);
+  writeSkill(root, 'review', 'WORKSPACE');
+  writeSkill(home, 'notes', 'HOME');
+  writeSkill(root, 'review', 'EXTRA', '.extra');
+  writeSkill(home, 'notes', 'LOWER_PRIORITY', '.extra');
+  writeSkill(home, 'notes', 'NAMESPACED', '.more');
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const source = { scope: 'workspace', root: path.join(root, '.extra', 'skills'), sourceInstanceId: 'extra', priority: -1 };
+  const query = {
+    workspaceRoot: root, workspaceHome: home, workspaceEpoch: 'one',
+    defaultUserSourcePriority: 2147483647, defaultWorkspaceSourcePriority: -2147483648,
+    additionalSources: [source, {
+      scope: 'user', root: path.join(home, '.extra', 'skills'), sourceInstanceId: 'extra.home', priority: 1,
+    }, {
+      scope: 'user', root: path.join(home, '.more', 'skills'), sourceInstanceId: 'more', skillNamespace: 'plugin',
+    }],
+  };
+  const pending = runtime.resolveWorkspaceSkillCatalog(query);
+  assert.throws(() => runtime.close(), { code: 'BUSY' });
+  const { catalog, descriptor } = await pending;
+  const entry = (name) => descriptor.skills.find((skill) => skill.invocation_name === name);
+  assert.equal(entry('review').source.source_instance_id, 'extra');
+  assert.equal(entry('plugin:notes').source.source_scope, 'user');
+  assert.equal(entry('notes').source.source_instance_id, 'agents.user.default');
+  const second = await runtime.resolveWorkspaceSkillCatalog({ ...query, workspaceEpoch: 'two' });
+  assert.notEqual(second.descriptor.catalog_revision, descriptor.catalog_revision);
+  await assert.rejects(runtime.resolveWorkspaceSkillCatalog({
+    ...query, additionalSources: [{ ...source, skillNamespace: 'bad:name' }],
+  }), coreError('INVALID_ARGUMENT'));
+  await assert.rejects(runtime.resolveWorkspaceSkillCatalog({ ...query, workspaceRoot: 42 }), TypeError);
+  await assert.rejects(runtime.resolveWorkspaceSkillCatalog({ ...query, defaultUserSourcePriority: 2147483648 }), RangeError);
+  assert.throws(() => runtime.releaseSkillCatalog({}), TypeError);
+  const other = new metacodes.Runtime({ tools: [] });
+  t.after(() => other.close());
+  assert.throws(() => other.releaseSkillCatalog(catalog), TypeError);
+  runtime.close();
+  assert.throws(() => other.releaseSkillCatalog(catalog), coreError('INVALID_STATE'));
+  assert.throws(() => other.releaseSkillCatalog(second.catalog), coreError('INVALID_STATE'));
+});
+
+test('a Skill policy needs one state per grant and can deny all Skills', { skip }, async (t) => {
+  const root = workspace(t);
+  const provider = await withProvider(t, [['text', 'allowed']]);
+  writeSkill(root, 'notes', 'NOTES');
+  const { runtime, session } = open(t, { tools: [] }, provider, root, { workspaceHome: root });
+  const { catalog, descriptor } = await runtime.resolveWorkspaceSkillCatalog({ workspaceRoot: root, workspaceHome: root });
+  const input = { skillId: descriptor.skills[0].skill_id, catalogRevision: descriptor.catalog_revision };
+  const policy = { grantedSkillIds: [input.skillId] };
+  assert.throws(() => session.bindSkillPolicy(policy), coreError('INVALID_STATE'));
+  assert.throws(() => session.bindSkillPolicy({ ...policy, grantedSkillStates: [] }, catalog), TypeError);
+  assert.throws(() => session.bindSkillPolicy({ grantedSkillIds: [null] }, catalog), TypeError);
+  assert.throws(() => session.bindSkillPolicy({ ...policy, grantedSkillStates: [0] }, catalog), TypeError);
+  assert.throws(() => session.bindSkillPolicy(policy, {}), TypeError);
+  await assert.rejects(session.runSkill({ ...input, argumentsJson: [] }), TypeError);
+  await assert.rejects(session.runSkill(input, null), TypeError);
+  session.bindSkillPolicy({ grantedSkillIds: [] }, catalog);
+  runtime.releaseSkillCatalog(catalog);
+  await assert.rejects(session.runSkill(input), coreError('SKILL_POLICY_VIOLATION'));
+  session.bindSkillPolicy(policy);
+  assert.equal((await session.runSkill(input)).text, 'allowed');
+  assert.equal(provider.requests.length, 1);
+});
+
+test('Goal continuations charge usage, preserve exact budgets and resume after a checkpoint', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'first step'], ['text', 'second step']]);
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools: [] }, provider, root);
+  assert.deepEqual(session.getGoal(), { goal: null });
+  await assert.rejects(session.continueGoal('continue'), TypeError);
+  await assert.rejects(session.continueGoal({ runId: 41n }), coreError('GOAL_CONFLICT'));
+  assert.throws(() => session.updateGoal({ objective: 'missing' }), coreError('GOAL_CONFLICT'));
+  const budget = 9007199254740993n;
+  session.setGoal({ objective: '  Ship <v1>  ', tokenBudget: budget });
+  const initial = session.getGoal().goal;
+  assert.equal(initial.status, 'active');
+  assert.equal(initial.objective, 'Ship <v1>');
+  assert.equal(initial.token_budget, Number(budget));
+  assert.equal(initial.tokens_used, 0);
+  const events = [];
+  const running = session.continueGoal({
+    runId: 41n, contextBlocks: [{ label: 'plan', text: 'PLAN_MARKER' }], onEvent: (event) => events.push(event),
+  });
+  assert.throws(() => session.getGoal(), coreError('BUSY'));
+  assert.throws(() => session.setGoal({ objective: 'replace' }), coreError('BUSY'));
+  assert.throws(() => session.updateGoal({ action: 'pause' }), coreError('BUSY'));
+  assert.throws(() => session.clearGoal(), coreError('BUSY'));
+  assert.throws(() => session.bindSkillPolicy({ grantedSkillIds: [] }), coreError('BUSY'));
+  const result = await running;
+  assert.equal(result.text, 'first step');
+  assert.equal(result.runId, 41n);
+  const request = JSON.stringify(provider.requests[0].messages);
+  assert.match(request, /Ship &lt;v1&gt;/);
+  assert.match(request, /PLAN_MARKER/);
+  assert.ok(request.includes(String(budget)));
+  const charged = session.getGoal().goal;
+  assert.equal(charged.id, initial.id);
+  assert.equal(charged.tokens_used, result.usage.input_tokens + result.usage.output_tokens);
+  assert.ok(charged.tokens_used > 0);
+  assert.deepEqual(events.filter((event) => event.goal_updated).at(-1).goal_updated, charged);
+  session.updateGoal({ objective: 'Ship v2', tokenBudget: 500n, action: 'pause' });
+  const paused = session.getGoal().goal;
+  assert.equal(paused.objective, 'Ship v2');
+  assert.equal(paused.token_budget, 500);
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.tokens_used, charged.tokens_used);
+  await assert.rejects(session.continueGoal({ runId: 42n }), coreError('GOAL_CONFLICT'));
+  assert.equal(provider.requests.length, 1);
+  const checkpoint = session.exportCheckpoint().data;
+  session.close();
+  const restored = runtime.restoreSession({ checkpoint, apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root });
+  assert.deepEqual(restored.getGoal().goal, paused);
+  assert.throws(() => restored.updateGoal({ objective: 'discard', tokenBudget: 1n, action: 'activate' }),
+    coreError('GOAL_CONFLICT'));
+  assert.deepEqual(restored.getGoal().goal, paused);
+  restored.updateGoal({ tokenBudget: budget + 2n, action: 'activate' });
+  assert.equal(restored.getGoal().goal.status, 'active');
+  assert.equal((await restored.continueGoal({ runId: 42n, constraints: {} })).text, 'second step');
+  const next = JSON.stringify(provider.requests[1].messages.at(-1));
+  assert.match(next, /Ship v2/);
+  assert.ok(next.includes(String(budget + 2n)));
+  assert.ok(restored.getGoal().goal.tokens_used > charged.tokens_used);
+  restored.updateGoal({ tokenBudget: 0n, action: 'block' });
+  assert.equal(restored.getGoal().goal.token_budget, null);
+  assert.equal(restored.getGoal().goal.status, 'blocked');
+  restored.updateGoal({ action: 'complete' });
+  assert.equal(restored.getGoal().goal.status, 'complete');
+  restored.clearGoal();
+  assert.deepEqual(restored.getGoal(), { goal: null });
+  restored.clearGoal();
+  await assert.rejects(restored.continueGoal(), coreError('GOAL_CONFLICT'));
+  assert.equal(provider.requests.length, 2);
+});
+
+test('Goal input types and field presence preserve ownership of usage and status', { skip }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  assert.throws(() => session.setGoal({ objective: null }), TypeError);
+  assert.throws(() => session.setGoal({ objective: 'test', tokenBudget: 10 }), TypeError);
+  assert.throws(() => session.setGoal({ objective: 'test', tokenBudget: -1n }), RangeError);
+  assert.throws(() => session.setGoal({ objective: '   ' }), coreError('INVALID_ARGUMENT'));
+  session.setGoal({ objective: 'test' });
+  const original = session.getGoal();
+  assert.equal(original.goal.token_budget, null);
+  assert.throws(() => session.updateGoal({}), coreError('INVALID_ARGUMENT'));
+  assert.throws(() => session.updateGoal({ objective: '' }), coreError('INVALID_ARGUMENT'));
+  assert.throws(() => session.updateGoal({ tokenBudget: 2n ** 64n }), RangeError);
+  for (const request of [null, [], { tokenBudget: 0 }, { action: 1 }, { tokensUsed: 10n }, { status: 'paused' },
+    { objective: 'changed', tokens_used: 1 }, { timeUsedMs: 0n }]) {
+    assert.throws(() => session.updateGoal(request), TypeError);
+  }
+  assert.deepEqual(session.getGoal(), original);
+  session.setGoal({ objective: 'replacement', tokenBudget: 100n });
+  assert.notEqual(session.getGoal().goal.id, original.goal.id);
+  assert.equal(session.getGoal().goal.tokens_used, 0);
 });
 
 test('a text run returns the final answer, events and usage', { skip }, async (t) => {
@@ -425,10 +671,21 @@ test('Grep and Glob use the ripgrep beside the library before PATH', {
   assert.match(child.stdout, /# pass 1\b/);
 });
 
-test('unsupported workspace builtins are rejected', () => {
-  for (const name of ['CodeMap', 'FindSymbol']) {
-    assert.throws(() => new metacodes.Runtime({ tools: [name] }), /unknown built-in tools/);
-  }
+test('the session, workspace, KG and cron builtins reach the provider tool surface', { skip }, async (t) => {
+  const tools = [
+    'ReadArtifact', 'KgRemember', 'KgRecall', 'KgContext', 'ApplyPatch', 'NotebookEdit', 'Monitor',
+    'CodeMap', 'FindSymbol', 'TaskOutput', 'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup',
+    'FormalAuditTask', 'PushNotification',
+  ];
+  const provider = await withProvider(t, [['text', 'ready'], ['text', 'ready']]);
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools }, provider, root, { shell: 'unrestricted' });
+  await session.run('inspect tools');
+  assert.deepEqual(provider.requests[0].tools.map((tool) => tool.name).sort(), [...tools].sort());
+  const disabled = runtime.session('mock-model', { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root });
+  await disabled.run('inspect tools');
+  assert.deepEqual(provider.requests[1].tools.map((tool) => tool.name).sort(), tools.filter((name) => name !== 'Monitor').sort());
+  assert.throws(() => new metacodes.Runtime({ tools: ['UnknownBuiltin'] }), /unknown built-in tools/);
 });
 
 test('MCP resource and worktree builtins reach the provider tool surface', { skip }, async (t) => {
@@ -441,6 +698,43 @@ test('MCP resource and worktree builtins reach the provider tool surface', { ski
   const result = await session.run('inspect the available tools');
   assert.equal(result.text, 'ready');
   assert.deepEqual(provider.requests[0].tools.map((tool) => tool.name).sort(), [...tools, 'ReadArtifact'].sort());
+});
+
+test('updatePermissionRules synchronously rejects null, arrays and strings with TypeError', { skip }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  for (const rules of [null, [], 'Write']) {
+    assert.throws(() => session.updatePermissionRules(rules), TypeError, JSON.stringify(rules));
+  }
+});
+
+test('permission rules replace the policy between Runs and cannot change mid-Run', { skip }, async (t) => {
+  const root = workspace(t);
+  const target = path.join(root, 'note.txt');
+  const write = ['tool', 'Write', { file_path: target, content: 'written' }];
+  const provider = await withProvider(t, [write, ['echo'], write, ['echo'], write, ['echo']]);
+  let asked = 0;
+  const { session } = open(t, { tools: ['Write'] }, provider, root, {
+    onUiRequest(request) {
+      asked++;
+      assert.throws(() => session.updatePermissionRules({ deny: ['Write'] }), { name: 'AgentCoreError', code: 'BUSY' });
+      return request.allowSession();
+    },
+  });
+  await session.run('write the note');
+  assert.equal(asked, 1);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'written');
+  fs.unlinkSync(target);
+  session.updatePermissionRules({ deny: ['Write'] });
+  assert.throws(() => session.updatePermissionRules({ allow: ['Write('] }), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+  const denied = await session.run('write it again');
+  assert.match(denied.text, /denied|permission|not allowed/i);
+  assert.equal(asked, 1);
+  assert.equal(fs.existsSync(target), false);
+  session.updatePermissionRules({});
+  await session.run('try again');
+  assert.equal(asked, 2);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'written');
 });
 
 test('a permission request reaches the handler and a deny holds', { skip }, async (t) => {
@@ -919,6 +1213,344 @@ test('unknown built-in tools are rejected', { skip }, () => {
 // for a call that never completes), so each carries a timeout.
 const TIMEOUT = 30_000;
 
+function runNodeChild(label, args, options) {
+  const child = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: TIMEOUT, ...options });
+  assert.equal(child.status, 0, `${label}: ${child.error || child.signal || child.status}\n${child.stdout}\n${child.stderr}`);
+  return child;
+}
+
+function workerChild(t, scenario) {
+  const child = runNodeChild(scenario, [path.join(__dirname, 'worker_termination.js'), scenario, workspace(t)]);
+  assert.match(child.stdout, /process survived/);
+}
+
+test('terminating the only Worker using the addon during a model request leaves the process alive', { skip }, (t) => {
+  for (let i = 0; i < 10; i++) workerChild(t, 'model');
+});
+
+test('the model wait reproducer survives ten consecutive Worker terminations from sdk/node', { skip }, (t) => {
+  const root = workspace(t);
+  const cwd = path.join(__dirname, '..');
+  const env = { ...process.env, TMPDIR: root, TMP: root, TEMP: root };
+  for (let i = 1; i <= 10; i++) {
+    const label = `worker_model_repro.cjs ${i}/10 (${process.platform}-${process.arch}, Node ${process.version})`;
+    const child = runNodeChild(label, ['test/worker_model_repro.cjs'], { cwd, env });
+    const output = child.stdout.trim();
+    assert.equal(output, '进程还在', label);
+    t.diagnostic(`${label} stdout=${output} exit=${child.status}`);
+  }
+});
+
+test('a terminated Worker sends no further requests and cannot execute a late tool call', { skip }, (t) => {
+  workerChild(t, 'late');
+});
+
+test('terminating Workers waiting for JS releases their threads and leaves other Sessions usable', { skip }, (t) => {
+  workerChild(t, 'callbacks');
+});
+
+for (const phase of ['admission', 'host', 'stream', 'requestToolStream']) {
+  test(`terminating a Worker during synchronous ${phase} callback aborts before waking the Run thread`, { skip, timeout: TIMEOUT }, (t) => {
+    workerChild(t, `escape:${phase}`);
+  });
+}
+
+test('terminating a Worker during an async dynamic MCP callback applied after Session creation sends no Turn 2 request, while normal MCP replacement preserves active Sessions', { skip, timeout: TIMEOUT }, async (t) => {
+  workerChild(t, 'dynamic_mcp');
+
+  const root = workspace(t);
+  const oldPeer = mcpFixture('old_dyn', 1);
+  const nextPeer = mcpFixture('next_dyn', 2);
+  let releaseHold;
+  let enteredHold;
+  const holdEntered = new Promise((resolve) => { enteredHold = resolve; });
+  const holdGate = new Promise((resolve) => { releaseHold = resolve; });
+  const holdTool = metacodes.tool({
+    name: 'sibling_hold',
+    handler: async () => {
+      enteredHold();
+      await holdGate;
+      return 'sibling-ok';
+    },
+  });
+  const mcpStep = ['tool', '', {}];
+  const provider = await withProvider(t, [
+    ['tool', 'sibling_hold', {}],
+    mcpStep,
+    ['echo'],
+    ['echo'],
+  ]);
+  const runtime = new metacodes.Runtime({ tools: [], hostTools: [holdTool] });
+  t.after(() => runtime.close());
+  const sibling = runtime.session('mock-model', {
+    baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access', tools: ['sibling_hold'],
+  });
+  const mcpSession = runtime.session('mock-model', {
+    baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access', tools: [],
+  });
+  await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [oldPeer.server] });
+  mcpSession.updateMcpSelection(oldPeer.select('echo'));
+  mcpStep[1] = mcpSession.describe().mcp.tools[0].model_name;
+
+  const siblingRun = sibling.run('hold sibling');
+  await holdEntered;
+  const mcpRes = await mcpSession.run('use old mcp');
+  assert.equal(mcpRes.stopReason, 'end_turn');
+  await runtime.applyMcpConfiguration({ desiredRevision: 2n, servers: [nextPeer.server] });
+  mcpSession.updateMcpSelection(nextPeer.select('other'));
+  assert.equal(await oldPeer.firstClose, oldPeer.opened[0]);
+  releaseHold();
+  const siblingRes = await siblingRun;
+  assert.equal(siblingRes.stopReason, 'end_turn');
+  assert.match(siblingRes.text, /sibling-ok/);
+});
+
+test('terminating a Worker during pre-admission manual compaction cancels compaction without sending a summary request or stalling teardown', { skip, timeout: TIMEOUT }, (t) => {
+  workerChild(t, 'compact_early:in_kernel');
+});
+
+test('normal synchronous throws and async rejections in JS callbacks preserve error semantics without aborting turns', { skip, timeout: TIMEOUT }, async (t) => {
+  const { Worker } = require('node:worker_threads');
+  const root = workspace(t);
+  const runChecks = async () => {
+    for (const asyncMode of [false, true]) {
+      const hostTool = metacodes.tool({
+        name: 'broken_host',
+        handler: () => {
+          if (asyncMode) return Promise.reject(new Error('host boom'));
+          throw new Error('host boom');
+        },
+      });
+      const hostProvider = await startMockProvider([['tool', 'broken_host', {}], ['echo']]);
+      const hostRuntime = new metacodes.Runtime({ tools: [], hostTools: [hostTool] });
+      try {
+        const session = hostRuntime.session('mock-model', {
+          baseUrl: hostProvider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access',
+        });
+        const res = await session.run('run host');
+        assert.equal(res.stopReason, 'end_turn');
+        assert.equal(res.turns, 2);
+        assert.match(res.text, /host boom/);
+        assert.equal(hostProvider.requests.length, 2);
+      } finally {
+        hostRuntime.close();
+        await hostProvider.close();
+      }
+
+      const streamSpec = {
+        name: 'broken_stream',
+        handler(args, { sink }) {
+          sink.write(Buffer.from('partial'));
+          if (asyncMode) return Promise.reject(new Error('stream boom'));
+          throw new Error('stream boom');
+        },
+      };
+      const streamProvider = await startMockProvider([['tool', 'broken_stream', {}], ['echo']]);
+      const streamRuntime = new metacodes.Runtime({ tools: [], hostStreamTools: [streamSpec] });
+      try {
+        const session = streamRuntime.session('mock-model', {
+          baseUrl: streamProvider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access',
+        });
+        const res = await session.run('run stream');
+        assert.equal(res.stopReason, 'end_turn');
+        assert.equal(res.turns, 2);
+        assert.match(res.text, /stream boom/);
+        assert.equal(streamProvider.requests.length, 2);
+      } finally {
+        streamRuntime.close();
+        await streamProvider.close();
+      }
+
+      const peer = mcpFixture('err', 9, {
+        requestToolStream({ sink }) {
+          sink.write(Buffer.from('{'));
+          if (asyncMode) return Promise.reject(new Error('mcp boom'));
+          throw new Error('mcp boom');
+        },
+      });
+      const mcpCall = ['tool', '', {}];
+      const mcpProvider = await startMockProvider([mcpCall, ['echo']]);
+      const mcpRuntime = new metacodes.Runtime({ tools: [], mcpServers: [peer.server] });
+      try {
+        await mcpRuntime.refreshMcp();
+        const session = mcpRuntime.session('mock-model', {
+          baseUrl: mcpProvider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access',
+          mcpSelection: peer.select('echo'),
+        });
+        mcpCall[1] = session.describe().mcp.tools[0].model_name;
+        const res = await session.run('run mcp');
+        assert.equal(res.stopReason, 'end_turn');
+        assert.equal(res.turns, 2);
+        assert.equal(mcpProvider.requests.length, 2);
+      } finally {
+        mcpRuntime.close();
+        await mcpProvider.close();
+      }
+
+      const askTool = metacodes.tool({ name: 'needs_perm', handler: () => 'ok' });
+      const uiProvider = await startMockProvider([['tool', 'needs_perm', {}], ['echo'], ['text', 'recovered']]);
+      const uiRuntime = new metacodes.Runtime({ tools: [], hostTools: [askTool] });
+      try {
+        const session = uiRuntime.session('mock-model', {
+          baseUrl: uiProvider.baseUrl, apiKey: 'test-key', workspace: root,
+          onUiRequest: () => {
+            if (asyncMode) return Promise.reject(new Error('ui boom'));
+            throw new Error('ui boom');
+          },
+        });
+        await assert.rejects(session.run('ask'), /ui boom/);
+        const after = await session.run('next');
+        assert.equal(after.stopReason, 'end_turn');
+        assert.equal(after.text, 'recovered');
+      } finally {
+        uiRuntime.close();
+        await uiProvider.close();
+      }
+    }
+
+    const evProvider = await startMockProvider([['text', 'survived'], ['text', 'survived']]);
+    const evRuntime = new metacodes.Runtime({ tools: [] });
+    try {
+      const session = evRuntime.session('mock-model', {
+        baseUrl: evProvider.baseUrl, apiKey: 'test-key', workspace: root,
+      });
+      await assert.rejects(session.run('first', { onEvent: () => { throw new Error('event boom'); } }), /event boom/);
+      const second = await session.run('second');
+      assert.equal(second.stopReason, 'end_turn');
+      assert.equal(second.text, 'survived');
+    } finally {
+      evRuntime.close();
+      await evProvider.close();
+    }
+
+    const gateProvider = await startMockProvider([]);
+    const gateRuntime = new metacodes.Runtime({ tools: [] });
+    try {
+      const s1 = gateRuntime.session('mock-model', { baseUrl: gateProvider.baseUrl, apiKey: 'test-key', workspace: root });
+      await assert.rejects(s1.run('gate sync', { requestGate: () => { throw new Error('gate sync boom'); } }), /gate sync boom/);
+      const s2 = gateRuntime.session('mock-model', { baseUrl: gateProvider.baseUrl, apiKey: 'test-key', workspace: root });
+      await assert.rejects(s2.run('gate async', { requestGate: () => Promise.resolve(true) }), TypeError);
+    } finally {
+      gateRuntime.close();
+      await gateProvider.close();
+    }
+
+    for (const asyncPending of [false, true]) {
+      const pendProvider = await startMockProvider([
+        ['tool', 'Bash', { command: 'sleep 30', run_in_background: true }], ['text', 'after'],
+      ]);
+      const pendRuntime = new metacodes.Runtime({ tools: ['Bash'] });
+      try {
+        const session = pendRuntime.session('mock-model', {
+          baseUrl: pendProvider.baseUrl, apiKey: 'test-key', workspace: root,
+          permissionMode: 'full_access', shell: 'unrestricted',
+          hasPendingInput: () => {
+            if (asyncPending) return Promise.resolve(false);
+            throw new Error('pending sync boom');
+          },
+        });
+        session.setRunPolicy({ background_job_notifications: true });
+        await assert.rejects(session.run('bg'), asyncPending ? TypeError : /pending sync boom/);
+      } finally {
+        pendRuntime.close();
+        await pendProvider.close();
+      }
+    }
+
+    for (const rawThrown of [new Error('raw boundary error'), null]) {
+      let releaseSibling;
+      let siblingEntered;
+      const siblingReady = new Promise((resolve) => { siblingEntered = resolve; });
+      const siblingGate = new Promise((resolve) => { releaseSibling = resolve; });
+      const rawTool = metacodes.tool({ name: 'raw_throw', handler: () => 'unreachable' });
+      const keepTool = metacodes.tool({
+        name: 'keep_alive',
+        handler: async () => {
+          siblingEntered();
+          await siblingGate;
+          return 'sibling-survived';
+        },
+      });
+      const rawProvider = await startMockProvider([
+        ['tool', 'keep_alive', {}],
+        ['tool', 'raw_throw', {}],
+        ['echo'],
+        ['echo'],
+      ]);
+      const rawRuntime = new metacodes.Runtime({ tools: [], hostTools: [rawTool, keepTool] });
+      rawRuntime._dispatchTool = function (handle, index, args, context) {
+        if (index === 0) throw rawThrown;
+        return metacodes.Runtime.prototype._dispatchTool.call(this, handle, index, args, context);
+      };
+      try {
+        const siblingSession = rawRuntime.session('mock-model', {
+          baseUrl: rawProvider.baseUrl, apiKey: 'test-key', workspace: root,
+          permissionMode: 'full_access', tools: ['keep_alive'],
+        });
+        const throwingSession = rawRuntime.session('mock-model', {
+          baseUrl: rawProvider.baseUrl, apiKey: 'test-key', workspace: root,
+          permissionMode: 'full_access', tools: ['raw_throw'],
+        });
+        const siblingRun = siblingSession.run('hold sibling');
+        await siblingReady;
+        const throwRes = await throwingSession.run('hit native boundary');
+        assert.equal(throwRes.stopReason, 'end_turn');
+        assert.equal(throwRes.turns, 2);
+        assert.match(throwRes.text, /tool dispatch failed/);
+        releaseSibling();
+        const siblingRes = await siblingRun;
+        assert.equal(siblingRes.stopReason, 'end_turn');
+        assert.match(siblingRes.text, /sibling-survived/);
+      } finally {
+        rawRuntime.close();
+        await rawProvider.close();
+      }
+    }
+  };
+
+  await runChecks();
+
+  const workerScript = `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const assert = require('node:assert/strict');
+    const metacodes = require(workerData.sdk);
+    const { startMockProvider } = require(workerData.mockProvider);
+    const { mcpFixture } = require(workerData.mockMcp);
+    const root = workerData.root;
+    (${runChecks.toString()})()
+      .then(() => parentPort.postMessage({ ok: true }))
+      .catch((err) => parentPort.postMessage({ ok: false, stack: String((err && err.stack) || err) }));
+  `;
+  const w = new Worker(workerScript, {
+    eval: true,
+    workerData: {
+      sdk: path.resolve(__dirname, '..'),
+      mockProvider: path.resolve(__dirname, 'mock_provider.js'),
+      mockMcp: path.resolve(__dirname, 'mock_mcp.js'),
+      root: workspace(t),
+    },
+  });
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error('worker callback check timeout')), 20_000);
+  try {
+    const [msg] = await Promise.race([
+      require('node:events').once(w, 'message', { signal: ac.signal }),
+      require('node:events').once(w, 'exit', { signal: ac.signal }).then(([c]) => [{ ok: false, stack: `exited ${c}` }]),
+    ]);
+    assert.equal(msg.ok, true, msg.stack);
+  } finally {
+    clearTimeout(timer);
+    ac.abort();
+    await w.terminate();
+  }
+});
+
+test('Worker Runtime creation rollback, concurrent cold Worker loads and stream sink teardown leave no leaked handles', { skip, timeout: TIMEOUT }, (t) => {
+  workerChild(t, 'rollback');
+  workerChild(t, 'stream_write');
+  workerChild(t, 'cold_load');
+});
+
 // -- results a handler cannot serialize ------------------------------------
 
 test('a tool result JSON.stringify throws on is a model-visible error, not a crash', { skip, timeout: TIMEOUT }, async (t) => {
@@ -993,6 +1625,32 @@ test('submit hands the active Run more input', { skip, timeout: TIMEOUT }, async
   assert.equal(result.inputAccepted, 1);
   assert.equal(result.inputAdopted, 1);
   assert.match(JSON.stringify(provider.requests[1].messages), /and mention the weather/);
+});
+
+test('submit accepts exact input ids and the library rejects a duplicate within the Run', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'wait', {}], ['text', 'done']]);
+  const { wait, started, release } = blockingTool();
+  const { session } = open(t, { tools: [], hostTools: [wait] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const run = session.run('start');
+  await started;
+  const id = 2n ** 64n - 1n;
+  let result;
+  try {
+    assert.equal(session.submit('one', id), 1);
+    assert.throws(() => session.submit('zero', 0n), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+    assert.throws(() => session.submit('duplicate', id), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+    assert.throws(() => session.submit('wrong type', 1), TypeError);
+    assert.throws(() => session.submit('overflow', id + 1n), RangeError);
+    assert.throws(() => session.submit('negative', -1n), RangeError);
+    assert.equal(session.submit('two', id - 1n), 2);
+    assert.equal(session.submit('three', 1n), 3);
+    assert.equal(session.submit('four'), 4);
+  } finally {
+    release();
+    result = await run;
+  }
+  assert.equal(result.inputAdopted, 4);
+  assert.doesNotMatch(JSON.stringify(provider.requests[1].messages), /duplicate|overflow/);
 });
 
 const BACKGROUND_TASK = { description: 'echo', prompt: 'Echo one', run_in_background: true };
@@ -1219,6 +1877,662 @@ function toolResults(request) {
     .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
     .filter((block) => block.type === 'tool_result');
 }
+
+test('Host stream writes reach ReadArtifact intact and ordinary Host tools keep their handlers', { skip, timeout: TIMEOUT }, async (t) => {
+  const expected = 'abc123'.repeat(16000);
+  const reads = [[], []];
+  const provider = await withProvider(t, [
+    ['tool', 'Stream', { id: 'large' }], ['echo'], ['tools', reads[0]], ['text', 'first half'],
+    ['tools', reads[1]], ['text', 'second half'],
+    ['tool', 'Plain', {}], ['echo'],
+  ]);
+  const writes = [];
+  let call;
+  const stream = {
+    name: 'Stream',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+    async handler(args, context) {
+      call = { args, context };
+      const { sink } = context;
+      writes.push(sink.write(new Uint8Array()));
+      for (let offset = 0; offset < expected.length; offset += 2048) {
+        const bytes = Buffer.from(expected.slice(offset, offset + 2048));
+        writes.push(sink.write(bytes));
+        bytes.fill(0);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      return { status: 'ok', media: 'text_utf8' };
+    },
+  };
+  const plain = metacodes.tool({ name: 'Plain', handler: () => 'plain answer' });
+  const { session } = open(t, { tools: [], hostTools: [plain], hostStreamTools: [stream] }, provider,
+    workspace(t), { permissionMode: 'full_access' });
+  const answer = await session.run('large');
+  assert.deepEqual(call.args, { id: 'large' });
+  assert.equal(call.context.runId, answer.runId);
+  assert.equal(call.context.sessionId, session.describe().session_id);
+  assert.equal(call.context.jobId, null);
+  assert.equal(call.context.sink.maxBytes, 134217728n);
+  assert.throws(() => call.context.sink.write('late'), TypeError);
+  assert.equal(call.context.sink.write(Buffer.from('late')), 'closed');
+  assert.ok(provider.requests[0].tools.some(({ name }) => name === 'ReadArtifact'));
+  assert.deepEqual(new Set(writes), new Set(['ok']));
+  const receipt = JSON.parse(answer.text.slice('saw: '.length));
+  assert.equal(receipt.projection, 'artifact');
+  assert.equal(receipt.original_bytes, expected.length);
+  assert.equal(receipt.sha256, createHash('sha256').update(expected).digest('hex'));
+  assert.ok(answer.text.length < expected.length);
+  const parts = [];
+  for (const batch of reads) {
+    let offset = parts.at(-1)?.next_offset ?? 0;
+    for (let i = 0; i < 3; i++, offset += 16000) {
+      batch.push(['ReadArtifact', { artifact_id: receipt.artifact_id, offset, limit: 16000 }]);
+    }
+    await session.run('read next three chunks');
+    parts.push(...toolResults(provider.requests.at(-1)).slice(-batch.length).map(({ content }) => JSON.parse(content)));
+  }
+  assert.equal(parts.at(-1).next_offset, null);
+  assert.equal(parts.map(({ data }) => data).join(''), expected);
+  assert.match((await session.run('plain')).text, /plain answer/);
+});
+
+test('Host streams commit small JSON and binary results as artifacts', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Stream', {}], ['text', 'json'], ['tool', 'Stream', {}], ['text', 'binary']]);
+  const receipts = [];
+  const stream = { name: 'Stream', handler(args, { sink }) {
+    const json = receipts.length === 0;
+    sink.write(json ? Buffer.from('{}') : Uint8Array.of(0, 1, 2));
+    return { status: 'ok', media: json ? 'json' : 'binary' };
+  } };
+  const { session } = open(t, { tools: [], hostStreamTools: [stream] }, provider, workspace(t), {
+    permissionMode: 'full_access',
+    onEvent(event) {
+      if (event.tool_result) receipts.push(JSON.parse(event.tool_result.content));
+    },
+  });
+  await session.run('json');
+  await session.run('binary');
+  assert.deepEqual(receipts.map(({ projection, media_type, original_bytes }) => [projection, media_type, original_bytes]), [
+    ['artifact', 'application/json', 2], ['artifact', 'application/octet-stream', 3],
+  ]);
+});
+
+test('Host stream failures discard every partial byte and report the failure to the model', { skip, timeout: TIMEOUT }, async (t) => {
+  const partial = Buffer.from('uncommitted bytes');
+  const artifact_id = 'sha256:' + createHash('sha256').update(partial).digest('hex');
+  for (const [result, reason] of [
+    [() => { throw new metacodes.ToolError('broken stream'); }, /broken stream/],
+    [async () => ({ status: 'failed', detail: 'failed stream' }), /failed stream/],
+    [() => ({ status: 'rejected', detail: 'declined stream' }), /declined stream/],
+    [() => ({ status: 'ok' }), /media/],
+    [() => ({ status: 'ok', media: 'json', detail: 'illegal' }), /detail/],
+  ]) {
+    const provider = await withProvider(t, [
+      ['tool', 'Stream', {}], ['echo'], ['tool', 'ReadArtifact', { artifact_id, offset: 0, limit: 100 }], ['echo'],
+    ]);
+    let written;
+    const stream = { name: 'Stream', handler(args, { sink }) {
+      written = sink.write(partial);
+      return result();
+    } };
+    const { session } = open(t, { tools: [], hostStreamTools: [stream] }, provider, workspace(t), { permissionMode: 'full_access' });
+    assert.match((await session.run('fail')).text, reason);
+    assert.equal(written, 'ok');
+    assert.equal(toolResults(provider.requests[1])[0].is_error, true);
+    assert.match((await session.run('read back')).text, /ArtifactNotFound/);
+  }
+});
+
+test('a fatal Host stream failure ends the Run and closes the sink', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Stream', {}]]);
+  let saved;
+  const stream = { name: 'Stream', handler(args, { sink }) {
+    saved = sink;
+    sink.write(Uint8Array.of(1));
+    return { status: 'fatal' };
+  } };
+  const { session } = open(t, { tools: [], hostStreamTools: [stream] }, provider, workspace(t), { permissionMode: 'full_access' });
+  await assert.rejects(session.run('fail'), coreError('CALLBACK_FAILED'));
+  assert.equal(provider.requests.length, 1);
+  assert.equal(saved.write(Uint8Array.of(2)), 'closed');
+});
+
+test('Host stream writes report the latched size failure even if the handler returns success', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Stream', {}], ['echo']]);
+  const writes = [];
+  const stream = { name: 'Stream', handler(args, { sink }) {
+    writes.push(sink.write(new Uint8Array(Number(sink.maxBytes) + 1)), sink.write(Uint8Array.of(1)));
+    return { status: 'ok', media: 'binary' };
+  } };
+  const { session } = open(t, { tools: [], hostStreamTools: [stream] }, provider, workspace(t), { permissionMode: 'full_access' });
+  assert.match((await session.run('overflow')).text, /ArtifactTooLarge/);
+  assert.deepEqual(writes, ['too_large', 'too_large']);
+});
+
+test('aborting a Run releases a waiting Host stream independently of background streams', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['tool', 'hold', {}]]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: ['Task'], hostStreamTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const run = session.run('delegate');
+  await called(2);
+  const foreground = calls.find(({ context }) => context.jobId === null);
+  const background = calls.find(({ context }) => context.jobId !== null);
+  const chunk = Buffer.from('partial');
+  assert.equal(foreground.context.sink.write(chunk), 'ok');
+  assert.equal(background.context.sink.write(chunk), 'ok');
+  await abortedWithoutHandler(session, run);
+  assert.equal(foreground.context.signal.aborted, true);
+  assert.ok(['closed', 'aborted'].includes(foreground.context.sink.write(chunk)));
+  assert.equal(background.context.signal.aborted, false);
+  assert.equal(background.context.sink.write(chunk), 'ok');
+  await session.stopBackgroundWorkAsync();
+  assert.equal(background.context.signal.aborted, true);
+  session.close();
+  for (const { context, resolve } of calls) {
+    assert.equal(context.sink.write(chunk), 'closed');
+    resolve({ status: 'ok', media: 'text_utf8' });
+  }
+});
+
+test('a background sub-agent can finish a Host stream after its parent Run returns', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['echo']]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: ['Task'], hostStreamTools: [hold] }, provider, workspace(t), { permissionMode: 'auto' });
+  const result = await session.run('delegate', { maxTurns: 1 });
+  await called();
+  const [{ context, resolve }] = calls;
+  assert.equal(context.runId, result.runId);
+  assert.equal(context.sink.write(Buffer.from('child reply')), 'ok');
+  resolve({ status: 'ok', media: 'text_utf8' });
+  const job = await waitForAgentJob(session);
+  assert.equal(context.jobId, job.id);
+  assert.equal(job.status, 'done');
+  assert.match(JSON.stringify(toolResults(provider.requests[2])), /child reply/);
+});
+
+function processPackage(root) {
+  const manifest = path.join(root, '.metacodes-plugin');
+  fs.mkdirSync(manifest);
+  const protocol = { schema: 'metacodes.plugin-process/v1', protocol_major: 1, plugin_id: 'acme.review', plugin_version: '1.0.0' };
+  const handshake = {
+    ...protocol, operation: 'handshake', capabilities: ['host_tool'], cancellation: 'terminate_process_group',
+    limits: { max_request_frame_bytes: 2048, max_response_bytes: 65536 },
+    tools: [{ name: 'Echo', description: 'Echo input', input_schema: {
+      type: 'object', properties: { text: { type: 'string' } }, required: ['text'],
+    } }],
+  };
+  const result = { ...protocol, operation: 'call_result', tool: 'Echo', status: 'ok', content: 'plugin answer' };
+  const script = `#!/bin/sh
+if [ "$1" = handshake ]; then
+  : > handshake.marker
+  body='${JSON.stringify(handshake)}'
+else
+  body='${JSON.stringify(result)}'
+fi
+printf 'Content-Length: %s\\r\\n\\r\\n%s' "\${#body}" "$body"
+`;
+  fs.writeFileSync(path.join(root, 'plugin.sh'), script, { mode: 0o700 });
+  fs.writeFileSync(path.join(manifest, 'plugin.json'), JSON.stringify({
+    schema_version: 1, id: protocol.plugin_id, version: protocol.plugin_version, capabilities: handshake.capabilities,
+  }));
+  fs.writeFileSync(path.join(manifest, 'process.json'), JSON.stringify({
+    schema_version: 1, protocol_major: 1, entrypoint: 'plugin.sh', sha256: createHash('sha256').update(script).digest('hex'),
+    handshake_timeout_ms: 10000, call_timeout_ms: 10000, max_response_bytes: 65536,
+  }));
+  return { root, layer: 'project' };
+}
+
+test('process plugins handshake at construction and require Session selection', { skip, timeout: TIMEOUT }, async (t) => {
+  const root = workspace(t);
+  const source = processPackage(root);
+  const options = { tools: [], processPlugins: [source] };
+  if (process.platform === 'win32') {
+    assert.throws(() => new metacodes.Runtime(options),
+      (error) => coreError('INVALID_ARGUMENT')(error) && /ProcessPluginsUnsupported/.test(error.diagnostic));
+    return;
+  }
+  assert.throws(() => new metacodes.Runtime({ processPlugins: [{ ...source, root: workspace(t) }] }),
+    (error) => coreError('INVALID_ARGUMENT')(error) && /PackageManifestMissing/.test(error.diagnostic));
+  const name = 'acme_dreview__Echo';
+  const provider = await withProvider(t, [['text', 'no tools'], ['tool', name, { text: 'hello' }], ['echo']]);
+  const { runtime, session } = open(t, options, provider, root);
+  assert.ok(fs.existsSync(path.join(root, 'handshake.marker')));
+  await session.run('no selection');
+  assert.ok(!provider.requests[0].tools?.some((tool) => tool.name === name));
+  const selected = runtime.session('mock-model', {
+    apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root, tools: [name], onUiRequest: (request) => request.allowOnce(),
+  });
+  assert.match((await selected.run('call plugin')).text, /plugin answer/);
+  assert.ok(provider.requests[1].tools.some((tool) => tool.name === name));
+});
+
+test('team tools are opt-in and the Host drives spawning, mailbox delivery and restore', { skip, timeout: TIMEOUT }, async (t) => {
+  const teamName = 'crew-' + randomBytes(6).toString('hex');
+  const provider = await withProvider(t, [
+    ['tool', 'TeamCreate', { name: teamName }], ['tool', 'SpawnTeammate', { name: 'solver', prompt: 'fix the parser' }],
+    ['text', 'delegated'], ['tool', 'SendMessage', { to: 'team-lead', message: 'fixed the parser', summary: 'done' }],
+    ['text', 'idle'],
+  ]);
+  const root = workspace(t);
+  const base = { apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root, workspaceHome: root, permissionMode: 'full_access' };
+  const tools = ['TeamCreate', 'SpawnTeammate'];
+  for (const options of [{}, { enableTeams: false }]) {
+    const disabled = new metacodes.Runtime({ tools: [], ...options });
+    assert.throws(() => disabled.session('mock-model', { ...base, tools }), coreError('INVALID_ARGUMENT'));
+    disabled.close();
+  }
+  for (const name of [...tools, 'TeamDelete', 'SendMessage']) {
+    assert.throws(() => new metacodes.Runtime({ enableTeams: true, tools: [name] }), /unknown built-in tools/);
+  }
+  const { runtime, session: lead } = open(t, { tools: [], enableTeams: true }, provider, root, {
+    ...base, team: { role: 'lead' }, tools,
+  });
+  assert.deepEqual(lead.describeTeam(), { team: null });
+  assert.deepEqual(lead.pollTeam(), { input: null });
+  const send = () => lead.deliverMessage({ to: 'solver', text: 'please rebase' });
+  for (const pending of [send, () => lead.readInbox(), () => lead.takeSpawn()]) {
+    assert.throws(pending, (error) => coreError('INVALID_STATE')(error) && error.refusal.error === 'no_team');
+  }
+  const run = lead.run('delegate');
+  for (const operation of [() => lead.describeTeam(), () => lead.pollTeam(), send, () => lead.readInbox(), () => lead.takeSpawn()]) {
+    assert.throws(operation, coreError('BUSY'));
+  }
+  assert.equal((await run).text, 'delegated');
+  const { team } = lead.describeTeam();
+  assert.equal(team.name, teamName);
+  assert.equal(team.role, 'lead');
+  const { spawn } = lead.takeSpawn({});
+  assert.deepEqual(team.pending_spawns, [spawn]);
+  assert.deepEqual(spawn, { name: 'solver', prompt: 'fix the parser', agent_type: null, effort: null, model: null });
+  assert.deepEqual(lead.takeSpawn(), { spawn: null });
+  assert.deepEqual(lead.describeTeam().team.pending_spawns, []);
+  assert.throws(send, (error) => coreError('INVALID_ARGUMENT')(error) && error.refusal.error === 'unknown_recipient');
+  const memberLease = randomBytes(12).toString('hex');
+  const memberOptions = {
+    ...base, tools: ['SendMessage'],
+    team: { role: 'member', teamName, memberName: spawn.name, leadSessionId: lead.describe().session_id, memberLease },
+  };
+  const member = runtime.session('mock-model', memberOptions);
+  assert.deepEqual(send(), { to: 'solver', delivered: 1 });
+  assert.match(member.pollTeam().input, /please rebase/);
+  await member.run(spawn.prompt);
+  const inbox = lead.readInbox({});
+  assert.equal(inbox.owner, 'team-lead');
+  assert.equal(inbox.messages.length, 1);
+  const [message] = inbox.messages;
+  assert.equal(message.from, 'solver');
+  assert.equal(message.text, 'fixed the parser');
+  assert.equal(message.lease_id, memberLease);
+  assert.equal(message.session_id, memberOptions.team.leadSessionId);
+  assert.deepEqual(lead.readInbox(), inbox);
+  assert.match(lead.pollTeam().input, /fixed the parser/);
+  assert.deepEqual(lead.pollTeam(), { input: null });
+  assert.deepEqual(lead.readInbox().messages, []);
+  const checkpoint = member.exportState().data;
+  member.close();
+  const restored = runtime.restoreSession({ ...memberOptions, checkpoint });
+  assert.equal(restored.describeTeam().team.role, 'member');
+  assert.equal(restored.describeTeam().team.members[0].lease_id, memberLease);
+  assert.deepEqual(send(), { to: 'solver', delivered: 1 });
+  assert.match(restored.pollTeam().input, /please rebase/);
+});
+
+test('plugin, team and progress options preserve type and core errors', { skip }, (t) => {
+  for (const invalid of [
+    { hostStreamTools: {} }, { hostStreamTools: [{ name: 'Stream' }] }, { processPlugins: [null] },
+    { processPlugins: [{ layer: 'project', root: 1 }] },
+  ]) assert.throws(() => new metacodes.Runtime(invalid), TypeError);
+  for (const value of [0, 1, 0n, 1n, 2n, 'true', null, {}]) {
+    assert.throws(() => new metacodes.Runtime({ enableTeams: value }), TypeError);
+    assert.throws(() => new metacodes.Runtime({ progressUpdates: value }), TypeError);
+  }
+  const runtime = new metacodes.Runtime({ enableTeams: true });
+  t.after(() => runtime.close());
+  const options = { apiKey: 'test-key', workspace: workspace(t) };
+  assert.throws(() => runtime.session('mock-model', { ...options, team: { role: 'lead', teamName: 1 } }), TypeError);
+  assert.throws(() => runtime.session('mock-model', { ...options, team: { role: 'member' } }), coreError('INVALID_ARGUMENT'));
+  const session = runtime.session('mock-model', options);
+  assert.throws(() => session.deliverMessage(null), TypeError);
+  assert.throws(() => session.takeSpawn(''), TypeError);
+  assert.throws(() => session.readInbox([]), TypeError);
+});
+
+test('progressUpdates enables reminders after three silent tool rounds', { skip, timeout: TIMEOUT }, async (t) => {
+  const slow = metacodes.tool({ name: 'Slow', handler: () => new Promise((resolve) => setTimeout(resolve, 3500, 'done')) });
+  const cases = [];
+  for (const options of [{}, { progressUpdates: false }, { progressUpdates: true }]) {
+    const provider = await withProvider(t, [
+      ['tool', 'Slow', {}], ['tool', 'Slow', {}], ['tool', 'Slow', {}], ['text', 'done'],
+    ]);
+    const { session } = open(t, { tools: [], hostTools: [slow], ...options }, provider,
+      workspace(t), { permissionMode: 'full_access' });
+    cases.push({ session, provider, enabled: options.progressUpdates });
+  }
+  await Promise.all(cases.map(({ session }) => session.run('work')));
+  for (const { provider, enabled } of cases) {
+    assert.doesNotMatch(JSON.stringify(provider.requests.slice(0, 3)), /\[progress update\]/);
+    if (enabled) assert.match(JSON.stringify(provider.requests[3]), /\[progress update\]/);
+    else assert.doesNotMatch(JSON.stringify(provider.requests[3]), /\[progress update\]/);
+  }
+});
+
+function mcpOptions(provider, root, mcpSelection) {
+  return { workspace: root, workspaceHome: root, apiKey: 'test-key', baseUrl: provider.baseUrl, permissionMode: 'full_access', mcpSelection };
+}
+
+test('host MCP refresh publishes healthy tools and each Session selects its own subset', { skip, timeout: TIMEOUT }, async (t) => {
+  const echo = ['tool', '', {}];
+  const provider = await withProvider(t, [['text', 'empty'], echo, ['echo'], ['text', 'updated']]);
+  const root = workspace(t);
+  const peer = mcpFixture();
+  const down = mcpFixture('down', 3, { async open() { throw new Error('offline'); } });
+  const runtime = new metacodes.Runtime({
+    tools: [], mcpServers: [peer.server, down.server],
+    mcpCatalogLimits: { maxServers: 2n, maxNamespaceBytes: 20n, maxIssues: 16n },
+  });
+  t.after(() => runtime.close());
+  const options = mcpOptions(provider, root, peer.select('echo'));
+  assert.deepEqual(peer.opened, []);
+  assert.throws(() => runtime.session('mock-model', options), coreError('MCP_NOT_REFRESHED'));
+  const empty = runtime.session('mock-model', mcpOptions(provider, root));
+  assert.throws(() => empty.updateMcpSelection(peer.select('echo')), coreError('MCP_NOT_REFRESHED'));
+  const refreshing = runtime.refreshMcp();
+  assert.throws(() => runtime.close(), coreError('BUSY'));
+  assert.equal(await refreshing, 1n);
+  const catalog = runtime.describeMcp();
+  assert.equal(catalog.catalog_generation, 1);
+  assert.equal(catalog.servers[0].server_binding_identity, Buffer.from(peer.server.serverBindingIdentity).toString('hex'));
+  assert.equal(catalog.tools.length, 2);
+  assert.equal(catalog.issues.length, 1);
+  assert.deepEqual(peer.opened, [{ purpose: 'actual', requestedEra: '2025-11-25', timeoutMs: 5000 }]);
+  assert.deepEqual(peer.notified, [[peer.opened[0], 'notifications/initialized']]);
+  await empty.run('no MCP tools');
+  const session = runtime.session('mock-model', options);
+  echo[1] = session.describe().mcp.tools[0].model_name;
+  const answer = await session.run('echo');
+  assert.match(answer.text, /local\/echo/);
+  assert.equal(peer.calls[0].connection, peer.opened[0]);
+  assert.equal(peer.calls[0].method, 'tools/call');
+  assert.equal(peer.calls[0].sink.maxBytes, 135266304n);
+  assert.equal(peer.calls[0].sink.write(Buffer.from('late')), 'closed');
+  assert.throws(() => session.updateMcpSelection(peer.select('missing')), coreError('INVALID_MCP_SELECTION'));
+  session.updateMcpSelection(peer.select('other'));
+  await session.run('updated');
+  const names = (index) => provider.requests[index].tools.map((tool) => tool.name).filter((name) => name.startsWith('mcp__'));
+  assert.deepEqual(names(0), []);
+  assert.deepEqual(names(1), [echo[1]]);
+  assert.deepEqual(names(3), [session.describe().mcp.tools[0].model_name]);
+  assert.notDeepEqual(names(3), names(1));
+  runtime.close();
+  await peer.firstClose;
+  assert.deepEqual(peer.closed, peer.opened);
+  await assert.rejects(runtime.refreshMcp(), coreError('INVALID_STATE'));
+});
+
+test('host MCP streams the response from byte zero and ReadArtifact recovers the entire result', { skip, timeout: TIMEOUT }, async (t) => {
+  const text = 'abcd'.repeat(15000);
+  const writes = [];
+  const peer = mcpFixture('chunks', 2, {
+    async requestToolStream({ requestJson, sink }) {
+      const { id } = JSON.parse(requestJson);
+      writes.push(sink.write(Buffer.from(`{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":{"content":[{"type":"text","text":"`)));
+      for (let i = 0; i < text.length; i += 4096) {
+        await new Promise((resolve) => setImmediate(resolve));
+        writes.push(sink.write(Buffer.from(text.slice(i, i + 4096))));
+      }
+      writes.push(sink.write(Buffer.from('"}]}}')));
+      return 'response';
+    },
+  });
+  const call = ['tool', '', {}];
+  const reads = [];
+  const provider = await withProvider(t, [call, ['echo'], ['tools', reads], ['text', 'done']]);
+  const runtime = new metacodes.Runtime({ tools: [], mcpServers: [peer.server] });
+  t.after(() => runtime.close());
+  await runtime.refreshMcp();
+  const session = runtime.session('mock-model', mcpOptions(provider, workspace(t), peer.select('echo')));
+  call[1] = session.describe().mcp.tools[0].model_name;
+  const answer = await session.run('large');
+  assert.deepEqual(new Set(writes), new Set(['ok']));
+  const projection = JSON.parse(answer.text.slice('saw: '.length));
+  assert.equal(projection.projection, 'artifact');
+  const expected = JSON.stringify({ content: [{ type: 'text', text }] });
+  assert.equal(projection.original_bytes, expected.length);
+  for (let offset = 0; offset < expected.length; offset += 16000) {
+    reads.push(['ReadArtifact', { artifact_id: projection.artifact_id, offset, limit: 16000 }]);
+  }
+  await session.run('read back');
+  const chunks = toolResults(provider.requests[3]).slice(-reads.length).map(({ content }) => JSON.parse(content));
+  assert.equal(chunks.at(-1).next_offset, null);
+  assert.equal(chunks.map(({ data }) => data).join(''), expected);
+});
+
+test('host MCP applies atomically while an admitted Run keeps the previous connection', { skip, timeout: TIMEOUT }, async (t) => {
+  const first = ['tool', '', {}], second = ['tool', '', {}];
+  const provider = await withProvider(t, [first, ['echo'], second, ['echo']]);
+  const root = workspace(t);
+  const old = mcpFixture('old', 1);
+  const next = mcpFixture('next', 2);
+  next.server.transport = 'streamable_http';
+  const down = mcpFixture('down', 3, { open: () => ({ status: 'network_error' }) });
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const desiredRevision = 9007199254740993n;
+  const applying = runtime.applyMcpConfiguration({ desiredRevision, servers: [old.server] });
+  assert.throws(() => runtime.close(), { code: 'BUSY' });
+  assert.deepEqual(await applying, { disposition: 'applied', desiredRevision, activeRevision: desiredRevision, catalogGeneration: 1n });
+  const session = runtime.session('mock-model', mcpOptions(provider, root, old.select('echo')));
+  first[1] = session.describe().mcp.tools[0].model_name;
+  const stale = await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [] });
+  assert.equal(stale.disposition, 'superseded');
+  assert.equal(stale.activeRevision, desiredRevision);
+  const retry = desiredRevision + 1n;
+  const rejected = await runtime.applyMcpConfiguration({ desiredRevision: retry, servers: [down.server] });
+  assert.equal(rejected.disposition, 'rejected');
+  assert.equal(rejected.activeRevision, desiredRevision);
+  assert.equal(runtime.describeMcp().servers[0].namespace, 'old');
+  let started, resume;
+  const entered = new Promise((resolve) => { started = resolve; });
+  const gate = new Promise((resolve) => { resume = resolve; });
+  const stream = old.server.connector.requestToolStream;
+  old.server.connector.requestToolStream = async (request) => {
+    started();
+    await gate;
+    return stream(request);
+  };
+  const running = session.run('use old');
+  await entered;
+  try {
+    assert.throws(() => session.updateMcpSelection(next.select('other')), coreError('BUSY'));
+    const applied = await runtime.applyMcpConfiguration({ desiredRevision: retry, servers: [next.server] });
+    assert.equal(applied.disposition, 'applied');
+    assert.equal(applied.activeRevision, retry);
+    assert.equal(applied.catalogGeneration, 2n);
+    assert.deepEqual(old.closed, []);
+  } finally {
+    resume();
+  }
+  assert.match((await running).text, /old\/echo/);
+  session.updateMcpSelection(next.select('other'));
+  assert.equal(await old.firstClose, old.opened[0]);
+  second[1] = session.describe().mcp.tools[0].model_name;
+  assert.match((await session.run('use new')).text, /next\/other/);
+  assert.equal(next.calls[0].connection, next.opened[0]);
+  await runtime.applyMcpConfiguration({ desiredRevision: retry + 1n, servers: [] });
+  session.close();
+  assert.equal(await next.firstClose, next.opened[0]);
+  runtime.close();
+  assert.deepEqual(old.closed, old.opened);
+  assert.deepEqual(next.closed, next.opened);
+});
+
+test('host MCP times out stalled callbacks, discards late replies and never waits for close', { skip, timeout: TIMEOUT }, async (t) => {
+  let resolveOpen, resolveRequest, signal;
+  const late = mcpFixture('late', 1, {
+    open: () => new Promise((resolve) => { resolveOpen = resolve; }),
+  });
+  const down = mcpFixture('down', 2, {
+    request: (request) => new Promise((resolve) => { signal = request.signal; resolveRequest = resolve; }),
+  });
+  late.server.timeoutMs = down.server.timeoutMs = 150;
+  const runtime = new metacodes.Runtime({ tools: [], mcpServers: [late.server] });
+  t.after(() => runtime.close());
+  const refreshing = runtime.refreshMcp();
+  assert.throws(() => runtime.close(), { code: 'BUSY' });
+  await refreshing;
+  assert.equal(runtime.describeMcp().issues.length, 1);
+  const applied = await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [down.server] });
+  assert.equal(applied.disposition, 'rejected');
+  assert.equal(await down.firstClose, down.opened[0]);
+  assert.equal(signal.aborted, true);
+  let closed;
+  const closing = new Promise((resolve) => { closed = resolve; });
+  late.server.connector.close = (connection) => { closed(connection); return new Promise(() => {}); };
+  runtime.close();
+  const connection = {};
+  resolveOpen({ status: 'ok', connection });
+  resolveRequest({ status: 'response', httpStatus: 0, body: Buffer.from('{}') });
+  assert.equal(await closing, connection);
+});
+
+test('host MCP abort interrupts a hung tool and revokes its sink', { skip, timeout: TIMEOUT }, async (t) => {
+  let enter;
+  const entered = new Promise((resolve) => { enter = resolve; });
+  const peer = mcpFixture('hung', 4, {
+    requestToolStream(request) {
+      request.sink.write(Buffer.from('{'));
+      enter(request);
+      return new Promise(() => {});
+    },
+  });
+  peer.server.timeoutMs = 60000;
+  const call = ['tool', '', {}];
+  const provider = await withProvider(t, [call]);
+  const runtime = new metacodes.Runtime({ tools: [], mcpServers: [peer.server] });
+  t.after(() => runtime.close());
+  await runtime.refreshMcp();
+  const session = runtime.session('mock-model', mcpOptions(provider, workspace(t), peer.select('echo')));
+  call[1] = session.describe().mcp.tools[0].model_name;
+  const run = session.run('hang');
+  const { signal, sink } = await entered;
+  const aborted = new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+  await abortedWithoutHandler(session, run);
+  await aborted;
+  assert.equal(sink.write(Buffer.from('late')), 'closed');
+  runtime.close();
+  assert.equal(await peer.firstClose, peer.opened[0]);
+});
+
+test('host MCP delivers close exactly once even when Runtime.close is the final operation', { skip }, (t) => {
+  runtimeChild(t, `
+    ${mcpFixture}
+    let closes = 0;
+    const peer = mcpFixture('exit', 1, {
+      close(connection) {
+        if (connection === peer.opened[0]) closes++;
+        return new Promise(() => {});
+      },
+    });
+    const runtime = new Runtime({ tools: [], mcpServers: [peer.server] });
+    process.on('exit', () => assert.equal(closes, 1));
+    runtime.refreshMcp().then(() => runtime.close());
+  `);
+});
+
+test('host MCP checks JS types and preserves library errors and limits', { skip }, async (t) => {
+  const { server, select } = mcpFixture();
+  const create = (change) => new metacodes.Runtime({ tools: [], mcpServers: [{ ...server, ...change }] });
+  for (const change of [
+    { timeoutMs: 10n }, { serverBindingIdentity: new Uint8Array(31) }, { configurationFingerprint: '00'.repeat(32) },
+    { connector: { ...server.connector, notify: undefined } }, { protocolLimits: { maxFrameBytes: 1 } },
+  ]) assert.throws(() => create(change), TypeError);
+  assert.throws(() => create({ configurationFingerprint: new Uint8Array(32) }), coreError('INVALID_ARGUMENT'));
+  assert.throws(() => create({ timeoutMs: 0 }), coreError('INVALID_ARGUMENT'));
+  const protocolLimits = {
+    maxFrameBytes: 8192n, maxTools: 2n, maxToolNameBytes: 64n, maxTextBytes: 4096n,
+    maxSchemaBytes: 4096n, maxJsonDepth: 32n, maxJsonNodes: 4096n, maxCursorBytes: 256n, maxVersions: 4n,
+  };
+  const runtime = new metacodes.Runtime({
+    tools: [], mcpServers: [{ ...server, protocolLimits }],
+    mcpCatalogLimits: { maxServers: 1n, maxNamespaceBytes: 24n, maxIssues: 16n },
+  });
+  t.after(() => runtime.close());
+  assert.throws(() => runtime.describeMcp(), coreError('MCP_NOT_REFRESHED'));
+  await assert.rejects(runtime.applyMcpConfiguration({ desiredRevision: 1, servers: [] }), TypeError);
+  await assert.rejects(runtime.applyMcpConfiguration({ desiredRevision: 0n, servers: [] }), coreError('INVALID_ARGUMENT'));
+  await assert.rejects(runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [server, server] }), coreError('RESOURCE_LIMIT'));
+  const bad = { ...server, protocolLimits: { ...protocolLimits, maxTools: 0n } };
+  await assert.rejects(runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [bad] }), coreError('RESOURCE_LIMIT'));
+  await runtime.refreshMcp();
+  const options = { workspace: workspace(t), mcpSelection: select('echo'), apiKey: 'test-key' };
+  const session = runtime.session('mock-model', options);
+  assert.throws(() => session.updateMcpSelection([]), TypeError);
+  assert.throws(() => session.updateMcpSelection({ selectors: [{ toolName: 'echo', serverBindingIdentity: new Int32Array(8) }] }), TypeError);
+  const { data } = session.exportCheckpoint();
+  session.close();
+  const restored = runtime.restoreSession({ ...options, checkpoint: data });
+  assert.equal(restored.describe().mcp.tools[0].canonical_name, 'echo');
+  restored.updateMcpSelection({ selectors: [] });
+  assert.deepEqual(restored.describe().mcp.tools, []);
+});
+
+test('host MCP rejects malformed and throwing callbacks without publishing a replacement', { skip, timeout: TIMEOUT }, async (t) => {
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const live = mcpFixture('live', 1);
+  await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers: [live.server] });
+  for (const overrides of [
+    { open() { return { status: 'ok' }; } },
+    { request() { throw new Error('request'); } },
+    { request() { return { status: 'response', httpStatus: 0, body: 'bad' }; } },
+    { notify: async () => 'invalid' },
+    { notify: async () => { throw new Error('notify'); } },
+  ]) {
+    const candidate = mcpFixture('bad', 2, overrides);
+    const report = await runtime.applyMcpConfiguration({ desiredRevision: 2n, servers: [candidate.server] });
+    assert.equal(report.disposition, 'rejected');
+    assert.equal(report.activeRevision, 1n);
+    if (candidate.opened.length) assert.equal(await candidate.firstClose, candidate.opened[0]);
+    assert.deepEqual(candidate.closed, candidate.opened);
+  }
+  assert.equal(runtime.describeMcp().servers[0].namespace, 'live');
+});
+
+test('host MCP keeps a disposable HTTP probe separate and discards a failed partial stream', { skip, timeout: TIMEOUT }, async (t) => {
+  const call = ['tool', '', {}];
+  const provider = await withProvider(t, [call, ['echo']]);
+  let stream;
+  const peer = mcpFixture('probe', 7, {
+    async requestToolStream(request) {
+      stream = request;
+      request.sink.write(Buffer.from('{"partial":"private capture'));
+      throw new Error('connection lost');
+    },
+  });
+  const { server, opened } = peer;
+  server.transport = 'streamable_http';
+  server.negotiationPolicy = 'auto';
+  const request = server.connector.request;
+  server.connector.request = (options) => options.connection.purpose === 'disposable_probe'
+    ? { status: 'response', httpStatus: 400, body: new Uint8Array() } : request(options);
+  const runtime = new metacodes.Runtime({ tools: [], mcpServers: [server] });
+  t.after(() => runtime.close());
+  await runtime.refreshMcp();
+  assert.deepEqual(opened.map(({ purpose, requestedEra }) => [purpose, requestedEra]), [
+    ['disposable_probe', '2026-07-28'], ['actual', '2025-11-25'],
+  ]);
+  assert.equal(await peer.firstClose, opened[0]);
+  const actualClosed = new Promise((resolve) => { server.connector.close = resolve; });
+  const session = runtime.session('mock-model', mcpOptions(provider, workspace(t), peer.select('echo')));
+  call[1] = session.describe().mcp.tools[0].model_name;
+  const result = await session.run('stream');
+  assert.equal(stream.connection, opened[1]);
+  assert.equal(stream.sink.write(Buffer.from('late')), 'closed');
+  assert.ok(JSON.parse(result.text.slice('saw: '.length)).error);
+  assert.doesNotMatch(result.text, /private capture|artifact_id/);
+  runtime.close();
+  assert.equal(await actualClosed, opened[1]);
+});
 
 test('abort ends a Run whose tool never answers, and the Session stays usable', { skip, timeout: TIMEOUT }, async (t) => {
   const provider = await withProvider(t, [['tool', 'hold', {}], ['text', 'second']]);
@@ -2159,11 +3473,11 @@ test('sessionsDir option overrides METACODES_SESSIONS_DIR and persists transcrip
   assert.equal(fs.existsSync(path.join(stateDir, 'projects')), false);
 });
 
-function runtimeChild(t, script) {
+function runtimeChild(t, script, flags = []) {
   const home = workspace(t);
   const inherited = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => !/^(METACODES_(HOME|SESSIONS_DIR|LOG|LOG_FILE)|METASK_HOME|HOMEDRIVE|HOMEPATH)$/i.test(name)));
-  const result = spawnSync(process.execPath, ['-e', `const assert = require('node:assert/strict');
+  const result = spawnSync(process.execPath, [...flags, '-e', `const assert = require('node:assert/strict');
 const { Runtime } = require(process.env.TEST_SDK);
 ${script}`], {
     env: {
@@ -2175,6 +3489,307 @@ ${script}`], {
   assert.equal(result.status, 0, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
   return { home, stderr: result.stderr };
 }
+
+test('Skill overrides report the settings written in the workspace and preserve JSON refusals', { skip }, (t) => {
+  runtimeChild(t, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const runtime = new Runtime({ tools: [] });
+    const workspace_root = path.join(process.cwd(), 'project');
+    fs.mkdirSync(workspace_root);
+    const change = (state) => runtime.setSkillOverrides({ workspace_root, changes: [{ name: 'deploy', state }], names: ['notes'] });
+    const result = change('user-invocable-only');
+    assert.deepEqual(result.states, [
+      { name: 'deploy', state: 'user-invocable-only', model_invocable: false, user_invocable: true },
+      { name: 'notes', state: 'on', model_invocable: true, user_invocable: true },
+    ]);
+    const file = path.join(workspace_root, '.claude', 'settings.local.json');
+    assert.equal(path.resolve(result.settings_path), file);
+    const settings = () => JSON.parse(fs.readFileSync(file, 'utf8')).skillOverrides;
+    assert.equal(settings().deploy, 'user-invocable-only');
+    assert.throws(() => change('loud'), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT',
+      refusal: { error: 'invalid_state', name: 'deploy', state: 'loud' } });
+    assert.equal(settings().deploy, 'user-invocable-only');
+    assert.equal(change('off').states[0].state, 'off');
+    assert.equal(settings().deploy, 'off');
+    assert.throws(() => runtime.setSkillOverrides([]), TypeError);
+    runtime.close();
+  `);
+});
+
+test('Skill catalog handles can be collected before or after Runtime close', { skip }, (t) => {
+  runtimeChild(t, `
+    (async () => {
+      const runtime = new Runtime({ tools: [] });
+      const query = { workspaceRoot: process.cwd(), workspaceHome: process.cwd() };
+      const collect = async () => {
+        await new Promise(setImmediate);
+        global.gc();
+        await new Promise(setImmediate);
+      };
+      async function resolve() {
+        const { catalog } = await runtime.resolveWorkspaceSkillCatalog(query);
+        return new WeakRef(catalog);
+      }
+      const before = await resolve();
+      await collect();
+      assert.equal(before.deref(), undefined);
+      const after = await resolve();
+      runtime.close();
+      await collect();
+      assert.equal(after.deref(), undefined);
+    })().catch((error) => { console.error(error); process.exitCode = 1; });
+  `, ['--expose-gc']);
+});
+
+test('transcript transfers and progress pass through unknown JSON fields and numbers', { skip }, async (t) => {
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const request = { copy_id: 'copy', extra_option: { nested_value: 3.5 } };
+  const response = '{"state":"running","bytes_done":7,"extra_field":[{"value_ns":1000000000000000001,"ratio":0.5}]}';
+  function reply(handle, json) {
+    assert.equal(handle, runtime._handle);
+    assert.deepEqual(JSON.parse(json), request);
+    return response;
+  }
+  runtime._native = Object.create(runtime._native, {
+    runtimeTranscriptExportSession: { value: async (...args) => reply(...args) },
+    runtimeTranscriptImportSession: { value: async (...args) => reply(...args) },
+    runtimeTranscriptImportProgress: { value: reply },
+  });
+  const expected = JSON.parse(response);
+  assert.deepEqual(runtime.importProgress(request), expected);
+  assert.deepEqual(await runtime.exportSession(request), expected);
+  assert.deepEqual(await runtime.importSession(request), expected);
+});
+
+test('a masked export imports into another state directory, reports progress and reopens with history', { skip, timeout: TIMEOUT }, (t) => {
+  const cwd = workspace(t);
+  const destDir = workspace(t);
+  const shared = `
+    const { startMockProvider } = require(process.env.TEST_SDK + '/test/mock_provider.js');
+    const { AgentCoreError } = require(process.env.TEST_SDK);
+    const cwd = ${JSON.stringify(cwd)};
+    const destDir = ${JSON.stringify(destDir)};
+    const modelCapabilities = [{ model: 'mock-model', maxInputTokens: 4000000, maxTokens: 1000 }];
+    const runtime = new Runtime({ tools: [], settings: { stateDir: 'state', sessionsDir: 'sessions' } });
+    const invalid = (kind) => (error) => error instanceof AgentCoreError && error.status === 1 && error.refusal.error === kind;
+  `;
+  runtimeChild(t, shared + `
+    (async () => {
+      const provider = await startMockProvider([['text', 'remember this answer']]);
+      const session = runtime.session('mock-model', {
+        apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: cwd, persistTranscript: true, autoTitle: false, modelCapabilities,
+      });
+      const sessionId = session.describe().session_id;
+      const result = await session.run('original question ' + 'word '.repeat(400000));
+      assert.equal(result.transcriptOutcome, 'written');
+      session.close();
+      const request = { cwd, session_id: sessionId, dest_dir: destDir };
+      const writing = runtime.exportSession(request);
+      assert.throws(() => runtime.close(), { code: 'BUSY' });
+      const exported = await writing;
+      assert.equal(exported.session_id, sessionId);
+      assert.equal(exported.dest_dir, destDir);
+      assert.ok(exported.files.some((file) => file.name === 'transcript.jsonl'));
+      for (const file of exported.files) {
+        assert.equal(file.masked_lines, 0);
+        assert.equal(file.bytes, require('node:fs').statSync(require('node:path').join(destDir, file.name)).size);
+      }
+      assert.equal(exported.total_bytes, exported.files.reduce((sum, file) => sum + file.bytes, 0));
+      await assert.rejects(runtime.exportSession(request), invalid('dest_dir_occupied'));
+      runtime.close();
+      await provider.close();
+    })();`);
+  runtimeChild(t, shared + `
+    (async () => {
+      assert.deepEqual(runtime.listSessions({ cwd }).sessions, []);
+      assert.throws(() => runtime.importProgress({ copy_id: 'two words' }), invalid('invalid_copy_id'));
+      const path = require('node:path').join(destDir, 'transcript.jsonl');
+      const copy_id = 'copy-1';
+      const request = { cwd, source: 'metacodes', path, copy_id, report_id: 'report-123' };
+      await assert.rejects(runtime.importSession({ ...request, path: 'relative' }), invalid('invalid_path'));
+      let finished = false;
+      const loading = runtime.importSession(request).finally(() => { finished = true; });
+      assert.throws(() => runtime.close(), { code: 'BUSY' });
+      let progress;
+      do {
+        progress = runtime.importProgress({ copy_id });
+        if (progress.state === 'running') break;
+        await new Promise((resolve) => setImmediate(resolve));
+      } while (!finished);
+      const imported = await loading;
+      assert.equal(progress.state, 'running');
+      assert.equal(typeof progress.files_done, 'number');
+      assert.equal(typeof progress.bytes_done, 'number');
+      assert.ok(progress.files_total === null || typeof progress.files_total === 'number');
+      assert.ok(progress.bytes_total === null || typeof progress.bytes_total === 'number');
+      assert.equal(runtime.importProgress({ copy_id: 'other' }).state, 'none');
+      assert.deepEqual(runtime.importProgress({ copy_id }), { state: 'none' });
+      assert.equal(imported.message_count, 2);
+      assert.equal(imported.format_version, 1);
+      assert.equal(typeof imported.created_at_ms, 'number');
+      assert.equal(typeof imported.last_modified_ns, 'number');
+      assert.ok(imported.last_modified_ns > Number.MAX_SAFE_INTEGER);
+      assert.equal(imported.tool_results.bytes, 0);
+      assert.ok(imported.title.startsWith('[report-123]'));
+      const provider = await startMockProvider([['text', 'continued']]);
+      const reopened = runtime.session('mock-model', {
+        apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: cwd, savedSessionId: imported.session_id, autoTitle: false, modelCapabilities,
+      });
+      const saved = runtime.readMessages({ cwd, session_id: imported.session_id });
+      assert.match(JSON.stringify(saved.messages), /remember this answer/);
+      assert.equal((await reopened.run('continue')).text, 'continued');
+      const history = JSON.stringify(provider.requests[0].messages);
+      assert.match(history, /original question/);
+      assert.match(history, /remember this answer/);
+      runtime.close();
+      await provider.close();
+    })();`);
+});
+
+test('the durable budget bounds input and durable_workspace writes the Run journal', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    const { startMockProvider } = require(process.env.TEST_SDK + '/test/mock_provider.js');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    (async () => {
+      const provider = await startMockProvider([['text', 'first'], ['text', 'second']]);
+      const runtime = new Runtime({ tools: [], settings: { stateDir: 'state' } });
+      const durableBudget = {
+        hardBytes: 80n << 20n, softBytes: 60n << 20n, inputCapBytes: 1024n,
+        providerRequestCapBytes: 16n << 20n, providerResultCapBytes: 4n << 20n,
+        toolResultCapBytes: 2n << 20n, mcpResultCapBytes: 2n << 20n,
+        auditReserveBytes: 4096n, terminalReserveBytes: 1024n,
+      };
+      const host = { baseUrl: provider.baseUrl, apiKey: 'test-key', durableBudget, runJournalMode: 'durable_workspace' };
+      const invalid = { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' };
+      assert.throws(() => runtime.session('mock-model', { ...host, runJournalMode: 5 }), TypeError);
+      assert.throws(() => runtime.session('mock-model', { ...host, runJournalMode: 'unknown' }),
+        { name: 'Error', message: /runJournalMode must be one of/ });
+      for (const value of [null, [], 5]) {
+        assert.throws(() => runtime.session('mock-model', { ...host, durableBudget: value }), TypeError);
+      }
+      for (const field of Object.keys(durableBudget)) {
+        const create = (value) => runtime.session('mock-model', { ...host, durableBudget: { ...durableBudget, [field]: value } });
+        assert.throws(() => create(1), TypeError, field);
+        assert.throws(() => create(-1n), RangeError, field);
+        assert.throws(() => create(2n ** 64n), RangeError, field);
+      }
+      assert.throws(() => runtime.session('mock-model', { ...host, durableBudget: { ...durableBudget, softBytes: 0n } }), invalid);
+      const session = runtime.session('mock-model', host);
+      const journal = path.join('state', 'agentcore', 'sessions', session.describe().session_id, 'tool-observations.jsonl');
+      assert.equal(session.describe().budget.soft_bytes, Number(durableBudget.softBytes));
+      await assert.rejects(session.run('x'.repeat(2048)), { code: 'CHECKPOINT_BUDGET_REQUIRED' });
+      assert.equal((await session.run('short')).text, 'first');
+      const size = fs.statSync(journal).size;
+      assert.ok(size > 0);
+      const { data } = session.exportState();
+      session.close();
+      const restored = runtime.restoreSession({ ...host, checkpoint: data });
+      assert.equal(restored.describe().budget.hard_bytes, Number(durableBudget.hardBytes));
+      assert.equal((await restored.run('second')).text, 'second');
+      assert.ok(fs.statSync(journal).size > size);
+      runtime.close();
+      await provider.close();
+    })();`);
+});
+
+test('checkpoint limits apply to both exports and restore without truncating integers', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'reply']]);
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools: [] }, provider, root);
+  await session.run('one');
+  const limits = { maxMessages: 1n };
+  const refused = { name: 'AgentCoreError', code: 'RESOURCE_LIMIT' };
+  for (const name of ['exportState', 'exportCheckpoint']) {
+    assert.throws(() => session[name]({ limits }), refused);
+    assert.throws(() => session[name]({ limits: { chunkBytes: 0 } }), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+    assert.throws(() => session[name]({ limits: { hardBytes: 2n ** 64n + 4096n } }), RangeError);
+    assert.throws(() => session[name]({ limits: { hardBytes: 2n ** 32n + 4096n } }), refused);
+  }
+  const { data } = session.exportCheckpoint({ limits: { chunkBytes: 64, maxMessages: 2n } });
+  session.close();
+  const host = { apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root, checkpoint: data };
+  assert.throws(() => runtime.restoreSession({ ...host, limits }), refused);
+  const restored = runtime.restoreSession({ ...host, limits: { maxMessages: 2n, chunkBytes: 32 } });
+  assert.equal(restored.describe().conversation.message_count, 2);
+});
+
+test('checkpoint limits distinguish type and range errors on export and restore', { skip }, async (t) => {
+  const { runtime, session } = open(t, { tools: [] }, await withProvider(t, []), workspace(t));
+  const { data } = session.exportState();
+  for (const apply of [
+    (limits) => session.exportState({ limits }),
+    (limits) => session.exportCheckpoint({ limits }),
+    (limits) => runtime.restoreSession({ checkpoint: data, limits, apiKey: 'test-key' }),
+  ]) {
+    for (const value of [null, [], 5]) assert.throws(() => apply(value), TypeError);
+    for (const field of ['hardBytes', 'maxSectionBytes', 'maxStringBytes', 'maxMessages', 'maxBlocksPerMessage']) {
+      assert.throws(() => apply({ [field]: 1 }), TypeError, field);
+      assert.throws(() => apply({ [field]: -1n }), RangeError, field);
+      assert.throws(() => apply({ [field]: 2n ** 64n }), RangeError, field);
+    }
+    assert.throws(() => apply({ chunkBytes: 1n }), TypeError);
+    for (const chunkBytes of [-1, 1.5, NaN, Infinity, 2 ** 32]) {
+      assert.throws(() => apply({ chunkBytes }), RangeError);
+    }
+  }
+});
+
+test('Runtime prices, layout, signal policy, telemetry and product settings hold for the process', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { startMockProvider } = require(path.join(process.env.TEST_SDK, 'test', 'mock_provider'));
+    for (const key of Object.keys(process.env)) if (/^OTEL_/i.test(key)) delete process.env[key];
+    process.env.METACODES_SPANS = 'on';
+    const price = {
+      model: 'mock-model', inputPerMtok: 1000000.25, outputPerMtok: 1.125, cacheReadPerMtok: 0.25, cacheWritePerMtok: 0.75,
+    };
+    const settings = {
+      stateDir: 'state', sessionsDir: 'saved', modelPrices: [price], installLayout: 'release', signalPolicy: 'sigpipe_ignored',
+      telemetry: 'on', kgServiceExecutable: process.execPath, writerProduct: 'node-test',
+    };
+    const create = (change) => new Runtime({ settings: { ...settings, ...change } });
+    for (const invalid of [
+      { modelPrices: {} }, { modelPrices: [null] }, { modelPrices: [{ ...price, inputPerMtok: 2n }] },
+      { writerProduct: 42 }, { kgServiceExecutable: false }, { signalPolicy: 1 }, { installLayout: [] }, { telemetry: true },
+    ]) assert.throws(() => create(invalid), TypeError);
+    for (const invalid of [
+      { modelPrices: [{ ...price, cacheWritePerMtok: -1 }] }, { modelPrices: [{ ...price, outputPerMtok: NaN }] },
+      { writerProduct: 'a'.repeat(129) }, { kgServiceExecutable: 'relative' },
+    ]) assert.throws(() => create(invalid), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+    create().close();
+    const changes = [
+      { installLayout: 'development' }, { signalPolicy: 'default' }, { telemetry: 'off' },
+      { kgServiceExecutable: '' }, { writerProduct: 'changed' }, { modelPrices: [] },
+    ];
+    for (const field of ['inputPerMtok', 'outputPerMtok', 'cacheReadPerMtok', 'cacheWritePerMtok']) {
+      changes.push({ modelPrices: [{ ...price, [field]: price[field] + 0.125 }] });
+    }
+    for (const change of changes) assert.throws(() => create(change), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+    const runtime = create();
+    (async () => {
+      const provider = await startMockProvider([['tool', 'Read', { file_path: 'missing' }], ['text', 'done']]);
+      try {
+        const session = runtime.session('mock-model', {
+          apiKey: 'test-key', baseUrl: provider.baseUrl, persistTranscript: true, autoTitle: false, permissionMode: 'full_access',
+        });
+        session.setRunPolicy({ cost_budget_usd: 1 });
+        assert.equal((await session.run('read')).stopReason, 'budget');
+        const id = session.describe().session_id;
+        session.close();
+        const projects = path.resolve('saved', 'projects');
+        const directory = path.join(projects, fs.readdirSync(projects)[0], id);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'meta.json'))).writer_product, 'node-test');
+        assert.ok(fs.statSync(path.join(directory, 'spans.jsonl')).size > 0);
+      } finally {
+        runtime.close();
+        await provider.close();
+      }
+    })();`);
+});
 
 test('stateDir and the log settings of the first Runtime hold for the process', { skip, timeout: TIMEOUT }, (t) => {
   const { home, stderr } = runtimeChild(t, `
@@ -2279,6 +3894,173 @@ test('Run ids stay exact up to the largest uint64, also through a checkpoint', {
   await assert.rejects(restored.run('one too many'), /used its last Run id/);
   assert.equal(restored.abort(), 'TOO_LATE');
   assert.equal(provider.requests.length, 4);
+});
+
+test('Run ids, time context and offset reach the provider on normal and constrained Runs', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'one'], ['text', 'two']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const runId = 2n ** 60n + 7n;
+  for (const options of [{ runId: 123 }, { timeContext: 5 }, { utcOffsetMinutes: 1n }]) {
+    await assert.rejects(session.run('invalid', options), TypeError);
+  }
+  for (const options of [
+    { runId: 2n ** 64n }, { runId: -1n }, { utcOffsetMinutes: 1.5 },
+    { utcOffsetMinutes: -(2 ** 31) - 1 }, { utcOffsetMinutes: 2 ** 31 },
+  ]) {
+    await assert.rejects(session.run('invalid', options), RangeError);
+  }
+  await assert.rejects(session.run('invalid', { timeContext: 'unknown' }),
+    { name: 'Error', message: /timeContext must be one of/ });
+  for (const options of [
+    { runId: 0n },
+    { timeContext: 'utc_offset', utcOffsetMinutes: -841 }, { timeContext: 'off', utcOffsetMinutes: 15 },
+    { timeContext: 'utc_offset', contextBlocks: [{ label: 'currentDate', text: 'today' }] },
+  ]) await assert.rejects(session.run('invalid', options), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+  const first = await session.stream('hello', { runId, timeContext: 'off' }).result;
+  assert.equal(first.runId, runId);
+  assert.doesNotMatch(JSON.stringify(provider.requests[0].messages), /currentDate/);
+  await assert.rejects(session.run('repeat', { runId }), { code: 'STALE_RUN' });
+  const second = await session.run('go on', { timeContext: 'utc_offset', utcOffsetMinutes: -210, constraints: {} });
+  assert.equal(second.runId, runId + 1n);
+  assert.match(JSON.stringify(provider.requests[1].messages), /UTC-03:30/);
+  assert.equal(provider.requests.length, 2);
+});
+
+async function compactFixture(t, summary) {
+  const provider = await withProvider(t, [
+    ...Array(5).fill(['text', 'reply']), ['text', 'full', 120000], summary, ['text', 'continued'],
+  ]);
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools: [] }, provider, root);
+  await session.run('old conversation ' + 'A'.repeat(8192));
+  for (let i = 0; i < 5; i++) await session.run('recent context');
+  return { runtime, session, root, provider };
+}
+
+test('compact ids distinguish type and range errors before reaching the library', { skip }, async (t) => {
+  const { session } = open(t, { tools: [] }, await withProvider(t, []), workspace(t));
+  await assert.rejects(session.compact(7), TypeError);
+  assert.throws(() => session.abortCompact('a'), TypeError);
+  for (const id of [-1n, 2n ** 64n]) {
+    await assert.rejects(session.compact(id), RangeError);
+    assert.throws(() => session.abortCompact(id), RangeError);
+  }
+  assert.equal((await session.compact()).outcome, 'no_change');
+});
+
+test('manual compact keeps a summary in the next request and resumes its id after restore', { skip, timeout: TIMEOUT }, async (t) => {
+  const { runtime, session, root, provider } = await compactFixture(t, ['text', '<summary>kept the totals</summary>']);
+  const id = 2n ** 60n + 1n;
+  await assert.rejects(session.compact(0n), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+  const result = await session.compact(id);
+  assert.equal(result.outcome, 'compacted');
+  assert.ok(result.beforeContextTokens > result.afterContextTokens);
+  assert.deepEqual([result.windowTokens, result.manualCompactThreshold], [200000n, 100000n]);
+  assert.deepEqual([result.inputTokens, result.outputTokens, result.cacheReadInputTokens, result.cacheCreationInputTokens],
+    [11n, 7n, 0n, 0n]);
+  assert.deepEqual([result.transcriptOutcome, result.transcriptError, result.diagnostic], ['none', null, '']);
+  await assert.rejects(session.compact(id), { code: 'STALE_COMPACT' });
+  assert.throws(() => session.abortCompact(id), { code: 'TOO_LATE' });
+  assert.equal((await session.run('what happened?')).text, 'continued');
+  const history = JSON.stringify(provider.requests.at(-1).messages);
+  assert.match(history, /kept the totals/);
+  assert.doesNotMatch(history, /A{128}/);
+  const { data } = session.exportState();
+  session.close();
+  const restored = runtime.restoreSession({ checkpoint: data, workspace: root, baseUrl: provider.baseUrl, apiKey: 'test-key' });
+  const idle = await restored.compact();
+  assert.equal(idle.outcome, 'no_change');
+  assert.equal(idle.beforeContextTokens, idle.afterContextTokens);
+  assert.equal(idle.inputTokens, 0n);
+  assert.equal(provider.requests.length, 8);
+});
+
+for (const [timing, id, delayAdmission] of [
+  ['immediately', undefined, false],
+  ['after setImmediate', 7n, false],
+  ['immediately', 27n, true],
+  ['after setImmediate', undefined, true],
+]) {
+  const delay = delayAdmission ? ' before admission' : '';
+  test(`abortCompact ${timing}${delay} preserves history and allows another Run`, { skip, timeout: TIMEOUT }, async (t) => {
+    const { session, provider } = await compactFixture(t, ['text', '<summary>abridged</summary>']);
+    const before = session.describe().conversation;
+    if (delayAdmission) {
+      const native = session._native;
+      session._native = Object.create(native, {
+        sessionCompact: { value: async (...args) => {
+          for (let i = 0; i < 3; i++) await new Promise(setImmediate);
+          return native.sessionCompact(...args);
+        } },
+      });
+    }
+    const pending = session.compact(id);
+    if (timing === 'after setImmediate') await new Promise((resolve) => setImmediate(resolve));
+    let abort;
+    try {
+      abort = session.abortCompact(id);
+    } catch (error) {
+      abort = error;
+    }
+    const { outcome, diagnostic } = await pending;
+    assert.deepEqual({ abort, outcome, diagnostic }, { abort: undefined, outcome: 'aborted', diagnostic: '' });
+    assert.deepEqual(session.describe().conversation, before);
+    assert.throws(() => session.abortCompact(id), { name: 'AgentCoreError', code: 'TOO_LATE' });
+    assert.equal((await session.run('continue')).stopReason, 'end_turn');
+    assert.match(JSON.stringify(provider.requests.at(-1).messages), /A{128}/);
+  });
+}
+
+test('a refused compact clears pending cancellation before the id is reused', { skip, timeout: TIMEOUT }, async (t) => {
+  const { session } = await compactFixture(t, ['text', '<summary>abridged</summary>']);
+  const native = session._native;
+  let attempts = 0;
+  session._native = Object.create(native, {
+    sessionCompact: { value: async () => { throw new metacodes.AgentCoreError('session_control.compact', 3, 'BUSY'); } },
+    sessionAbortCompact: { value: (...args) => {
+      attempts++;
+      return native.sessionAbortCompact(...args);
+    } },
+  });
+  const refused = session.compact(7n);
+  session.abortCompact();
+  session.abortCompact(7n);
+  await assert.rejects(refused, { code: 'BUSY' });
+  assert.equal(attempts, 1);
+  session._native = native;
+  assert.equal((await session.compact(7n)).outcome, 'compacted');
+});
+
+test('abortCompact interrupts a pending summary while the JS thread can still serve requests', { skip, timeout: TIMEOUT }, async (t) => {
+  let started;
+  const waiting = new Promise((resolve) => { started = resolve; });
+  const { session, provider } = await compactFixture(t, ['hold', started]);
+  const before = session.describe().conversation;
+  assert.throws(() => session.abortCompact(1n), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+  const pending = session.compact();
+  await waiting;
+  assert.throws(() => session.close(), { code: 'BUSY' });
+  await assert.rejects(session.closeAsync(), { code: 'BUSY' });
+  await assert.rejects(session.run('busy'), { code: 'BUSY' });
+  await assert.rejects(session.compact(), { code: 'BUSY' });
+  assert.throws(() => session.abortCompact(0n), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+  assert.throws(() => session.abortCompact(2n), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+  session.abortCompact();
+  const result = await pending;
+  assert.equal(result.outcome, 'aborted');
+  assert.equal(result.diagnostic, '');
+  assert.deepEqual(session.describe().conversation, before);
+  assert.equal((await session.run('continue')).text, 'continued');
+  assert.match(JSON.stringify(provider.requests.at(-1).messages), /A{128}/);
+});
+
+test('a failed summary resolves with the library diagnostic and preserves history', { skip, timeout: TIMEOUT }, async (t) => {
+  const { session } = await compactFixture(t, ['status', 400, {}, { type: 'error', error: { type: 'invalid_request_error', message: 'no summary' } }]);
+  const before = session.describe().conversation;
+  const result = await session.compact();
+  assert.equal(result.outcome, 'aborted');
+  assert.match(result.diagnostic, /HTTP 400.*Conversation is unchanged/);
+  assert.deepEqual(session.describe().conversation, before);
 });
 
 test('exportState keeps the messages a compaction folded, exportCheckpoint only their summary', { skip, timeout: TIMEOUT }, async (t) => {

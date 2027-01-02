@@ -850,7 +850,11 @@ fn anchorBase(anchor: PathAnchor, mctx: *const MatchContext) ?[]const u8 {
 
 /// 路径前缀比较。Windows 文件系统大小写不敏感 → ASCII 折叠比较;POSIX 精确。
 fn pathStartsWith(path: []const u8, prefix: []const u8) bool {
-    if (@import("builtin").os.tag != .windows) return std.mem.startsWith(u8, path, prefix);
+    return pathStartsWithForPlatform(path, prefix, host_windows);
+}
+
+fn pathStartsWithForPlatform(path: []const u8, prefix: []const u8, is_windows: bool) bool {
+    if (!is_windows) return std.mem.startsWith(u8, path, prefix);
     if (path.len < prefix.len) return false;
     return std.ascii.eqlIgnoreCase(path[0..prefix.len], prefix);
 }
@@ -924,13 +928,38 @@ fn dirContainsPhysical(gpa: std.mem.Allocator, dir_in: []const u8, path: []const
 /// path(已归一化)是否在 dir 子树内(含 dir 自身)。dir 亦先归一化
 /// (配置可能带尾 `/` 或 `.` 段);前缀命中后要求段边界(防 /proj 匹配 /project)。
 fn dirContains(dir_in: []const u8, path: []const u8) bool {
+    return dirContainsForPlatform(dir_in, path, host_windows);
+}
+
+fn dirContainsForPlatform(dir_in: []const u8, path_in: []const u8, is_windows: bool) bool {
     if (dir_in.len == 0) return false;
     var dbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = normalizeLexical(&dbuf, dir_in) orelse return false;
-    if (!pathStartsWith(path, dir)) return false;
+    const dir = normalizeLexicalForPlatform(&dbuf, dir_in, is_windows) orelse return false;
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = normalizeLexicalForPlatform(&pbuf, path_in, is_windows) orelse return false;
+    if (!pathStartsWithForPlatform(path, dir, is_windows)) return false;
     if (path.len == dir.len) return true;
-    if (dir[dir.len - 1] == '/') return true; // 根("/"、Windows "C:/")自带尾分隔符
+    if (dir[dir.len - 1] == '/') return true;
     return path[dir.len] == '/';
+}
+
+fn stripWin32VerbatimForLexical(buf: []u8, path: []const u8) ?[]const u8 {
+    const prefix = "\\\\?\\";
+    if (!std.mem.startsWith(u8, path, prefix)) return path;
+    const rest = path[prefix.len..];
+    if (rest.len >= 4 and std.ascii.eqlIgnoreCase(rest[0..4], "UNC\\")) {
+        const tail = rest[4..];
+        if (tail.len == 0) return null;
+        if (2 + tail.len > buf.len) return null;
+        buf[0] = '\\';
+        buf[1] = '\\';
+        @memcpy(buf[2 .. 2 + tail.len], tail);
+        return buf[0 .. 2 + tail.len];
+    }
+    if (rest.len >= 3 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':' and (rest[2] == '\\' or rest[2] == '/')) {
+        return rest;
+    }
+    return null;
 }
 
 /// 词法归一化绝对路径:消 `//`、`.` 段;`..` 弹出上一段(根处 clamp)。
@@ -943,9 +972,18 @@ fn dirContains(dir_in: []const u8, path: []const u8) bool {
 ///   - UNC("\\server\share")不支持:退化为 '/'-根处理,share 语义丢失——已知限制,
 ///     permission 规则不建议对 UNC 路径下断言(review F1)。
 fn normalizeLexical(buf: []u8, path: []const u8) ?[]const u8 {
-    if (path.len == 0) return null;
-    const is_windows = @import("builtin").os.tag == .windows;
+    return normalizeLexicalForPlatform(buf, path, host_windows);
+}
+
+fn normalizeLexicalForPlatform(buf: []u8, input_path: []const u8, is_windows: bool) ?[]const u8 {
+    if (input_path.len == 0) return null;
+    var verbatim_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = if (is_windows)
+        stripWin32VerbatimForLexical(&verbatim_buf, input_path) orelse return null
+    else
+        input_path;
     var prefix_len: usize = 0;
+    var is_unc = false;
     var rest = path;
     if (is_windows and path.len >= 2 and path[1] == ':') {
         if (path.len < 3 or (path[2] != '/' and path[2] != '\\')) return null; // 盘符相对
@@ -954,6 +992,26 @@ fn normalizeLexical(buf: []u8, path: []const u8) ?[]const u8 {
         buf[1] = ':';
         prefix_len = 2;
         rest = path[2..];
+    } else if (is_windows and (std.mem.startsWith(u8, path, "\\\\") or std.mem.startsWith(u8, path, "//"))) {
+        const unc_tail = path[2..];
+        const server_end = std.mem.indexOfAny(u8, unc_tail, "/\\") orelse return null;
+        const server = unc_tail[0..server_end];
+        if (server.len == 0 or std.mem.indexOfAny(u8, server, ":?") != null) return null;
+        const after_server = unc_tail[server_end + 1 ..];
+        if (after_server.len == 0) return null;
+        const share_end = std.mem.indexOfAny(u8, after_server, "/\\") orelse after_server.len;
+        const share = after_server[0..share_end];
+        if (share.len == 0 or std.mem.eql(u8, share, ".") or std.mem.eql(u8, share, "..")) return null;
+        const root_len = 2 + server.len + 1 + share.len;
+        if (root_len > buf.len) return null;
+        buf[0] = '/';
+        buf[1] = '/';
+        @memcpy(buf[2 .. 2 + server.len], server);
+        buf[2 + server.len] = '/';
+        @memcpy(buf[2 + server.len + 1 .. root_len], share);
+        prefix_len = root_len;
+        is_unc = true;
+        rest = if (share_end < after_server.len) after_server[share_end..] else "";
     } else if (path[0] != '/' and !(is_windows and path[0] == '\\')) {
         return null;
     }
@@ -977,6 +1035,7 @@ fn normalizeLexical(buf: []u8, path: []const u8) ?[]const u8 {
         len += 1 + seg.len;
     }
     if (len == prefix_len) {
+        if (is_unc) return buf[0..len];
         if (len + 1 > buf.len) return null;
         buf[len] = '/';
         return buf[0 .. len + 1]; // 全消光 → 根("/" 或 "C:/")
@@ -1627,6 +1686,31 @@ test "isInWorkingDirs: cwd 内/外 + additional_dirs + .. 逃逸 + 边界" {
     try testing.expect(!isInWorkingDirs(&mctx_nocwd, "/extra/lib/f"));
     // 空路径
     try testing.expect(!isInWorkingDirs(&mctx, ""));
+}
+
+test "dirContainsForPlatform: Windows verbatim paths match plain directories without weakening checks" {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectEqualStrings("C:/work/extra/first.txt", normalizeLexicalForPlatform(&buf, "\\\\?\\C:\\work\\extra\\first.txt", true).?);
+    try testing.expectEqualStrings("//srv/share/extra/first.txt", normalizeLexicalForPlatform(&buf, "\\\\?\\UNC\\srv\\share\\extra\\first.txt", true).?);
+    try testing.expectEqualStrings("//srv/share", normalizeLexicalForPlatform(&buf, "\\\\?\\UNC\\srv\\share", true).?);
+    try testing.expectEqualStrings("//srv/share", normalizeLexicalForPlatform(&buf, "\\\\?\\UNC\\srv\\share\\..", true).?);
+    try testing.expectEqualStrings("//srv/share/share2/file.txt", normalizeLexicalForPlatform(&buf, "\\\\?\\UNC\\srv\\share\\..\\share2\\file.txt", true).?);
+    try testing.expect(normalizeLexicalForPlatform(&buf, "\\\\?\\UNC\\srv", true) == null);
+    try testing.expect(normalizeLexicalForPlatform(&buf, "\\\\\\share", true) == null);
+    try testing.expect(normalizeLexicalForPlatform(&buf, "\\\\srv\\..", true) == null);
+    try testing.expect(normalizeLexicalForPlatform(&buf, "\\\\?\\Volume{0a1b2c3d}\\work\\extra\\first.txt", true) == null);
+
+    try testing.expect(dirContainsForPlatform("C:\\work\\extra", "\\\\?\\C:\\work\\extra\\first.txt", true));
+    try testing.expect(dirContainsForPlatform("\\\\?\\C:\\work\\extra", "C:\\work\\extra\\first.txt", true));
+    try testing.expect(dirContainsForPlatform("\\\\srv\\share\\extra", "\\\\?\\UNC\\srv\\share\\extra\\first.txt", true));
+    try testing.expect(dirContainsForPlatform("\\\\?\\UNC\\srv\\share\\extra", "\\\\srv\\share\\extra\\first.txt", true));
+    try testing.expect(!dirContainsForPlatform("\\\\srv\\share2", "\\\\?\\UNC\\srv\\share\\..\\share2\\file.txt", true));
+    try testing.expect(!dirContainsForPlatform("\\\\?\\UNC\\srv\\share2", "\\\\srv\\share\\..\\share2\\file.txt", true));
+    try testing.expect(!dirContainsForPlatform("\\\\srv\\share\\extra", "\\\\?\\UNC\\srv\\share\\extra\\..\\outside.txt", true));
+    try testing.expect(!dirContainsForPlatform("\\\\srv\\share", "\\\\?\\UNC\\srv", true));
+    try testing.expect(!dirContainsForPlatform("C:\\work\\extra", "\\\\?\\C:\\work\\extra_other\\first.txt", true));
+    try testing.expect(!dirContainsForPlatform("C:\\work\\extra", "\\\\?\\C:\\work\\extra\\..\\outside.txt", true));
+    try testing.expect(!dirContainsForPlatform("C:\\work\\extra", "\\\\?\\Volume{0a1b2c3d}\\work\\extra\\first.txt", true));
 }
 
 test "isInWorkingDirs: 指向区外的 symlink 不放行(allow 双匹配语义)" {

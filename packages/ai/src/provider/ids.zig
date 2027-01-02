@@ -297,7 +297,7 @@ test "OfferId text form round-trips and carries no secret" {
         .provider_id = Slug.lit("metask"),
         .channel_id = Slug.lit("default"),
         .protocol = "anthropic_messages",
-        .endpoint_url = "https://napi.metask-ai.com/v1/messages",
+        .endpoint_url = "https://gateway.example/v1/messages",
         .request_model_id = "claude-sonnet-4-6",
         .credential_ref = "cred-metask-oauth",
     });
