@@ -218,11 +218,23 @@ export interface RunResult {
   requiredCheckpointBytes: bigint;
 }
 
+export interface SessionCandidate extends Record<string, unknown> {
+  session_id: string;
+  display_label: string;
+  source: string;
+  match_reason: string;
+  title: string;
+  last_modified_ns: number;
+  writer_product: string;
+  creator_product: string;
+}
+
 export class AgentCoreError extends Error {
   readonly code: string;
   readonly status: number;
   readonly diagnostic: string;
   readonly refusal?: Record<string, unknown>;
+  readonly candidates: SessionCandidate[];
 }
 
 export interface CompactResult {

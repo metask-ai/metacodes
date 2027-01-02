@@ -216,6 +216,20 @@ running in its run) cannot close it, since that run could never return:
 child Session's run that such a tool started. Opening and closing a different
 Session from a tool is fine.
 
+## Saved sessions
+
+With `persist_transcript=True` a Session saves its conversation so
+`runtime.list_sessions({"cwd": workspace})`, `runtime.read_messages(...)` and
+`runtime.session(..., saved_session_id=...)` can inspect and resume it.
+`runtime.resolve_session_id({"cwd": workspace, "query": query})` resolves a
+saved session by exact 24-character id, title, `display_label`, `[<source>]`
+qualifier or `"latest": True`; when resolution fails it raises
+`AgentCoreError` with `err.refusal` and `err.candidates` (the matching session
+dicts with `session_id`, `display_label`, `source`, `match_reason`, `title`,
+`last_modified_ns`, `writer_product` and `creator_product` on
+`ambiguous_session`, or `[]` on `no_matching_session`). See
+[doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md#saved-sessions).
+
 ## Permissions
 
 Sessions start in `permission_mode="default"` with the shell disabled. A tool

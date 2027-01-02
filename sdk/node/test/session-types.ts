@@ -1,6 +1,6 @@
 import {
   AgentCoreError, CheckpointLimits, CompactResult, DurableBudgetProfile, Goal, ImportProgress, RunResult, Runtime, Session,
-  HostStreamTool, McpApplyReport, McpConnector, McpSelection, McpServer, SkillInput, SkillPolicy, TeamConfig,
+  HostStreamTool, McpApplyReport, McpConnector, McpSelection, McpServer, SessionCandidate, SkillInput, SkillPolicy, TeamConfig,
 } from '../index';
 
 export function submit(session: Session, input: string): number {
@@ -142,7 +142,11 @@ export async function copySession(runtime: Runtime, sessionId: string, cwd: stri
     const missing: number | undefined = imported.tool_results?.missing;
     return { copy, remaining, size, missing };
   } catch (error) {
-    if (error instanceof AgentCoreError) return error.refusal;
+    if (error instanceof AgentCoreError) {
+      const candidates: SessionCandidate[] = error.candidates;
+      if (candidates.length > 0) return candidates[0].session_id;
+      return error.refusal;
+    }
     throw error;
   }
 }

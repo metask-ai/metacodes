@@ -1,0 +1,1 @@
+- Added `candidates` to Node and Python SDK `AgentCoreError` exceptions for `resolveSessionId` / `resolve_session_id` refusals (`ambiguous_session` candidate entries and `[]` on `no_matching_session`) while keeping existing error messages unchanged.

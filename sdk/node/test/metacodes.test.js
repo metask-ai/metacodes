@@ -4353,3 +4353,91 @@ test('a savedSessionId that cannot be opened creates no session', { skip, timeou
     runtime.close();`);
   assert.equal(fs.existsSync(path.join(home, 'escape')), false);
 });
+
+test('resolveSessionId exposes candidates on ambiguous and missing lookups without changing error messages', { skip, timeout: TIMEOUT }, (t) => {
+  const root = workspace(t);
+  const stateDir = path.join(root, 'state');
+  const sessionsDir = path.join(root, 'sessions');
+  const workDir = path.join(root, 'work');
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const childScript = [
+    "const assert = require('node:assert/strict');",
+    `const metacodes = require(${JSON.stringify(path.resolve(__dirname, '..'))});`,
+    `const { startMockProvider } = require(${JSON.stringify(path.resolve(__dirname, 'mock_provider.js'))});`,
+    '(async () => {',
+    "  const provider = await startMockProvider([['text', 'first reply'], ['text', 'second reply']]);",
+    '  try {',
+    '    const runtime = new metacodes.Runtime({ tools: [], sessionsDir: process.env.TEST_SESSIONS });',
+    '    try {',
+    '      const ids = [];',
+    '      for (let i = 0; i < 2; i += 1) {',
+    "        const session = runtime.session('mock-model', {",
+    "          baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: process.env.TEST_WORKSPACE,",
+    '          persistTranscript: true, autoTitle: false,',
+    '        });',
+    "        const res = await session.run('Shared Candidate Title');",
+    "        assert.equal(res.transcriptOutcome, 'written');",
+    '        ids.push(session.describe().session_id);',
+    '        session.close();',
+    '      }',
+    '      let ambiguous;',
+    '      try {',
+    "        runtime.resolveSessionId({ cwd: process.env.TEST_WORKSPACE, query: 'Shared Candidate Title' });",
+    '      } catch (err) {',
+    '        ambiguous = err;',
+    '      }',
+    '      assert.ok(ambiguous instanceof Error);',
+    "      assert.equal(ambiguous.code, 'INVALID_ARGUMENT');",
+    '      assert.equal(ambiguous.status, 1);',
+    "      assert.equal(ambiguous.refusal.error, 'ambiguous_session');",
+    '      assert.equal(ambiguous.message, `transcript.resolve_session_id failed: INVALID_ARGUMENT: ${ambiguous.diagnostic}`);',
+    "      assert.ok(ambiguous.diagnostic.startsWith(\"error: --resume: 2 sessions match 'Shared Candidate Title':\\n\"));",
+    '      assert.ok(Array.isArray(ambiguous.candidates));',
+    '      assert.ok(ambiguous instanceof metacodes.AgentCoreError);',
+    '      assert.equal(ambiguous.candidates.length, 2);',
+    '      assert.deepEqual(ambiguous.candidates, ambiguous.refusal.candidates);',
+    '      assert.deepEqual(new Set(ambiguous.candidates.map((c) => c.session_id)), new Set(ids));',
+    '      for (const cand of ambiguous.candidates) {',
+    "        assert.equal(cand.title, 'Shared Candidate Title');",
+    "        assert.ok(typeof cand.display_label === 'string' && cand.display_label.includes('Shared Candidate Title'));",
+    "        assert.equal(cand.source, 'metacodes');",
+    "        assert.equal(cand.match_reason, 'raw_title');",
+    "        assert.ok(typeof cand.last_modified_ns === 'number' && cand.last_modified_ns > 0);",
+    "        assert.equal(cand.writer_product, 'metacodes-agentcore');",
+    "        assert.equal(cand.creator_product, 'metacodes-agentcore');",
+    '      }',
+    '      let missing;',
+    '      try {',
+    "        runtime.resolveSessionId({ cwd: process.env.TEST_WORKSPACE, query: 'Missing Candidate Title' });",
+    '      } catch (err) {',
+    '        missing = err;',
+    '      }',
+    '      assert.ok(missing instanceof Error);',
+    '      assert.ok(missing instanceof metacodes.AgentCoreError);',
+    "      assert.equal(missing.code, 'INVALID_ARGUMENT');",
+    '      assert.equal(missing.status, 1);',
+    "      assert.equal(missing.refusal.error, 'no_matching_session');",
+    "      assert.equal(missing.message, \"transcript.resolve_session_id failed: INVALID_ARGUMENT: error: --resume: no session matching 'Missing Candidate Title' (2 sessions in this directory). Run --resume in a terminal to pick one.\");",
+    '      assert.deepEqual(missing.candidates, []);',
+    '    } finally {',
+    '      runtime.close();',
+    '    }',
+    '  } finally {',
+    '    await provider.close();',
+    '  }',
+    '})().catch((err) => { console.error(err); process.exit(1); });',
+  ].join('\n');
+
+  const res = spawnSync(process.execPath, ['-e', childScript], {
+    env: {
+      ...process.env,
+      METACODES_HOME: stateDir,
+      TEST_SESSIONS: sessionsDir,
+      TEST_WORKSPACE: workDir,
+    },
+    encoding: 'utf8',
+    timeout: TIMEOUT,
+  });
+  assert.equal(res.status, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+});

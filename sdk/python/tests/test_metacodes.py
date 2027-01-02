@@ -2450,6 +2450,93 @@ runtime.close()
             )
             self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
 
+    def test_resolve_session_id_exposes_candidates_without_changing_message(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="metacodes-py-resolve-candidates-") as raw_tmp:
+            tmp = Path(raw_tmp).resolve()
+            state_dir = tmp / "state"
+            sessions_dir = tmp / "sessions"
+            workspace = tmp / "workspace"
+            workspace.mkdir()
+
+            script = "\n".join([
+                "import os, sys",
+                "from pathlib import Path",
+                "if os.environ.get('METACODES_PY_SDK_TEST_INSTALLED') != '1':",
+                f"    sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})",
+                f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
+                "import metacodes",
+                "from mock_provider import MockProvider",
+                "sessions_dir = Path(os.environ['TEST_SESSIONS'])",
+                "workspace = os.environ['TEST_WORKSPACE']",
+                "with MockProvider([('text', 'first reply'), ('text', 'second reply')]) as provider:",
+                "    with metacodes.Runtime(tools=(), sessions_dir=sessions_dir) as runtime:",
+                "        ids = []",
+                "        for _ in range(2):",
+                "            session = runtime.session(",
+                "                'mock-model',",
+                "                base_url=provider.base_url,",
+                "                api_key='test-key',",
+                "                workspace=workspace,",
+                "                persist_transcript=True,",
+                "                auto_title=False,",
+                "            )",
+                "            res = session.run('Shared Candidate Title')",
+                "            assert res.transcript_outcome == 'written'",
+                "            ids.append(session.describe()['session_id'])",
+                "            session.close()",
+                "        try:",
+                "            runtime.resolve_session_id({'cwd': workspace, 'query': 'Shared Candidate Title'})",
+                "            raise AssertionError('ambiguous lookup must raise')",
+                "        except metacodes.AgentCoreError as err:",
+                "            assert err.status_name == 'INVALID_ARGUMENT', err",
+                "            assert err.refusal['error'] == 'ambiguous_session', err.refusal",
+                "            assert err.candidates == err.refusal['candidates'], err.candidates",
+                "            assert len(err.candidates) == 2, err.candidates",
+                "            assert {c['session_id'] for c in err.candidates} == set(ids), err.candidates",
+                "            for cand in err.candidates:",
+                "                assert cand['title'] == 'Shared Candidate Title', cand",
+                "                assert isinstance(cand['display_label'], str) and 'Shared Candidate Title' in cand['display_label'], cand",
+                "                assert cand['source'] == 'metacodes', cand",
+                "                assert cand['match_reason'] == 'raw_title', cand",
+                "                assert isinstance(cand['last_modified_ns'], int) and cand['last_modified_ns'] > 0, cand",
+                "                assert cand['writer_product'] == 'metacodes-agentcore', cand",
+                "                assert cand['creator_product'] == 'metacodes-agentcore', cand",
+                "            c0, c1 = err.candidates",
+                "            expected_amb = (",
+                "                f'transcript.resolve_session_id failed: INVALID_ARGUMENT: {err.diagnostic} '",
+                "                f'(candidates: {c0[\"session_id\"]} ({c0[\"display_label\"]}, {c0[\"match_reason\"]}), '",
+                "                f'{c1[\"session_id\"]} ({c1[\"display_label\"]}, {c1[\"match_reason\"]}))'",
+                "            )",
+                "            assert str(err) == expected_amb, (str(err), expected_amb)",
+                "        try:",
+                "            runtime.resolve_session_id({'cwd': workspace, 'query': 'Missing Candidate Title'})",
+                "            raise AssertionError('missing lookup must raise')",
+                "        except metacodes.AgentCoreError as err:",
+                "            assert err.status_name == 'INVALID_ARGUMENT', err",
+                "            assert err.refusal['error'] == 'no_matching_session', err.refusal",
+                "            assert err.candidates == [], err.candidates",
+                "            expected_missing = (",
+                "                \"transcript.resolve_session_id failed: INVALID_ARGUMENT: \"",
+                "                \"error: --resume: no session matching 'Missing Candidate Title' (2 sessions in this directory). \"",
+                "                \"Run --resume in a terminal to pick one. \"",
+                "                \"(query='Missing Candidate Title', total=2)\"",
+                "            )",
+                "            assert str(err) == expected_missing, (str(err), expected_missing)",
+            ])
+            env = os.environ.copy()
+            env["METACODES_HOME"] = str(state_dir)
+            env["TEST_SESSIONS"] = str(sessions_dir)
+            env["TEST_WORKSPACE"] = str(workspace)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

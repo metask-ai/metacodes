@@ -112,6 +112,10 @@ class MockProviderBindTest(unittest.TestCase):
 
 class AgentCoreErrorRefusalTest(unittest.TestCase):
     def test_ambiguous_session_error_lists_candidates(self):
+        candidates = [
+            {"session_id": "s-1", "display_label": "Fix login", "match_reason": "title_prefix"},
+            {"session_id": "s-2", "title": "Fix cache", "match_reason": "id_prefix"},
+        ]
         err = n.AgentCoreError(
             "transcript.resolve_session_id",
             4,
@@ -120,18 +124,18 @@ class AgentCoreErrorRefusalTest(unittest.TestCase):
                 "error": "ambiguous_session",
                 "query": "fix",
                 "total": 4,
-                "candidates": [
-                    {"session_id": "s-1", "display_label": "Fix login", "match_reason": "title_prefix"},
-                    {"session_id": "s-2", "title": "Fix cache", "match_reason": "id_prefix"},
-                ],
+                "candidates": candidates,
                 "truncated_count": 2,
             },
         )
         msg = str(err)
-        self.assertIn("s-1 (Fix login, title_prefix)", msg)
-        self.assertIn("s-2 (Fix cache, id_prefix)", msg)
-        self.assertIn("(+2 more)", msg)
+        self.assertEqual(
+            msg,
+            "transcript.resolve_session_id failed: STALE_RUN: multiple sessions matched "
+            "(candidates: s-1 (Fix login, title_prefix), s-2 (Fix cache, id_prefix) (+2 more))",
+        )
         self.assertEqual(err.refusal["error"], "ambiguous_session")
+        self.assertEqual(err.candidates, candidates)
 
     def test_no_matching_session_error_reports_query_and_total(self):
         err = n.AgentCoreError(
@@ -141,5 +145,9 @@ class AgentCoreErrorRefusalTest(unittest.TestCase):
             {"error": "no_matching_session", "query": "missing", "total": 3},
         )
         msg = str(err)
-        self.assertIn("query='missing'", msg)
-        self.assertIn("total=3", msg)
+        self.assertEqual(
+            msg,
+            "transcript.resolve_session_id failed: STALE_RUN (query='missing', total=3)",
+        )
+        self.assertEqual(err.candidates, [])
+        self.assertEqual(n.AgentCoreError("runtime.create", 1, "bad").candidates, [])
