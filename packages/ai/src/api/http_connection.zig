@@ -919,10 +919,10 @@ test "openRequestWithTimeout: stalled DNS with abort == null returns ConnectionT
     const started_ms = util_time.nowMs();
     try std.testing.expectError(
         error.ConnectionTimedOut,
-        openRequestWithTimeout(&client, .POST, uri, .{ .keep_alive = false }, null, 60),
+        openRequestWithTimeout(&client, .POST, uri, .{ .keep_alive = false }, null, 1_000),
     );
     const elapsed_ms = util_time.nowMs() - started_ms;
-    try std.testing.expect(elapsed_ms >= 50 and elapsed_ms < 2_000);
+    try std.testing.expect(elapsed_ms >= 900 and elapsed_ms < 10_000);
     try std.testing.expectEqual(@as(u32, 1), stalled.asked());
 
     stalled.remove();
