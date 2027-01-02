@@ -845,7 +845,7 @@ fn a_real_start_with_sessions_dir_keeps_state_files_in_state_dir() {
         return;
     }
     assert_eq!(code, 0, "{out}{err}");
-    assert!(state.join("models.toml").is_file(), "{out}{err}");
+    assert!(!state.join("models.toml").exists(), "{out}{err}");
     assert!(!sessions.join("models.toml").exists(), "{out}{err}");
 }
 

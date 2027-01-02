@@ -3804,7 +3804,7 @@ test('stateDir and the log settings of the first Runtime hold for the process', 
     assert.throws(() => new Runtime({ tools: [], settings: { logStderr: 'allowed' } }), (error) => error.code === 'INVALID_ARGUMENT');`);
   assert.equal(stderr, '');
   assert.match(fs.readFileSync(path.join(home, 'agent.log'), 'utf8'), /runtime settings applied/);
-  assert.ok(fs.readdirSync(path.join(home, 'state')).length > 0);
+  assert.ok(!fs.existsSync(path.join(home, 'state', 'models.toml')));
   assert.deepEqual(fs.readdirSync(home).filter((name) => /other|metacodes|metask/.test(name)), []);
 });
 

@@ -14,6 +14,7 @@ pasted with `metacodes login --provider <id>`, and a model API of your own
 - [Names it accepts](#names-it-accepts)
 - [Which provider and model are used](#which-provider-and-model-are-used)
 - [Presets](#presets)
+- [Model context windows (`models.toml`)](#model-context-windows-modelstoml)
 - [Preview features](#preview-features)
 - [Session auto-title](#session-auto-title)
 - [Lean kernel](#lean-kernel)
@@ -897,6 +898,35 @@ copying it, because the two formats differ:
   that wrote a bare file name.
 - **Tools.** A rule for `Write` does not cover `Edit`, so the example names both.
   Only `Read`, `Write` and `Edit` take a path in the new form.
+
+## Model context windows (`models.toml`)
+
+Fresh installs read the built-in context window table directly in memory and do
+not write `<state root>/models.toml` to disk. If an existing `models.toml` is
+byte-for-byte identical to any previously shipped default table, metacodes uses
+the current built-in table in memory without modifying the file on disk. If
+reading `models.toml` fails due to a permissions or I/O error, metacodes falls
+back to the built-in table in memory without modifying or truncating the file.
+
+To add or override specific model windows while still receiving built-in table
+updates across upgrades, put `extends = "builtin"` above `[models]`:
+
+```toml
+extends = "builtin"
+
+[models]
+"my-local-model" = 65536
+"claude-opus-4-8" = 500000
+```
+
+Entries in `[models]` are checked first (exact match, then longest substring);
+anything not matched there falls back to the current built-in table.
+
+A legacy `models.toml` without `extends = "builtin"` (including a hand-edited,
+empty, or unrecognized file) keeps its replace-all behavior so existing custom
+tables do not silently change meaning, and emits a one-time notice explaining
+how to switch to `extends = "builtin"`. To keep a standalone replace-all table
+without the notice, add `extends = "none"` above `[models]`.
 
 ## Checking it
 

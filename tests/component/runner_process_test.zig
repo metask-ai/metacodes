@@ -663,6 +663,31 @@ test "L2 runner -p: a prompt that alone does not fit the model's window fails be
     const small = try scratch.run(&.{}, &.{ "--state-dir", scratch.state, "--api-key", "sk-window", "--base-url", url, "--model", "window-model", "-p", "say hi" });
     try std.testing.expectEqual(@as(i32, 0), small.exit_code);
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, small.stderr, "extends = \"builtin\"") != null);
+}
+
+test "L2 runner -p: fresh install does not write models.toml and extends = builtin suppresses legacy notice" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    var server = try harness.MockServer.startCassette(&.{ QUICK_REPLY, QUICK_REPLY }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+
+    const fresh = try scratch.run(&.{}, &.{ "--state-dir", scratch.state, "--api-key", "sk-window", "--base-url", url, "--model", "claude-opus-4-8", "-p", "say hi" });
+    try std.testing.expectEqual(@as(i32, 0), fresh.exit_code);
+    try std.testing.expectError(error.FileNotFound, scratch.tmp.dir.access(io, "state/models.toml", .{}));
+    try std.testing.expect(std.mem.indexOf(u8, fresh.stderr, "extends = \"builtin\"") == null);
+
+    const custom = "extends = \"builtin\"\n[models]\n\"override-model\" = 50000\n";
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "state/models.toml", .data = custom });
+    const with_extends = try scratch.run(&.{}, &.{ "--state-dir", scratch.state, "--api-key", "sk-window", "--base-url", url, "--model", "override-model", "-p", "say hi" });
+    try std.testing.expectEqual(@as(i32, 0), with_extends.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, with_extends.stderr, "extends = \"builtin\"") == null);
+    const after = try scratch.tmp.dir.readFileAlloc(io, "state/models.toml", a, .limited(4096));
+    try std.testing.expectEqualStrings(custom, after);
 }
 
 fn transcriptContaining(scratch: *Scratch, needle: []const u8) ![]const u8 {

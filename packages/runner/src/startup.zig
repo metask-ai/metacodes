@@ -982,6 +982,8 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     if (skipped_default_notice) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
     const response_format_notice: ?[]const u8 = if (unbound == null) try responseFormatNotice(allocator, config) else null;
     if (response_format_notice) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
+    const models_toml_notice: ?[]const u8 = @import("metacodes-internal").api.model_context.legacyNoticeForStateRoot(allocator, config.state_root);
+    if (models_toml_notice) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
     const startup_alert: ?[]const u8 = joinNotices(allocator, &.{
         if (preset_unavailable) |unavailable| unavailablePresetAlert(allocator, unavailable) else null,
         switch (stored_default) {
@@ -1026,7 +1028,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             else => null,
         };
     };
-    const startup_notice: ?[]const u8 = joinNotices(allocator, &.{ preset_notice, skipped_default_notice, protocol_notice, response_format_notice, shadowed_local_notice, unchosen_local_notice });
+    const startup_notice: ?[]const u8 = joinNotices(allocator, &.{ preset_notice, skipped_default_notice, protocol_notice, response_format_notice, models_toml_notice, shadowed_local_notice, unchosen_local_notice });
 
     // The session runs on the general-purpose allocator, never on the process
     // arena `allocator` above: an arena frees nothing, and a session allocates

@@ -1557,7 +1557,10 @@ provider request. The context is measured as the CLI measures it: the input the
 last response reported, plus an estimate of every message after it. The
 window is the one the Host declares for the model (`ModelProfileV1.max_input_tokens`,
 see "Model token limits"), then the model's in `<state root>/models.toml` (the
-CLI's table), then the provider's listing where the Host loads one (the Metask session routes), then, at
+CLI's table; fresh installs read the built-in table in memory without writing a
+file, unmodified stock files from earlier releases follow the built-in table in
+memory without modifying disk, and `extends = "builtin"` checks user overrides
+before the built-in table), then the provider's listing where the Host loads one (the Metask session routes), then, at
 the provider's official endpoint only, the built-in profile's window (OpenAI-compatible
 and Gemini routes), then the route's default (200000 on Messages); a Runtime reads that table once, at
 creation.
