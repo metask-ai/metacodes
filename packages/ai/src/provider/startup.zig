@@ -157,7 +157,7 @@ pub const Failure = union(enum) {
             .endpoint_rejected => |err| std.fmt.allocPrint(
                 allocator,
                 "the --base-url override is not valid for this provider route: {s}",
-                .{@errorName(err)},
+                .{endpointErrorText(err)},
             ),
             .unresolved_selection => |target| switch (target) {
                 .pinned_offer => |pin| std.fmt.allocPrint(
@@ -206,6 +206,20 @@ pub const Failure = union(enum) {
         };
     }
 };
+
+fn endpointErrorText(err: profile_mod.EndpointError) []const u8 {
+    return switch (err) {
+        error.MalformedEndpoint => "the URL format is invalid; use a complete http:// or https:// URL with a host name",
+        error.EndpointBufferTooSmall => "the URL is too long; shorten the endpoint URL",
+        error.InsecureEndpoint => "plain http:// is only allowed for loopback hosts (127.0.0.1, ::1, localhost); use https://",
+        error.CredentialInEndpoint => "do not embed a username or password in the URL; pass credentials via --api-key or an environment variable",
+        error.EncodedEndpointComponent => "percent-encoded characters in the host or path are not allowed; write the literal endpoint URL",
+        error.HostNotAllowed => "this host is not allowed for the selected provider route; check --provider/--channel or use a custom provider",
+        error.ForbiddenEndpointPath => "this URL path is not allowed for the selected provider route; check the provider's endpoint path or --channel",
+        error.MissingRequiredEndpointPath => "the URL is missing a path segment required by the selected provider route; check the endpoint path or --channel",
+        error.ProtocolNotSupportedByChannel => "the selected channel does not serve this protocol; choose another --channel or --provider",
+    };
+}
 
 pub const Outcome = union(enum) {
     route: StartupRoute,
@@ -1191,4 +1205,40 @@ test "require_listed_model refuses models outside the provider or channel and su
     try std.testing.expect(std.mem.indexOf(u8, env_msg, "shell startup config") != null);
     try std.testing.expect(std.mem.indexOf(u8, env_msg, "--model <id>") != null);
     try std.testing.expect(std.mem.indexOf(u8, env_msg, "--provider <id> --model gpt-6.1-sol") != null);
+}
+
+test "endpoint_rejected failure messages explain the URL problem without raw Zig error names or embedded credentials" {
+    const a = std.testing.allocator;
+    var registry = try ProviderRegistry.initWithBuiltins(a);
+    defer registry.deinit();
+
+    const creds_rejected = try resolve(a, &registry, .{
+        .provider = "anthropic",
+        .base_url = "https://urluser:urlsecret@relay.example.com",
+    });
+    try std.testing.expect(creds_rejected == .failure);
+    const creds_msg = try creds_rejected.failure.message(a);
+    defer a.free(creds_msg);
+    try std.testing.expect(std.mem.indexOf(u8, creds_msg, "urluser") == null);
+    try std.testing.expect(std.mem.indexOf(u8, creds_msg, "urlsecret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, creds_msg, "CredentialInEndpoint") == null);
+
+    const all_errors = [_]profile_mod.EndpointError{
+        error.InsecureEndpoint,
+        error.ForbiddenEndpointPath,
+        error.MissingRequiredEndpointPath,
+        error.EncodedEndpointComponent,
+        error.CredentialInEndpoint,
+        error.HostNotAllowed,
+        error.MalformedEndpoint,
+        error.EndpointBufferTooSmall,
+        error.ProtocolNotSupportedByChannel,
+    };
+    for (all_errors) |err| {
+        const fail: Failure = .{ .endpoint_rejected = err };
+        const msg = try fail.message(a);
+        defer a.free(msg);
+        try std.testing.expect(std.mem.indexOf(u8, msg, @errorName(err)) == null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "--base-url") != null);
+    }
 }

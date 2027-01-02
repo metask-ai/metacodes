@@ -57,6 +57,7 @@ const Mirror = struct {
     listener: net.Listener,
     routes: std.ArrayList(Route) = .empty,
     fallback_page: ?[]const u8 = null,
+    fail_first_per_path: bool = false,
     requests: std.ArrayList([]u8) = .empty,
     mutex: platform.sync.Mutex = .{},
     stopping: std.atomic.Value(bool) = .init(false),
@@ -142,9 +143,20 @@ const Mirror = struct {
             {
                 _ = self.mutex.lock();
                 defer _ = self.mutex.unlock();
+                var seen_before = false;
+                if (self.fail_first_per_path) {
+                    for (self.requests.items) |prev| {
+                        if (std.mem.eql(u8, prev, path)) {
+                            seen_before = true;
+                            break;
+                        }
+                    }
+                }
                 const copy = self.gpa.dupe(u8, path) catch continue;
                 self.requests.append(self.gpa, copy) catch self.gpa.free(copy);
-                const found: Route = for (self.routes.items) |r| {
+                const found: Route = if (self.fail_first_per_path and !seen_before)
+                    .{ .path = path, .status = "503 Service Unavailable", .body = "busy" }
+                else for (self.routes.items) |r| {
                     if (std.mem.eql(u8, r.path, path)) break r;
                 } else if (self.fallback_page) |page|
                     .{ .path = path, .body = page }
@@ -3692,4 +3704,130 @@ test "update: upgrade adds metacode alias with warnings and downgrade to an olde
     try testing.expectEqual(update.Action.downgrade, downgraded.action);
     try testing.expectEqualStrings(old_bytes, try readText(&env, old_path));
     try testing.expect(!present(legacy_path));
+}
+
+test "update: expired or untrusted TLS certificate on the release server fails with TlsCertificateFailed and offers no verification bypass" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const staged_exe = try stageRealUnit(&env);
+    const home = try std.fs.path.join(a, &.{ env.root, "tls-home" });
+    const prefix = try std.fs.path.join(a, &.{ env.root, "tls-opt", "mc" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, home);
+    _ = try runReal(&env, home, &.{ staged_exe, "install", "--prefix", prefix });
+    const installed_exe = try std.fs.path.join(a, &.{ prefix, "bin", "metacodes" });
+
+    const tls_dir = try std.fs.path.join(a, &.{ env.root, "tls-cert" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, tls_dir);
+    const script =
+        "import ssl, socket, subprocess, sys\n" ++
+        "d = sys.argv[1]\n" ++
+        "with open(f'{d}/ca.cnf', 'w') as f:\n" ++
+        "    f.write('[ca]\\ndefault_ca=CA_default\\n[CA_default]\\ndir=' + d + '\\ndatabase=' + d + '/index.txt\\nnew_certs_dir=' + d + '\\nserial=' + d + '/serial\\ndefault_md=sha256\\npolicy=p\\nx509_extensions=v3\\n[p]\\ncommonName=supplied\\n[v3]\\nsubjectAltName=IP:127.0.0.1\\n')\n" ++
+        "open(f'{d}/index.txt', 'w').close()\n" ++
+        "open(f'{d}/serial', 'w').write('01\\n')\n" ++
+        "subprocess.run(['/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', f'{d}/ca.key', '-out', f'{d}/ca.pem', '-days', '365', '-subj', '/CN=TestCA'], check=True, stderr=subprocess.DEVNULL)\n" ++
+        "subprocess.run(['/usr/bin/openssl', 'req', '-newkey', 'rsa:2048', '-nodes', '-keyout', f'{d}/srv.key', '-out', f'{d}/srv.csr', '-subj', '/CN=127.0.0.1'], check=True, stderr=subprocess.DEVNULL)\n" ++
+        "subprocess.run(['/usr/bin/openssl', 'ca', '-batch', '-config', f'{d}/ca.cnf', '-cert', f'{d}/ca.pem', '-keyfile', f'{d}/ca.key', '-in', f'{d}/srv.csr', '-out', f'{d}/srv.pem', '-startdate', '200101000000Z', '-enddate', '200102000000Z'], check=True, stderr=subprocess.DEVNULL)\n" ++
+        "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n" ++
+        "ctx.load_cert_chain(f'{d}/srv.pem', f'{d}/srv.key')\n" ++
+        "ls = socket.socket()\n" ++
+        "ls.bind(('127.0.0.1', 0))\n" ++
+        "ls.listen(16)\n" ++
+        "sys.stdout.write(str(ls.getsockname()[1]) + '\\n')\n" ++
+        "sys.stdout.flush()\n" ++
+        "while True:\n" ++
+        "    try:\n" ++
+        "        c, _ = ls.accept()\n" ++
+        "    except OSError:\n" ++
+        "        break\n" ++
+        "    try:\n" ++
+        "        s = ctx.wrap_socket(c, server_side=True)\n" ++
+        "        s.recv(1024)\n" ++
+        "        s.close()\n" ++
+        "    except Exception:\n" ++
+        "        c.close()\n";
+    var srv = try std.process.spawn(testing.io, .{
+        .argv = &.{ "/usr/bin/python3", "-c", script, tls_dir },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer srv.kill(testing.io);
+    var port_buf: [64]u8 = undefined;
+    var port_reader = srv.stdout.?.reader(testing.io, &port_buf);
+    const port_line = (try port_reader.interface.takeDelimiter('\n')) orelse return error.TestUnexpectedResult;
+    const port = try std.fmt.parseInt(u16, std.mem.trim(u8, port_line, " \r\n"), 10);
+    const release_base = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/r", .{port});
+    const ca_pem = try std.fs.path.join(a, &.{ tls_dir, "ca.pem" });
+
+    for ([_]bool{ true, false }) |trust_test_ca| {
+        var map: std.process.Environ.Map = .init(a);
+        try map.put("PATH", "/usr/bin:/bin");
+        try map.put("HOME", home);
+        try map.put("TTY_SKIP_MODEL", "1");
+        if (trust_test_ca) try map.put("CURL_CA_BUNDLE", ca_pem);
+
+        const plain = try std.process.run(a, testing.io, .{
+            .argv = &.{ installed_exe, "update", "--release-base", release_base },
+            .environ_map = &map,
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } },
+        });
+        errdefer std.debug.print("update plain stdout:\n{s}\nstderr:\n{s}\n", .{ plain.stdout, plain.stderr });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, plain.term);
+        try testing.expect(std.mem.indexOf(u8, plain.stderr, "error: update failed (TlsCertificateFailed):") != null);
+        try testing.expect(std.mem.indexOf(u8, plain.stderr, "TLS certificate verification") != null);
+        try testing.expect(std.mem.indexOf(u8, plain.stderr, "system clock") != null);
+        try testing.expect(std.mem.indexOf(u8, plain.stderr, "curl: (60)") != null);
+        for ([_][]const u8{ "NoLatestTag", "NoCliAsset", "--insecure", "-k ", "skip", "disable", "bypass" }) |forbidden| {
+            try testing.expect(std.mem.indexOf(u8, plain.stderr, forbidden) == null);
+            try testing.expect(std.mem.indexOf(u8, plain.stdout, forbidden) == null);
+        }
+
+        const as_json = try std.process.run(a, testing.io, .{
+            .argv = &.{ installed_exe, "update", "--json", "--release-base", release_base },
+            .environ_map = &map,
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } },
+        });
+        errdefer std.debug.print("update json stdout:\n{s}\nstderr:\n{s}\n", .{ as_json.stdout, as_json.stderr });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, as_json.term);
+        try testing.expectEqualStrings("{\"action\":\"refused\",\"error\":\"TlsCertificateFailed\"}\n", as_json.stdout);
+    }
+}
+
+test "update: first curl attempt fails and retry succeeds with exit 0 while stderr retains curl failure notice" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+
+    const curl_wrapper = try std.fs.path.join(a, &.{ env.root, "retry-curl" });
+    const wrapper_body =
+        "#!/bin/sh\n" ++
+        "printf 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused\\n' >&2\n" ++
+        "exec /usr/bin/curl \"$@\"\n";
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = curl_wrapper,
+        .data = wrapper_body,
+        .flags = .{ .permissions = .executable_file },
+    });
+
+    const outcome = try env.run(.{ .curl = curl_wrapper });
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    try testing.expectEqualStrings("1.1.0", (try install.measure(a, testing.io, env.prefix)).record.version);
+
+    try env.publish(.{ .version = "1.2.0" }, false);
+    try env.setLatest("1.2.0");
+    env.mirror.clearRequests();
+    env.mirror.fail_first_per_path = true;
+    const retried_real = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, retried_real.action);
+    try testing.expectEqualStrings("1.2.0", (try install.measure(a, testing.io, env.prefix)).record.version);
 }

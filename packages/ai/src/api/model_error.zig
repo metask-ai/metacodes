@@ -789,11 +789,137 @@ pub fn explainContextWindow(message: []const u8) void {
     capture.failure.message.set(joined, capture.credential);
 }
 
+const RequestErrorDesc = struct {
+    category: Category,
+    retry: Retry,
+    code: ?[]const u8 = null,
+    message: ?[]const u8 = null,
+};
+
+fn describeRequestError(err: anyerror) ?RequestErrorDesc {
+    return switch (err) {
+        error.UnknownHostName,
+        error.NoAddressReturned,
+        error.NameServerFailure,
+        error.TemporaryNameServerFailure,
+        error.ResolvConfParseFailed,
+        error.InvalidDnsARecord,
+        error.InvalidDnsAAAARecord,
+        error.InvalidDnsCnameRecord,
+        error.DetectingNetworkConfigurationFailed,
+        => .{
+            .category = .connection,
+            .retry = .retryable,
+            .code = "dns_lookup_failed",
+            .message = "Could not resolve the model endpoint domain name (DNS lookup failed); check your network connection, DNS settings, or endpoint URL.",
+        },
+        error.ConnectionRefused => .{
+            .category = .connection,
+            .retry = .retryable,
+            .code = "connection_refused",
+            .message = "Could not connect to the model endpoint because the target address or port refused the connection; check that the service is running and the endpoint address and port are valid.",
+        },
+        error.AccessDenied,
+        error.PermissionDenied,
+        => .{
+            .category = .connection,
+            .retry = .not_retryable,
+            .code = "connection_blocked",
+            .message = "Outbound connection to the model endpoint was blocked by OS permissions, a local firewall, or sandbox rules; check your firewall or network permission settings.",
+        },
+        error.SystemResources,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        => .{
+            .category = .connection,
+            .retry = .not_retryable,
+            .code = "network_resources_exhausted",
+            .message = "Could not open a network connection because local file descriptors or socket resources are exhausted; close unused connections or raise the open-file limit and try again.",
+        },
+        error.EndOfStream,
+        error.UnexpectedReadFailure,
+        error.UnexpectedWriteFailure,
+        error.WriteFailed,
+        error.ReadFailed,
+        error.BrokenPipe,
+        error.HttpConnectionClosing,
+        => .{
+            .category = .connection,
+            .retry = .retryable,
+            .code = "connection_interrupted",
+            .message = "The connection to the model endpoint was interrupted after connecting; check your network or proxy stability and try again.",
+        },
+        error.TransientNetwork,
+        error.ConnectionPending,
+        error.ConnectionResetByPeer,
+        error.ConnectionTimedOut,
+        error.Timeout,
+        error.ConnectFailed,
+        error.NetworkUnreachable,
+        error.NetworkDown,
+        error.HostUnreachable,
+        error.AddressNotAvailable,
+        error.AddressUnavailable,
+        error.AddressInUse,
+        error.WouldBlock,
+        => .{
+            .category = .connection,
+            .retry = .retryable,
+            .code = "endpoint_unreachable",
+            .message = "Could not reach the model endpoint; check your network connection, then verify the endpoint address and port.",
+        },
+        error.AddressFamilyUnsupported,
+        error.AddressFamilyNotSupported,
+        error.ProtocolUnsupportedBySystem,
+        error.ProtocolUnsupportedByAddressFamily,
+        error.ProtocolFamilyNotAvailable,
+        error.SocketModeUnsupported,
+        error.OptionUnsupported,
+        => .{
+            .category = .connection,
+            .retry = .not_retryable,
+            .code = "endpoint_unreachable",
+            .message = "Could not reach the model endpoint; check your network connection, then verify the endpoint address and port.",
+        },
+        error.InvalidUrl,
+        error.UnsupportedUriScheme,
+        error.UriMissingHost,
+        => .{
+            .category = .invalid_request,
+            .retry = .not_retryable,
+            .code = "invalid_endpoint_url",
+            .message = "The model endpoint URL format is invalid; check --base-url or your endpoint configuration and use a complete HTTP or HTTPS address.",
+        },
+        error.TlsInitializationFailed => .{
+            .category = .connection,
+            .retry = .unknown,
+            .code = "tls_handshake_failed",
+            .message = "Could not establish a TLS connection with the model endpoint: a network or proxy issue may have interrupted the handshake, or the server's TLS certificate failed verification (expired, untrusted, or for a different host); check your network or proxy settings first, then verify the endpoint URL, certificate, and system clock.",
+        },
+        error.CertificateBundleLoadFailure => .{
+            .category = .connection,
+            .retry = .unknown,
+            .code = "tls_certificate_failed",
+            .message = "TLS certificate verification failed while loading or checking trusted certificates; check your system CA bundle, SSL_CERT_FILE setting, or system clock.",
+        },
+        else => null,
+    };
+}
+
 /// `agent_loop`'s net under the clients: a failed send nobody described.
 pub fn noteRequestError(err: anyerror) void {
     const capture = active orelse return;
     if (capture.has_failure) return;
     const detail = capture.fresh();
+    if (describeRequestError(err)) |desc| {
+        detail.category = desc.category;
+        detail.retry = desc.retry;
+        if (desc.code) |code| detail.code.set(code, null);
+        if (desc.message) |msg| {
+            detail.message.set(msg, capture.credential);
+            return;
+        }
+    }
     const classified = classifyError(err);
     detail.category = classified.category;
     detail.retry = classified.retry;
@@ -821,35 +947,16 @@ pub fn noteStreamReadError(err: anyerror) void {
 const ErrorClass = struct { category: Category, retry: Retry };
 
 fn classifyError(err: anyerror) ErrorClass {
+    if (describeRequestError(err)) |desc| return .{ .category = desc.category, .retry = desc.retry };
     return switch (err) {
         error.Unauthorized, error.TokenExpired, error.CredentialRejected, error.InvalidCredential => .{ .category = .authentication, .retry = .not_retryable },
         error.RateLimited => .{ .category = .rate_limited, .retry = .retryable },
         error.ServiceUnavailable => .{ .category = .overloaded, .retry = .retryable },
         error.ServerError, error.BadGateway => .{ .category = .server_error, .retry = .retryable },
         error.ContextWindowExceeded => .{ .category = .context_window, .retry = .not_retryable },
-        error.InvalidUrl, error.ImageInputUnsupported => .{ .category = .invalid_request, .retry = .not_retryable },
+        error.ImageInputUnsupported => .{ .category = .invalid_request, .retry = .not_retryable },
         error.UnexpectedHtmlResponse => .{ .category = .unexpected_html, .retry = .not_retryable },
         error.HeadTimeout => .{ .category = .timeout, .retry = .retryable },
-        error.TransientNetwork,
-        error.ConnectionRefused,
-        error.ConnectionResetByPeer,
-        error.ConnectionTimedOut,
-        error.Timeout,
-        error.ConnectFailed,
-        error.NetworkUnreachable,
-        error.NetworkDown,
-        error.HostUnreachable,
-        error.AddressNotAvailable,
-        error.AddressUnavailable,
-        error.UnknownHostName,
-        error.NoAddressReturned,
-        error.NameServerFailure,
-        error.TemporaryNameServerFailure,
-        error.WriteFailed,
-        error.ReadFailed,
-        error.BrokenPipe,
-        => .{ .category = .connection, .retry = .retryable },
-        error.TlsInitializationFailed => .{ .category = .connection, .retry = .unknown },
         else => .{ .category = .unknown, .retry = .unknown },
     };
 }
@@ -1871,4 +1978,185 @@ test "synthetic_message, scanPartialJson flat error type, redirect code, and awa
     try testing.expectEqual(true, detail.view().synthetic_message);
     const html_code = detail.view().code orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("html_response", html_code);
+}
+
+test "noteRequestError classifies DNS, connection refused, unreachable endpoint, post-connect drops, invalid URL, and TLS failures with structured codes and plain actionable messages" {
+    const raw_zig_names = [_][]const u8{
+        "UnknownHostName",
+        "NameServerFailure",
+        "NoAddressReturned",
+        "TemporaryNameServerFailure",
+        "ConnectionRefused",
+        "NetworkUnreachable",
+        "ConnectionTimedOut",
+        "EndOfStream",
+        "ReadFailed",
+        "WriteFailed",
+        "BrokenPipe",
+        "UnexpectedReadFailure",
+        "HttpConnectionClosing",
+        "InvalidUrl",
+        "UnsupportedUriScheme",
+        "UriMissingHost",
+        "TlsInitializationFailed",
+        "CertificateBundleLoadFailure",
+        "RequestFailed",
+    };
+
+    const Case = struct {
+        err: anyerror,
+        category: Category,
+        retry: Retry,
+        code: []const u8,
+        needle: []const u8,
+        ordered_before: ?[2][]const u8 = null,
+        forbid: ?[]const u8 = null,
+    };
+
+    const cases = [_]Case{
+        .{ .err = error.UnknownHostName, .category = .connection, .retry = .retryable, .code = "dns_lookup_failed", .needle = "DNS", .ordered_before = .{ "network", "endpoint URL" } },
+        .{ .err = error.NameServerFailure, .category = .connection, .retry = .retryable, .code = "dns_lookup_failed", .needle = "DNS", .ordered_before = .{ "network", "endpoint URL" } },
+        .{ .err = error.ConnectionRefused, .category = .connection, .retry = .retryable, .code = "connection_refused", .needle = "refused" },
+        .{ .err = error.NetworkUnreachable, .category = .connection, .retry = .retryable, .code = "endpoint_unreachable", .needle = "endpoint", .ordered_before = .{ "network", "endpoint address" } },
+        .{ .err = error.ConnectionTimedOut, .category = .connection, .retry = .retryable, .code = "endpoint_unreachable", .needle = "endpoint", .ordered_before = .{ "network", "endpoint address" } },
+        .{ .err = error.ReadFailed, .category = .connection, .retry = .retryable, .code = "connection_interrupted", .needle = "interrupted", .forbid = "Could not connect" },
+        .{ .err = error.WriteFailed, .category = .connection, .retry = .retryable, .code = "connection_interrupted", .needle = "interrupted", .forbid = "Could not connect" },
+        .{ .err = error.EndOfStream, .category = .connection, .retry = .retryable, .code = "connection_interrupted", .needle = "interrupted", .forbid = "Could not connect" },
+        .{ .err = error.BrokenPipe, .category = .connection, .retry = .retryable, .code = "connection_interrupted", .needle = "interrupted", .forbid = "Could not connect" },
+        .{ .err = error.UnexpectedReadFailure, .category = .connection, .retry = .retryable, .code = "connection_interrupted", .needle = "interrupted", .forbid = "Could not connect" },
+        .{ .err = error.HttpConnectionClosing, .category = .connection, .retry = .retryable, .code = "connection_interrupted", .needle = "interrupted", .forbid = "Could not connect" },
+        .{ .err = error.InvalidUrl, .category = .invalid_request, .retry = .not_retryable, .code = "invalid_endpoint_url", .needle = "--base-url" },
+        .{ .err = error.UnsupportedUriScheme, .category = .invalid_request, .retry = .not_retryable, .code = "invalid_endpoint_url", .needle = "--base-url" },
+        .{ .err = error.UriMissingHost, .category = .invalid_request, .retry = .not_retryable, .code = "invalid_endpoint_url", .needle = "--base-url" },
+        .{ .err = error.TlsInitializationFailed, .category = .connection, .retry = .unknown, .code = "tls_handshake_failed", .needle = "certificate", .ordered_before = .{ "network", "certificate" } },
+        .{ .err = error.CertificateBundleLoadFailure, .category = .connection, .retry = .unknown, .code = "tls_certificate_failed", .needle = "certificate" },
+    };
+
+    for (cases) |c| {
+        var capture = Capture{};
+        const scope = Scope.enter(&capture);
+        defer scope.exit();
+        noteAttempt();
+        noteRequestError(c.err);
+        const detail = finishFor(&capture);
+        const view = detail.view();
+        try testing.expectEqual(c.category, view.category);
+        try testing.expectEqual(c.retry, view.retry);
+        const got_code = view.code orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(c.code, got_code);
+        try testing.expect(std.mem.indexOf(u8, view.message, c.needle) != null);
+        try testing.expect(std.mem.indexOf(u8, view.message, "check") != null);
+        if (c.ordered_before) |pair| {
+            const first_idx = std.mem.indexOf(u8, view.message, pair[0]) orelse return error.TestUnexpectedResult;
+            const second_idx = std.mem.indexOf(u8, view.message, pair[1]) orelse return error.TestUnexpectedResult;
+            try testing.expect(first_idx < second_idx);
+        }
+        if (c.forbid) |banned| {
+            try testing.expect(std.mem.indexOf(u8, view.message, banned) == null);
+        }
+        for (raw_zig_names) |raw_name| {
+            try testing.expect(std.mem.indexOf(u8, view.message, raw_name) == null);
+        }
+    }
+}
+
+test "noteRequestError classifies #1953 custom connect errors and never shadows ContextWindowExceeded" {
+    const raw_zig_names = [_][]const u8{
+        "ConnectionPending",
+        "AccessDenied",
+        "PermissionDenied",
+        "AddressInUse",
+        "WouldBlock",
+        "ResolvConfParseFailed",
+        "InvalidDnsARecord",
+        "InvalidDnsAAAARecord",
+        "InvalidDnsCnameRecord",
+        "DetectingNetworkConfigurationFailed",
+        "SystemResources",
+        "ProcessFdQuotaExceeded",
+        "SystemFdQuotaExceeded",
+        "AddressFamilyUnsupported",
+        "AddressFamilyNotSupported",
+        "ProtocolUnsupportedBySystem",
+        "ProtocolUnsupportedByAddressFamily",
+        "ProtocolFamilyNotAvailable",
+        "SocketModeUnsupported",
+        "OptionUnsupported",
+        "RequestFailed",
+    };
+
+    const Case = struct {
+        err: anyerror,
+        category: Category,
+        retry: Retry,
+        code: []const u8,
+        needle: []const u8,
+    };
+
+    const cases = [_]Case{
+        .{ .err = error.ConnectionPending, .category = .connection, .retry = .retryable, .code = "endpoint_unreachable", .needle = "endpoint" },
+        .{ .err = error.AddressInUse, .category = .connection, .retry = .retryable, .code = "endpoint_unreachable", .needle = "endpoint" },
+        .{ .err = error.WouldBlock, .category = .connection, .retry = .retryable, .code = "endpoint_unreachable", .needle = "endpoint" },
+        .{ .err = error.ResolvConfParseFailed, .category = .connection, .retry = .retryable, .code = "dns_lookup_failed", .needle = "DNS" },
+        .{ .err = error.InvalidDnsARecord, .category = .connection, .retry = .retryable, .code = "dns_lookup_failed", .needle = "DNS" },
+        .{ .err = error.InvalidDnsAAAARecord, .category = .connection, .retry = .retryable, .code = "dns_lookup_failed", .needle = "DNS" },
+        .{ .err = error.InvalidDnsCnameRecord, .category = .connection, .retry = .retryable, .code = "dns_lookup_failed", .needle = "DNS" },
+        .{ .err = error.DetectingNetworkConfigurationFailed, .category = .connection, .retry = .retryable, .code = "dns_lookup_failed", .needle = "DNS" },
+        .{ .err = error.AccessDenied, .category = .connection, .retry = .not_retryable, .code = "connection_blocked", .needle = "firewall" },
+        .{ .err = error.PermissionDenied, .category = .connection, .retry = .not_retryable, .code = "connection_blocked", .needle = "firewall" },
+        .{ .err = error.SystemResources, .category = .connection, .retry = .not_retryable, .code = "network_resources_exhausted", .needle = "resources" },
+        .{ .err = error.ProcessFdQuotaExceeded, .category = .connection, .retry = .not_retryable, .code = "network_resources_exhausted", .needle = "file descriptors" },
+        .{ .err = error.SystemFdQuotaExceeded, .category = .connection, .retry = .not_retryable, .code = "network_resources_exhausted", .needle = "file descriptors" },
+        .{ .err = error.AddressFamilyUnsupported, .category = .connection, .retry = .not_retryable, .code = "endpoint_unreachable", .needle = "endpoint" },
+        .{ .err = error.AddressFamilyNotSupported, .category = .connection, .retry = .not_retryable, .code = "endpoint_unreachable", .needle = "endpoint" },
+        .{ .err = error.ProtocolUnsupportedBySystem, .category = .connection, .retry = .not_retryable, .code = "endpoint_unreachable", .needle = "endpoint" },
+        .{ .err = error.ProtocolUnsupportedByAddressFamily, .category = .connection, .retry = .not_retryable, .code = "endpoint_unreachable", .needle = "endpoint" },
+        .{ .err = error.ProtocolFamilyNotAvailable, .category = .connection, .retry = .not_retryable, .code = "endpoint_unreachable", .needle = "endpoint" },
+        .{ .err = error.SocketModeUnsupported, .category = .connection, .retry = .not_retryable, .code = "endpoint_unreachable", .needle = "endpoint" },
+        .{ .err = error.OptionUnsupported, .category = .connection, .retry = .not_retryable, .code = "endpoint_unreachable", .needle = "endpoint" },
+    };
+
+    for (cases) |c| {
+        var capture = Capture{};
+        const scope = Scope.enter(&capture);
+        defer scope.exit();
+        noteAttempt();
+        noteRequestError(c.err);
+        const detail = finishFor(&capture);
+        const view = detail.view();
+        try testing.expectEqual(c.category, view.category);
+        try testing.expectEqual(c.retry, view.retry);
+        const got_code = view.code orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(c.code, got_code);
+        try testing.expect(std.mem.indexOf(u8, view.message, c.needle) != null);
+        for (raw_zig_names) |raw_name| {
+            try testing.expect(std.mem.indexOf(u8, view.message, raw_name) == null);
+        }
+    }
+
+    {
+        var capture = Capture{};
+        const scope = Scope.enter(&capture);
+        defer scope.exit();
+        noteAttempt();
+        noteRequestError(error.ContextWindowExceeded);
+        const detail = finishFor(&capture);
+        const view = detail.view();
+        try testing.expectEqual(Category.context_window, view.category);
+        try testing.expectEqual(Retry.not_retryable, view.retry);
+        try testing.expect(view.code == null);
+    }
+
+    {
+        var capture = Capture{};
+        const scope = Scope.enter(&capture);
+        defer scope.exit();
+        noteAttempt();
+        noteStreamError("{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"This model's maximum context length is 128000 tokens.\"}}");
+        noteRequestError(error.ConnectionPending);
+        const detail = finishFor(&capture);
+        const view = detail.view();
+        try testing.expectEqual(Category.context_window, view.category);
+        try testing.expectEqualStrings("context_length_exceeded", view.code orelse return error.TestUnexpectedResult);
+    }
 }

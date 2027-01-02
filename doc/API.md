@@ -3318,7 +3318,14 @@ without returning (the run control refuses it, or the loop fails) has
 The fields, what is redacted and how `retry` is decided are specified in
 [AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#model-failure-detail).
 `code` passes through whatever the provider sent: metacodes attaches no billing
-or quota meaning to it. `SessionHost` writes the same `run_done` line.
+or quota meaning to it. When a request fails before any HTTP response head
+arrives (`http_status` null), `code` names the local transport or setup cause:
+`dns_lookup_failed`, `connection_refused`, `connection_blocked`,
+`network_resources_exhausted`, `endpoint_unreachable`,
+`connection_interrupted`, `tls_handshake_dropped`, `tls_handshake_failed`,
+`tls_certificate_failed`, `proxy_unreachable`, `invalid_proxy_url`,
+`invalid_endpoint_url`, or `response_head_timeout`. `SessionHost` writes the
+same `run_done` line.
 
 #### Why a model turn failed
 

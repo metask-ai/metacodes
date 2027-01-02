@@ -71,6 +71,7 @@ pub const TlsAttemptObs = struct {
     active: bool = false,
     saw_reset_or_timeout: ?std.http.Client.RequestError = null,
     saw_windows_socket_unexpected: bool = false,
+    saw_io_error: bool = false,
     saw_eof: bool = false,
     bytes_read: usize = 0,
     bytes_written: usize = 0,
@@ -79,6 +80,7 @@ pub const TlsAttemptObs = struct {
 };
 
 threadlocal var tls_attempt_obs: TlsAttemptObs = .{};
+threadlocal var caller_last_tls_disconnect: bool = false;
 var last_tls_attempt_obs_mutex: sync.Mutex = .{};
 var last_tls_attempt_obs: TlsAttemptObs = .{};
 
@@ -209,6 +211,7 @@ pub fn expectTlsRstErrorForTest(expected: anyerror, actual: anyerror) !void {
 pub const ObservedIo = struct {
     base: std.Io,
     bound_self: std.atomic.Value(usize) = .init(0),
+    saw_tls_disconnect: std.atomic.Value(bool) = .init(false),
     bind_mutex: sync.Mutex = .{},
 
     pub fn init(base: std.Io) ObservedIo {
@@ -220,6 +223,13 @@ pub const ObservedIo = struct {
             return fromUserdata(io_val.userdata).base;
         }
         return io_val;
+    }
+
+    fn fromIoMut(io_val: std.Io) ?*ObservedIo {
+        if (io_val.vtable == &vtable) {
+            return @ptrCast(@alignCast(io_val.userdata orelse return null));
+        }
+        return null;
     }
 
     pub fn io(self: *ObservedIo) std.Io {
@@ -317,6 +327,7 @@ pub const ObservedIo = struct {
         const n = ctx.base.vtable.netRead(ctx.base.userdata, src, data) catch |err| {
             if (tls_attempt_obs.active) {
                 tls_attempt_obs.last_io_op = .read;
+                tls_attempt_obs.saw_io_error = true;
                 if (tls_attempt_obs.saw_reset_or_timeout == null) {
                     tls_attempt_obs.saw_reset_or_timeout = mapReadError(err);
                 }
@@ -351,6 +362,7 @@ pub const ObservedIo = struct {
         const n = ctx.base.vtable.netWrite(ctx.base.userdata, dest, header, data, splat) catch |err| {
             if (tls_attempt_obs.active) {
                 tls_attempt_obs.last_io_op = .write;
+                tls_attempt_obs.saw_io_error = true;
                 if (tls_attempt_obs.saw_reset_or_timeout == null) {
                     tls_attempt_obs.saw_reset_or_timeout = mapWriteError(err);
                 }
@@ -411,6 +423,25 @@ fn mapWriteError(err: std.Io.net.Stream.Writer.Error) ?std.http.Client.RequestEr
         => error.ConnectionResetByPeer,
         else => null,
     };
+}
+
+fn isTlsHandshakeDrop(obs: TlsAttemptObs) bool {
+    if (obs.bytes_read > 0 and obs.first_byte != 0x16) return false;
+    if (obs.saw_reset_or_timeout != null or obs.saw_windows_socket_unexpected or obs.saw_io_error) return true;
+    if (obs.saw_eof and (obs.bytes_read == 0 or obs.first_byte == 0x16)) return true;
+    return false;
+}
+
+pub fn takeCallerTlsDisconnect() bool {
+    const saw = caller_last_tls_disconnect;
+    caller_last_tls_disconnect = false;
+    return saw;
+}
+
+fn syncCallerTlsDisconnect(transport: *const std.http.Client) void {
+    if (ObservedIo.fromIoMut(transport.io)) |obs_io| {
+        caller_last_tls_disconnect = obs_io.saw_tls_disconnect.swap(false, .acq_rel);
+    }
 }
 
 fn classifyTlsInitFailure(obs: TlsAttemptObs) std.http.Client.RequestError {
@@ -479,6 +510,10 @@ pub fn callTransportRequestMode(
     options: std.http.Client.RequestOptions,
     is_proxied: bool,
 ) std.http.Client.RequestError!Request {
+    caller_last_tls_disconnect = false;
+    if (ObservedIo.fromIoMut(transport.io)) |obs_io| {
+        obs_io.saw_tls_disconnect.store(false, .release);
+    }
     if (!shouldObserveTlsMode(transport, uri, is_proxied)) return transport.request(method, uri, options);
 
     tls_attempt_obs = .{ .active = true };
@@ -488,6 +523,11 @@ pub fn callTransportRequestMode(
     }
 
     return transport.request(method, uri, options) catch |err| {
+        const dropped = isTlsHandshakeDrop(tls_attempt_obs);
+        caller_last_tls_disconnect = dropped;
+        if (ObservedIo.fromIoMut(transport.io)) |obs_io| {
+            obs_io.saw_tls_disconnect.store(dropped, .release);
+        }
         return classifyTlsTransportError(err, tls_attempt_obs, builtin.os.tag);
     };
 }
@@ -549,6 +589,7 @@ pub fn openTransportRequestWithTimeout(
     is_proxied: bool,
 ) OpenRequestTimeoutError!Request {
     if (abort) |signal| try signal.throwIfAborted();
+    caller_last_tls_disconnect = false;
     if (abort == null and timeout_ms == 0) return callTransportRequestMode(transport, method, uri, options, is_proxied);
 
     var results: [2]OpenRace = undefined;
@@ -578,14 +619,19 @@ pub fn openTransportRequestWithTimeout(
         },
         .request => |req_res| {
             race.cancelDiscard();
+            syncCallerTlsDisconnect(transport);
             if (req_res) |req| {
+                caller_last_tls_disconnect = false;
                 if (abort) |signal| if (signal.isAborted()) {
                     closeDiscardedRequest(req);
                     return error.Aborted;
                 };
                 return req;
             } else |err| {
-                if (abort) |signal| if (signal.isAborted()) return error.Aborted;
+                if (abort) |signal| if (signal.isAborted()) {
+                    caller_last_tls_disconnect = false;
+                    return error.Aborted;
+                };
                 return err;
             }
         },

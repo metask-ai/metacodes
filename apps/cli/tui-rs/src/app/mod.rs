@@ -535,7 +535,115 @@ fn format_prose_duration(ms: u64) -> String {
     }
 }
 
+fn extract_proxy_env_var<'a>(message: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = message.strip_prefix(prefix)?;
+    let end = rest.find([';', ' ']).unwrap_or(rest.len());
+    let candidate = &rest[..end];
+    if candidate.is_empty() {
+        return None;
+    }
+    let valid = candidate
+        .bytes()
+        .enumerate()
+        .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()));
+    valid.then_some(candidate)
+}
+
 fn bad_network_stop_notice(error: &ModelError) -> Option<String> {
+    let has_duration = error.elapsed_ms >= 1_000;
+    match error.code.as_deref() {
+        Some("dns_lookup_failed") => {
+            return Some(if has_duration {
+                let duration = format_prose_duration(error.elapsed_ms);
+                crate::l10n::stop_dns_lookup_failed_elapsed(&duration)
+            } else {
+                crate::l10n::stop_dns_lookup_failed().to_string()
+            });
+        }
+        Some("connection_refused") => {
+            return Some(if has_duration {
+                let duration = format_prose_duration(error.elapsed_ms);
+                crate::l10n::stop_connection_refused_elapsed(&duration)
+            } else {
+                crate::l10n::stop_connection_refused().to_string()
+            });
+        }
+        Some("endpoint_unreachable") => {
+            return Some(if has_duration {
+                let duration = format_prose_duration(error.elapsed_ms);
+                crate::l10n::stop_endpoint_unreachable_elapsed(&duration)
+            } else {
+                crate::l10n::stop_endpoint_unreachable().to_string()
+            });
+        }
+        Some("connection_interrupted") => {
+            return Some(if has_duration {
+                let duration = format_prose_duration(error.elapsed_ms);
+                crate::l10n::stop_connection_interrupted_elapsed(&duration)
+            } else {
+                crate::l10n::stop_connection_interrupted().to_string()
+            });
+        }
+        Some("invalid_endpoint_url") => {
+            return Some(crate::l10n::stop_invalid_endpoint_url().to_string());
+        }
+        Some("connection_blocked") => {
+            return Some(crate::l10n::stop_connection_blocked().to_string());
+        }
+        Some("network_resources_exhausted") => {
+            return Some(crate::l10n::stop_network_resources_exhausted().to_string());
+        }
+        Some("tls_handshake_dropped") => {
+            return Some(if has_duration {
+                let duration = format_prose_duration(error.elapsed_ms);
+                crate::l10n::stop_tls_handshake_dropped_elapsed(&duration)
+            } else {
+                crate::l10n::stop_tls_handshake_dropped().to_string()
+            });
+        }
+        Some("tls_handshake_failed") => {
+            return Some(if has_duration {
+                let duration = format_prose_duration(error.elapsed_ms);
+                crate::l10n::stop_tls_handshake_failed_elapsed(&duration)
+            } else {
+                crate::l10n::stop_tls_handshake_failed().to_string()
+            });
+        }
+        Some("tls_certificate_failed") => {
+            return Some(crate::l10n::stop_tls_certificate_failed().to_string());
+        }
+        Some("proxy_unreachable") => {
+            return Some(
+                match extract_proxy_env_var(
+                    &error.message,
+                    "Could not connect to the proxy configured in ",
+                ) {
+                    Some(var) if has_duration => {
+                        let duration = format_prose_duration(error.elapsed_ms);
+                        crate::l10n::stop_proxy_unreachable_elapsed(&duration, &var)
+                    }
+                    Some(var) => crate::l10n::stop_proxy_unreachable(&var),
+                    None if has_duration => {
+                        let duration = format_prose_duration(error.elapsed_ms);
+                        crate::l10n::stop_proxy_unreachable_generic_elapsed(&duration)
+                    }
+                    None => crate::l10n::stop_proxy_unreachable_generic().to_string(),
+                },
+            );
+        }
+        Some("invalid_proxy_url") => {
+            return Some(
+                match extract_proxy_env_var(
+                    &error.message,
+                    "The proxy address configured in ",
+                ) {
+                    Some(var) => crate::l10n::stop_proxy_invalid_url(&var),
+                    None => crate::l10n::stop_proxy_invalid_url_generic().to_string(),
+                },
+            );
+        }
+        _ => {}
+    }
     let headline = match error.category.as_str() {
         "connection" => {
             let duration = format_prose_duration(error.elapsed_ms);

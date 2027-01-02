@@ -86,10 +86,17 @@ fn isConnectNotSentError(err: anyerror) bool {
         error.NameServerFailure,
         error.UnknownHostName,
         error.NoAddressReturned,
+        error.ResolvConfParseFailed,
+        error.InvalidDnsARecord,
+        error.InvalidDnsAAAARecord,
+        error.InvalidDnsCnameRecord,
+        error.DetectingNetworkConfigurationFailed,
         error.NetworkUnreachable,
         error.HostUnreachable,
         error.AddressNotAvailable,
         error.AddressUnavailable,
+        error.AddressInUse,
+        error.WouldBlock,
         error.NetworkDown,
         error.ConnectionTimedOut,
         error.Timeout,
@@ -142,6 +149,11 @@ pub fn requestSetupError(err: anyerror, os_tag: std.Target.Os.Tag) anyerror {
 pub fn connectErrorDetail(err: anyerror) []const u8 {
     return switch (err) {
         error.ConnectFailed => "ConnectFailed (connection refused, host unreachable or timed out; Zig 0.16 does not tell them apart on Windows)",
+        error.ConnectionPending => "ConnectionPending (interrupted TCP connect did not prove a live peer before completion)",
+        error.AccessDenied, error.PermissionDenied => "AccessDenied (outbound socket or connection blocked by OS permissions, firewall, or sandbox)",
+        error.ProcessFdQuotaExceeded => "ProcessFdQuotaExceeded (per-process open file descriptor limit reached)",
+        error.SystemFdQuotaExceeded => "SystemFdQuotaExceeded (system-wide open file limit reached)",
+        error.SystemResources => "SystemResources (kernel socket buffers or memory exhausted)",
         error.InvalidCredential => "InvalidCredential (the credential is empty, longer than 16 KiB, or holds bytes a request header cannot carry: control characters, spaces, non-ASCII; the request was not sent)",
         else => @errorName(err),
     };
@@ -370,10 +382,17 @@ pub fn ConnectRetryFor(comptime module: []const u8) type {
     };
 }
 
+fn holdsSetupDiagnosis() bool {
+    const snap = last_error.snapshot() orelse return false;
+    const kind = snap.kind_buf[0..snap.kind_len];
+    return std.mem.startsWith(u8, kind, "Proxy ") or std.mem.eql(u8, kind, "Connection setup failed");
+}
+
 fn clearProxyDiagnosis() void {
-    if (!last_error.holdsProxyDiagnosis()) return;
+    const had_proxy = last_error.holdsProxyDiagnosis();
+    if (!holdsSetupDiagnosis()) return;
     last_error.clear();
-    model_error.clearFailure();
+    if (had_proxy) model_error.clearFailure();
 }
 
 /// The diagnostics of a request the connect retry gave up on after `attempts`.
@@ -385,7 +404,8 @@ fn noteConnectRetryEnd(err: anyerror, attempts: u32) void {
         else => {
             // doRequest 已记录具体底层错误（例如 TlsInitializationFailed）；
             // TransientNetwork 与 HeadTimeout 是对 send/receive 错误的分类壳，不能在这里覆盖现场。
-            if (err != error.TransientNetwork and err != error.HeadTimeout and !last_error.holdsProxyDiagnosis()) {
+            const preserve_concrete = err == error.RequestFailed and holdsSetupDiagnosis();
+            if (err != error.TransientNetwork and err != error.HeadTimeout and !last_error.holdsProxyDiagnosis() and !preserve_concrete) {
                 last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
                 model_error.noteRequestError(err);
             }
@@ -683,21 +703,70 @@ pub fn reportBodyStall(comptime module: []const u8, rid: log.RequestId, stall: p
     model_error.noteStreamFailureWithCode(.timeout, .retryable, "response_body_timeout", std.fmt.bufPrint(&message_buf, "No model output for {d} ms (limit {d} ms); the client closed the connection.", .{ stall.idle_ms, stall.limit_ms }) catch "No model output in time; the client closed the connection.");
 }
 
+fn isEndpointUrlSetupError(err: anyerror) bool {
+    return switch (err) {
+        error.InvalidUrl, error.UnsupportedUriScheme, error.UriMissingHost => true,
+        else => false,
+    };
+}
+
+fn isLocalConnectDeniedOrResourceError(err: anyerror) bool {
+    return switch (err) {
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.SystemResources,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        => true,
+        else => false,
+    };
+}
+
+fn isKnownNonTransientSetupError(err: anyerror) bool {
+    if (err == error.CertificateBundleLoadFailure or isLocalConnectDeniedOrResourceError(err)) return true;
+    return switch (err) {
+        error.AddressFamilyUnsupported,
+        error.AddressFamilyNotSupported,
+        error.ProtocolUnsupportedBySystem,
+        error.ProtocolUnsupportedByAddressFamily,
+        error.ProtocolFamilyNotAvailable,
+        error.SocketModeUnsupported,
+        error.OptionUnsupported,
+        => true,
+        else => false,
+    };
+}
+
+fn classifyDirectSetupError(err: anyerror, tls_dropped: bool) anyerror {
+    if (isEndpointUrlSetupError(err)) {
+        last_error.recordNamed("Connection setup failed", @errorName(err));
+        noteConnectFailure(err);
+        return error.InvalidUrl;
+    }
+    if (isTransientNetworkError(err)) {
+        last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
+        if (tls_dropped) noteTlsHandshakeDropped() else noteConnectFailure(err);
+        return err;
+    }
+    if (isKnownNonTransientSetupError(err)) {
+        last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
+        noteConnectFailure(err);
+        return error.RequestFailed;
+    }
+    return error.RequestFailed;
+}
+
 /// The error a provider request ends with when `std.http.Client.request`
 /// failed (DNS, connect, TLS setup): a transient cause keeps its name, so the
 /// connect retry sees it, and anything else is `RequestFailed`. The same
 /// classification as the Messages client's `doRequestInto`, for the OpenAI
 /// and Gemini clients.
 pub fn requestSetupFailure(comptime module: []const u8, rid: log.RequestId, raw_err: anyerror) anyerror {
+    const tls_dropped = http_connection.takeCallerTlsDisconnect();
     if (raw_err == error.Aborted) return error.Aborted;
     const err = requestSetupError(raw_err, builtin.os.tag);
     log.errId(module, rid, "request setup failed: {s}", .{@errorName(err)});
-    if (isTransientNetworkError(err)) {
-        last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
-        noteConnectFailure(err);
-        return err;
-    }
-    return error.RequestFailed;
+    return classifyDirectSetupError(err, tls_dropped);
 }
 
 /// The error a provider request ends with when sending its body (`stage`
@@ -709,11 +778,11 @@ pub fn requestTransportFailure(comptime module: []const u8, rid: log.RequestId, 
     log.errId(module, rid, stage ++ " failed: {s}", .{@errorName(err)});
     if (isTransientNetworkError(err)) {
         last_error.recordNamed("Connection failed", @errorName(err));
-        noteConnectFailure(err);
+        notePostConnectFailure(err);
         if (err == error.TlsInitializationFailed) return err;
         return error.TransientNetwork;
     }
-    noteConnectFailure(err);
+    notePostConnectFailure(err);
     return error.RequestFailed;
 }
 
@@ -723,20 +792,25 @@ pub fn requestProxyFailure(comptime module: []const u8, rid: log.RequestId, err:
     log.errId(module, rid, "proxy setup failed ({s}): {s}", .{ variable, @errorName(err) });
     var detail: [96]u8 = undefined;
     last_error.recordNamed("Proxy setup failed", std.fmt.bufPrint(&detail, "{s}: {s}", .{ variable, @errorName(err) }) catch @errorName(err));
-    var buf: [160]u8 = undefined;
+    var buf: [224]u8 = undefined;
     const text = if (variable.len == 0)
-        std.fmt.bufPrint(&buf, "Invalid proxy configuration: {s}.", .{@errorName(err)}) catch "Invalid proxy configuration."
+        "The configured proxy address has an invalid format; check your proxy settings and use a valid HTTP proxy address."
     else
-        std.fmt.bufPrint(&buf, "Invalid proxy configuration in {s}: {s}.", .{ variable, @errorName(err) }) catch "Invalid proxy configuration.";
-    model_error.noteTransportFailure(.connection, .not_retryable, text);
+        std.fmt.bufPrint(&buf, "The proxy address configured in {s} has an invalid format; check {s} and use a valid HTTP proxy address.", .{ variable, variable }) catch "The configured proxy address has an invalid format; check your proxy settings and use a valid HTTP proxy address.";
+    model_error.noteTransportFailureWithCode(.connection, .not_retryable, "invalid_proxy_url", text);
     return error.RequestFailed;
 }
 
 fn noteProxyUnreachable(variable: []const u8, err: anyerror) void {
     var detail: [96]u8 = undefined;
     last_error.recordNamed("Proxy unreachable", std.fmt.bufPrint(&detail, "{s}: {s}", .{ variable, @errorName(err) }) catch variable);
-    var buf: [160]u8 = undefined;
-    model_error.noteTransportFailure(.connection, .retryable, std.fmt.bufPrint(&buf, "Could not reach the proxy set by {s}: {s}.", .{ variable, @errorName(err) }) catch "Could not reach the proxy.");
+    var buf: [224]u8 = undefined;
+    const text = if (variable.len == 0)
+        "Could not connect to the configured proxy; check that the proxy service is running and your proxy settings are valid."
+    else
+        std.fmt.bufPrint(&buf, "Could not connect to the proxy configured in {s}; check that the proxy service is running and {s} is set properly.", .{ variable, variable }) catch "Could not connect to the configured proxy; check that the proxy service is running and your proxy settings are valid.";
+    const retry: model_error.Retry = if (isTransientNetworkError(err)) .retryable else .not_retryable;
+    model_error.noteTransportFailureWithCode(.connection, retry, "proxy_unreachable", text);
 }
 
 fn tunnelledSetupError(raw_err: anyerror, os_tag: std.Target.Os.Tag) anyerror {
@@ -749,6 +823,7 @@ fn tunnelledSetupError(raw_err: anyerror, os_tag: std.Target.Os.Tag) anyerror {
 
 pub fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, proxied: ?*const http_proxy.ProxiedClient, raw_err: anyerror) anyerror {
     const p = proxied orelse return requestSetupFailure(module, rid, raw_err);
+    _ = http_connection.takeCallerTlsDisconnect();
     if (raw_err == error.Aborted) return error.Aborted;
     if (p.tunnel) |*tunnel| if (tunnel.rejected_status) |status| {
         var buf: [96]u8 = undefined;
@@ -760,17 +835,86 @@ pub fn requestSetupFailureVia(comptime module: []const u8, rid: log.RequestId, p
         return error.ProxyRejected;
     };
     const tunnelled = if (p.tunnel) |*tunnel| tunnel.established else false;
+    const tunnel_tls_dropped = if (p.tunnel) |*tunnel|
+        tunnel.established and (tunnel.tls_disconnected or isTunnelRawDisconnect(raw_err, builtin.os.tag))
+    else
+        false;
     const err = if (tunnelled) tunnelledSetupError(raw_err, builtin.os.tag) else requestSetupError(raw_err, builtin.os.tag);
     log.errId(module, rid, "proxy request setup failed ({s}): {s}", .{ p.variable, @errorName(err) });
-    if (!isTransientNetworkError(err)) return error.RequestFailed;
-    if (err == error.TlsInitializationFailed) return err;
+    if (isEndpointUrlSetupError(err)) {
+        last_error.recordNamed("Connection setup failed", @errorName(err));
+        noteConnectFailure(err);
+        return error.InvalidUrl;
+    }
+    if (!isTransientNetworkError(err)) {
+        if (isKnownNonTransientSetupError(err)) {
+            if (tunnelled or err == error.CertificateBundleLoadFailure or isLocalConnectDeniedOrResourceError(err)) {
+                last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
+                noteConnectFailure(err);
+            } else {
+                noteProxyUnreachable(p.variable, err);
+            }
+        }
+        return error.RequestFailed;
+    }
+    if (tunnel_tls_dropped) {
+        last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
+        noteTlsHandshakeDropped();
+        return err;
+    }
+    if (err == error.TlsInitializationFailed) {
+        noteConnectFailure(err);
+        return err;
+    }
     noteProxyUnreachable(p.variable, err);
     return if (isConnectNotSentError(err)) err else error.TransientNetwork;
 }
 
+fn isTunnelRawDisconnect(raw_err: anyerror, os_tag: std.Target.Os.Tag) bool {
+    const err = requestSetupError(raw_err, os_tag);
+    return switch (err) {
+        error.ConnectFailed,
+        error.ConnectionPending,
+        error.ConnectionResetByPeer,
+        error.EndOfStream,
+        error.ReadFailed,
+        error.WriteFailed,
+        error.BrokenPipe,
+        error.ConnectionTimedOut,
+        error.Timeout,
+        => true,
+        else => false,
+    };
+}
+
+fn noteTlsHandshakeDropped() void {
+    model_error.noteTransportFailureWithCode(
+        .connection,
+        .retryable,
+        "tls_handshake_dropped",
+        "The encrypted connection disconnected while being established, most likely due to the network or a proxy; check your network connection or proxy stability and try again.",
+    );
+}
+
+fn notePostConnectFailure(err: anyerror) void {
+    if (err == error.ContextWindowExceeded) return;
+    if (err == error.TlsInitializationFailed or err == error.CertificateBundleLoadFailure) {
+        noteConnectFailure(err);
+        return;
+    }
+    model_error.noteTransportFailureWithCode(
+        .connection,
+        .retryable,
+        "connection_interrupted",
+        "The connection to the model endpoint was interrupted after connecting; check your network or proxy stability and try again.",
+    );
+}
+
 pub fn noteConnectFailure(err: anyerror) void {
-    var buf: [96]u8 = undefined;
-    model_error.noteTransportFailure(.connection, .retryable, std.fmt.bufPrint(&buf, "Could not reach the model endpoint: {s}.", .{@errorName(err)}) catch "Could not reach the model endpoint.");
+    if (isEndpointUrlSetupError(err) or isTransientNetworkError(err) or isKnownNonTransientSetupError(err)) {
+        model_error.clearFailure();
+        model_error.noteRequestError(err);
+    }
 }
 
 /// 服务端在流里**主动声明**的失败(OpenAI chat 兼容端 / Gemini 的顶层 `error` 对象、Responses 的
@@ -1644,12 +1788,7 @@ pub const Client = struct {
             if (injector.take()) |injected| {
                 const err = requestSetupError(injected, injector.os_tag);
                 log.errId("client", rid, "request setup injected failure: {s}", .{@errorName(err)});
-                if (isTransientNetworkError(err)) {
-                    last_error.recordNamed("Connection setup failed", connectErrorDetail(err));
-                    noteConnectFailure(err);
-                    return err;
-                }
-                return error.RequestFailed;
+                return classifyDirectSetupError(err, false);
             }
         }
 
@@ -1727,10 +1866,11 @@ pub const Client = struct {
             log.errId("client", rid, "sendBody failed: {s}", .{@errorName(err)});
             if (isTransientNetworkError(err)) {
                 last_error.recordNamed("Connection failed", @errorName(err));
-                noteConnectFailure(err);
+                notePostConnectFailure(err);
                 if (err == error.TlsInitializationFailed) return err;
                 return error.TransientNetwork;
             }
+            notePostConnectFailure(err);
             return error.RequestFailed;
         };
 
@@ -1750,10 +1890,11 @@ pub const Client = struct {
             // 网络瞬态错误(服务端关连接等)上抛区分性 error,让重试层识别;非瞬态塌缩 RequestFailed。
             if (isTransientNetworkError(err)) {
                 last_error.recordNamed("Connection failed", @errorName(err));
-                noteConnectFailure(err);
+                notePostConnectFailure(err);
                 if (err == error.TlsInitializationFailed) return err;
                 return error.TransientNetwork;
             }
+            notePostConnectFailure(err);
             return error.RequestFailed;
         };
         const status = ResponseStatus.capture(&http_response);
@@ -3948,5 +4089,340 @@ test "Client: unprovable interrupted connect enters pre-send budget while Unexpe
 
         try std.testing.expectError(error.RequestFailed, client.sendMessage(&msgs, null, null));
         try std.testing.expectEqual(@as(u32, 1), srv.requests_with_body.load(.acquire));
+    }
+}
+
+test "Client distinguishes TLS mid-handshake disconnect, proxied tunnel TLS drop, and post-connect HTTP drop" {
+    const a = std.testing.allocator;
+    const pnet = @import("platform").net;
+
+    const DropMode = enum { tls_eof, proxy_tunnel_eof, http_head_eof };
+
+    const DropServer = struct {
+        listener: pnet.Listener,
+        mode: DropMode,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                if (self.stop_flag.load(.acquire)) break;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                defer pnet.closeSocket(conn);
+                switch (self.mode) {
+                    .tls_eof => {
+                        _ = http_connection.drainTlsClientHelloForTest(conn);
+                    },
+                    .proxy_tunnel_eof => {
+                        var buf: [2048]u8 = undefined;
+                        var got: usize = 0;
+                        while (got < buf.len and std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") == null) {
+                            const n = pnet.recv(conn, buf[got..]);
+                            if (n <= 0) break;
+                            got += @intCast(n);
+                        }
+                        const ok = "HTTP/1.1 200 Connection Established\r\n\r\n";
+                        var sent: usize = 0;
+                        while (sent < ok.len) {
+                            const n = pnet.send(conn, ok[sent..]);
+                            if (n <= 0) break;
+                            sent += @intCast(n);
+                        }
+                        _ = http_connection.drainTlsClientHelloForTest(conn);
+                    },
+                    .http_head_eof => {
+                        var buf: [4096]u8 = undefined;
+                        var got: usize = 0;
+                        while (got < buf.len and std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") == null) {
+                            const n = pnet.recv(conn, buf[got..]);
+                            if (n <= 0) break;
+                            got += @intCast(n);
+                        }
+                    },
+                }
+            }
+        }
+    };
+
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "ping" }} },
+    };
+
+    {
+        var srv = DropServer{ .listener = try pnet.listenLoopback(0, 16), .mode = .tls_eof };
+        srv.thread = try std.Thread.spawn(.{}, DropServer.run, .{&srv});
+        defer {
+            srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(srv.listener.sock);
+            srv.thread.join();
+            pnet.closeSocket(srv.listener.sock);
+        }
+
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/v1/messages", .{srv.listener.port});
+        var client = Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+
+        var capture = model_error.Capture{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        model_error.beginRequest();
+        try std.testing.expectError(error.ConnectionResetByPeer, client.sendMessageStreamFullRetry(&msgs, null, null, null, null, null, 1, 1, null));
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        const view = detail.view();
+        try std.testing.expectEqualStrings("tls_handshake_dropped", view.code orelse return error.TestUnexpectedResult);
+        try std.testing.expect(std.mem.indexOf(u8, view.message, "encrypted connection disconnected") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view.message, "expired") == null);
+        try std.testing.expect(std.mem.indexOf(u8, view.message, "system clock") == null);
+    }
+
+    {
+        var srv = DropServer{ .listener = try pnet.listenLoopback(0, 16), .mode = .proxy_tunnel_eof };
+        srv.thread = try std.Thread.spawn(.{}, DropServer.run, .{&srv});
+        defer {
+            srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(srv.listener.sock);
+            srv.thread.join();
+            pnet.closeSocket(srv.listener.sock);
+        }
+
+        var proxy_buf: [96]u8 = undefined;
+        const proxy_z = try std.fmt.bufPrintZ(&proxy_buf, "http://proxyuser:secretpass@127.0.0.1:{d}", .{srv.listener.port});
+        platform_paths.setEnv("HTTPS_PROXY", proxy_z);
+        defer platform_paths.unsetEnv("HTTPS_PROXY");
+
+        var client = Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", "https://example.invalid/v1/messages");
+        defer client.deinit();
+
+        var capture = model_error.Capture{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        model_error.beginRequest();
+        try std.testing.expectError(error.TlsInitializationFailed, client.sendMessageStreamFullRetry(&msgs, null, null, null, null, null, 1, 1, null));
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        const view = detail.view();
+        try std.testing.expectEqualStrings("tls_handshake_dropped", view.code orelse return error.TestUnexpectedResult);
+        try std.testing.expect(std.mem.indexOf(u8, view.message, "encrypted connection disconnected") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view.message, "proxyuser") == null);
+        try std.testing.expect(std.mem.indexOf(u8, view.message, "secretpass") == null);
+        try std.testing.expect(std.mem.indexOf(u8, view.message, "expired") == null);
+    }
+
+    {
+        var srv = DropServer{ .listener = try pnet.listenLoopback(0, 16), .mode = .http_head_eof };
+        srv.thread = try std.Thread.spawn(.{}, DropServer.run, .{&srv});
+        defer {
+            srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(srv.listener.sock);
+            srv.thread.join();
+            pnet.closeSocket(srv.listener.sock);
+        }
+
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/messages", .{srv.listener.port});
+        var client = Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+
+        var capture = model_error.Capture{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        model_error.beginRequest();
+        try std.testing.expectError(error.TransientNetwork, client.sendMessageStreamFullRetry(&msgs, null, null, null, null, null, 1, 1, null));
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        const view = detail.view();
+        try std.testing.expectEqualStrings("connection_interrupted", view.code orelse return error.TestUnexpectedResult);
+        try std.testing.expect(std.mem.indexOf(u8, view.message, "interrupted after connecting") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view.message, "Could not connect") == null);
+    }
+}
+
+test "Client classifies #1953 custom connect errors across direct and proxied setup while preserving ContextWindowExceeded and Unexpected" {
+    const a = std.testing.allocator;
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "check" }} },
+    };
+
+    {
+        var client = Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", "http://127.0.0.1:1/v1/messages");
+        defer client.deinit();
+
+        var pending_inj = RequestSetupFailureInjector{
+            .remaining = 2,
+            .failure = error.ConnectionPending,
+            .os_tag = .macos,
+        };
+        client.request_setup_failure_injector = &pending_inj;
+        var capture = model_error.Capture{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        model_error.beginRequest();
+        try std.testing.expectError(
+            error.ConnectionPending,
+            client.sendMessageStreamFullRetry(&msgs, null, null, null, null, null, 2, 1, null),
+        );
+        try std.testing.expectEqual(@as(u32, 0), pending_inj.remaining);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        const view = detail.view();
+        try std.testing.expectEqual(model_error.Category.connection, view.category);
+        try std.testing.expectEqual(model_error.Retry.retryable, view.retry);
+        try std.testing.expectEqualStrings("endpoint_unreachable", view.code orelse return error.TestUnexpectedResult);
+        try std.testing.expect(std.mem.indexOf(u8, view.message, "ConnectionPending") == null);
+    }
+
+    const NonRetryCase = struct {
+        err: anyerror,
+        expected_code: []const u8,
+        expected_last_err: []const u8,
+    };
+    const non_retry_cases = [_]NonRetryCase{
+        .{ .err = error.AccessDenied, .expected_code = "connection_blocked", .expected_last_err = "AccessDenied" },
+        .{ .err = error.PermissionDenied, .expected_code = "connection_blocked", .expected_last_err = "AccessDenied" },
+        .{ .err = error.ProcessFdQuotaExceeded, .expected_code = "network_resources_exhausted", .expected_last_err = "ProcessFdQuotaExceeded" },
+        .{ .err = error.SystemFdQuotaExceeded, .expected_code = "network_resources_exhausted", .expected_last_err = "SystemFdQuotaExceeded" },
+        .{ .err = error.SystemResources, .expected_code = "network_resources_exhausted", .expected_last_err = "SystemResources" },
+        .{ .err = error.AddressFamilyUnsupported, .expected_code = "endpoint_unreachable", .expected_last_err = "AddressFamilyUnsupported" },
+        .{ .err = error.ProtocolUnsupportedBySystem, .expected_code = "endpoint_unreachable", .expected_last_err = "ProtocolUnsupportedBySystem" },
+    };
+
+    for (non_retry_cases) |nc| {
+        last_error.clear();
+        defer last_error.clear();
+        var client = Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", "http://127.0.0.1:1/v1/messages");
+        defer client.deinit();
+
+        var inj = RequestSetupFailureInjector{
+            .remaining = 4,
+            .failure = nc.err,
+            .os_tag = .macos,
+        };
+        client.request_setup_failure_injector = &inj;
+        var connect_not_sent: u32 = 0;
+        var dummy_ctx: u8 = 0;
+        const NoopReporter = struct {
+            fn onFailed(_: *anyopaque, _: u32, _: u32, _: u64) bool {
+                return true;
+            }
+            fn onBefore(_: *anyopaque, _: u32, _: u32) bool {
+                return true;
+            }
+        };
+        const reporter = RetryReporter{
+            .state = &dummy_ctx,
+            .failedFn = NoopReporter.onFailed,
+            .beforeAttemptFn = NoopReporter.onBefore,
+            .connect_budget_enabled = true,
+            .connect_not_sent_failures_out = &connect_not_sent,
+        };
+
+        var capture = model_error.Capture{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        model_error.beginRequest();
+        try std.testing.expectError(
+            error.RequestFailed,
+            client.sendMessageStreamFullRetry(&msgs, null, null, null, null, null, 3, 1, reporter),
+        );
+        try std.testing.expectEqual(@as(u32, 3), inj.remaining);
+        try std.testing.expectEqual(@as(u32, 0), connect_not_sent);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        const view = detail.view();
+        try std.testing.expectEqual(model_error.Category.connection, view.category);
+        try std.testing.expectEqual(model_error.Retry.not_retryable, view.retry);
+        try std.testing.expectEqualStrings(nc.expected_code, view.code orelse return error.TestUnexpectedResult);
+        try std.testing.expect(std.mem.indexOf(u8, view.message, "RequestFailed") == null);
+        var summary_buf: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        const summary = last_error.take(&summary_buf) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, summary, nc.expected_last_err) != null);
+    }
+
+    {
+        var host = "localhost".*;
+        var proxied = http_proxy.ProxiedClient{
+            .client = .{ .allocator = a, .io = std.testing.io },
+            .proxy = .{ .protocol = .plain, .host = .{ .bytes = &host }, .authorization = null, .port = 8080, .supports_connect = true },
+            .tunnel = .{ .inner_io = std.testing.io, .proxy_host = .{ .bytes = &host }, .proxy_port = 8080, .target_host = &host, .target_port = 443, .authorization = null },
+            .host_bytes = &host,
+            .authorization = null,
+            .variable = "HTTPS_PROXY",
+        };
+        defer proxied.client.deinit();
+        const rid = log.genRequestId();
+
+        {
+            var capture = model_error.Capture{};
+            const scope = model_error.Scope.enter(&capture);
+            defer scope.exit();
+            model_error.beginRequest();
+            proxied.tunnel.?.established = false;
+            try std.testing.expectEqual(error.ConnectionPending, requestSetupFailureVia("client", rid, &proxied, error.ConnectionPending));
+            var detail: model_error.Detail = .{};
+            capture.finish(&detail);
+            try std.testing.expectEqualStrings("proxy_unreachable", detail.view().code orelse return error.TestUnexpectedResult);
+        }
+
+        {
+            var capture = model_error.Capture{};
+            const scope = model_error.Scope.enter(&capture);
+            defer scope.exit();
+            model_error.beginRequest();
+            proxied.tunnel.?.established = true;
+            try std.testing.expectEqual(error.TlsInitializationFailed, requestSetupFailureVia("client", rid, &proxied, error.ConnectionPending));
+            var detail: model_error.Detail = .{};
+            capture.finish(&detail);
+            try std.testing.expectEqualStrings("tls_handshake_dropped", detail.view().code orelse return error.TestUnexpectedResult);
+        }
+
+        {
+            var capture = model_error.Capture{};
+            const scope = model_error.Scope.enter(&capture);
+            defer scope.exit();
+            model_error.beginRequest();
+            proxied.tunnel.?.established = false;
+            try std.testing.expectEqual(error.RequestFailed, requestSetupFailureVia("client", rid, &proxied, error.SystemResources));
+            var detail: model_error.Detail = .{};
+            capture.finish(&detail);
+            try std.testing.expectEqualStrings("network_resources_exhausted", detail.view().code orelse return error.TestUnexpectedResult);
+        }
+
+        {
+            var capture = model_error.Capture{};
+            const scope = model_error.Scope.enter(&capture);
+            defer scope.exit();
+            model_error.beginRequest();
+            proxied.tunnel.?.established = false;
+            try std.testing.expectEqual(error.RequestFailed, requestSetupFailureVia("client", rid, &proxied, error.AddressFamilyUnsupported));
+            var detail: model_error.Detail = .{};
+            capture.finish(&detail);
+            try std.testing.expectEqualStrings("proxy_unreachable", detail.view().code orelse return error.TestUnexpectedResult);
+        }
+    }
+
+    {
+        last_error.clear();
+        defer last_error.clear();
+        var capture = model_error.Capture{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        model_error.beginRequest();
+        noteConnectFailure(error.ContextWindowExceeded);
+        try std.testing.expect(!capture.has_failure);
+
+        model_error.noteStreamError("{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"Input exceeds the context limit (150000 tokens).\"}}");
+        var retry = ConnectRetryFor("client").init(3, 1, null, null);
+        try std.testing.expectError(error.ContextWindowExceeded, retry.afterFailure(error.ContextWindowExceeded, null));
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqual(model_error.Category.context_window, detail.view().category);
+        try std.testing.expectEqualStrings("context_length_exceeded", detail.view().code orelse return error.TestUnexpectedResult);
     }
 }
