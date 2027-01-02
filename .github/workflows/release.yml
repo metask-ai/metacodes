@@ -475,6 +475,7 @@ jobs:
             arch: ARM64
             runner: ubuntu-24.04-arm
             zig_target: aarch64-linux-gnu
+            zig_jobs: -j2
           - os: macOS
             arch: ARM64
             runner: macos-latest
@@ -497,7 +498,7 @@ jobs:
       - *setup-release-bubblewrap
       - *install-release-elan
       - name: Full suite in release configuration
-        run: zig build test -Doptimize=ReleaseSafe --test-timeout 5m -Dlean-kernels=on --summary all
+        run: zig build test -Doptimize=ReleaseSafe --test-timeout 5m -Dlean-kernels=on --summary all ${{ matrix.zig_jobs }}
       - *check-release-tree
 
   tui-windows:
