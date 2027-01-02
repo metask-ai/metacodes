@@ -277,14 +277,60 @@ pub fn isTunnelIo(io_val: std.Io) bool {
     return io_val.vtable == &tunnel_vtable;
 }
 
-pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Error!?*ProxiedClient {
-    const scheme_protocol = std.http.Client.Protocol.fromUri(uri) orelse return null;
+pub const UnsupportedNotice = struct {
+    variable: []const u8,
+    scheme_buf: [MAX_SAFE_SCHEME_BYTES]u8 = undefined,
+    scheme_len: ?usize = null,
+
+    pub fn scheme(self: *const UnsupportedNotice) ?[]const u8 {
+        return if (self.scheme_len) |n| self.scheme_buf[0..n] else null;
+    }
+};
+
+pub const SelectedProxy = struct {
+    scheme_protocol: std.http.Client.Protocol,
+    target_host: []u8,
+    target_port: u16,
+    variable: []const u8,
+    parsed: ParsedProxy,
+
+    pub fn deinit(self: *SelectedProxy, allocator: std.mem.Allocator) void {
+        allocator.free(self.target_host);
+        self.parsed.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+pub const RouteDecision = union(enum) {
+    direct,
+    direct_with_notice: UnsupportedNotice,
+    invalid_proxy: []const u8,
+    proxy: SelectedProxy,
+};
+
+pub const EnvLookupFn = *const fn (
+    allocator: std.mem.Allocator,
+    ctx: ?*const anyopaque,
+    name: []const u8,
+) error{OutOfMemory}!?[]u8;
+
+fn processEnvLookup(allocator: std.mem.Allocator, _: ?*const anyopaque, name: []const u8) error{OutOfMemory}!?[]u8 {
+    return envValueOwned(allocator, name);
+}
+
+pub fn resolveUriRouteWithEnv(
+    allocator: std.mem.Allocator,
+    uri: std.Uri,
+    env_ctx: ?*const anyopaque,
+    lookup: EnvLookupFn,
+) error{OutOfMemory}!RouteDecision {
+    const scheme_protocol = std.http.Client.Protocol.fromUri(uri) orelse return .direct;
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const target_host = uri.getHost(&host_buf) catch return null;
+    const target_host = uri.getHost(&host_buf) catch return .direct;
     const target_port = uri.port orelse defaultPort(scheme_protocol);
 
-    if (isDirectHost(target_host.bytes)) return null;
-    if (try envMatchesNoProxy(normal.allocator, target_host.bytes, target_port)) return null;
+    if (isDirectHost(target_host.bytes)) return .direct;
+    if (try envMatchesNoProxyWith(allocator, target_host.bytes, target_port, env_ctx, lookup)) return .direct;
 
     const env_names = switch (scheme_protocol) {
         .plain => &HTTP_PROXY_VARS,
@@ -296,9 +342,9 @@ pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Err
     var first_unsupported_scheme_buf: [MAX_SAFE_SCHEME_BYTES]u8 = undefined;
     var first_unsupported_scheme_len: ?usize = null;
     for (env_names) |name| {
-        const raw = (try envValueOwned(normal.allocator, name)) orelse continue;
-        defer normal.allocator.free(raw);
-        const parsed = parseProxySpec(normal.allocator, raw) catch |err| switch (err) {
+        const raw = (try lookup(allocator, env_ctx, name)) orelse continue;
+        defer allocator.free(raw);
+        const parsed = parseProxySpec(allocator, raw) catch |err| switch (err) {
             error.UnsupportedProxyScheme => {
                 if (first_unsupported_name == null) {
                     first_unsupported_name = name;
@@ -317,71 +363,100 @@ pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Err
         selected = .{ .name = name, .parsed = parsed };
         break;
     }
-    const chosen = selected orelse {
-        if (first_invalid) |name| {
+    if (selected) |chosen| {
+        var parsed = chosen.parsed;
+        errdefer parsed.deinit(allocator);
+        const owned_target = try allocator.dupe(u8, target_host.bytes);
+        return .{
+            .proxy = .{
+                .scheme_protocol = scheme_protocol,
+                .target_host = owned_target,
+                .target_port = target_port,
+                .variable = chosen.name,
+                .parsed = parsed,
+            },
+        };
+    }
+    if (first_invalid) |name| return .{ .invalid_proxy = name };
+    if (first_unsupported_name) |name| {
+        return .{
+            .direct_with_notice = .{
+                .variable = name,
+                .scheme_buf = first_unsupported_scheme_buf,
+                .scheme_len = first_unsupported_scheme_len,
+            },
+        };
+    }
+    return .direct;
+}
+
+pub fn openClient(normal: *std.http.Client, uri: std.Uri, diag: *Diagnostic) Error!?*ProxiedClient {
+    switch (try resolveUriRouteWithEnv(normal.allocator, uri, null, processEnvLookup)) {
+        .direct => return null,
+        .direct_with_notice => |notice| {
+            noteUnsupportedProxy(notice.variable, notice.scheme());
+            return null;
+        },
+        .invalid_proxy => |name| {
             diag.variable = name;
             return error.InvalidProxyUrl;
-        }
-        if (first_unsupported_name) |name| {
-            const scheme = if (first_unsupported_scheme_len) |n| first_unsupported_scheme_buf[0..n] else null;
-            noteUnsupportedProxy(name, scheme);
-        }
-        return null;
-    };
-    var parsed = chosen.parsed;
-    errdefer parsed.deinit(normal.allocator);
-
-    const proxied = try normal.allocator.create(ProxiedClient);
-    errdefer normal.allocator.destroy(proxied);
-    const base_io = platform.name_lookup.cancelable(normal.io);
-
-    switch (scheme_protocol) {
-        .plain => {
-            proxied.* = .{
-                .client = .{ .allocator = normal.allocator, .io = base_io },
-                .proxy = .{
-                    .protocol = parsed.protocol,
-                    .host = parsed.host,
-                    .authorization = parsed.authorization,
-                    .port = parsed.port,
-                    .supports_connect = false,
-                },
-                .host_bytes = @constCast(parsed.host.bytes),
-                .authorization = parsed.authorization,
-                .variable = chosen.name,
-            };
-            proxied.client.http_proxy = &proxied.proxy;
         },
-        .tls => {
-            const owned_target = try normal.allocator.dupe(u8, target_host.bytes);
-            errdefer normal.allocator.free(owned_target);
-            proxied.* = .{
-                .client = .{ .allocator = normal.allocator, .io = base_io },
-                .proxy = .{
-                    .protocol = parsed.protocol,
-                    .host = parsed.host,
-                    .authorization = parsed.authorization,
-                    .port = parsed.port,
-                    .supports_connect = true,
+        .proxy => |chosen_val| {
+            var chosen = chosen_val;
+            errdefer chosen.deinit(normal.allocator);
+
+            const proxied = try normal.allocator.create(ProxiedClient);
+            errdefer normal.allocator.destroy(proxied);
+            const base_io = platform.name_lookup.cancelable(normal.io);
+
+            switch (chosen.scheme_protocol) {
+                .plain => {
+                    normal.allocator.free(chosen.target_host);
+                    proxied.* = .{
+                        .client = .{ .allocator = normal.allocator, .io = base_io },
+                        .proxy = .{
+                            .protocol = chosen.parsed.protocol,
+                            .host = chosen.parsed.host,
+                            .authorization = chosen.parsed.authorization,
+                            .port = chosen.parsed.port,
+                            .supports_connect = false,
+                        },
+                        .host_bytes = @constCast(chosen.parsed.host.bytes),
+                        .authorization = chosen.parsed.authorization,
+                        .variable = chosen.variable,
+                    };
+                    proxied.client.http_proxy = &proxied.proxy;
                 },
-                .host_bytes = @constCast(parsed.host.bytes),
-                .authorization = parsed.authorization,
-                .target_host = owned_target,
-                .tunnel = .{
-                    .inner_io = base_io,
-                    .proxy_host = parsed.host,
-                    .proxy_port = parsed.port,
-                    .target_host = owned_target,
-                    .target_port = target_port,
-                    .authorization = parsed.authorization,
+                .tls => {
+                    proxied.* = .{
+                        .client = .{ .allocator = normal.allocator, .io = base_io },
+                        .proxy = .{
+                            .protocol = chosen.parsed.protocol,
+                            .host = chosen.parsed.host,
+                            .authorization = chosen.parsed.authorization,
+                            .port = chosen.parsed.port,
+                            .supports_connect = true,
+                        },
+                        .host_bytes = @constCast(chosen.parsed.host.bytes),
+                        .authorization = chosen.parsed.authorization,
+                        .target_host = chosen.target_host,
+                        .tunnel = .{
+                            .inner_io = base_io,
+                            .proxy_host = chosen.parsed.host,
+                            .proxy_port = chosen.parsed.port,
+                            .target_host = chosen.target_host,
+                            .target_port = chosen.target_port,
+                            .authorization = chosen.parsed.authorization,
+                        },
+                        .variable = chosen.variable,
+                    };
+                    http_connection.noteTunnelVtable(&tunnel_vtable);
+                    proxied.client.io = proxied.tunnel.?.io();
                 },
-                .variable = chosen.name,
-            };
-            http_connection.noteTunnelVtable(&tunnel_vtable);
-            proxied.client.io = proxied.tunnel.?.io();
+            }
+            return proxied;
         },
     }
-    return proxied;
 }
 
 const IpLiteral = union(enum) {
@@ -686,9 +761,15 @@ fn defaultPort(protocol: std.http.Client.Protocol) u16 {
     };
 }
 
-fn envMatchesNoProxy(allocator: std.mem.Allocator, host: []const u8, port: u16) error{OutOfMemory}!bool {
+fn envMatchesNoProxyWith(
+    allocator: std.mem.Allocator,
+    host: []const u8,
+    port: u16,
+    env_ctx: ?*const anyopaque,
+    lookup: EnvLookupFn,
+) error{OutOfMemory}!bool {
     for (NO_PROXY_VARS) |name| {
-        const raw = (try envValueOwned(allocator, name)) orelse continue;
+        const raw = (try lookup(allocator, env_ctx, name)) orelse continue;
         defer allocator.free(raw);
         if (shouldBypassNoProxy(host, port, raw)) return true;
     }
@@ -1454,6 +1535,168 @@ test "ObservedIo: HTTPS CONNECT tunnel via http_proxy disables direct TLS observ
         while (platform.name_lookup.inFlight() != 0) : (waited_ms += 5) {
             if (waited_ms >= 10_000) return error.TestUnexpectedResult;
             try io_rt.io().sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+}
+
+test "http_proxy shared fixture vectors match kernel route resolution and openClient" {
+    const a = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "tests/fixtures/http_proxy_vectors.json",
+        a,
+        .limited(512 * 1024),
+    );
+    defer a.free(bytes);
+
+    var parsed_json = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed_json.deinit();
+    const root = parsed_json.value.object;
+    try std.testing.expectEqualStrings("metacodes-http-proxy-vectors-v1", (root.get("schema") orelse return error.InvalidFixture).string);
+    const vectors = (root.get("vectors") orelse return error.InvalidFixture).array.items;
+    try std.testing.expect(vectors.len >= 70);
+
+    const EnvPair = struct {
+        key: []const u8,
+        val: []const u8,
+    };
+    const SliceEnv = struct {
+        pairs: []const EnvPair,
+
+        fn lookup(allocator: std.mem.Allocator, ctx: ?*const anyopaque, name: []const u8) error{OutOfMemory}!?[]u8 {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            for (self.pairs) |pair| {
+                if (std.mem.eql(u8, pair.key, name)) {
+                    if (std.mem.trim(u8, pair.val, " \t\r\n").len == 0) return null;
+                    return try allocator.dupe(u8, pair.val);
+                }
+            }
+            return null;
+        }
+    };
+
+    clearProxyEnv();
+    defer clearProxyEnv();
+    defer resetUnsupportedNoticeForTest();
+    var io_rt = platform.signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client: std.http.Client = .{ .allocator = a, .io = io_rt.io() };
+    defer client.deinit();
+
+    for (vectors) |item| {
+        const obj = item.object;
+        const case_name = (obj.get("name") orelse return error.InvalidFixture).string;
+        errdefer std.debug.print("failed shared http_proxy vector: {s}\n", .{case_name});
+        const url = (obj.get("url") orelse return error.InvalidFixture).string;
+        const env_obj = (obj.get("env") orelse return error.InvalidFixture).object;
+        const expected = (obj.get("expected") orelse return error.InvalidFixture).object;
+        const expected_outcome = (expected.get("outcome") orelse return error.InvalidFixture).string;
+
+        var pairs_buf: [8]EnvPair = undefined;
+        var pair_count: usize = 0;
+        for (PROXY_ENV_NAMES) |zname| {
+            const key = std.mem.span(zname);
+            const val_node = env_obj.get(key) orelse return error.InvalidFixture;
+            switch (val_node) {
+                .null => {},
+                .string => |s| {
+                    pairs_buf[pair_count] = .{ .key = key, .val = s };
+                    pair_count += 1;
+                },
+                else => return error.InvalidFixture,
+            }
+        }
+        const slice_env = SliceEnv{ .pairs = pairs_buf[0..pair_count] };
+        const uri = try std.Uri.parse(url);
+        var decision = try resolveUriRouteWithEnv(a, uri, &slice_env, SliceEnv.lookup);
+        defer switch (decision) {
+            .proxy => |*sel| sel.deinit(a),
+            else => {},
+        };
+
+        if (std.mem.eql(u8, expected_outcome, "proxy")) {
+            const sel = switch (decision) {
+                .proxy => |p| p,
+                else => return error.TestUnexpectedResult,
+            };
+            try std.testing.expectEqualStrings((expected.get("selected_var") orelse return error.InvalidFixture).string, sel.variable);
+            try std.testing.expectEqualStrings((expected.get("proxy_host") orelse return error.InvalidFixture).string, sel.parsed.host.bytes);
+            try std.testing.expectEqual(@as(u16, @intCast((expected.get("proxy_port") orelse return error.InvalidFixture).integer)), sel.parsed.port);
+            try std.testing.expectEqual((expected.get("has_auth") orelse return error.InvalidFixture).bool, sel.parsed.authorization != null);
+        } else if (std.mem.eql(u8, expected_outcome, "direct")) {
+            switch (decision) {
+                .direct => {},
+                else => return error.TestUnexpectedResult,
+            }
+        } else if (std.mem.eql(u8, expected_outcome, "direct_with_notice")) {
+            const notice = switch (decision) {
+                .direct_with_notice => |n| n,
+                else => return error.TestUnexpectedResult,
+            };
+            try std.testing.expectEqualStrings((expected.get("selected_var") orelse return error.InvalidFixture).string, notice.variable);
+            const exp_scheme_node = expected.get("notice_scheme") orelse return error.InvalidFixture;
+            switch (exp_scheme_node) {
+                .null => try std.testing.expect(notice.scheme() == null),
+                .string => |want_s| try std.testing.expectEqualStrings(want_s, notice.scheme() orelse return error.TestUnexpectedResult),
+                else => return error.InvalidFixture,
+            }
+            var line_buf: [160]u8 = undefined;
+            const formatted = formatUnsupportedStderrNotice(notice.scheme(), &line_buf);
+            try std.testing.expect(std.mem.indexOf(u8, formatted, "proxyuser") == null);
+            try std.testing.expect(std.mem.indexOf(u8, formatted, "proxysecret") == null);
+            try std.testing.expect(std.mem.indexOf(u8, formatted, "proxy.example.com") == null);
+            try std.testing.expect(std.mem.indexOf(u8, formatted, "1080") == null);
+        } else if (std.mem.eql(u8, expected_outcome, "invalid_proxy")) {
+            const bad_var = switch (decision) {
+                .invalid_proxy => |v| v,
+                else => return error.TestUnexpectedResult,
+            };
+            try std.testing.expectEqualStrings((expected.get("selected_var") orelse return error.InvalidFixture).string, bad_var);
+        } else {
+            return error.InvalidFixture;
+        }
+
+        var has_case_collision = false;
+        if (ENV_NAMES_IGNORE_CASE) {
+            for (pairs_buf[0..pair_count], 0..) |p1, idx| {
+                for (pairs_buf[idx + 1 .. pair_count]) |p2| {
+                    if (std.ascii.eqlIgnoreCase(p1.key, p2.key)) has_case_collision = true;
+                }
+            }
+        }
+        if (!has_case_collision) {
+            clearProxyEnv();
+            resetUnsupportedNoticeForTest();
+            for (PROXY_ENV_NAMES) |zname| {
+                const key = std.mem.span(zname);
+                if (env_obj.get(key)) |val_node| {
+                    if (val_node == .string) {
+                        const val_z = try a.dupeZ(u8, val_node.string);
+                        defer a.free(val_z);
+                        platform_paths.setEnv(zname, val_z.ptr);
+                    }
+                }
+            }
+            var diag: Diagnostic = .{};
+            if (std.mem.eql(u8, expected_outcome, "invalid_proxy")) {
+                try std.testing.expectError(error.InvalidProxyUrl, openClient(&client, uri, &diag));
+                try expectVariable((expected.get("selected_var") orelse return error.InvalidFixture).string, diag.variable);
+                try std.testing.expect(!unsupported_notice_claimed.load(.acquire));
+            } else if (std.mem.eql(u8, expected_outcome, "proxy")) {
+                const proxied = (try openClient(&client, uri, &diag)) orelse return error.TestExpectedProxiedClient;
+                defer releaseClient(proxied);
+                try expectVariable((expected.get("selected_var") orelse return error.InvalidFixture).string, proxied.variable);
+                try std.testing.expectEqualStrings((expected.get("proxy_host") orelse return error.InvalidFixture).string, proxied.proxy.host.bytes);
+                try std.testing.expectEqual(@as(u16, @intCast((expected.get("proxy_port") orelse return error.InvalidFixture).integer)), proxied.proxy.port);
+                try std.testing.expectEqual((expected.get("has_auth") orelse return error.InvalidFixture).bool, proxied.authorization != null);
+                try std.testing.expect(!unsupported_notice_claimed.load(.acquire));
+            } else if (std.mem.eql(u8, expected_outcome, "direct")) {
+                try std.testing.expect((try openClient(&client, uri, &diag)) == null);
+                try std.testing.expect(!unsupported_notice_claimed.load(.acquire));
+            } else {
+                try std.testing.expect((try openClient(&client, uri, &diag)) == null);
+                try std.testing.expect(unsupported_notice_claimed.load(.acquire));
+            }
         }
     }
 }

@@ -1,0 +1,1988 @@
+{
+  "schema": "metacodes-http-proxy-vectors-v1",
+  "vectors": [
+    {
+      "name": "case_both_http_proxy_lowercase_wins",
+      "description": "When both http_proxy and HTTP_PROXY are set to valid proxies for an http:// target, lowercase http_proxy wins.",
+      "url": "http://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": "http://lower.proxy.example:8081",
+        "HTTP_PROXY": "http://upper.proxy.example:8082",
+        "https_proxy": null,
+        "HTTPS_PROXY": null,
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "http_proxy",
+        "proxy_host": "lower.proxy.example",
+        "proxy_port": 8081,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "case_both_https_proxy_lowercase_wins",
+      "description": "When both https_proxy and HTTPS_PROXY are set to valid proxies for an https:// target, lowercase https_proxy wins.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": "http://lower.proxy.example:8441",
+        "HTTPS_PROXY": "http://upper.proxy.example:8442",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "https_proxy",
+        "proxy_host": "lower.proxy.example",
+        "proxy_port": 8441,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "case_both_all_proxy_lowercase_wins",
+      "description": "When only all_proxy and ALL_PROXY are set, lowercase all_proxy wins.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": null,
+        "all_proxy": "http://lower.all.example:9001",
+        "ALL_PROXY": "http://upper.all.example:9002",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "all_proxy",
+        "proxy_host": "lower.all.example",
+        "proxy_port": 9001,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "case_whitespace_lowercase_falls_through_to_uppercase",
+      "description": "A whitespace-only higher-priority variable is treated as unset and falls through to uppercase.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": "  \t\r\n ",
+        "HTTPS_PROXY": "http://upper.proxy.example:8442",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "upper.proxy.example",
+        "proxy_port": 8442,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "case_lowercase_socks5_uppercase_http_uses_uppercase",
+      "description": "An unsupported lowercase https_proxy is skipped in favor of a valid uppercase HTTPS_PROXY without notice.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": "socks5://proxy.example.com:1080",
+        "HTTPS_PROXY": "http://upper.proxy.example:8442",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "upper.proxy.example",
+        "proxy_port": 8442,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "case_both_unsupported_reports_first_lowercase_scheme",
+      "description": "When multiple candidate variables have unsupported schemes, the first candidate in precedence order determines the reported scheme.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": "socks5h://proxy.example.com:1080",
+        "HTTPS_PROXY": "socks4://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "https_proxy",
+        "notice_scheme": "socks5h"
+      }
+    },
+    {
+      "name": "case_no_proxy_lowercase_matches",
+      "description": "Lowercase no_proxy matching the target bypasses proxy selection silently.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": "api.example.com",
+        "NO_PROXY": "other.example.com"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "case_no_proxy_union_uppercase_matches_when_lowercase_misses",
+      "description": "Both no_proxy and NO_PROXY are consulted: if non-empty no_proxy misses, NO_PROXY still bypasses when it matches.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": "other.example.com",
+        "NO_PROXY": "api.example.com"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "case_no_proxy_empty_lowercase_uses_uppercase",
+      "description": "Empty or whitespace-only no_proxy falls through cleanly to NO_PROXY.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": "   ",
+        "NO_PROXY": "api.example.com"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "case_no_proxy_both_miss_falls_through_to_notice",
+      "description": "When both no_proxy and NO_PROXY miss, unsupported proxy selection emits a notice.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": "alpha.example.com",
+        "NO_PROXY": "beta.example.com"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "mixed_https_prefers_https_proxy_over_all_proxy",
+      "description": "Protocol-specific HTTPS_PROXY takes precedence over lowercase all_proxy for https:// targets.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": "socks5://ignored.example.com:1080",
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://tls.proxy.example:8443",
+        "all_proxy": "http://all.proxy.example:9000",
+        "ALL_PROXY": "socks5://all-upper.example.com:1080",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "tls.proxy.example",
+        "proxy_port": 8443,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "mixed_http_prefers_http_proxy_over_all_proxy",
+      "description": "Protocol-specific HTTP_PROXY takes precedence over all_proxy for http:// targets.",
+      "url": "http://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": "http://plain.proxy.example:8080",
+        "https_proxy": "socks5://ignored.example.com:1080",
+        "HTTPS_PROXY": null,
+        "all_proxy": "socks5://all.proxy.example:1080",
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTP_PROXY",
+        "proxy_host": "plain.proxy.example",
+        "proxy_port": 8080,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "mixed_https_target_ignores_http_proxy_socks5",
+      "description": "Unsupported http_proxy/HTTP_PROXY stays completely silent for an https:// request.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": "socks5://proxy.example.com:1080",
+        "HTTP_PROXY": "socks5://proxy.example.com:1080",
+        "https_proxy": null,
+        "HTTPS_PROXY": null,
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "mixed_http_target_ignores_https_proxy_socks5_and_http",
+      "description": "https_proxy and HTTPS_PROXY are never read for plain http:// targets.",
+      "url": "http://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": "socks5://proxy.example.com:1080",
+        "HTTPS_PROXY": "http://proxy.example.com:8443",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "mixed_https_ignores_http_proxy_and_hits_all_proxy_socks5",
+      "description": "For an https:// target, HTTP_PROXY is ignored while ALL_PROXY=socks5:// triggers direct_with_notice.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": "http://plain.proxy.example:8080",
+        "https_proxy": null,
+        "HTTPS_PROXY": null,
+        "all_proxy": null,
+        "ALL_PROXY": "socks5://all.proxy.example:1080",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "ALL_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "mixed_http_ignores_https_proxy_and_uses_all_proxy_http",
+      "description": "For an http:// target, unsupported HTTPS_PROXY is ignored and valid ALL_PROXY is used without notice.",
+      "url": "http://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://tls.proxy.example:1080",
+        "all_proxy": null,
+        "ALL_PROXY": "http://all.proxy.example:9000",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "ALL_PROXY",
+        "proxy_host": "all.proxy.example",
+        "proxy_port": 9000,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "combo_high_http_low_socks5_uses_http",
+      "description": "High-priority valid HTTP proxy wins immediately over low-priority socks5 without notice.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://good.proxy.example:8080",
+        "all_proxy": null,
+        "ALL_PROXY": "socks5://bad.proxy.example:1080",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "good.proxy.example",
+        "proxy_port": 8080,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "combo_high_socks5_low_http_falls_back_to_http_silently",
+      "description": "High-priority socks5 is skipped when low-priority ALL_PROXY provides a usable http:// proxy.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://bad.proxy.example:1080",
+        "all_proxy": null,
+        "ALL_PROXY": "http://good.proxy.example:9000",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "ALL_PROXY",
+        "proxy_host": "good.proxy.example",
+        "proxy_port": 9000,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "combo_high_invalid_low_socks5_reports_invalid_without_notice",
+      "description": "An invalid proxy URL suppresses any unsupported-proxy direct fallback notice.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://bad.proxy.example:99999",
+        "all_proxy": null,
+        "ALL_PROXY": "socks5://bad.proxy.example:1080",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "combo_high_socks5_low_invalid_reports_invalid_without_notice",
+      "description": "When an unsupported proxy is followed by an invalid fallback proxy and no valid proxy exists, InvalidProxyUrl wins over unsupported notice.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://bad.proxy.example:1080",
+        "all_proxy": null,
+        "ALL_PROXY": "http://bad.proxy.example:99999",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "ALL_PROXY"
+      }
+    },
+    {
+      "name": "combo_high_invalid_low_http_recovers_to_valid_http",
+      "description": "An invalid higher-priority proxy variable is skipped if a later fallback variable supplies a valid HTTP proxy.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": "http://bad.proxy.example:99999",
+        "HTTPS_PROXY": "http://good.proxy.example:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "good.proxy.example",
+        "proxy_port": 8080,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "combo_https_scheme_proxy_is_unsupported",
+      "description": "https:// proxy URLs are treated as unsupported proxy schemes (only http:// is supported) and report scheme https.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "https://tls-proxy.example.com:8443",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "https"
+      }
+    },
+    {
+      "name": "auth_http_basic_credentials",
+      "description": "HTTP proxy with username and password parses as valid authenticated proxy.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://proxyuser:proxysecret@proxy.example.com:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "proxy.example.com",
+        "proxy_port": 8080,
+        "has_auth": true
+      }
+    },
+    {
+      "name": "auth_http_percent_encoded_credentials",
+      "description": "Percent-encoded @, :, space, and / inside proxy credentials decode cleanly into Basic auth.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://user%40corp:p%3Ass%201%2F2@proxy.example.com:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "proxy.example.com",
+        "proxy_port": 8080,
+        "has_auth": true
+      }
+    },
+    {
+      "name": "auth_http_colon_in_password_allowed",
+      "description": "Literal colons inside the password portion of userinfo are allowed by RFC 7617 Basic auth.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://proxyuser:part1:part2@proxy.example.com:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "proxy.example.com",
+        "proxy_port": 8080,
+        "has_auth": true
+      }
+    },
+    {
+      "name": "auth_http_decoded_colon_in_username_rejected",
+      "description": "A percent-encoded colon (%3A) in the username is rejected because Basic auth cannot represent colons in usernames.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://bad%3Auser:proxysecret@proxy.example.com:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "auth_http_crlf_in_password_rejected",
+      "description": "CR/LF bytes in decoded proxy credentials are rejected as InvalidProxyUrl.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://proxyuser:secret%0d%0aInjected@proxy.example.com:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "auth_http_non_utf8_percent_byte_in_password_allowed",
+      "description": "Raw non-UTF-8 percent-decoded bytes in password are valid for Base64 Basic authorization.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://proxyuser:p%ffss@proxy.example.com:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "proxy.example.com",
+        "proxy_port": 8080,
+        "has_auth": true
+      }
+    },
+    {
+      "name": "auth_uppercase_socks5_with_credentials_sanitizes_to_scheme_only",
+      "description": "Uppercase SOCKS5 with credentials normalizes to lowercase scheme socks5 and never leaks credentials, host, or port.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "  SOCKS5://proxyuser:proxysecret@proxy.example.com:1080  ",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "auth_tainted_prefix_before_colon_slash_slash_uses_generic_notice",
+      "description": "A credential-tainted prefix before :// drops the prefix and emits the generic unsupported proxy configuration notice.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "proxyuser:proxysecret@proxy.example.com://1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": null
+      }
+    },
+    {
+      "name": "auth_schemeless_with_credentials_is_valid_http_proxy",
+      "description": "Schemeless user:pass@host:port defaults to http:// and acts as a valid authenticated HTTP proxy.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "proxyuser:proxysecret@proxy.example.com:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "proxy.example.com",
+        "proxy_port": 8080,
+        "has_auth": true
+      }
+    },
+    {
+      "name": "auth_multiple_at_without_port_is_invalid",
+      "description": "Unencoded @ in username followed by :pass@host without trailing numeric port fails std.Uri port parsing.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://user@corp:proxysecret@proxy.example.com",
+        "all_proxy": null,
+        "ALL_PROXY": "socks5://proxy.example.com:1080",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "format_schemeless_host_port",
+      "description": "Schemeless host:port is accepted as a plain HTTP proxy.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "proxy.example.com:3128",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "proxy.example.com",
+        "proxy_port": 3128,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "format_schemeless_host_default_port_80",
+      "description": "Schemeless hostname without port defaults to plain HTTP port 80.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "proxy.example.com",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "proxy.example.com",
+        "proxy_port": 80,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "format_schemeless_ipv6_host_port",
+      "description": "Schemeless bracketed IPv6 [addr]:port is accepted as an HTTP proxy.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "[2001:db8::10]:3128",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "[2001:db8::10]",
+        "proxy_port": 3128,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "format_schemeless_multi_colon_host_port",
+      "description": "Schemeless string with multiple colons and trailing numeric port parses port from last colon as HTTP proxy.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5:127.0.0.1:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "socks5:127.0.0.1",
+        "proxy_port": 1080,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "format_empty_host_after_http_scheme",
+      "description": "Bare http:// with empty host is rejected as InvalidProxyUrl.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "format_only_path_after_http_scheme",
+      "description": "http:///path with empty authority host is rejected as InvalidProxyUrl.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http:///only-path",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "format_trailing_colon_empty_port_with_scheme",
+      "description": "Trailing colon with empty port (http://proxy.example.com:) is rejected by std.Uri as InvalidPort.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://proxy.example.com:",
+        "all_proxy": null,
+        "ALL_PROXY": "socks5://proxy.example.com:1080",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "format_trailing_colon_empty_port_schemeless_fallback",
+      "description": "Unsupported primary proxy followed by schemeless proxy.example.com: (empty port) yields InvalidProxyUrl without notice.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": "proxy.example.com:",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "ALL_PROXY"
+      }
+    },
+    {
+      "name": "format_port_overflow_99999",
+      "description": "Port > 65535 is rejected as InvalidProxyUrl.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://proxy.example.com:99999",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "format_port_non_numeric",
+      "description": "Non-numeric port in schemeless proxy is rejected as InvalidProxyUrl.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "proxy.example.com:abc",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "format_bad_percent_in_credentials",
+      "description": "Invalid hex escape %ZZ in credentials is rejected as InvalidProxyUrl.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://u%ZZ:p@proxy.example.com:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "format_empty_scheme_colon_slash_slash",
+      "description": "Empty scheme ://host is rejected as InvalidProxyUrl.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "://proxy.example.com:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "format_leading_closing_bracket",
+      "description": "Authority starting with closing bracket ] is rejected by std.Uri as InvalidFormat.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://]bad:8080",
+        "all_proxy": null,
+        "ALL_PROXY": "socks5://proxy.example.com:1080",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "format_unclosed_ipv6_bracket",
+      "description": "Unclosed IPv6 bracket in HTTP proxy is rejected as InvalidProxyUrl.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://[2001:db8::1:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "format_non_ascii_idn_proxy_host",
+      "description": "UTF-8 IDN hostname in fallback HTTP proxy is accepted by std.Uri and suppresses unsupported notice.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": "http://代理.example.com:8080",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "ALL_PROXY",
+        "proxy_host": "代理.example.com",
+        "proxy_port": 8080,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "format_lenient_percent_in_proxy_host",
+      "description": "Non-hex % sequence in proxy host is left literal by std.Uri.Component.formatRaw rather than failing parseProxySpec.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": "http://host%ZZ.example.com:8080",
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "ALL_PROXY",
+        "proxy_host": "host%ZZ.example.com",
+        "proxy_port": 8080,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "format_custom_rfc3986_scheme_plus_minus_dot",
+      "description": "RFC 3986 scheme with +, -, and . normalizes to lowercase and appears as the scheme token.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "SOCKS4A+TLS-1.2://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks4a+tls-1.2"
+      }
+    },
+    {
+      "name": "format_invalid_scheme_leading_digit_generic_notice",
+      "description": "Non-RFC-3986 scheme starting with a digit falls back to generic unsupported configuration notice.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "1socks://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": null
+      }
+    },
+    {
+      "name": "format_invalid_scheme_underscore_generic_notice",
+      "description": "Non-RFC-3986 scheme containing an underscore falls back to generic unsupported configuration notice.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks_5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": null
+      }
+    },
+    {
+      "name": "format_userinfo_only_without_host",
+      "description": "Schemeless user:pass@ with empty host after @ is rejected as InvalidProxyUrl.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "proxyuser:proxysecret@",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "format_bare_colons_invalid",
+      "description": "Schemeless ::: fails trailing port parsing as InvalidProxyUrl.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": ":::",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "invalid_proxy",
+        "selected_var": "HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "ipv6_public_target_notices_on_socks5",
+      "description": "Public IPv6 literal target [2001:db8::1] selects HTTPS_PROXY and notices when unsupported.",
+      "url": "https://[2001:db8::1]/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "ipv6_public_target_with_port_uses_http_proxy",
+      "description": "Public IPv6 literal target with explicit port uses valid HTTP proxy.",
+      "url": "https://[2001:db8::1]:8443/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "http://proxy.example.com:8080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "proxy",
+        "selected_var": "HTTPS_PROXY",
+        "proxy_host": "proxy.example.com",
+        "proxy_port": 8080,
+        "has_auth": false
+      }
+    },
+    {
+      "name": "ipv6_loopback_is_always_direct",
+      "description": "IPv6 loopback [::1] always connects directly without notice.",
+      "url": "https://[::1]:8443/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "ipv6_link_local_fe80_is_always_direct",
+      "description": "IPv6 link-local fe80::/10 connects directly without notice.",
+      "url": "https://[fe80::1]/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "ipv6_ula_fd00_is_always_direct",
+      "description": "IPv6 unique-local fc00::/7 (fd00::1) connects directly without notice.",
+      "url": "https://[fd00::1]/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "ipv6_boundary_fec0_is_not_direct",
+      "description": "fec0::1 is outside fe80::/10 and still goes through proxy selection.",
+      "url": "https://[fec0::1]/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "ipv6_mapped_loopback_is_direct",
+      "description": "IPv4-mapped IPv6 loopback ::ffff:127.0.0.1 normalizes to IPv4 loopback and connects directly.",
+      "url": "https://[::ffff:127.0.0.1]/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "ipv6_non_compressed_dotted_quad_not_parsed_as_ip",
+      "description": "Zig Ip6Address.parse only accepts dotted-quad IPv4 suffix after literal ::ffff:, so 0:0:0:0:0:ffff:127.0.0.1 is not treated as direct IP.",
+      "url": "https://[0:0:0:0:0:ffff:127.0.0.1]/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "ipv6_non_compressed_hex_mapped_loopback_is_direct",
+      "description": "Pure hex 0:0:0:0:0:ffff:7f00:1 parses as IPv6 and normalizes to 127.0.0.1 direct loopback.",
+      "url": "https://[0:0:0:0:0:ffff:7f00:1]/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "ipv6_no_proxy_bare_matches_expanded_and_compressed",
+      "description": "Unbracketed expanded IPv6 in NO_PROXY matches compressed IPv6 target by binary IP equality.",
+      "url": "https://[2001:db8::1]:8443/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "2001:0db8:0:0:0:0:0:0001"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "ipv6_no_proxy_bracketed_without_port",
+      "description": "Bracketed IPv6 without port in NO_PROXY matches any port on that IPv6 target.",
+      "url": "https://[2001:db8::1]:8443/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "[2001:db8::1]"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "ipv6_no_proxy_bracketed_with_matching_port",
+      "description": "Bracketed [ipv6]:port in NO_PROXY matches when target port equals entry port.",
+      "url": "https://[2001:db8::1]:8443/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "[2001:db8::1]:8443"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "ipv6_no_proxy_bracketed_with_mismatched_port",
+      "description": "Bracketed [ipv6]:port in NO_PROXY does not bypass when target port differs.",
+      "url": "https://[2001:db8::1]:8443/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "[2001:db8::1]:443"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "cidr_ipv4_24_match",
+      "description": "IPv4 /24 CIDR in NO_PROXY bypasses matching public IPv4 address.",
+      "url": "https://203.0.113.42/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "203.0.113.0/24"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "cidr_ipv4_24_miss",
+      "description": "IPv4 address outside /24 CIDR is not bypassed.",
+      "url": "https://203.0.114.1/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "203.0.113.0/24"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "cidr_ipv4_25_sub_byte_boundary_hit",
+      "description": "Non-byte-aligned /25 CIDR matches .127.",
+      "url": "https://198.51.100.127/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "198.51.100.0/25"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "cidr_ipv4_25_sub_byte_boundary_miss",
+      "description": "Non-byte-aligned /25 CIDR rejects .128.",
+      "url": "https://198.51.100.128/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "198.51.100.0/25"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "cidr_ipv4_matches_ipv4_mapped_ipv6_target",
+      "description": "IPv4 CIDR matches normalized ::ffff:203.0.113.9 target.",
+      "url": "https://[::ffff:203.0.113.9]/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "203.0.113.0/24"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "cidr_ipv6_32_match",
+      "description": "IPv6 /32 CIDR in NO_PROXY bypasses matching IPv6 target.",
+      "url": "https://[2001:db8:abcd::1]/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "2001:db8::/32"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "cidr_ipv6_32_miss",
+      "description": "IPv6 target outside /32 CIDR is not bypassed.",
+      "url": "https://[2001:db9::1]/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "2001:db8::/32"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "cidr_invalid_mask_widths_ignored",
+      "description": "Out-of-range or non-IP CIDR entries (/33, /129, /abc, hostname/24) are ignored safely.",
+      "url": "https://203.0.113.42/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "203.0.113.0/33, 2001:db8::/129, 203.0.113.0/abc, api.example.com/24"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "port_explicit_match",
+      "description": "NO_PROXY host:port matches explicit port in target URL.",
+      "url": "https://api.example.com:8443/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "api.example.com:8443"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "port_explicit_mismatch",
+      "description": "NO_PROXY host:port does not match a different explicit port.",
+      "url": "https://api.example.com:9443/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "api.example.com:8443"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "port_implicit_https_443_matches",
+      "description": "https:// target without explicit port uses default port 443 and matches NO_PROXY=host:443.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "api.example.com:443"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "port_implicit_https_443_mismatches_80",
+      "description": "https:// target with default port 443 does not match NO_PROXY=host:80.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "api.example.com:80"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "port_implicit_http_80_matches",
+      "description": "http:// target without explicit port uses default port 80 and matches NO_PROXY=host:80.",
+      "url": "http://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": "socks5://proxy.example.com:1080",
+        "https_proxy": null,
+        "HTTPS_PROXY": null,
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "api.example.com:80"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "port_implicit_http_80_mismatches_443",
+      "description": "http:// target with default port 80 does not match NO_PROXY=host:443.",
+      "url": "http://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": "socks5://proxy.example.com:1080",
+        "https_proxy": null,
+        "HTTPS_PROXY": null,
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "api.example.com:443"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTP_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "port_domain_suffix_with_port_match",
+      "description": "Leading-dot domain suffix combined with :port matches subdomain on that port.",
+      "url": "https://v1.api.example.com:8443/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": ".example.com:8443"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "wildcard_star_matches_any_host",
+      "description": "Literal * item in NO_PROXY bypasses all hosts.",
+      "url": "https://anything.example.net/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "other.local, *"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "wildcard_star_dot_matches_deep_subdomain",
+      "description": "*.example.com in NO_PROXY matches multi-level subdomains.",
+      "url": "https://a.b.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "*.example.com"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "wildcard_star_dot_matches_root_domain",
+      "description": "*.example.com normalizes to .example.com in http_proxy.zig and also matches root example.com.",
+      "url": "https://example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "*.example.com"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "wildcard_star_dot_rejects_same_suffix_neighbor",
+      "description": "*.example.com does not match badexample.com lacking a dot boundary.",
+      "url": "https://badexample.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "*.example.com"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "wildcard_leading_dot_matches_root_domain",
+      "description": ".example.com matches root example.com.",
+      "url": "https://example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": ".example.com"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "wildcard_leading_dot_rejects_same_suffix_neighbor",
+      "description": ".example.com does not match badexample.com.",
+      "url": "https://badexample.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": ".example.com"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "wildcard_bare_domain_matches_root_and_subdomain_case_insensitively",
+      "description": "Bare domain example.com matches uppercase SUB.EXAMPLE.COM.",
+      "url": "https://SUB.EXAMPLE.COM/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "example.com"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "wildcard_bare_domain_rejects_same_suffix_neighbor",
+      "description": "Bare domain example.com does not match badexample.com.",
+      "url": "https://badexample.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "example.com"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "wildcard_star_without_dot_does_not_glob",
+      "description": "*example.com without a dot after * is treated literally and does not glob-match api.example.com.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "*example.com"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "fqdn_localhost_trailing_dot_is_direct",
+      "description": "FQDN localhost. with trailing dot is recognized as direct loopback without notice.",
+      "url": "http://localhost.:8080/v1/messages",
+      "env": {
+        "http_proxy": "socks5://proxy.example.com:1080",
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": null,
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "fqdn_subdomain_localhost_trailing_dot_is_direct",
+      "description": "FQDN sub.LOCALHOST. with trailing dot is recognized as direct loopback without notice.",
+      "url": "https://sub.LOCALHOST./v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": "socks5://proxy.example.com:1080",
+        "HTTPS_PROXY": null,
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "fqdn_target_trailing_dot_matches_plain_no_proxy",
+      "description": "Target URL with trailing dot api.example.com. matches NO_PROXY=example.com.",
+      "url": "https://api.example.com./v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "example.com"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "fqdn_plain_target_matches_no_proxy_trailing_dot",
+      "description": "Plain target api.example.com matches NO_PROXY=example.com. with trailing dot.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "example.com."
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "fqdn_plain_target_matches_leading_dot_and_trailing_dot",
+      "description": "Plain target api.example.com matches NO_PROXY=.example.com. with both leading and trailing dots.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": ".example.com."
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "fqdn_plain_target_matches_wildcard_and_trailing_dot",
+      "description": "Plain target api.example.com matches NO_PROXY=*.example.com. with wildcard and trailing dot.",
+      "url": "https://api.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "*.example.com."
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "fqdn_both_trailing_dot_with_explicit_port",
+      "description": "Target api.example.com.:8443 matches NO_PROXY=example.com.:8443.",
+      "url": "https://api.example.com.:8443/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "example.com.:8443"
+      },
+      "expected": {
+        "outcome": "direct"
+      }
+    },
+    {
+      "name": "fqdn_target_trailing_dot_without_no_proxy_notices",
+      "description": "Public FQDN target api.example.com. without NO_PROXY still selects HTTPS_PROXY and emits notice when unsupported.",
+      "url": "https://api.example.com./v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "fqdn_double_trailing_dot_does_not_match_single_domain",
+      "description": "normalizeHost strips only a single FQDN trailing dot, so api.example.com.. does not match NO_PROXY=example.com.",
+      "url": "https://api.example.com../v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "example.com"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "target_lenient_percent_in_host_still_notices",
+      "description": "std.Uri.Component.formatRaw leaves non-hex %ZZ in target host literal rather than failing target parsing, so unsupported proxy still notices.",
+      "url": "https://api%ZZ.example.com/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": null
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    },
+    {
+      "name": "ipv6_no_proxy_non_compressed_dotted_quad_does_not_match_ipv4",
+      "description": "0:0:0:0:0:ffff:203.0.113.5 in NO_PROXY is not parsed as IPv6 by Zig Ip6Address.parse and therefore does not match 203.0.113.5.",
+      "url": "https://203.0.113.5/v1/messages",
+      "env": {
+        "http_proxy": null,
+        "HTTP_PROXY": null,
+        "https_proxy": null,
+        "HTTPS_PROXY": "socks5://proxy.example.com:1080",
+        "all_proxy": null,
+        "ALL_PROXY": null,
+        "no_proxy": null,
+        "NO_PROXY": "0:0:0:0:0:ffff:203.0.113.5"
+      },
+      "expected": {
+        "outcome": "direct_with_notice",
+        "selected_var": "HTTPS_PROXY",
+        "notice_scheme": "socks5"
+      }
+    }
+  ]
+}

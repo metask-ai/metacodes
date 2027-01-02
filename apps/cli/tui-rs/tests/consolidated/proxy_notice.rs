@@ -207,3 +207,108 @@ fn unsupported_proxy_stays_silent_when_bypassed_by_no_proxy_direct_host_unused_o
     send(&mut unbound, "cannot send yet");
     assert!(warning_cells(&unbound).is_empty());
 }
+
+#[test]
+fn shared_http_proxy_vectors_match_kernel_decisions() {
+    use metacodes_tui::app::proxy_notice::ProxyDecision;
+    use metacodes_tui::app::proxy_notice::SelectedHttpProxy;
+    use metacodes_tui::app::proxy_notice::UnsupportedProxy;
+    use metacodes_tui::app::proxy_notice::decide_proxy_route;
+    use metacodes_tui::app::proxy_notice::notice_message;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    let raw = include_str!("../../../../../tests/fixtures/http_proxy_vectors.json");
+    let root: Value = serde_json::from_str(raw).expect("parse http_proxy_vectors.json");
+    assert_eq!(root["schema"], "metacodes-http-proxy-vectors-v1");
+    let vectors = root["vectors"].as_array().expect("vectors array");
+    assert!(vectors.len() >= 70);
+
+    let mut mismatches = Vec::new();
+    for vec_val in vectors {
+        let name = vec_val["name"].as_str().expect("name");
+        let url = vec_val["url"].as_str().expect("url");
+        let env_obj = vec_val["env"].as_object().expect("env object");
+        let mut map = BTreeMap::new();
+        for (k, v) in env_obj {
+            if let Some(s) = v.as_str() {
+                map.insert(k.clone(), s.to_string());
+            }
+        }
+        let got = decide_proxy_route(url, |k| map.get(k).cloned());
+        let expected = &vec_val["expected"];
+        let outcome = expected["outcome"].as_str().expect("outcome");
+        let want = match outcome {
+            "proxy" => ProxyDecision::Proxy(SelectedHttpProxy {
+                variable: match expected["selected_var"].as_str().expect("selected_var") {
+                    "http_proxy" => "http_proxy",
+                    "HTTP_PROXY" => "HTTP_PROXY",
+                    "https_proxy" => "https_proxy",
+                    "HTTPS_PROXY" => "HTTPS_PROXY",
+                    "all_proxy" => "all_proxy",
+                    "ALL_PROXY" => "ALL_PROXY",
+                    other => panic!("{name}: unexpected selected_var {other}"),
+                },
+                host: expected["proxy_host"]
+                    .as_str()
+                    .expect("proxy_host")
+                    .to_string(),
+                port: expected["proxy_port"].as_u64().expect("proxy_port") as u16,
+                has_auth: expected["has_auth"].as_bool().expect("has_auth"),
+            }),
+            "direct" => ProxyDecision::Direct,
+            "direct_with_notice" => {
+                let variable = match expected["selected_var"].as_str().expect("selected_var") {
+                    "http_proxy" => "http_proxy",
+                    "HTTP_PROXY" => "HTTP_PROXY",
+                    "https_proxy" => "https_proxy",
+                    "HTTPS_PROXY" => "HTTPS_PROXY",
+                    "all_proxy" => "all_proxy",
+                    "ALL_PROXY" => "ALL_PROXY",
+                    other => panic!("{name}: unexpected selected_var {other}"),
+                };
+                let unsupported = match &expected["notice_scheme"] {
+                    Value::Null => UnsupportedProxy::Generic,
+                    Value::String(s) => UnsupportedProxy::Scheme(s.clone()),
+                    other => panic!("{name}: unexpected notice_scheme {other:?}"),
+                };
+                for lang in [Lang::En, Lang::ZhCn] {
+                    l10n::with(lang, || {
+                        let rendered = notice_message(&unsupported);
+                        for secret in ["proxyuser", "proxysecret", "proxy.example.com", "1080"] {
+                            assert!(
+                                !rendered.contains(secret),
+                                "{name} ({lang:?}) leaked {secret} in {rendered}"
+                            );
+                        }
+                    });
+                }
+                ProxyDecision::DirectWithNotice {
+                    variable,
+                    unsupported,
+                }
+            }
+            "invalid_proxy" => ProxyDecision::Invalid {
+                variable: match expected["selected_var"].as_str().expect("selected_var") {
+                    "http_proxy" => "http_proxy",
+                    "HTTP_PROXY" => "HTTP_PROXY",
+                    "https_proxy" => "https_proxy",
+                    "HTTPS_PROXY" => "HTTPS_PROXY",
+                    "all_proxy" => "all_proxy",
+                    "ALL_PROXY" => "ALL_PROXY",
+                    other => panic!("{name}: unexpected selected_var {other}"),
+                },
+            },
+            other => panic!("{name}: unknown expected outcome {other}"),
+        };
+        if got != want {
+            mismatches.push(format!("{name}: got {got:?}, expected {want:?}"));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "shared vector mismatches ({}):\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
