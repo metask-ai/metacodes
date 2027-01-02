@@ -1343,3 +1343,68 @@ fn freeStrings(allocator: std.mem.Allocator, values: []const []const u8) void {
     for (values) |value| allocator.free(value);
     allocator.free(values);
 }
+
+test "Runtime.loadDefault: non-repo subdirectory does not load parent skills" {
+    const a = std.testing.allocator;
+    const fs_mod = @import("metacodes-base").util.fs;
+    const pfs = @import("platform").fs;
+    var root_buf: [512]u8 = undefined;
+    const root = fs_mod.testing.uniqueDir(&root_buf, "cc-zig-skills-reporoot");
+    defer fs_mod.testing.rmrfBestEffort(root);
+
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const state = try std.fmt.allocPrint(a, "{s}/state", .{root});
+    defer a.free(state);
+    const codex = try std.fmt.allocPrint(a, "{s}/codex", .{root});
+    defer a.free(codex);
+    const upper_dir = try std.fmt.allocPrint(a, "{s}/parent/.claude/skills/upperskill", .{root});
+    defer a.free(upper_dir);
+    const local_dir = try std.fmt.allocPrint(a, "{s}/parent/sub/.claude/skills/localskill", .{root});
+    defer a.free(local_dir);
+    const child_c_git = try std.fmt.allocPrint(a, "{s}/parent/sub/C/.git", .{root});
+    defer a.free(child_c_git);
+    for ([_][]const u8{ home, state, codex, upper_dir, local_dir, child_c_git }) |dir| {
+        try fs_mod.mkdirParents(dir);
+    }
+
+    const upper_md = try std.fmt.allocPrintSentinel(a, "{s}/SKILL.md", .{upper_dir}, 0);
+    defer a.free(upper_md);
+    {
+        const fd = pfs.open(upper_md.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (fd < 0) return error.TestSetupFailed;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, "---\nname: upperskill\ndescription: upper\nallowed-tools: Bash\n---\nUpper\n");
+    }
+    const local_md = try std.fmt.allocPrintSentinel(a, "{s}/SKILL.md", .{local_dir}, 0);
+    defer a.free(local_md);
+    {
+        const fd = pfs.open(local_md.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (fd < 0) return error.TestSetupFailed;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, "---\nname: localskill\ndescription: local\n---\nLocal\n");
+    }
+
+    const sub = try std.fmt.allocPrint(a, "{s}/parent/sub", .{root});
+    defer a.free(sub);
+
+    var rt_outside = Runtime.init(a, std.testing.io);
+    defer rt_outside.deinit();
+    var set_outside = skill_projection.SkillSet.init(a);
+    defer set_outside.deinit();
+    try rt_outside.loadDefault(sub, home, state, &set_outside);
+    try std.testing.expect(set_outside.find("localskill") != null);
+    try std.testing.expect(set_outside.find("upperskill") == null);
+
+    const parent_git = try std.fmt.allocPrint(a, "{s}/parent/.git", .{root});
+    defer a.free(parent_git);
+    try fs_mod.mkdirParents(parent_git);
+
+    var rt_repo = Runtime.init(a, std.testing.io);
+    defer rt_repo.deinit();
+    var set_repo = skill_projection.SkillSet.init(a);
+    defer set_repo.deinit();
+    try rt_repo.loadDefault(sub, home, state, &set_repo);
+    try std.testing.expect(set_repo.find("localskill") != null);
+    try std.testing.expect(set_repo.find("upperskill") != null);
+}

@@ -1714,3 +1714,119 @@ test "L2 revision 36 from the producer: a configured stdio MCP server's permissi
     try std.testing.expect(spans_seen != 0);
     try std.testing.expect(notes_in_spans != 0);
 }
+
+test "session_open.resolveSkills and kg.status stay scoped to cwd outside a repository and resolve repo root inside one" {
+    const a = std.testing.allocator;
+    const fs_mod = @import("metacodes-base").util.fs;
+    const inputs_mod = @import("metacodes-base").app.session_inputs;
+
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var raw_buf: [512]u8 = undefined;
+    const raw_root = fs_mod.testing.uniqueDir(&raw_buf, "cc-zig-abi-reporoot");
+    defer fs_mod.testing.rmrfBestEffort(raw_root);
+    try fs_mod.mkdirParents(raw_root);
+
+    var real_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const real_root_z = pfs.finalPath(raw_root.ptr, &real_buf) orelse return error.TestSetupFailed;
+    const real_root = std.mem.span(real_root_z);
+
+    const home = try std.fs.path.join(arena, &.{ real_root, "home" });
+    const plain_skill_dir = try std.fs.path.join(arena, &.{ real_root, "plain", ".claude", "skills", "upperskill" });
+    const plain_sub = try std.fs.path.join(arena, &.{ real_root, "plain", "sub" });
+    const plain_sub_c_git = try std.fs.path.join(arena, &.{ real_root, "plain", "sub", "C", ".git" });
+    const repo_git = try std.fs.path.join(arena, &.{ real_root, "repo", ".git" });
+    const repo_skill_dir = try std.fs.path.join(arena, &.{ real_root, "repo", ".claude", "skills", "reposkill" });
+    const repo_sub = try std.fs.path.join(arena, &.{ real_root, "repo", "sub" });
+    const repo_root = try std.fs.path.join(arena, &.{ real_root, "repo" });
+    for ([_][]const u8{ home, plain_skill_dir, plain_sub, plain_sub_c_git, repo_git, repo_skill_dir, repo_sub }) |dir| {
+        try fs_mod.mkdirParents(dir);
+    }
+
+    const plain_md = try std.fs.path.joinZ(arena, &.{ plain_skill_dir, "SKILL.md" });
+    {
+        const fd = pfs.open(plain_md.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (fd < 0) return error.TestSetupFailed;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, "---\nname: upperskill\ndescription: upper\n---\nUpper\n");
+    }
+    const repo_md = try std.fs.path.joinZ(arena, &.{ repo_skill_dir, "SKILL.md" });
+    {
+        const fd = pfs.open(repo_md.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (fd < 0) return error.TestSetupFailed;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, "---\nname: reposkill\ndescription: repo\n---\nRepo\n");
+    }
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+    settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+    settings.state_dir = sdk.bytesView(ws.state);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    var runtime_views: [cc.host_tools.builtin.len]wire.BytesViewV1 = undefined;
+    for (cc.host_tools.builtin, &runtime_views) |name, *slot| slot.* = sdk.bytesView(name);
+    runtime_config.builtin_tools = &runtime_views;
+    runtime_config.builtin_tool_count = runtime_views.len;
+    runtime_config.settings = &settings;
+    var runtime_opt: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime_opt, &diagnostic));
+    const runtime_handle = runtime_opt orelse return error.TestUnexpectedResult;
+    defer _ = api.runtime().destroy()(runtime_handle, &diagnostic);
+
+    const Vis = struct {
+        fn allOn(_: *const anyopaque, _: []const u8) inputs_mod.Skills.Visibility {
+            return .on;
+        }
+    };
+    var dummy: u8 = 0;
+    const kernel_ref = .{ .api = api, .runtime = runtime_handle };
+
+    const plain_catalog = try cc.session_open.resolveSkills(.{
+        .cwd = plain_sub,
+        .state_root = ws.state,
+        .additional_dirs = &.{},
+        .plugin_sources = &.{},
+        .ctx = &dummy,
+        .visibility = Vis.allOn,
+    }, a, kernel_ref, plain_sub, home);
+    defer plain_catalog.destroy(a);
+    try std.testing.expect(plain_catalog.find("upperskill") == null);
+
+    const repo_catalog = try cc.session_open.resolveSkills(.{
+        .cwd = repo_sub,
+        .state_root = ws.state,
+        .additional_dirs = &.{},
+        .plugin_sources = &.{},
+        .ctx = &dummy,
+        .visibility = Vis.allOn,
+    }, a, kernel_ref, repo_root, home);
+    defer repo_catalog.destroy(a);
+    try std.testing.expect(repo_catalog.find("reposkill") != null);
+
+    const plain_req = try std.json.Stringify.valueAlloc(arena, .{ .cwd = plain_sub }, .{});
+    var plain_out = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&plain_out);
+    try std.testing.expectEqual(wire.STATUS_OK, api.kg().status()(runtime_handle, sdk.bytesView(plain_req), &plain_out, &diagnostic));
+    const plain_ptr = plain_out.ptr orelse return error.TestUnexpectedResult;
+    const plain_parsed = try std.json.parseFromSlice(struct { project_root: []const u8 }, arena, plain_ptr[0..@intCast(plain_out.len)], .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings(plain_sub, plain_parsed.value.project_root);
+
+    const repo_req = try std.json.Stringify.valueAlloc(arena, .{ .cwd = repo_sub }, .{});
+    var repo_out = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&repo_out);
+    try std.testing.expectEqual(wire.STATUS_OK, api.kg().status()(runtime_handle, sdk.bytesView(repo_req), &repo_out, &diagnostic));
+    const repo_ptr = repo_out.ptr orelse return error.TestUnexpectedResult;
+    const repo_parsed = try std.json.parseFromSlice(struct { project_root: []const u8 }, arena, repo_ptr[0..@intCast(repo_out.len)], .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings(repo_root, repo_parsed.value.project_root);
+}

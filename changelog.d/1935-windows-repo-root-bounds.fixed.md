@@ -1,0 +1,1 @@
+- Stop repository root discovery (`findRepoRoot`) at the Windows drive root when no `.git` marker exists instead of stripping the drive colon and probing a relative `<drive>/.git` path against the current working directory, and stop at the `\\server\share` UNC share root (or reject an incomplete `\\server` prefix) instead of probing `\\server/.git` or `\/.git` (#1935).

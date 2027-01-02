@@ -157,3 +157,65 @@ fn memoryDir(gpa: std.mem.Allocator, state_root: []const u8, workspace_root: []c
     if (!memdir.isEnabled()) return &.{};
     return memdir.ensure(gpa, state_root, workspace_root) orelse &.{};
 }
+
+test "Attachment.attach: non-repo subdirectory keeps its own project anchor while repo subdirectory shares repo root" {
+    const a = std.testing.allocator;
+    const fs_mod = @import("metacodes-base").util.fs;
+    var root_buf: [512]u8 = undefined;
+    const root = fs_mod.testing.uniqueDir(&root_buf, "cc-zig-kg-attach-reporoot");
+    defer fs_mod.testing.rmrfBestEffort(root);
+
+    const state = try std.fmt.allocPrint(a, "{s}/state", .{root});
+    defer a.free(state);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const plain = try std.fmt.allocPrint(a, "{s}/plain", .{root});
+    defer a.free(plain);
+    const plain_sub = try std.fmt.allocPrint(a, "{s}/plain/sub", .{root});
+    defer a.free(plain_sub);
+    const child_c_git = try std.fmt.allocPrint(a, "{s}/plain/sub/C/.git", .{root});
+    defer a.free(child_c_git);
+    const repo = try std.fmt.allocPrint(a, "{s}/repo", .{root});
+    defer a.free(repo);
+    const repo_git = try std.fmt.allocPrint(a, "{s}/repo/.git", .{root});
+    defer a.free(repo_git);
+    const repo_sub = try std.fmt.allocPrint(a, "{s}/repo/sub", .{root});
+    defer a.free(repo_sub);
+    for ([_][]const u8{ state, home, plain_sub, child_c_git, repo_git, repo_sub }) |dir| {
+        try fs_mod.mkdirParents(dir);
+    }
+
+    const att_plain = try Attachment.attach(a, .{
+        .state_root = state,
+        .workspace_root = plain,
+        .home = home,
+        .identity = "0123456789abcdef01234567",
+    });
+    defer att_plain.destroy();
+
+    const att_plain_sub = try Attachment.attach(a, .{
+        .state_root = state,
+        .workspace_root = plain_sub,
+        .home = home,
+        .identity = "0123456789abcdef01234568",
+    });
+    defer att_plain_sub.destroy();
+    try std.testing.expect(!std.mem.eql(u8, att_plain.projects_dir, att_plain_sub.projects_dir));
+
+    const att_repo = try Attachment.attach(a, .{
+        .state_root = state,
+        .workspace_root = repo,
+        .home = home,
+        .identity = "0123456789abcdef01234569",
+    });
+    defer att_repo.destroy();
+
+    const att_repo_sub = try Attachment.attach(a, .{
+        .state_root = state,
+        .workspace_root = repo_sub,
+        .home = home,
+        .identity = "0123456789abcdef0123456a",
+    });
+    defer att_repo_sub.destroy();
+    try std.testing.expectEqualStrings(att_repo.projects_dir, att_repo_sub.projects_dir);
+}

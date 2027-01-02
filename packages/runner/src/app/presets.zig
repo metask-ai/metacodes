@@ -704,3 +704,33 @@ test "gather reads global_default from config.json, and from the lenient read wh
     try testing.expect((try gather(arena, .{ .document = .{ .unreadable = "InvalidPreset" } })).global_default);
     try testing.expect(!(try gather(arena, .{ .document = .{ .unreadable = "InvalidPreset" }, .unreadable_global_default = false })).global_default);
 }
+
+test "directoryKey outside a repository ignores a child C/.git and does not inherit parent directoryPresets" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fs_mod = @import("metacodes-base").util.fs;
+
+    var root_buf: [512]u8 = undefined;
+    const root = fs_mod.testing.uniqueDir(&root_buf, "cc-zig-presets-norepo");
+    defer fs_mod.testing.rmrfBestEffort(root);
+
+    const child_c_git = try std.fmt.allocPrint(arena, "{s}/parent/sub/C/.git", .{root});
+    try fs_mod.mkdirParents(child_c_git);
+    const parent = try std.fmt.allocPrint(arena, "{s}/parent", .{root});
+    const sub_slash = try std.fmt.allocPrint(arena, "{s}/parent/sub/", .{root});
+    const sub_clean = try std.fmt.allocPrint(arena, "{s}/parent/sub", .{root});
+
+    var document = config_doc.Document.init(testing.allocator);
+    defer document.deinit();
+    try document.upsertPreset("upper", try config_doc.RuntimeSelection.auto("model-u", .{}, .session));
+    try document.setDirectoryPreset(parent, "upper");
+
+    const key = try directoryKey(arena, sub_slash);
+    try testing.expectEqualStrings(sub_clean, key);
+    try testing.expect(rememberedFor(&document, key) == null);
+
+    if (@import("builtin").os.tag == .windows) {
+        try testing.expectEqualStrings("C:\\no-such-repo-1935\\sub", try directoryKey(arena, "C:\\no-such-repo-1935\\sub\\"));
+    }
+}

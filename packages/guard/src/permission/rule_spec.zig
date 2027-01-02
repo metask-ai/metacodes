@@ -2201,3 +2201,15 @@ test "#1567 Windows: junctions are followed by path rules and isInWorkingDirs, a
     try expectRule1558(true, deny_outside, &mctx, "Write", "{\"file_path\":\"src\\\\ghost\\\\new.txt\"}", .deny);
     try expectRule1558(true, deny_outside, &mctx, "Write", "{\"file_path\":\"src\\\\ghost\\\\new.txt\"}", .ask);
 }
+
+test "Windows non-repo drive and UNC fallback roots stay scoped to cwd and never match parent or drive root" {
+    try std.testing.expect(dirContainsForPlatform("C:\\work\\sub", "C:\\work\\sub\\a.txt", true));
+    try std.testing.expect(!dirContainsForPlatform("C:\\work\\sub", "C:\\work\\outside.txt", true));
+    try std.testing.expect(!dirContainsForPlatform("C:\\work\\sub", "C:\\outside.txt", true));
+    try std.testing.expect(!dirContainsForPlatform("C", "C:\\work\\sub\\a.txt", true));
+
+    try std.testing.expect(dirContainsForPlatform("\\\\server\\share\\sub", "\\\\server\\share\\sub\\a.txt", true));
+    try std.testing.expect(!dirContainsForPlatform("\\\\server\\share\\sub", "\\\\server\\share\\outside.txt", true));
+    try std.testing.expect(!dirContainsForPlatform("\\\\server\\share\\sub", "\\\\server\\other\\a.txt", true));
+    try std.testing.expect(!dirContainsForPlatform("\\\\server\\share\\sub", "C:\\outside.txt", true));
+}

@@ -572,3 +572,48 @@ fn cleanupDir(parent: []const u8) void {
     }
     _ = pfs.rmdir(parent_z);
 }
+
+test "AgentSet.loadFromStandardPathsWithPluginSources: non-repo subdirectory skips parent agents" {
+    const a = testing.allocator;
+    const fs_mod = @import("metacodes-base").util.fs;
+    var root_buf: [512]u8 = undefined;
+    const root = fs_mod.testing.uniqueDir(&root_buf, "cc-zig-agents-reporoot");
+    defer fs_mod.testing.rmrfBestEffort(root);
+
+    const empty_home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(empty_home);
+    try fs_mod.mkdirParents(empty_home);
+
+    const upper_dir = try std.fmt.allocPrint(a, "{s}/parent/.claude/agents", .{root});
+    defer a.free(upper_dir);
+    try fs_mod.mkdirParents(upper_dir);
+    try makeAgentInDir(upper_dir, "upper.md", "---\nname: upper-agent\ndescription: upper\n---\nU\n");
+
+    const local_dir = try std.fmt.allocPrint(a, "{s}/parent/sub/.claude/agents", .{root});
+    defer a.free(local_dir);
+    try fs_mod.mkdirParents(local_dir);
+    try makeAgentInDir(local_dir, "local.md", "---\nname: local-agent\ndescription: local\n---\nL\n");
+
+    const child_c_git = try std.fmt.allocPrint(a, "{s}/parent/sub/C/.git", .{root});
+    defer a.free(child_c_git);
+    try fs_mod.mkdirParents(child_c_git);
+
+    const sub = try std.fmt.allocPrint(a, "{s}/parent/sub", .{root});
+    defer a.free(sub);
+
+    var outside_set = AgentSet.init(a);
+    defer outside_set.deinit();
+    try outside_set.loadFromStandardPathsWithPluginSources(sub, &.{}, "", empty_home);
+    try testing.expect(outside_set.find("local-agent") != null);
+    try testing.expect(outside_set.find("upper-agent") == null);
+
+    const parent_git = try std.fmt.allocPrint(a, "{s}/parent/.git", .{root});
+    defer a.free(parent_git);
+    try fs_mod.mkdirParents(parent_git);
+
+    var repo_set = AgentSet.init(a);
+    defer repo_set.deinit();
+    try repo_set.loadFromStandardPathsWithPluginSources(sub, &.{}, "", empty_home);
+    try testing.expect(repo_set.find("local-agent") != null);
+    try testing.expect(repo_set.find("upper-agent") != null);
+}
