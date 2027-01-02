@@ -633,10 +633,7 @@ fn bad_network_stop_notice(error: &ModelError) -> Option<String> {
         }
         Some("invalid_proxy_url") => {
             return Some(
-                match extract_proxy_env_var(
-                    &error.message,
-                    "The proxy address configured in ",
-                ) {
+                match extract_proxy_env_var(&error.message, "The proxy address configured in ") {
                     Some(var) => crate::l10n::stop_proxy_invalid_url(&var),
                     None => crate::l10n::stop_proxy_invalid_url_generic().to_string(),
                 },

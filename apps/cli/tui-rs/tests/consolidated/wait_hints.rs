@@ -780,7 +780,8 @@ fn session_clear_resume_model_error_and_permission_request_reset_wait_state_with
 }
 
 #[test]
-fn structured_connection_url_tls_and_proxy_codes_render_clear_bilingual_notices_preserving_outage_duration_and_redaction() {
+fn structured_connection_url_tls_and_proxy_codes_render_clear_bilingual_notices_preserving_outage_duration_and_redaction()
+ {
     let cases = [
         (
             r#"{"model_error":{"category":"connection","code":"dns_lookup_failed","message":"Could not resolve the model endpoint domain name (DNS lookup failed); check your network connection, DNS settings, or endpoint URL.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
@@ -897,10 +898,22 @@ fn structured_connection_url_tls_and_proxy_codes_render_clear_bilingual_notices_
                 .find(|c| c.kind == CellKind::Error)
                 .expect("english error cell");
             assert_eq!(err.text, expected_en);
-            assert!(!err.text.contains('\n'), "must be one sentence without raw origin line: {}", err.text);
-            assert!(!err.text.contains("proxyuser") && !err.text.contains("secretpass") && !err.text.contains("8888"));
+            assert!(
+                !err.text.contains('\n'),
+                "must be one sentence without raw origin line: {}",
+                err.text
+            );
+            assert!(
+                !err.text.contains("proxyuser")
+                    && !err.text.contains("secretpass")
+                    && !err.text.contains("8888")
+            );
             if raw_json.contains("connection_interrupted") {
-                assert!(!err.text.contains("Could not connect"), "post-connect drop must not say Could not connect: {}", err.text);
+                assert!(
+                    !err.text.contains("Could not connect"),
+                    "post-connect drop must not say Could not connect: {}",
+                    err.text
+                );
             }
         });
 
@@ -921,11 +934,27 @@ fn structured_connection_url_tls_and_proxy_codes_render_clear_bilingual_notices_
                 .find(|c| c.kind == CellKind::Error)
                 .expect("chinese error cell");
             assert_eq!(err.text, expected_zh);
-            assert!(!err.text.contains('\n'), "must be one sentence without 原文 line: {}", err.text);
-            assert!(!err.text.contains("原文："), "must not append raw English origin: {}", err.text);
-            assert!(!err.text.contains("proxyuser") && !err.text.contains("secretpass") && !err.text.contains("8888"));
+            assert!(
+                !err.text.contains('\n'),
+                "must be one sentence without 原文 line: {}",
+                err.text
+            );
+            assert!(
+                !err.text.contains("原文："),
+                "must not append raw English origin: {}",
+                err.text
+            );
+            assert!(
+                !err.text.contains("proxyuser")
+                    && !err.text.contains("secretpass")
+                    && !err.text.contains("8888")
+            );
             if raw_json.contains("connection_interrupted") {
-                assert!(!err.text.contains("无法连接"), "post-connect drop must not say 无法连接: {}", err.text);
+                assert!(
+                    !err.text.contains("无法连接"),
+                    "post-connect drop must not say 无法连接: {}",
+                    err.text
+                );
             }
         });
     }
@@ -947,7 +976,10 @@ fn structured_connection_url_tls_and_proxy_codes_render_clear_bilingual_notices_
             .rev()
             .find(|c| c.kind == CellKind::Error)
             .expect("context window english error cell");
-        assert!(!err.text.contains("Could not reach the model service"), "{err:?}");
+        assert!(
+            !err.text.contains("Could not reach the model service"),
+            "{err:?}"
+        );
         assert!(!err.text.contains("DNS lookup failed"), "{err:?}");
     });
     l10n::with(Lang::ZhCn, || {

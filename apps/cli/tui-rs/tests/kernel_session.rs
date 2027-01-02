@@ -870,18 +870,39 @@ fn connection_dns_url_tls_and_proxy_failures_emit_structured_codes_and_redact_se
         ]);
 
         let dns_err = run_expecting_error("https://nonexistent.invalid/v1/messages".into());
-        assert_eq!(dns_err.code.as_deref(), Some("dns_lookup_failed"), "{dns_err:?}");
-        assert!(!dns_err.message.contains("UnknownHostName") && !dns_err.message.contains("sk-test-secret-key-999"));
+        assert_eq!(
+            dns_err.code.as_deref(),
+            Some("dns_lookup_failed"),
+            "{dns_err:?}"
+        );
+        assert!(
+            !dns_err.message.contains("UnknownHostName")
+                && !dns_err.message.contains("sk-test-secret-key-999")
+        );
 
         let closed_url = format!("{}/v1/messages", kernel_support::closed_loopback_origin());
         let port_err = run_expecting_error(closed_url);
-        assert_eq!(port_err.code.as_deref(), Some("connection_refused"), "{port_err:?}");
-        assert!(!port_err.message.contains("ConnectionRefused") && !port_err.message.contains("sk-test-secret-key-999"));
+        assert_eq!(
+            port_err.code.as_deref(),
+            Some("connection_refused"),
+            "{port_err:?}"
+        );
+        assert!(
+            !port_err.message.contains("ConnectionRefused")
+                && !port_err.message.contains("sk-test-secret-key-999")
+        );
 
         for bad_url in ["not-a-url", "ftp://127.0.0.1:8080/v1/messages"] {
             let url_err = run_expecting_error(bad_url.into());
-            assert_eq!(url_err.category, "invalid_request", "{bad_url}: {url_err:?}");
-            assert_eq!(url_err.code.as_deref(), Some("invalid_endpoint_url"), "{bad_url}: {url_err:?}");
+            assert_eq!(
+                url_err.category, "invalid_request",
+                "{bad_url}: {url_err:?}"
+            );
+            assert_eq!(
+                url_err.code.as_deref(),
+                Some("invalid_endpoint_url"),
+                "{bad_url}: {url_err:?}"
+            );
             assert!(
                 !url_err.message.contains("InvalidUrl")
                     && !url_err.message.contains("UnsupportedUriScheme")
@@ -933,8 +954,15 @@ fn connection_dns_url_tls_and_proxy_failures_emit_structured_codes_and_redact_se
             let tls_err = run_expecting_error(format!("https://127.0.0.1:{port}/v1/messages"));
             let _ = child.kill();
             let _ = child.wait();
-            assert_eq!(tls_err.code.as_deref(), Some("tls_handshake_failed"), "{tls_err:?}");
-            assert!(!tls_err.message.contains("TlsInitializationFailed") && !tls_err.message.contains("sk-test-secret-key-999"));
+            assert_eq!(
+                tls_err.code.as_deref(),
+                Some("tls_handshake_failed"),
+                "{tls_err:?}"
+            );
+            assert!(
+                !tls_err.message.contains("TlsInitializationFailed")
+                    && !tls_err.message.contains("sk-test-secret-key-999")
+            );
             assert!(
                 tls_err.message.find("network").expect("network")
                     < tls_err.message.find("certificate").expect("certificate"),
@@ -953,11 +981,24 @@ fn connection_dns_url_tls_and_proxy_failures_emit_structured_codes_and_redact_se
                     let _ = sock.read(&mut buf);
                 }
             });
-            let drop_err = run_expecting_error(format!("https://127.0.0.1:{drop_port}/v1/messages"));
+            let drop_err =
+                run_expecting_error(format!("https://127.0.0.1:{drop_port}/v1/messages"));
             let _ = handle.join();
-            assert_eq!(drop_err.code.as_deref(), Some("tls_handshake_dropped"), "{drop_err:?}");
-            assert!(drop_err.message.contains("encrypted connection disconnected"), "{drop_err:?}");
-            assert!(!drop_err.message.contains("expired") && !drop_err.message.contains("system clock"), "{drop_err:?}");
+            assert_eq!(
+                drop_err.code.as_deref(),
+                Some("tls_handshake_dropped"),
+                "{drop_err:?}"
+            );
+            assert!(
+                drop_err
+                    .message
+                    .contains("encrypted connection disconnected"),
+                "{drop_err:?}"
+            );
+            assert!(
+                !drop_err.message.contains("expired") && !drop_err.message.contains("system clock"),
+                "{drop_err:?}"
+            );
         }
 
         {
@@ -971,11 +1012,24 @@ fn connection_dns_url_tls_and_proxy_failures_emit_structured_codes_and_redact_se
                     let _ = sock.read(&mut buf);
                 }
             });
-            let http_drop_err = run_expecting_error(format!("http://127.0.0.1:{http_port}/v1/messages"));
+            let http_drop_err =
+                run_expecting_error(format!("http://127.0.0.1:{http_port}/v1/messages"));
             let _ = handle.join();
-            assert_eq!(http_drop_err.code.as_deref(), Some("connection_interrupted"), "{http_drop_err:?}");
-            assert!(http_drop_err.message.contains("interrupted after connecting"), "{http_drop_err:?}");
-            assert!(!http_drop_err.message.contains("Could not connect"), "{http_drop_err:?}");
+            assert_eq!(
+                http_drop_err.code.as_deref(),
+                Some("connection_interrupted"),
+                "{http_drop_err:?}"
+            );
+            assert!(
+                http_drop_err
+                    .message
+                    .contains("interrupted after connecting"),
+                "{http_drop_err:?}"
+            );
+            assert!(
+                !http_drop_err.message.contains("Could not connect"),
+                "{http_drop_err:?}"
+            );
         }
 
         let dead_proxy = kernel_support::closed_loopback_origin();
@@ -984,9 +1038,18 @@ fn connection_dns_url_tls_and_proxy_failures_emit_structured_codes_and_redact_se
         {
             let _proxy_guard = EnvRestore::set(&[("HTTPS_PROXY", Some(&proxy_val))]);
             let proxy_err = run_expecting_error("https://example.invalid/v1/messages".into());
-            assert_eq!(proxy_err.code.as_deref(), Some("proxy_unreachable"), "{proxy_err:?}");
+            assert_eq!(
+                proxy_err.code.as_deref(),
+                Some("proxy_unreachable"),
+                "{proxy_err:?}"
+            );
             assert!(proxy_err.message.contains("HTTPS_PROXY"), "{proxy_err:?}");
-            for secret in ["sk-test-secret-key-999", "proxyuser", "secretpass", &proxy_port] {
+            for secret in [
+                "sk-test-secret-key-999",
+                "proxyuser",
+                "secretpass",
+                &proxy_port,
+            ] {
                 assert!(
                     !proxy_err.message.contains(secret),
                     "leaked {secret} in {proxy_err:?}"
