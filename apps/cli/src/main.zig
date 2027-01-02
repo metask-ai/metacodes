@@ -312,6 +312,7 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
         return 1;
     };
     options.bundled_models = defaults.models;
+    options.known_bundled_models = defaults.known_models;
     options.local_config_template = defaults.template;
     options.blocks_migration = @import("app/update.zig").blocksMigration;
     options.has_sign_in = installation.has_sign_in;
@@ -654,6 +655,7 @@ fn updateHint(err: anyerror) []const u8 {
         error.NoLatestTag => "the release base names no latest release (above): it has no latest.txt, and its /latest does not redirect to a release tag; nothing was changed. Pass --release-base https://github.com/metask-ai/metacodes/releases to update from GitHub Releases",
         error.MalformedLatestManifest => "the release base's latest.txt is not a format=1 manifest of a stable release whose files share one https download root (above); nothing was changed. Pass --release-base https://github.com/metask-ai/metacodes/releases to update from GitHub Releases",
         error.MissingOnMirror => "the release base does not have a file of this release and answered with a page or unreadable text instead (above, with its URL); nothing was changed. Wait for the CDN to catch up, or pass --release-base https://github.com/metask-ai/metacodes/releases",
+        error.TlsCertificateFailed => "TLS certificate verification with the release server failed (the certificate may be expired, untrusted, or for a different host); nothing was changed. Check your system clock, network or proxy HTTPS interception, or the release server's certificate",
         error.HttpStatus, error.ConnectFailed, error.TransferFailed => "the release could not be fetched (curl's message above); nothing was changed. Behind a proxy set https_proxy, or pass --release-base https://github.com/metask-ai/metacodes/releases",
         error.DigestMismatch => "a download does not match the release's SHA256SUMS; nothing was changed",
         error.NoCliAsset => "the release has no archive for this platform",

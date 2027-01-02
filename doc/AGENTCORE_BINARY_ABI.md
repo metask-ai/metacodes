@@ -1387,7 +1387,8 @@ slot or revision, and an older Host decodes it through the `unknown` path.
 `category` describes the failure, from transport facts and the provider's
 technical error types: `authentication` (401), `permission` (403),
 `payment_required` (402), `not_found` (404), `invalid_request` (other 4xx and
-3xx; redirects carry `code: "endpoint_redirect"`), `context_window`,
+3xx; redirects carry `code: "endpoint_redirect"`, and malformed endpoint URLs
+rejected before sending carry `code: "invalid_endpoint_url"`), `context_window`,
 `rate_limited` (429), `overloaded` (503, 529),
 `server_error` (other 5xx), `timeout` (408, 504, 524, and AgentCore's own head and
 body idle limits, carrying `code: "response_head_timeout"` and
@@ -1397,6 +1398,25 @@ how it stopped), `output_limit` (`max_tokens_exhausted`, the one
 `STOP_API_ERROR` that is not a failed request), `unexpected_html` (an HTML web
 page or captive portal returned where an API response was expected, carrying
 `code: "html_response"` and zero automatic retries) and `unknown`.
+
+When a request fails locally before any HTTP response head arrives, AgentCore
+sets `http_status` to null and populates `model_error.code` with one of these
+transport or setup identifiers (leaving ABI revision 40 unchanged):
+
+| `code` | `category` | `retry` | Meaning |
+| --- | --- | --- | --- |
+| `dns_lookup_failed` | `connection` | `retryable` | DNS resolution failed for the endpoint host name |
+| `connection_refused` | `connection` | `retryable` | The target address or port actively refused the TCP connection |
+| `connection_blocked` | `connection` | `not_retryable` | Outbound socket or connection setup was blocked by OS permissions, a local firewall, or sandbox rules |
+| `network_resources_exhausted` | `connection` | `not_retryable` | Local file descriptors or socket buffers were exhausted before opening the connection |
+| `endpoint_unreachable` | `connection` | `retryable` or `not_retryable` | The endpoint could not be reached before a connection was established (routing, timeout, interrupted pending handshake, or unsupported address family/protocol) |
+| `connection_interrupted` | `connection` | `retryable` | An established connection dropped while sending the request or waiting for response headers |
+| `tls_handshake_dropped` | `connection` | `retryable` | The encrypted connection disconnected while TLS was being established (socket read/write error, peer close, or proxy `CONNECT` tunnel drop) |
+| `tls_handshake_failed` | `connection` | `unknown` | TLS setup failed without a transport disconnect (network/proxy handshake interference or server X.509 certificate verification failure) |
+| `tls_certificate_failed` | `connection` | `unknown` | Local trusted-certificate bundle loading or positively identified certificate verification failed |
+| `proxy_unreachable` | `connection` | `retryable` or `not_retryable` | The HTTP proxy configured by `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` could not be reached (proxy URL and credentials redacted) |
+| `invalid_proxy_url` | `connection` | `not_retryable` | The configured HTTP proxy address has an invalid format (proxy URL and credentials redacted) |
+| `invalid_endpoint_url` | `invalid_request` | `not_retryable` | The endpoint URL syntax or scheme is invalid before sending |
 
 A response the provider accepted (HTTP 200) and then ended without completing an
 answer is a model failure too: a refusal, a safety or content filter, a paused
@@ -1557,7 +1577,10 @@ provider request. The context is measured as the CLI measures it: the input the
 last response reported, plus an estimate of every message after it. The
 window is the one the Host declares for the model (`ModelProfileV1.max_input_tokens`,
 see "Model token limits"), then the model's in `<state root>/models.toml` (the
-CLI's table), then the provider's listing where the Host loads one (the Metask session routes), then, at
+CLI's table; fresh installs read the built-in table in memory without writing a
+file, unmodified stock files from earlier releases follow the built-in table in
+memory without modifying disk, and `extends = "builtin"` checks user overrides
+before the built-in table), then the provider's listing where the Host loads one (the Metask session routes), then, at
 the provider's official endpoint only, the built-in profile's window (OpenAI-compatible
 and Gemini routes), then the route's default (200000 on Messages); a Runtime reads that table once, at
 creation.

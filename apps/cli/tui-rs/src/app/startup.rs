@@ -82,6 +82,137 @@ pub fn ignored_config_notices(state_root: &Path) -> Vec<String> {
     notices
 }
 
+const KNOWN_BUNDLED_MODELS_REVISIONS: &[&[u8]] = &[
+    include_bytes!("../../../../../packages/ai/src/api/model_context_revisions/2c7832efa8.toml"),
+    include_bytes!("../../../../../packages/ai/src/api/model_context_revisions/0bbe106089.toml"),
+    include_bytes!("../../../../../packages/ai/src/api/model_context_revisions/95f3a8dac3.toml"),
+];
+
+pub const MODELS_TOML_NOTICE_MARKER: &str = ".metacodes-models-toml-notice-seen";
+pub const METASK_BASE_URL_NOTICE_MARKER: &str = ".metacodes-metask-base-url-notice-seen";
+
+const MODELS_TOML_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+static MARKER_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn is_known_bundled_models_bytes(bytes: &[u8]) -> bool {
+    KNOWN_BUNDLED_MODELS_REVISIONS.contains(&bytes)
+}
+
+fn content_fingerprint(bytes: &[u8]) -> String {
+    let mut fwd: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        fwd ^= u64::from(b);
+        fwd = fwd.wrapping_mul(0x100000001b3);
+    }
+    let mut rev: u64 = 0xcbf29ce484222325;
+    for &b in bytes.iter().rev() {
+        rev ^= u64::from(b);
+        rev = rev.wrapping_mul(0x100000001b3);
+    }
+    format!("{}:{fwd:016x}:{rev:016x}\n", bytes.len())
+}
+
+fn write_marker_atomic(state_root: &Path, name: &str, content: &[u8]) {
+    use std::io::Write;
+    let target = state_root.join(name);
+    let seq = MARKER_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = state_root.join(format!("{name}.tmp.{}.{seq}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let Ok(mut file) = opts.open(&temp) else {
+        return;
+    };
+    if file.write_all(content).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&temp);
+        return;
+    }
+    drop(file);
+    if std::fs::rename(&temp, &target).is_err() {
+        #[cfg(windows)]
+        {
+            if target.is_file() {
+                let _ = std::fs::remove_file(&target);
+                if std::fs::rename(&temp, &target).is_ok() {
+                    return;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+pub fn should_show_metask_api_base_url_notice(state_root: &Path) -> bool {
+    if state_root.as_os_str().is_empty() {
+        return true;
+    }
+    let marker = state_root.join(METASK_BASE_URL_NOTICE_MARKER);
+    if std::fs::read(&marker).is_ok() {
+        return false;
+    }
+    write_marker_atomic(state_root, METASK_BASE_URL_NOTICE_MARKER, b"1\n");
+    true
+}
+
+fn models_toml_has_explicit_extends(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    for raw in text.split('\n') {
+        let line = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim_matches(|c| matches!(c, ' ' | '\t')) != "extends" {
+            continue;
+        }
+        let rest = value.trim_matches(|c| matches!(c, ' ' | '\t'));
+        let Some(after_open) = rest.strip_prefix('"') else {
+            return false;
+        };
+        let Some((inner, trailing)) = after_open.split_once('"') else {
+            return false;
+        };
+        let trailing = trailing.trim_matches(|c| matches!(c, ' ' | '\t'));
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return false;
+        }
+        return matches!(inner, "builtin" | "none");
+    }
+    false
+}
+
+pub fn models_toml_legacy_notice(state_root: &Path) -> Option<String> {
+    let path = state_root.join("models.toml");
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() > MODELS_TOML_MAX_BYTES {
+        return None;
+    }
+    if is_known_bundled_models_bytes(&bytes) || models_toml_has_explicit_extends(&bytes) {
+        return None;
+    }
+    let fp = content_fingerprint(&bytes);
+    let marker = state_root.join(MODELS_TOML_NOTICE_MARKER);
+    if std::fs::read(&marker).is_ok_and(|seen| seen == fp.as_bytes()) {
+        return None;
+    }
+    write_marker_atomic(state_root, MODELS_TOML_NOTICE_MARKER, fp.as_bytes());
+    Some(crate::l10n::startup_models_toml_legacy(
+        &path.display().to_string(),
+    ))
+}
+
 pub fn model_line(model: &str, origin: Option<&str>, bound: bool) -> String {
     if !bound {
         return NOT_SET_LINE.to_string();
@@ -358,4 +489,113 @@ pub fn push_suggestion(state: &mut UiState, git_out: &str) {
 pub fn starts_unconfigured(state: &UiState) -> bool {
     state.info.first_start
         || (state.info.unbound.is_none() && state.info.model_line == NOT_SET_LINE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_toml_legacy_notice_tracks_stock_extends_custom_l10n_and_cross_restart_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(models_toml_legacy_notice(dir.path()).is_none());
+        assert!(!dir.path().join(MODELS_TOML_NOTICE_MARKER).exists());
+
+        let current_bundled =
+            include_bytes!("../../../../../packages/ai/src/api/model_context_default.toml");
+        assert_eq!(
+            KNOWN_BUNDLED_MODELS_REVISIONS.last().copied(),
+            Some(current_bundled.as_slice())
+        );
+        assert!(KNOWN_BUNDLED_MODELS_REVISIONS.len() >= 3);
+        for (i, a) in KNOWN_BUNDLED_MODELS_REVISIONS.iter().enumerate() {
+            for b in &KNOWN_BUNDLED_MODELS_REVISIONS[i + 1..] {
+                assert_ne!(a, b);
+            }
+            std::fs::write(dir.path().join("models.toml"), a).expect("write bundled");
+            assert!(models_toml_legacy_notice(dir.path()).is_none());
+            assert!(!dir.path().join(MODELS_TOML_NOTICE_MARKER).exists());
+        }
+
+        std::fs::write(
+            dir.path().join("models.toml"),
+            "extends = \"builtin\"\n[models]\n\"custom\" = 64000\n",
+        )
+        .expect("write extends");
+        assert!(models_toml_legacy_notice(dir.path()).is_none());
+        assert!(!dir.path().join(MODELS_TOML_NOTICE_MARKER).exists());
+
+        std::fs::write(
+            dir.path().join("models.toml"),
+            "extends = \"none\"\n[models]\n\"custom\" = 64000\n",
+        )
+        .expect("write none");
+        assert!(models_toml_legacy_notice(dir.path()).is_none());
+        assert!(!dir.path().join(MODELS_TOML_NOTICE_MARKER).exists());
+
+        std::fs::write(
+            dir.path().join("models.toml"),
+            b"extends = \"builtin\"\n[models]\n# \xff\xfe\n\"custom\" = 64000\n",
+        )
+        .expect("write invalid utf-8");
+        assert!(models_toml_legacy_notice(dir.path()).is_none());
+
+        let mut oversized = b"[models]\n".to_vec();
+        oversized.resize(MODELS_TOML_MAX_BYTES + 1, b'#');
+        std::fs::write(dir.path().join("models.toml"), oversized).expect("write oversized");
+        assert!(models_toml_legacy_notice(dir.path()).is_none());
+        assert!(!dir.path().join(MODELS_TOML_NOTICE_MARKER).exists());
+
+        for content in [
+            "[models]\n\"custom\" = 64000\n",
+            "",
+            "# unknown\n[models]\n",
+        ] {
+            std::fs::write(dir.path().join("models.toml"), content).expect("write legacy");
+            let notice = models_toml_legacy_notice(dir.path()).expect("expected legacy notice");
+            assert!(notice.contains("extends = \"builtin\""), "{notice}");
+            assert!(models_toml_legacy_notice(dir.path()).is_none());
+        }
+
+        let zh_dir = tempfile::tempdir().expect("zh tempdir");
+        std::fs::write(zh_dir.path().join("models.toml"), "[models]\n\"zh\" = 10\n")
+            .expect("write zh legacy");
+        let zh_notice = crate::l10n::with(crate::l10n::Lang::ZhCn, || {
+            models_toml_legacy_notice(zh_dir.path()).expect("zh notice")
+        });
+        assert!(zh_notice.contains("旧版整表格式"), "{zh_notice}");
+        assert!(zh_notice.contains("extends = \"builtin\""), "{zh_notice}");
+
+        let blocked = tempfile::tempdir().expect("blocked tempdir");
+        std::fs::write(
+            blocked.path().join("models.toml"),
+            "[models]\n\"blocked\" = 10\n",
+        )
+        .expect("write blocked");
+        std::fs::create_dir(blocked.path().join(MODELS_TOML_NOTICE_MARKER)).expect("mkdir");
+        std::fs::create_dir(blocked.path().join(METASK_BASE_URL_NOTICE_MARKER)).expect("mkdir");
+        assert!(models_toml_legacy_notice(blocked.path()).is_some());
+        assert!(should_show_metask_api_base_url_notice(blocked.path()));
+
+        let race = tempfile::tempdir().expect("race tempdir");
+        std::fs::write(race.path().join("models.toml"), "[models]\n\"race\" = 10\n")
+            .expect("write race");
+        let root = std::sync::Arc::new(race.path().to_path_buf());
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let root = std::sync::Arc::clone(&root);
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        let _ = models_toml_legacy_notice(&root);
+                        let _ = should_show_metask_api_base_url_notice(&root);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread join");
+        }
+        assert!(models_toml_legacy_notice(race.path()).is_none());
+        assert!(!should_show_metask_api_base_url_notice(race.path()));
+    }
 }

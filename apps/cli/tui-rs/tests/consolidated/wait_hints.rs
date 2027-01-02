@@ -778,3 +778,227 @@ fn session_clear_resume_model_error_and_permission_request_reset_wait_state_with
     assert!(d4.state.wait_status.is_none());
     assert_eq!(d4.state.last_wait_seq, 0);
 }
+
+#[test]
+fn structured_connection_url_tls_and_proxy_codes_render_clear_bilingual_notices_preserving_outage_duration_and_redaction()
+ {
+    let cases = [
+        (
+            r#"{"model_error":{"category":"connection","code":"dns_lookup_failed","message":"Could not resolve the model endpoint domain name (DNS lookup failed); check your network connection, DNS settings, or endpoint URL.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "Could not resolve the model endpoint domain name (DNS lookup failed); check your network connection, DNS settings, or endpoint URL.",
+            "无法解析模型服务的域名（DNS 查询失败）；请先检查网络连接或 DNS 设置，再核对端点地址。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"dns_lookup_failed","message":"Could not resolve the model endpoint domain name (DNS lookup failed); check your network connection, DNS settings, or endpoint URL.","attempts":53,"synthetic_message":true,"elapsed_ms":601700}}"#,
+            "Could not reach the model service for 10 minutes: could not resolve the endpoint domain name (DNS lookup failed); check your network connection, DNS settings, or endpoint URL.",
+            "无法连接模型服务（已持续 10 分钟）：无法解析域名（DNS 查询失败）；请先检查网络连接或 DNS 设置，再核对端点地址。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"connection_refused","message":"Could not connect to the model endpoint because the target address or port refused the connection; check that the service is running and the endpoint address and port are valid.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "Could not connect to the model endpoint because the target address or port refused the connection; check that the service is running and the endpoint address and port are valid.",
+            "无法连接模型服务，目标地址或端口拒绝了连接；请确认服务已启动，并检查端点地址和端口配置。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"connection_refused","message":"Could not connect to the model endpoint because the target address or port refused the connection; check that the service is running and the endpoint address and port are valid.","attempts":53,"synthetic_message":true,"elapsed_ms":601700}}"#,
+            "Could not reach the model service for 10 minutes: the target address or port refused the connection; check that the service is running, or check your network connection and endpoint address and port.",
+            "无法连接模型服务（已持续 10 分钟）：目标地址或端口拒绝了连接；请确认服务已启动，或检查网络连接及端点地址和端口配置。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"endpoint_unreachable","message":"Could not reach the model endpoint; check your network connection, then verify the endpoint address and port.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "Could not reach the model endpoint; check your network connection, then verify the endpoint address and port.",
+            "无法连接模型服务端点；请先检查网络连接，再核对端点地址和端口设置。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"endpoint_unreachable","message":"Could not reach the model endpoint; check your network connection, then verify the endpoint address and port.","attempts":53,"synthetic_message":true,"elapsed_ms":601700}}"#,
+            "Could not reach the model service for 10 minutes: the model endpoint was unreachable; check your network connection, then verify the endpoint address and port.",
+            "无法连接模型服务（已持续 10 分钟）：无法到达模型服务端点；请先检查网络连接，再核对端点地址和端口设置。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"connection_interrupted","message":"The connection to the model endpoint was interrupted after connecting; check your network or proxy stability and try again.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "The connection to the model endpoint was interrupted after connecting; check your network or proxy stability and try again.",
+            "与模型服务建立连接后传输中断；请检查网络或代理稳定性后重试。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"connection_interrupted","message":"The connection to the model endpoint was interrupted after connecting; check your network or proxy stability and try again.","attempts":10,"synthetic_message":true,"elapsed_ms":120000}}"#,
+            "The connection to the model service kept dropping after connecting (for 2 minutes); check your network or proxy stability and try again.",
+            "与模型服务建立连接后传输持续中断（已持续 2 分钟）；请检查网络或代理稳定性后重试。",
+        ),
+        (
+            r#"{"model_error":{"category":"invalid_request","code":"invalid_endpoint_url","message":"The model endpoint URL format is invalid; check --base-url or your endpoint configuration and use a complete http:// or https:// address.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "The model endpoint URL format is invalid; check --base-url or your endpoint configuration and use a complete HTTP or HTTPS address.",
+            "模型服务地址格式不正确；请检查 --base-url 或端点配置，填写完整的 HTTP 或 HTTPS 地址。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"tls_handshake_dropped","message":"The encrypted connection disconnected while being established, most likely due to the network or a proxy; check your network connection or proxy stability and try again.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "The encrypted connection disconnected while being established, most likely due to the network or a proxy; check your network connection or proxy stability and try again.",
+            "建立加密连接时连接中断，多半是网络或代理不稳定；请检查网络连接或代理状态后重试。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"tls_handshake_dropped","message":"The encrypted connection disconnected while being established, most likely due to the network or a proxy; check your network connection or proxy stability and try again.","attempts":12,"synthetic_message":true,"elapsed_ms":180000}}"#,
+            "Could not reach the model service for 3 minutes: the encrypted connection kept disconnecting while being established, most likely due to the network or a proxy; check your network connection or proxy stability and try again.",
+            "无法连接模型服务（已持续 3 分钟）：建立加密连接时连接中断，多半是网络或代理不稳定；请检查网络连接或代理状态后重试。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"tls_handshake_failed","message":"Could not establish a TLS connection with the model endpoint: a network or proxy issue may have interrupted the handshake, or the server's TLS certificate failed verification (expired, untrusted, or for a different host); check your network or proxy settings first, then verify the endpoint URL, certificate, and system clock.","attempts":3,"synthetic_message":true,"elapsed_ms":900}}"#,
+            "Could not establish a TLS connection with the model endpoint: a network or proxy issue may have interrupted the handshake, or the server's TLS certificate failed verification (expired, untrusted, or for a different host); check your network or proxy settings first, then verify the endpoint URL, certificate, and system clock.",
+            "无法与模型服务建立加密连接：可能是网络或代理干扰了握手，也可能是服务端 TLS 证书校验未通过（过期、不受信任或与域名不匹配）；请先检查网络或代理设置，再核对端点地址、证书状态和系统时间。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"tls_certificate_failed","message":"TLS certificate verification failed while loading or checking trusted certificates; check your system CA bundle, SSL_CERT_FILE setting, or system clock.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "TLS certificate verification failed while loading or checking trusted certificates; check your system CA bundle, SSL_CERT_FILE setting, or system clock.",
+            "TLS 证书校验失败（无法加载或验证受信任的证书库）；请检查系统证书库、SSL_CERT_FILE 配置或系统时间。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"proxy_unreachable","message":"Could not connect to the proxy configured in HTTPS_PROXY; check that the proxy service is running and HTTPS_PROXY is set properly.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "Could not connect to the proxy configured in HTTPS_PROXY; check that the proxy service is running and HTTPS_PROXY is set properly.",
+            "无法连接环境变量 HTTPS_PROXY 配置的代理服务；请确认代理已启动并检查 HTTPS_PROXY 设置。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"proxy_unreachable","message":"Could not connect to the proxy configured in HTTPS_PROXY; check that the proxy service is running and HTTPS_PROXY is set properly.","attempts":8,"synthetic_message":true,"elapsed_ms":60000}}"#,
+            "Could not reach the model service for 1 minute: could not connect to the proxy configured in HTTPS_PROXY; check that the proxy service is running and HTTPS_PROXY is set properly.",
+            "无法连接模型服务（已持续 1 分钟）：无法连接环境变量 HTTPS_PROXY 配置的代理服务；请确认代理已启动并检查 HTTPS_PROXY 设置。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"invalid_proxy_url","message":"The proxy address configured in HTTPS_PROXY has an invalid format; check HTTPS_PROXY and use a valid HTTP proxy address.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "The proxy address configured in HTTPS_PROXY has an invalid format; check HTTPS_PROXY and use a valid HTTP proxy address.",
+            "环境变量 HTTPS_PROXY 中的代理地址格式不正确；请检查 HTTPS_PROXY 并填写有效的 HTTP 代理地址。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"proxy_unreachable","message":"Could not connect to the proxy configured in http://proxyuser:secretpass@127.0.0.1:8888; check that the proxy service is running.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "Could not connect to the configured proxy; check that the proxy service is running and your proxy settings are valid.",
+            "无法连接配置的代理服务；请确认代理已启动并检查代理设置。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"connection_blocked","message":"Outbound connection to the model endpoint was blocked by OS permissions, a local firewall, or sandbox rules; check your firewall or network permission settings.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "Outbound connection to the model endpoint was blocked by OS permissions, a local firewall, or sandbox rules; check your firewall or network permission settings.",
+            "连接模型服务被系统权限、本地防火墙或沙箱规则拦截；请检查防火墙或网络权限设置。",
+        ),
+        (
+            r#"{"model_error":{"category":"connection","code":"network_resources_exhausted","message":"Could not open a network connection because local file descriptors or socket resources are exhausted; close unused connections or raise the open-file limit and try again.","attempts":1,"synthetic_message":true,"elapsed_ms":5}}"#,
+            "Could not open a network connection because local file descriptors or socket resources are exhausted; close unused connections or raise the open-file limit and try again.",
+            "无法建立网络连接，本地文件描述符或套接字资源不足；请关闭闲置连接或调高打开文件数限制后重试。",
+        ),
+    ];
+
+    for (raw_json, expected_en, expected_zh) in cases {
+        l10n::with(Lang::En, || {
+            let mut d = start_turn(120);
+            emit(&mut d, raw_json);
+            d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::stopped(
+                StopReason::ApiError,
+                1,
+                0,
+            ))));
+            let err = d
+                .state
+                .transcript
+                .cells()
+                .iter()
+                .rev()
+                .find(|c| c.kind == CellKind::Error)
+                .expect("english error cell");
+            assert_eq!(err.text, expected_en);
+            assert!(
+                !err.text.contains('\n'),
+                "must be one sentence without raw origin line: {}",
+                err.text
+            );
+            assert!(
+                !err.text.contains("proxyuser")
+                    && !err.text.contains("secretpass")
+                    && !err.text.contains("8888")
+            );
+            if raw_json.contains("connection_interrupted") {
+                assert!(
+                    !err.text.contains("Could not connect"),
+                    "post-connect drop must not say Could not connect: {}",
+                    err.text
+                );
+            }
+        });
+
+        l10n::with(Lang::ZhCn, || {
+            let mut d = start_turn(120);
+            emit(&mut d, raw_json);
+            d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::stopped(
+                StopReason::ApiError,
+                1,
+                0,
+            ))));
+            let err = d
+                .state
+                .transcript
+                .cells()
+                .iter()
+                .rev()
+                .find(|c| c.kind == CellKind::Error)
+                .expect("chinese error cell");
+            assert_eq!(err.text, expected_zh);
+            assert!(
+                !err.text.contains('\n'),
+                "must be one sentence without 原文 line: {}",
+                err.text
+            );
+            assert!(
+                !err.text.contains("原文："),
+                "must not append raw English origin: {}",
+                err.text
+            );
+            assert!(
+                !err.text.contains("proxyuser")
+                    && !err.text.contains("secretpass")
+                    && !err.text.contains("8888")
+            );
+            if raw_json.contains("connection_interrupted") {
+                assert!(
+                    !err.text.contains("无法连接"),
+                    "post-connect drop must not say 无法连接: {}",
+                    err.text
+                );
+            }
+        });
+    }
+
+    let ctx_json = r#"{"model_error":{"category":"context_window","code":"model_length","message":"The model stopped before completing an answer (model_length).","attempts":1,"synthetic_message":true,"elapsed_ms":500}}"#;
+    l10n::with(Lang::En, || {
+        let mut d = start_turn(120);
+        emit(&mut d, ctx_json);
+        d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::stopped(
+            StopReason::ApiError,
+            1,
+            0,
+        ))));
+        let err = d
+            .state
+            .transcript
+            .cells()
+            .iter()
+            .rev()
+            .find(|c| c.kind == CellKind::Error)
+            .expect("context window english error cell");
+        assert!(
+            !err.text.contains("Could not reach the model service"),
+            "{err:?}"
+        );
+        assert!(!err.text.contains("DNS lookup failed"), "{err:?}");
+    });
+    l10n::with(Lang::ZhCn, || {
+        let mut d = start_turn(120);
+        emit(&mut d, ctx_json);
+        d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::stopped(
+            StopReason::ApiError,
+            1,
+            0,
+        ))));
+        let err = d
+            .state
+            .transcript
+            .cells()
+            .iter()
+            .rev()
+            .find(|c| c.kind == CellKind::Error)
+            .expect("context window chinese error cell");
+        assert!(!err.text.contains("无法连接模型服务"), "{err:?}");
+        assert!(!err.text.contains("DNS 查询失败"), "{err:?}");
+    });
+}

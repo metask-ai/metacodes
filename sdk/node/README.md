@@ -836,6 +836,13 @@ other option come from the new `session()` call, not from the saved session. An
 id with no saved session for `workspace` throws with `code` `INVALID_ARGUMENT`,
 and one that is open anywhere, in this process or another, with
 `LOGICAL_SESSION_CONFLICT`. `readMessages()` also reads a session that is open.
+`runtime.resolveSessionId({ cwd, query })` resolves a saved session by exact
+24-character id, title, `display_label`, `[<source>]` qualifier or
+`latest: true`; when resolution fails it throws `AgentCoreError` with
+`error.refusal` and `error.candidates` (the matching session entries with
+`session_id`, `display_label`, `source`, `match_reason`, `title`,
+`last_modified_ns`, `writer_product` and `creator_product` on
+`ambiguous_session`, or `[]` on `no_matching_session`).
 The requests and results are those of the `transcript` table in
 [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md#saved-sessions).
 

@@ -50,8 +50,9 @@ pub const Error = error{
     MissingOnMirror,
     TooLarge,
     DigestMismatch,
-    /// The host could not be reached, or TLS failed (`Report.curl_exit`).
+    /// The host could not be reached (`Report.curl_exit`).
     ConnectFailed,
+    TlsCertificateFailed,
     /// The transfer stalled or broke off (`Report.curl_exit`).
     TransferFailed,
 };
@@ -116,9 +117,8 @@ pub const Fetcher = struct {
 
     fn latestManifest(self: *const Fetcher, arena: std.mem.Allocator, base: []const u8, probe: bool, report: *Report) !LatestManifest {
         const url = try std.fmt.allocPrint(arena, "{s}/latest.txt", .{base});
-        var quiet = self.*;
-        quiet.echo_errors = self.echo_errors and !probe;
-        const bytes = quiet.getSmall(arena, url, max_sums_bytes, report) catch |err| switch (err) {
+        const echo_mode: EchoErrors = if (!self.echo_errors) .none else if (probe) .non_probe_fallback else .all;
+        const bytes = self.getSmallWithEcho(arena, url, max_sums_bytes, echo_mode, report) catch |err| switch (err) {
             error.HttpStatus, error.TooLarge, error.MissingOnMirror => return if (probe) error.NoLatestManifest else err,
             else => |e| return e,
         };
@@ -133,16 +133,25 @@ pub const Fetcher = struct {
     pub fn latestTag(self: *const Fetcher, arena: std.mem.Allocator, base: []const u8, report: *Report) ![]const u8 {
         const url = try std.fmt.allocPrint(arena, "{s}/latest", .{base});
         var argv = try self.baseArgs(arena);
-        try argv.appendSlice(arena, &.{ "-sS", "-L", "-I", "-o", null_device, "-w", "%{url_effective}", url });
-        const out = try captureCurl(arena, argv.items, url, 4096, self.echo_errors, report);
-        return tagFromLocation(std.mem.trim(u8, out, " \r\n")) orelse error.NoLatestTag;
+        try argv.appendSlice(arena, &.{ "-sS", "-L", "-I", "-o", null_device, "-w", "%{http_code}\n%{url_effective}", url });
+        const out = try captureCurl(arena, argv.items, url, 4096, if (self.echo_errors) .all else .none, .http_status_head, report);
+        const trimmed = std.mem.trim(u8, out, " \r\n");
+        const effective = if (std.mem.indexOfScalar(u8, trimmed, '\n')) |nl|
+            std.mem.trim(u8, trimmed[nl + 1 ..], " \r\n")
+        else
+            trimmed;
+        return tagFromLocation(effective) orelse error.NoLatestTag;
     }
 
     /// A small document (SHA256SUMS), whole.
     pub fn getSmall(self: *const Fetcher, arena: std.mem.Allocator, url: []const u8, limit: u64, report: *Report) ![]const u8 {
+        return self.getSmallWithEcho(arena, url, limit, if (self.echo_errors) .all else .none, report);
+    }
+
+    fn getSmallWithEcho(self: *const Fetcher, arena: std.mem.Allocator, url: []const u8, limit: u64, echo_mode: EchoErrors, report: *Report) ![]const u8 {
         var argv = try self.baseArgs(arena);
         try argv.appendSlice(arena, &.{ "-sS", "-L", "--max-filesize", try std.fmt.allocPrint(arena, "{d}", .{limit}), url });
-        const out = try captureCurl(arena, argv.items, url, limit + 1, self.echo_errors, report);
+        const out = try captureCurl(arena, argv.items, url, limit + 1, echo_mode, .non_empty_stdout, report);
         if (out.len > limit) return error.TooLarge;
         if (looksLikePage(out)) return error.MissingOnMirror;
         return out;
@@ -154,10 +163,25 @@ pub const Fetcher = struct {
         report.* = .{ .url = url };
         var argv = try self.baseArgs(arena);
         try argv.appendSlice(arena, &.{ if (self.progress) "--progress-bar" else "-sS", "-L", "--max-filesize", try std.fmt.allocPrint(arena, "{d}", .{limit}), "-o", dest, url });
-        const code = platform.process.runInherit(try zArgv(arena, argv.items), true) catch return error.CurlUnavailable;
+        if (self.progress) {
+            const code = platform.process.runInherit(try zArgv(arena, argv.items), true) catch return error.CurlUnavailable;
+            if (code != 0) {
+                std.Io.Dir.cwd().deleteFile(io, dest) catch {};
+                return curlError(code, report);
+            }
+        } else {
+            _ = try captureCurl(
+                arena,
+                argv.items,
+                url,
+                4096,
+                if (self.echo_errors) .all else .none,
+                .{ .non_empty_file = .{ .io = io, .path = dest } },
+                report,
+            );
+        }
         errdefer std.Io.Dir.cwd().deleteFile(io, dest) catch {};
-        if (code != 0) return curlError(code, report);
-        const size = (try std.Io.Dir.cwd().statFile(io, dest, .{})).size;
+        const size = (std.Io.Dir.cwd().statFile(io, dest, .{}) catch return error.TransferFailed).size;
         if (size > limit) return error.TooLarge;
         const actual = try file_digest.fileSha256(io, dest);
         if (!std.mem.eql(u8, &actual, expected_hex)) {
@@ -187,17 +211,71 @@ pub const Fetcher = struct {
     }
 };
 
+const EchoErrors = enum { none, non_probe_fallback, all };
+
+const ContentCheck = union(enum) {
+    non_empty_stdout,
+    http_status_head,
+    non_empty_file: struct { io: std.Io, path: []const u8 },
+};
+
+fn contentObtained(check: ContentCheck, stdout: []const u8) bool {
+    return switch (check) {
+        .non_empty_stdout => stdout.len > 0,
+        .http_status_head => {
+            const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
+            const first_line = if (std.mem.indexOfScalar(u8, trimmed, '\n')) |nl|
+                std.mem.trim(u8, trimmed[0..nl], " \t\r")
+            else
+                return trimmed.len > 0;
+            const status = std.fmt.parseInt(u16, first_line, 10) catch return false;
+            return status >= 200 and status < 400;
+        },
+        .non_empty_file => |f| if (std.Io.Dir.cwd().statFile(f.io, f.path, .{})) |st| st.size > 0 else |_| false,
+    };
+}
+
+fn curlStderrFailureCode(stderr: []const u8) i32 {
+    var recovered: i32 = 0;
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (!std.mem.startsWith(u8, line, "curl: (")) continue;
+        const rest = line["curl: (".len..];
+        const close = std.mem.indexOfScalar(u8, rest, ')') orelse continue;
+        const parsed = std.fmt.parseInt(i32, rest[0..close], 10) catch continue;
+        if (parsed > 0) recovered = parsed;
+    }
+    return recovered;
+}
+
+fn resolveCurlExitCode(exit_code: i32, has_content: bool, stderr: []const u8) i32 {
+    if (exit_code != 0) return exit_code;
+    if (has_content) return 0;
+    return curlStderrFailureCode(stderr);
+}
+
 /// Run curl for its stdout; its stderr (the error message under `-sS`) is
 /// passed on.
-fn captureCurl(arena: std.mem.Allocator, argv: []const []const u8, url: []const u8, max_bytes: u64, echo_errors: bool, report: *Report) ![]const u8 {
+fn captureCurl(arena: std.mem.Allocator, argv: []const []const u8, url: []const u8, max_bytes: u64, echo_mode: EchoErrors, content_check: ContentCheck, report: *Report) ![]const u8 {
     report.* = .{ .url = url };
     const captured = platform.process.capture(try zArgv(arena, argv), arena, .{
         .max_bytes = @intCast(max_bytes),
         .inherit_env = true,
         .timeout_ms = 10 * 60_000,
     }) catch return error.CurlUnavailable;
-    if (echo_errors and captured.stderr.len > 0) std.debug.print("{s}", .{captured.stderr});
-    if (captured.exit_code != 0) return curlError(captured.exit_code, report);
+    const has_content = contentObtained(content_check, captured.stdout);
+    const code = resolveCurlExitCode(captured.exit_code, has_content, captured.stderr);
+    const err_opt: ?Error = if (code != 0) curlError(code, report) else null;
+    const should_echo = if (err_opt == null)
+        false
+    else switch (echo_mode) {
+        .none => false,
+        .all => true,
+        .non_probe_fallback => if (err_opt) |e| (e != error.HttpStatus and e != error.TooLarge) else false,
+    };
+    if (should_echo and captured.stderr.len > 0) std.debug.print("{s}", .{captured.stderr});
+    if (err_opt) |e| return e;
     return captured.stdout;
 }
 
@@ -209,8 +287,8 @@ fn curlError(code: i32, report: *Report) Error {
         63 => error.TooLarge,
         // URL malformed, unsupported protocol (refused by --proto-redir)
         1, 3 => error.InvalidUrl,
-        // resolve, connect, proxy, TLS and certificate failures
-        5, 6, 7, 35, 51, 53, 54, 58, 59, 60, 77, 83, 90, 91, 97 => error.ConnectFailed,
+        51, 58, 60, 77, 83, 90, 91 => error.TlsCertificateFailed,
+        5, 6, 7, 35, 53, 54, 59, 97 => error.ConnectFailed,
         else => error.TransferFailed,
     };
 }
@@ -501,11 +579,20 @@ test "curl exit codes map to what the update reports" {
     try testing.expectEqual(Error.HttpStatus, curlError(22, &report));
     try testing.expectEqual(@as(i32, 22), report.curl_exit);
     try testing.expectEqual(Error.ConnectFailed, curlError(6, &report));
-    try testing.expectEqual(Error.ConnectFailed, curlError(60, &report));
+    try testing.expectEqual(Error.TlsCertificateFailed, curlError(60, &report));
+    try testing.expectEqual(Error.TlsCertificateFailed, curlError(51, &report));
     try testing.expectEqual(Error.TooLarge, curlError(63, &report));
     try testing.expectEqual(Error.InvalidUrl, curlError(1, &report));
     try testing.expectEqual(Error.TransferFailed, curlError(28, &report));
     try testing.expectEqual(Error.TransferFailed, curlError(56, &report));
+    try testing.expectEqual(@as(i32, 0), resolveCurlExitCode(0, true, "curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused\n"));
+    try testing.expectEqual(@as(i32, 0), resolveCurlExitCode(0, true, "curl: (22) The requested URL returned error: 503\n"));
+    try testing.expectEqual(@as(i32, 60), resolveCurlExitCode(0, false, "curl: (60) SSL certificate problem: certificate has expired\n"));
+    try testing.expectEqual(@as(i32, 22), resolveCurlExitCode(0, false, "curl: (22) The requested URL returned error: 404\n"));
+    try testing.expectEqual(@as(i32, 0), resolveCurlExitCode(0, false, ""));
+    try testing.expectEqual(@as(i32, 7), resolveCurlExitCode(7, false, ""));
+    try testing.expect(contentObtained(.http_status_head, "200\nhttps://example.com/tag/v1.0.0\n"));
+    try testing.expect(!contentObtained(.http_status_head, "000\nhttps://example.com/latest\n"));
 }
 
 test "parseLatestManifest reads CloudBase's latest.txt and its download root" {

@@ -1,0 +1,1 @@
+- Clarify DNS, refused port, unreachable endpoint, post-connect drop, malformed URL, TLS handshake/certificate, HTTP proxy, and `metacodes update` certificate verification errors across CLI and TUI while preserving outage duration and redacting credentials and proxy URLs.

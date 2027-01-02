@@ -1933,13 +1933,26 @@ const API_ERROR_NOTICE_BUF_LEN = 1280;
 pub fn formatApiErrorNotice(buf: []u8, detail: @import("metacodes-internal").api.model_error.Detail) ?[]const u8 {
     const show = switch (detail.category) {
         .stream_interrupted, .connection, .unexpected_html => true,
-        .timeout => detail.http_status == null,
+        .timeout, .invalid_request => detail.http_status == null,
         else => false,
     };
     if (!show) return null;
     const view = detail.view();
     const attempt_word = if (view.attempts == 1) "attempt" else "attempts";
     const msg = if (view.message.len > 0) view.message else "The model request failed without further detail.";
+    if (view.elapsed_ms >= 1000) {
+        var dur_buf: [32]u8 = undefined;
+        const dur = formatShortDuration(&dur_buf, view.elapsed_ms);
+        return std.fmt.bufPrint(
+            buf,
+            "error: stopped (api_error, {s}, {d} {s}, {s}): {s}",
+            .{ @tagName(view.category), view.attempts, attempt_word, dur, msg },
+        ) catch std.fmt.bufPrint(
+            buf,
+            "error: stopped (api_error, {s}, {d} {s}, {s})",
+            .{ @tagName(view.category), view.attempts, attempt_word, dur },
+        ) catch null;
+    }
     return std.fmt.bufPrint(
         buf,
         "error: stopped (api_error, {s}, {d} {s}): {s}",
@@ -2009,6 +2022,61 @@ test "formatApiErrorNotice renders readable cause and attempt count for stream d
         "error: stopped (api_error, unexpected_html, 2 attempts): Received an HTML web page instead of a model response. Check whether Wi-Fi sign-in is required or a proxy intercepted the connection.",
         html_notice,
     );
+}
+
+test "formatApiErrorNotice emits pre-send invalid_request URL diagnostics and suppresses HTTP status responses" {
+    const model_error = @import("metacodes-internal").api.model_error;
+    var buf: [API_ERROR_NOTICE_BUF_LEN]u8 = undefined;
+
+    var capture = model_error.Capture{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
+
+    model_error.noteAttempt();
+    model_error.noteTransportFailureWithCode(
+        .invalid_request,
+        .not_retryable,
+        "invalid_endpoint_url",
+        "The model endpoint URL format is invalid; check --base-url or your endpoint configuration and use a complete http:// or https:// address.",
+    );
+    var detail: model_error.Detail = .{};
+    capture.finish(&detail);
+    const url_notice = formatApiErrorNotice(&buf, detail) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        "error: stopped (api_error, invalid_request, 1 attempt): The model endpoint URL format is invalid; check --base-url or your endpoint configuration and use a complete http:// or https:// address.",
+        url_notice,
+    );
+
+    model_error.noteResponseHead(400, "req_400", null, "");
+    model_error.noteHttpFailure(400, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad param\"}}");
+    capture.finish(&detail);
+    try std.testing.expect(formatApiErrorNotice(&buf, detail) == null);
+
+    model_error.noteTransportFailureWithCode(
+        .connection,
+        .retryable,
+        "dns_lookup_failed",
+        "Could not resolve the model endpoint domain name (DNS lookup failed); check your network connection, DNS settings, or endpoint URL.",
+    );
+    capture.finish(&detail);
+    detail.attempts = 53;
+    detail.elapsed_ms = 600_000;
+    try std.testing.expectEqualStrings(
+        "error: stopped (api_error, connection, 53 attempts, 10m): Could not resolve the model endpoint domain name (DNS lookup failed); check your network connection, DNS settings, or endpoint URL.",
+        formatApiErrorNotice(&buf, detail).?,
+    );
+
+    model_error.clearFailure();
+    model_error.noteRequestError(error.AccessDenied);
+    capture.finish(&detail);
+    const blocked_notice = formatApiErrorNotice(&buf, detail) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, blocked_notice, "firewall") != null);
+    try std.testing.expect(std.mem.indexOf(u8, blocked_notice, "AccessDenied") == null);
+
+    model_error.clearFailure();
+    model_error.noteStreamError("{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"Input exceeds the context limit (150000 tokens).\"}}");
+    capture.finish(&detail);
+    try std.testing.expect(formatApiErrorNotice(&buf, detail) == null);
 }
 
 const AbortReason = @import("metacodes-internal").util.abort.Reason;

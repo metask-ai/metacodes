@@ -62,11 +62,12 @@ test "ending metacodes ends a long-running kernel subcommand" {
     const log_fd = pfs.open(log_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
     try testing.expect(log_fd >= 0);
 
-    const child = try pprocess.spawnPipesWith(
+    var child = try pprocess.spawnPipesWith(
         &.{ paths.cli.ptr, "--state-dir", state.ptr, "sealed", "serve", "--skills", skills.ptr, "--listen", "0", null },
         .{ .inherit_env = true, .stderr_fd = log_fd },
     );
     pfs.close(log_fd);
+    defer child.terminate();
     defer child.closeStdout();
     defer child.closeStdin();
 

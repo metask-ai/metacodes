@@ -1068,3 +1068,421 @@ test "L2 metacodes -p warns once on stderr for an unsupported proxy without cred
         try testing.expect(std.mem.indexOf(u8, unused_out.stderr, "Unsupported") == null);
     }
 }
+
+fn closedLoopbackPort() !u16 {
+    const net = @import("platform").net;
+    const listener = try net.listenLoopback(0, 1);
+    const port = listener.port;
+    net.closeSocket(listener.sock);
+    return port;
+}
+
+const ExpiredTlsFixture = struct {
+    child: std.process.Child,
+    port: u16,
+
+    fn start(a: std.mem.Allocator, dir: []const u8) !ExpiredTlsFixture {
+        const script =
+            "import os, ssl, socket, subprocess, sys\n" ++
+            "d = sys.argv[1]\n" ++
+            "with open(f'{d}/ca.cnf', 'w') as f:\n" ++
+            "    f.write('[ca]\\ndefault_ca=CA_default\\n[CA_default]\\ndir=' + d + '\\ndatabase=' + d + '/index.txt\\nnew_certs_dir=' + d + '\\nserial=' + d + '/serial\\ndefault_md=sha256\\npolicy=p\\nx509_extensions=v3\\n[p]\\ncommonName=supplied\\n[v3]\\nsubjectAltName=IP:127.0.0.1\\n')\n" ++
+            "open(f'{d}/index.txt', 'w').close()\n" ++
+            "open(f'{d}/serial', 'w').write('01\\n')\n" ++
+            "subprocess.run(['/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', f'{d}/ca.key', '-out', f'{d}/ca.pem', '-days', '365', '-subj', '/CN=TestCA'], check=True, stderr=subprocess.DEVNULL)\n" ++
+            "subprocess.run(['/usr/bin/openssl', 'req', '-newkey', 'rsa:2048', '-nodes', '-keyout', f'{d}/srv.key', '-out', f'{d}/srv.csr', '-subj', '/CN=127.0.0.1'], check=True, stderr=subprocess.DEVNULL)\n" ++
+            "subprocess.run(['/usr/bin/openssl', 'ca', '-batch', '-config', f'{d}/ca.cnf', '-cert', f'{d}/ca.pem', '-keyfile', f'{d}/ca.key', '-in', f'{d}/srv.csr', '-out', f'{d}/srv.pem', '-startdate', '200101000000Z', '-enddate', '200102000000Z'], check=True, stderr=subprocess.DEVNULL)\n" ++
+            "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n" ++
+            "ctx.load_cert_chain(f'{d}/srv.pem', f'{d}/srv.key')\n" ++
+            "ls = socket.socket()\n" ++
+            "ls.bind(('127.0.0.1', 0))\n" ++
+            "ls.listen(16)\n" ++
+            "sys.stdout.write(str(ls.getsockname()[1]) + '\\n')\n" ++
+            "sys.stdout.flush()\n" ++
+            "while True:\n" ++
+            "    try:\n" ++
+            "        c, _ = ls.accept()\n" ++
+            "    except OSError:\n" ++
+            "        break\n" ++
+            "    try:\n" ++
+            "        s = ctx.wrap_socket(c, server_side=True)\n" ++
+            "        s.recv(1024)\n" ++
+            "        s.close()\n" ++
+            "    except Exception:\n" ++
+            "        c.close()\n";
+        var child = try std.process.spawn(testing.io, .{
+            .argv = &.{ "/usr/bin/python3", "-c", script, dir },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        errdefer child.kill(testing.io);
+        var buf: [64]u8 = undefined;
+        var reader = child.stdout.?.reader(testing.io, &buf);
+        const line = (try reader.interface.takeDelimiter('\n')) orelse return error.TlsFixtureNoPort;
+        _ = a;
+        const port = try std.fmt.parseInt(u16, std.mem.trim(u8, line, " \r\n"), 10);
+        return .{ .child = child, .port = port };
+    }
+
+    fn stop(self: *ExpiredTlsFixture) void {
+        self.child.kill(testing.io);
+    }
+};
+
+fn runCustomCli(
+    case: *Case,
+    extra_env: []const []const u8,
+    cli_args: []const []const u8,
+) !Run {
+    const a = case.arena_state.allocator();
+    case.runs += 1;
+    const state_name = try std.fmt.allocPrint(a, "diag-state{d}", .{case.runs});
+    const work_name = try std.fmt.allocPrint(a, "diag-work{d}", .{case.runs});
+    try case.tmp.dir.createDirPath(testing.io, state_name);
+    try case.tmp.dir.createDirPath(testing.io, work_name);
+    const state = try std.fs.path.join(a, &.{ case.root, state_name });
+    const work = try std.fs.path.join(a, &.{ case.root, work_name });
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    const base_env = [_][]const u8{
+        "/usr/bin/env",
+        "-i",
+        try std.fmt.allocPrint(a, "HOME={s}", .{case.root}),
+        "PATH=/usr/bin:/bin",
+        "TZ=UTC",
+        "CLAUDE_CODE_MAX_RETRIES=1",
+        "METACODES_KG_AUTOSTART=0",
+        "METACODES_JEV_URL=off",
+        "METACODES_NO_PROBE=1",
+        "METACODES_NO_UPDATE_CHECK=1",
+        "TTY_SKIP_MODEL=1",
+    };
+    for (base_env) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+    for (extra_env) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+    const prefix_args = [_][]const u8{
+        case.cli,
+        "--state-dir",
+        state,
+        "--sessions-dir",
+        state,
+        "--api-key",
+        "sk-test-secret-key-999",
+        "--model",
+        "claude-sonnet-4-6",
+        "--no-lsp",
+    };
+    for (prefix_args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+    for (cli_args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+    try argv.append(a, null);
+    const out = try core.tools_common.spawnCaptureWithStderrTimed(
+        argv.items,
+        a,
+        null,
+        60_000,
+        null,
+        core.tools_common.MAX_SPAWN_CAPTURE_BYTES,
+        work,
+    );
+    return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
+}
+
+fn expectCleanApiErrorJson(a: std.mem.Allocator, stdout: []const u8) !void {
+    const trimmed = std.mem.trimEnd(u8, stdout, "\r\n");
+    try testing.expect(std.mem.indexOfScalar(u8, trimmed, '\n') == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, trimmed, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("result", (obj.get("type") orelse return error.MissingField).string);
+    try testing.expectEqualStrings("api_error", (obj.get("stop_reason") orelse return error.MissingField).string);
+    try testing.expectEqualStrings("", (obj.get("text") orelse return error.MissingField).string);
+    try testing.expectEqualStrings("none", (obj.get("text_kind") orelse return error.MissingField).string);
+}
+
+fn expectNoSecretsAnywhere(run_out: Run, secrets: []const []const u8) !void {
+    for (secrets) |needle| {
+        if (std.mem.indexOf(u8, run_out.stdout, needle) != null or std.mem.indexOf(u8, run_out.stderr, needle) != null) {
+            std.debug.print("unexpected secret '{s}' in output:\nstdout:\n{s}\nstderr:\n{s}\n", .{ needle, run_out.stdout, run_out.stderr });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+fn expectNoRawNamesInErrorLines(stderr: []const u8, raw_names: []const []const u8) !void {
+    var saw_error_line = false;
+    var it = std.mem.splitScalar(u8, stderr, '\n');
+    while (it.next()) |line| {
+        const trimmed = std.mem.trimEnd(u8, line, "\r");
+        if (!std.mem.startsWith(u8, trimmed, "error:")) continue;
+        saw_error_line = true;
+        for (raw_names) |needle| {
+            if (std.mem.indexOf(u8, trimmed, needle) != null) {
+                std.debug.print("unexpected raw name '{s}' in user error line:\n{s}\n", .{ needle, trimmed });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    if (!saw_error_line) {
+        std.debug.print("expected user-facing 'error:' line in stderr:\n{s}\n", .{stderr});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "L2 metacodes -p and -p --json report actionable DNS, port, URL, TLS certificate, and proxy errors while redacting secrets and proxy URLs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena_state.allocator();
+
+    const closed_port = try closedLoopbackPort();
+    const proxy_port = try closedLoopbackPort();
+    const proxy_port_str = try std.fmt.allocPrint(a, "{d}", .{proxy_port});
+    const closed_http_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/messages", .{closed_port});
+
+    try case.tmp.dir.createDirPath(testing.io, "tls-fixture");
+    const tls_dir = try std.fs.path.join(a, &.{ case.root, "tls-fixture" });
+    var tls_srv = try ExpiredTlsFixture.start(a, tls_dir);
+    defer tls_srv.stop();
+    const expired_https_url = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/v1/messages", .{tls_srv.port});
+
+    const secrets_banned = [_][]const u8{
+        "sk-test-secret-key-999",
+        "proxyuser",
+        "secretpass",
+    };
+    const raw_zig_banned = [_][]const u8{
+        "UnknownHostName",
+        "ConnectionRefused",
+        "MalformedEndpoint",
+        "CredentialInEndpoint",
+        "UnsupportedUriScheme",
+        "TlsInitializationFailed",
+        "InvalidProxyUrl",
+        "RequestFailed",
+    };
+
+    const dns_plain = try runCustomCli(&case, &.{}, &.{ "--provider", "anthropic", "--base-url", "https://nonexistent.invalid", "-p", "hi" });
+    try testing.expectEqual(@as(i32, 1), dns_plain.exit_code);
+    try expectNoSecretsAnywhere(dns_plain, &secrets_banned);
+    try expectNoRawNamesInErrorLines(dns_plain.stderr, &raw_zig_banned);
+    try testing.expect(std.mem.indexOf(u8, dns_plain.stderr, "error: stopped (api_error, connection, 1 attempt):") != null);
+    try testing.expect(std.mem.indexOf(u8, dns_plain.stderr, "DNS") != null);
+    {
+        const net_idx = std.mem.indexOf(u8, dns_plain.stderr, "network") orelse return error.TestUnexpectedResult;
+        const url_idx = std.mem.indexOf(u8, dns_plain.stderr, "endpoint URL") orelse return error.TestUnexpectedResult;
+        try testing.expect(net_idx < url_idx);
+    }
+    const dns_json = try runCustomCli(&case, &.{}, &.{ "--provider", "anthropic", "--base-url", "https://nonexistent.invalid", "-p", "hi", "--json" });
+    try testing.expectEqual(@as(i32, 1), dns_json.exit_code);
+    try expectNoSecretsAnywhere(dns_json, &secrets_banned);
+    try expectCleanApiErrorJson(a, dns_json.stdout);
+
+    const port_plain = try runCustomCli(&case, &.{}, &.{ "--base-url", closed_http_url, "-p", "hi" });
+    try testing.expectEqual(@as(i32, 1), port_plain.exit_code);
+    try expectNoSecretsAnywhere(port_plain, &secrets_banned);
+    try expectNoRawNamesInErrorLines(port_plain.stderr, &raw_zig_banned);
+    try testing.expect(std.mem.indexOf(u8, port_plain.stderr, "error: stopped (api_error, connection, 1 attempt):") != null);
+    try testing.expect(std.mem.indexOf(u8, port_plain.stderr, "refused") != null);
+    const port_json = try runCustomCli(&case, &.{}, &.{ "--base-url", closed_http_url, "-p", "hi", "--json" });
+    try testing.expectEqual(@as(i32, 1), port_json.exit_code);
+    try expectNoSecretsAnywhere(port_json, &secrets_banned);
+    try expectCleanApiErrorJson(a, port_json.stdout);
+
+    const bad_cli_url = try runCustomCli(&case, &.{}, &.{ "--provider", "anthropic", "--base-url", "not-a-url", "-p", "hi" });
+    try testing.expectEqual(@as(i32, 2), bad_cli_url.exit_code);
+    try expectNoSecretsAnywhere(bad_cli_url, &secrets_banned);
+    try expectNoRawNamesInErrorLines(bad_cli_url.stderr, &raw_zig_banned);
+    try testing.expect(std.mem.indexOf(u8, bad_cli_url.stderr, "--base-url") != null);
+
+    const cred_cli_url = try runCustomCli(&case, &.{}, &.{ "--provider", "anthropic", "--base-url", "https://proxyuser:secretpass@relay.example.com", "-p", "hi" });
+    try testing.expectEqual(@as(i32, 2), cred_cli_url.exit_code);
+    try expectNoSecretsAnywhere(cred_cli_url, &secrets_banned);
+    try expectNoRawNamesInErrorLines(cred_cli_url.stderr, &raw_zig_banned);
+
+    const bad_env_url_plain = try runCustomCli(&case, &.{"METACODES_BASE_URL=ftp://127.0.0.1:8080/v1/messages"}, &.{ "-p", "hi" });
+    try testing.expectEqual(@as(i32, 1), bad_env_url_plain.exit_code);
+    try expectNoSecretsAnywhere(bad_env_url_plain, &secrets_banned);
+    try expectNoRawNamesInErrorLines(bad_env_url_plain.stderr, &raw_zig_banned);
+    try testing.expect(std.mem.indexOf(u8, bad_env_url_plain.stderr, "error: stopped (api_error, invalid_request, 1 attempt):") != null);
+    try testing.expect(std.mem.indexOf(u8, bad_env_url_plain.stderr, "--base-url") != null);
+    const bad_env_url_json = try runCustomCli(&case, &.{"METACODES_BASE_URL=ftp://127.0.0.1:8080/v1/messages"}, &.{ "-p", "hi", "--json" });
+    try testing.expectEqual(@as(i32, 1), bad_env_url_json.exit_code);
+    try expectNoSecretsAnywhere(bad_env_url_json, &secrets_banned);
+    try expectCleanApiErrorJson(a, bad_env_url_json.stdout);
+
+    const tls_plain = try runCustomCli(&case, &.{}, &.{ "--base-url", expired_https_url, "-p", "hi" });
+    try testing.expectEqual(@as(i32, 1), tls_plain.exit_code);
+    try expectNoSecretsAnywhere(tls_plain, &secrets_banned);
+    try expectNoRawNamesInErrorLines(tls_plain.stderr, &raw_zig_banned);
+    {
+        const net_idx = std.mem.indexOf(u8, tls_plain.stderr, "network") orelse return error.TestUnexpectedResult;
+        const cert_idx = std.mem.indexOf(u8, tls_plain.stderr, "certificate") orelse return error.TestUnexpectedResult;
+        try testing.expect(net_idx < cert_idx);
+    }
+    const tls_json = try runCustomCli(&case, &.{}, &.{ "--base-url", expired_https_url, "-p", "hi", "--json" });
+    try testing.expectEqual(@as(i32, 1), tls_json.exit_code);
+    try expectNoSecretsAnywhere(tls_json, &secrets_banned);
+    try expectCleanApiErrorJson(a, tls_json.stdout);
+
+    {
+        const drop_script =
+            "import socket, sys\n" ++
+            "ls = socket.socket()\n" ++
+            "ls.bind(('127.0.0.1', 0))\n" ++
+            "ls.listen(8)\n" ++
+            "sys.stdout.write(str(ls.getsockname()[1]) + '\\n')\n" ++
+            "sys.stdout.flush()\n" ++
+            "while True:\n" ++
+            "    try:\n" ++
+            "        c, _ = ls.accept()\n" ++
+            "        c.recv(2048)\n" ++
+            "        c.close()\n" ++
+            "    except Exception:\n" ++
+            "        break\n";
+        var drop_srv = try std.process.spawn(testing.io, .{
+            .argv = &.{ "/usr/bin/python3", "-c", drop_script },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        defer drop_srv.kill(testing.io);
+        var pbuf: [64]u8 = undefined;
+        var preader = drop_srv.stdout.?.reader(testing.io, &pbuf);
+        const pline = (try preader.interface.takeDelimiter('\n')) orelse return error.TestUnexpectedResult;
+        const drop_port = try std.fmt.parseInt(u16, std.mem.trim(u8, pline, " \r\n"), 10);
+
+        const tls_drop_url = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/v1/messages", .{drop_port});
+        const tls_drop_plain = try runCustomCli(&case, &.{}, &.{ "--base-url", tls_drop_url, "-p", "hi" });
+        try testing.expectEqual(@as(i32, 1), tls_drop_plain.exit_code);
+        try expectNoSecretsAnywhere(tls_drop_plain, &secrets_banned);
+        try expectNoRawNamesInErrorLines(tls_drop_plain.stderr, &raw_zig_banned);
+        try testing.expect(std.mem.indexOf(u8, tls_drop_plain.stderr, "encrypted connection disconnected") != null);
+        try testing.expect(std.mem.indexOf(u8, tls_drop_plain.stderr, "expired") == null);
+        try testing.expect(std.mem.indexOf(u8, tls_drop_plain.stderr, "system clock") == null);
+
+        const http_drop_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/messages", .{drop_port});
+        const http_drop_plain = try runCustomCli(&case, &.{}, &.{ "--base-url", http_drop_url, "-p", "hi" });
+        try testing.expectEqual(@as(i32, 1), http_drop_plain.exit_code);
+        try expectNoSecretsAnywhere(http_drop_plain, &secrets_banned);
+        try expectNoRawNamesInErrorLines(http_drop_plain.stderr, &raw_zig_banned);
+        try testing.expect(std.mem.indexOf(u8, http_drop_plain.stderr, "interrupted after connecting") != null);
+        try testing.expect(std.mem.indexOf(u8, http_drop_plain.stderr, "Could not connect") == null);
+    }
+
+    const proxy_env = try std.fmt.allocPrint(a, "HTTPS_PROXY=http://proxyuser:secretpass@127.0.0.1:{d}", .{proxy_port});
+    const proxy_plain = try runCustomCli(&case, &.{proxy_env}, &.{ "--base-url", "https://example.invalid/v1/messages", "-p", "hi" });
+    try testing.expectEqual(@as(i32, 1), proxy_plain.exit_code);
+    try expectNoSecretsAnywhere(proxy_plain, &secrets_banned);
+    try expectNoSecretsAnywhere(proxy_plain, &.{proxy_port_str});
+    try expectNoRawNamesInErrorLines(proxy_plain.stderr, &raw_zig_banned);
+    try testing.expect(std.mem.indexOf(u8, proxy_plain.stderr, "HTTPS_PROXY") != null);
+    const proxy_json = try runCustomCli(&case, &.{proxy_env}, &.{ "--base-url", "https://example.invalid/v1/messages", "-p", "hi", "--json" });
+    try testing.expectEqual(@as(i32, 1), proxy_json.exit_code);
+    try expectNoSecretsAnywhere(proxy_json, &secrets_banned);
+    try expectNoSecretsAnywhere(proxy_json, &.{proxy_port_str});
+    try expectCleanApiErrorJson(a, proxy_json.stdout);
+
+    const bad_proxy_plain = try runCustomCli(&case, &.{"HTTPS_PROXY=http://proxyuser:secretpass@127.0.0.1:99999"}, &.{ "--base-url", "https://example.invalid/v1/messages", "-p", "hi" });
+    try testing.expectEqual(@as(i32, 1), bad_proxy_plain.exit_code);
+    try expectNoSecretsAnywhere(bad_proxy_plain, &secrets_banned);
+    try expectNoSecretsAnywhere(bad_proxy_plain, &.{"99999"});
+    try expectNoRawNamesInErrorLines(bad_proxy_plain.stderr, &raw_zig_banned);
+    try testing.expect(std.mem.indexOf(u8, bad_proxy_plain.stderr, "HTTPS_PROXY") != null);
+}
+
+test "L2 metacodes -p preserves mid-reply ContextWindowExceeded compaction and never shadows it with transport classification" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena_state.allocator();
+
+    const resp_ok_big =
+        ("data: {\"type\":\"response.output_text.delta\",\"delta\":\"" ++ ("B" ** 2_500) ++ "\"}\n\n") ** 4 ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_big\",\"usage\":{\"input_tokens\":40,\"output_tokens\":2500}}}\n\n";
+    const resp_mid_err =
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"half \"}\n\n" ++
+        "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Input exceeds the context limit (85000 tokens).\"}}}\n\n";
+    const resp_summary =
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"COMPACTED_SUMMARY\"}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_sum\",\"usage\":{\"input_tokens\":40,\"output_tokens\":6}}}\n\n";
+    const resp_recovered =
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered final reply\"}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_rec\",\"usage\":{\"input_tokens\":40,\"output_tokens\":6}}}\n\n";
+
+    {
+        var unrec_srv = try harness.MockServer.startCassette(&.{resp_mid_err}, 0);
+        defer unrec_srv.stop();
+        const unrec_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{unrec_srv.port});
+        const unrec_out = try runCustomCli(&case, &.{}, &.{ "--provider", "openai", "--base-url", unrec_url, "--model", "gpt-6.1-sol", "-p", "hi" });
+        try testing.expectEqual(@as(i32, 1), unrec_out.exit_code);
+        try testing.expect(std.mem.indexOf(u8, unrec_out.stderr, "api_error, connection") == null);
+        try testing.expect(std.mem.indexOf(u8, unrec_out.stderr, "api_error, invalid_request") == null);
+        try testing.expect(std.mem.indexOf(u8, unrec_out.stderr, "interrupted after connecting") == null);
+        try testing.expect(std.mem.indexOf(u8, unrec_out.stderr, "Could not reach the model endpoint") == null);
+    }
+
+    {
+        var rec_srv = try harness.MockServer.startCassette(&.{ resp_ok_big, resp_ok_big, resp_ok_big, resp_ok_big, resp_ok_big, resp_mid_err, resp_summary, resp_recovered }, 0);
+        defer rec_srv.stop();
+        const rec_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{rec_srv.port});
+        const state_dir = try std.fs.path.join(a, &.{ case.root, "ctx-rec-state" });
+        const work_dir = try std.fs.path.join(a, &.{ case.root, "ctx-rec-work" });
+        try case.tmp.dir.createDirPath(testing.io, "ctx-rec-state");
+        try case.tmp.dir.createDirPath(testing.io, "ctx-rec-work");
+
+        const runTurn = struct {
+            fn call(alloc: std.mem.Allocator, cli: []const u8, root: []const u8, state: []const u8, work: []const u8, url: []const u8, cont: bool, prompt: []const u8) !Run {
+                var argv: std.ArrayList(?[*:0]const u8) = .empty;
+                const env_args = [_][]const u8{
+                    "/usr/bin/env",
+                    "-i",
+                    try std.fmt.allocPrint(alloc, "HOME={s}", .{root}),
+                    "PATH=/usr/bin:/bin",
+                    "TZ=UTC",
+                    "CLAUDE_CODE_MAX_RETRIES=1",
+                    "METACODES_KG_AUTOSTART=0",
+                    "METACODES_JEV_URL=off",
+                    "METACODES_NO_PROBE=1",
+                    "METACODES_NO_UPDATE_CHECK=1",
+                    "TTY_SKIP_MODEL=1",
+                    cli,
+                    "--state-dir",
+                    state,
+                    "--sessions-dir",
+                    state,
+                    "--provider",
+                    "openai",
+                    "--base-url",
+                    url,
+                    "--api-key",
+                    "sk-test-openai-local",
+                    "--model",
+                    "gpt-6.1-sol",
+                    "--no-lsp",
+                };
+                for (env_args) |arg| try argv.append(alloc, (try alloc.dupeZ(u8, arg)).ptr);
+                if (cont) try argv.append(alloc, (try alloc.dupeZ(u8, "--resume")).ptr);
+                try argv.append(alloc, (try alloc.dupeZ(u8, "-p")).ptr);
+                try argv.append(alloc, (try alloc.dupeZ(u8, prompt)).ptr);
+                try argv.append(alloc, null);
+                const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, alloc, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, work);
+                return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
+            }
+        }.call;
+
+        var step_idx: usize = 0;
+        while (step_idx < 5) : (step_idx += 1) {
+            const prompt = try std.fmt.allocPrint(a, "step {d}", .{step_idx + 1});
+            const t = try runTurn(a, case.cli, case.root, state_dir, work_dir, rec_url, step_idx > 0, prompt);
+            errdefer std.debug.print("step {d} exit={d}\nstderr:\n{s}\n", .{ step_idx + 1, t.exit_code, t.stderr });
+            try testing.expectEqual(@as(i32, 0), t.exit_code);
+        }
+        const final_turn = try runTurn(a, case.cli, case.root, state_dir, work_dir, rec_url, true, "finish now");
+        errdefer std.debug.print("final exit={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ final_turn.exit_code, final_turn.stdout, final_turn.stderr });
+        try testing.expectEqual(@as(i32, 0), final_turn.exit_code);
+        try testing.expectEqual(@as(usize, 8), rec_srv.requestCount());
+        try testing.expect(std.mem.indexOf(u8, final_turn.stdout, "recovered final reply") != null);
+        try testing.expect(std.mem.indexOf(u8, final_turn.stderr, "api_error") == null);
+    }
+}

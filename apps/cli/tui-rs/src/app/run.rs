@@ -754,6 +754,11 @@ pub fn prepare_state<K: Kernel>(
                 .transcript
                 .push(crate::transcript::CellKind::ResultWarn, &text);
         }
+        if let Some(text) = super::startup::models_toml_legacy_notice(root) {
+            state
+                .transcript
+                .push(crate::transcript::CellKind::ResultWarn, &text);
+        }
     }
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);

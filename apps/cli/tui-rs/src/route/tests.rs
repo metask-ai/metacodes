@@ -2364,3 +2364,104 @@ fn stored_policy_channel_only_takes_single_channel() {
         None
     );
 }
+
+#[test]
+fn metask_api_base_url_alone_emits_one_notice_without_leaking_url_or_key_and_keeps_destination() {
+    let secret_key = "sk-metask-secret-987654";
+    let secret_url = "https://private-relay.example.invalid/custom/v1?token=leak-me";
+    let baseline = Case::new().env("METASK_API_KEY", secret_key).chosen();
+    let with_env = Case::new()
+        .env("METASK_API_KEY", secret_key)
+        .env("METASK_API_BASE_URL", secret_url)
+        .chosen();
+
+    assert_eq!(bound(&with_env), bound(&baseline));
+    let matching: Vec<&String> = with_env
+        .notices
+        .iter()
+        .filter(|n| n.contains("METASK_API_BASE_URL"))
+        .collect();
+    assert_eq!(matching.len(), 1, "notices: {:?}", with_env.notices);
+    let notice = matching[0];
+    assert!(notice.contains("--base-url"), "{notice}");
+    assert!(notice.contains("METACODES_BASE_URL"), "{notice}");
+    for forbidden in [
+        secret_key,
+        secret_url,
+        "private-relay.example.invalid",
+        "/custom/v1",
+        "leak-me",
+    ] {
+        assert!(!notice.contains(forbidden), "leaked {forbidden}: {notice}");
+    }
+
+    let with_base_env = Case::new()
+        .env("METASK_API_KEY", secret_key)
+        .env("METASK_API_BASE_URL", secret_url)
+        .env("METACODES_BASE_URL", "https://explicit.example/v1")
+        .chosen();
+    assert!(
+        !with_base_env
+            .notices
+            .iter()
+            .any(|n| n.contains("METASK_API_BASE_URL")),
+        "unexpected notice: {:?}",
+        with_base_env.notices
+    );
+
+    let mut with_base_flag = Case::new()
+        .env("METASK_API_KEY", secret_key)
+        .env("METASK_API_BASE_URL", secret_url);
+    with_base_flag.flags.base_url = Some("https://explicit.example/v1".into());
+    let with_base_flag = with_base_flag.chosen();
+    assert!(
+        !with_base_flag
+            .notices
+            .iter()
+            .any(|n| n.contains("METASK_API_BASE_URL")),
+        "unexpected notice: {:?}",
+        with_base_flag.notices
+    );
+}
+
+#[test]
+fn metask_api_base_url_notice_is_shown_only_once_across_restarts_in_same_state_root() {
+    let shared = Case::new()
+        .env("METASK_API_KEY", "sk-metask-secret-111")
+        .env(
+            "METASK_API_BASE_URL",
+            "https://private-relay.example.invalid/v1",
+        );
+    let first = shared.chosen();
+    assert_eq!(
+        first
+            .notices
+            .iter()
+            .filter(|n| n.contains("METASK_API_BASE_URL"))
+            .count(),
+        1
+    );
+    let second = shared.chosen();
+    assert!(
+        !second
+            .notices
+            .iter()
+            .any(|n| n.contains("METASK_API_BASE_URL")),
+        "repeated notice on second start: {:?}",
+        second.notices
+    );
+
+    let zh = crate::l10n::with(crate::l10n::Lang::ZhCn, || {
+        Case::new()
+            .env("METASK_API_KEY", "sk-metask-secret-222")
+            .env("METASK_API_BASE_URL", "https://zh-relay.example.invalid/v1")
+            .chosen()
+    });
+    assert!(
+        zh.notices
+            .iter()
+            .any(|n| n.contains("METASK_API_BASE_URL") && n.contains("不会改变请求和密钥发给谁")),
+        "missing Chinese notice: {:?}",
+        zh.notices
+    );
+}

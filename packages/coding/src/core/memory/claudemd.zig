@@ -100,7 +100,9 @@ fn ancestorDirs(allocator: std.mem.Allocator, cwd: []const u8) ![][]u8 {
     }
     var cur: []const u8 = cwd;
     while (true) {
-        try list.append(allocator, try allocator.dupe(u8, cur));
+        const duped = try allocator.dupe(u8, cur);
+        errdefer allocator.free(duped);
+        try list.append(allocator, duped);
         const parent = std.fs.path.dirname(cur) orelse break;
         if (std.mem.eql(u8, parent, cur)) break; // 到根
         cur = parent;
@@ -364,4 +366,66 @@ test "load: local higher priority than project" {
     const local = std.mem.indexOf(u8, out, "LOCAL-PRIORITY-MARK").?;
     try testing.expect(proj < local); // local 放后面 = 优先级高
     try testing.expect(std.mem.indexOf(u8, out, "not checked into git):") != null);
+}
+
+test "ancestorDirs and load free every allocation on OutOfMemory" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmpAbsPath(a, &tmp);
+    defer a.free(base);
+
+    const leaf = try std.fs.path.join(a, &.{
+        base, "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12",
+    });
+    defer a.free(leaf);
+
+    {
+        var failing_first_append = testing.FailingAllocator.init(a, .{
+            .fail_index = 1,
+            .resize_fail_index = 0,
+        });
+        try testing.expectError(error.OutOfMemory, ancestorDirs(failing_first_append.allocator(), leaf));
+        try testing.expectEqual(@as(usize, 1), failing_first_append.allocations);
+        try testing.expectEqual(@as(usize, 1), failing_first_append.deallocations);
+    }
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(a, .{
+            .fail_index = fail_index,
+            .resize_fail_index = 0,
+        });
+        const fa = failing.allocator();
+        if (ancestorDirs(fa, leaf)) |dirs| {
+            defer {
+                for (dirs) |d| fa.free(d);
+                fa.free(dirs);
+            }
+            try testing.expect(!failing.has_induced_failure);
+            try testing.expect(dirs.len > 12);
+            try testing.expectEqualStrings(leaf, dirs[dirs.len - 1]);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try testing.expect(fail_index > 12);
+
+    try writeFileAt(base, "CLAUDE.md", "OOM-PROJECT-RULES");
+    var load_fail_index: usize = 0;
+    while (true) : (load_fail_index += 1) {
+        var failing = testing.FailingAllocator.init(a, .{
+            .fail_index = load_fail_index,
+            .resize_fail_index = 0,
+        });
+        const fa = failing.allocator();
+        if (load(fa, .{ .cwd = base, .home = base, .state_root = base })) |out| {
+            fa.free(out);
+            if (!failing.has_induced_failure) break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try testing.expect(load_fail_index > 5);
 }

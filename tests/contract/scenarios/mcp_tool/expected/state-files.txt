@@ -2,7 +2,6 @@ config.json
 logs/
 logs/mcp/
 logs/mcp/mock.log
-models.toml
 projects/
 projects/<HEX16>/
 projects/<HEX16>/<HEX24>/

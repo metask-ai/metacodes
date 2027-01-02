@@ -657,12 +657,92 @@ test "L2 runner -p: a prompt that alone does not fit the model's window fails be
     try std.testing.expect(std.mem.indexOf(u8, out.stderr, "error: The message is about ") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.stderr, "K tokens; this model takes at most ") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.stderr, "It was not sent and is not part of the conversation.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.stderr, "extends = \"builtin\"") != null);
     try std.testing.expectEqual(@as(usize, 0), server.requestCount());
     try std.testing.expectError(error.NoTranscript, transcriptContaining(&scratch, "OVERSIZE-MARK"));
 
     const small = try scratch.run(&.{}, &.{ "--state-dir", scratch.state, "--api-key", "sk-window", "--base-url", url, "--model", "window-model", "-p", "say hi" });
     try std.testing.expectEqual(@as(i32, 0), small.exit_code);
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, small.stderr, "extends = \"builtin\"") == null);
+}
+
+test "L2 runner -p: fresh install does not write models.toml and extends = builtin suppresses legacy notice" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    var server = try harness.MockServer.startCassette(&.{ QUICK_REPLY, QUICK_REPLY }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+
+    const fresh = try scratch.run(&.{}, &.{ "--state-dir", scratch.state, "--api-key", "sk-window", "--base-url", url, "--model", "claude-opus-4-8", "-p", "say hi" });
+    try std.testing.expectEqual(@as(i32, 0), fresh.exit_code);
+    try std.testing.expectError(error.FileNotFound, scratch.tmp.dir.access(io, "state/models.toml", .{}));
+    try std.testing.expectError(error.FileNotFound, scratch.tmp.dir.access(io, "state/.metacodes-models-toml-notice-seen", .{}));
+    try std.testing.expectError(error.FileNotFound, scratch.tmp.dir.access(io, "state/.metacodes-metask-base-url-notice-seen", .{}));
+    try std.testing.expect(std.mem.indexOf(u8, fresh.stderr, "extends = \"builtin\"") == null);
+
+    const custom = "extends = \"builtin\"\n[models]\n\"override-model\" = 50000\n";
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "state/models.toml", .data = custom });
+    const with_extends = try scratch.run(&.{}, &.{ "--state-dir", scratch.state, "--api-key", "sk-window", "--base-url", url, "--model", "override-model", "-p", "say hi" });
+    try std.testing.expectEqual(@as(i32, 0), with_extends.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, with_extends.stderr, "extends = \"builtin\"") == null);
+    const after = try scratch.tmp.dir.readFileAlloc(io, "state/models.toml", a, .limited(4096));
+    try std.testing.expectEqualStrings(custom, after);
+}
+
+test "L2 runner: METASK_API_BASE_URL alone warns once without leaking URL or key and never redirects requests" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    const secret_url = "https://private-relay.example.invalid/custom/v1?token=leak-token";
+    const secret_key = "sk-metask-secret-654321";
+
+    const alone = try scratch.run(
+        &.{
+            "METASK_API_BASE_URL=" ++ secret_url,
+            "METASK_API_KEY=" ++ secret_key,
+        },
+        &.{ "--state-dir", scratch.state, "--model", "claude-opus-4-8", "--dump-prompt" },
+    );
+    try std.testing.expectEqual(@as(i32, 0), alone.exit_code);
+    const first = std.mem.indexOf(u8, alone.stderr, "METASK_API_BASE_URL") orelse return error.TestExpectedNotice;
+    try std.testing.expect(std.mem.indexOfPos(u8, alone.stderr, first + 1, "METASK_API_BASE_URL") == null);
+    try std.testing.expect(std.mem.indexOf(u8, alone.stderr, "--base-url") != null);
+    try std.testing.expect(std.mem.indexOf(u8, alone.stderr, "METACODES_BASE_URL") != null);
+    for ([_][]const u8{ secret_key, secret_url, "private-relay.example.invalid", "/custom/v1", "leak-token" }) |forbidden| {
+        try std.testing.expect(std.mem.indexOf(u8, alone.stderr, forbidden) == null);
+    }
+
+    const second = try scratch.run(
+        &.{
+            "METASK_API_BASE_URL=" ++ secret_url,
+            "METASK_API_KEY=" ++ secret_key,
+        },
+        &.{ "--state-dir", scratch.state, "--model", "claude-opus-4-8", "--dump-prompt" },
+    );
+    try std.testing.expectEqual(@as(i32, 0), second.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, second.stderr, "METASK_API_BASE_URL") == null);
+
+    var server = try harness.MockServer.startCassette(&.{QUICK_REPLY}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    const routed = try scratch.run(
+        &.{
+            "METASK_API_BASE_URL=" ++ secret_url,
+            "METASK_API_KEY=" ++ secret_key,
+        },
+        &.{ "--state-dir", scratch.state, "--base-url", url, "--model", "claude-opus-4-8", "-p", "say hi" },
+    );
+    try std.testing.expectEqual(@as(i32, 0), routed.exit_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, routed.stderr, "METASK_API_BASE_URL") == null);
+    const req = server.requestAt(0) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, req.raw, secret_key) != null);
 }
 
 fn transcriptContaining(scratch: *Scratch, needle: []const u8) ![]const u8 {

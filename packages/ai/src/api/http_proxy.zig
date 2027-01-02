@@ -107,6 +107,7 @@ const TunnelIo = struct {
     authorization: ?[]const u8,
     rejected_status: ?u16 = null,
     established: bool = false,
+    tls_disconnected: bool = false,
 
     fn io(self: *TunnelIo) std.Io {
         return .{
@@ -160,6 +161,34 @@ const TunnelIo = struct {
         }
         self.established = true;
         return stream.socket;
+    }
+
+    fn netRead(
+        userdata: ?*anyopaque,
+        src: std.Io.net.Socket.Handle,
+        data: [][]u8,
+    ) std.Io.net.Stream.Reader.Error!usize {
+        const self = fromUserdata(userdata);
+        const n = self.inner_io.vtable.netRead(self.inner_io.userdata, src, data) catch |err| {
+            if (self.established) self.tls_disconnected = true;
+            return err;
+        };
+        if (self.established and n == 0) self.tls_disconnected = true;
+        return n;
+    }
+
+    fn netWrite(
+        userdata: ?*anyopaque,
+        dest: std.Io.net.Socket.Handle,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+    ) std.Io.net.Stream.Writer.Error!usize {
+        const self = fromUserdata(userdata);
+        return self.inner_io.vtable.netWrite(self.inner_io.userdata, dest, header, data, splat) catch |err| {
+            if (self.established) self.tls_disconnected = true;
+            return err;
+        };
     }
 };
 
@@ -265,6 +294,10 @@ const tunnel_vtable: std.Io.VTable = blk: {
             @field(table, field.name) = TunnelIo.netLookup;
         } else if (std.mem.eql(u8, field.name, "netConnectIp")) {
             @field(table, field.name) = TunnelIo.netConnectIp;
+        } else if (std.mem.eql(u8, field.name, "netRead")) {
+            @field(table, field.name) = TunnelIo.netRead;
+        } else if (std.mem.eql(u8, field.name, "netWrite")) {
+            @field(table, field.name) = TunnelIo.netWrite;
         } else {
             const Fn = @typeInfo(field.type).pointer.child;
             @field(table, field.name) = buildForwardFn(field.name, Fn);

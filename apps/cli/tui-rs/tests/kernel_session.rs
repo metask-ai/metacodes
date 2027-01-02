@@ -797,3 +797,268 @@ fn feedback_stages_the_saved_session_with_its_secrets_masked() {
         );
     });
 }
+
+#[test]
+fn connection_dns_url_tls_and_proxy_failures_emit_structured_codes_and_redact_secrets() {
+    if kernel_support::skip_below_kernel_version(
+        (0, 24, 1),
+        "structured connection, URL, TLS, and proxy error codes",
+    ) {
+        return;
+    }
+    kernel_support::run_on_big_stack(|| {
+        struct EnvRestore {
+            vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        }
+        impl EnvRestore {
+            fn set(pairs: &[(&'static str, Option<&str>)]) -> Self {
+                let mut vars = Vec::new();
+                for (k, v) in pairs {
+                    vars.push((*k, std::env::var_os(k)));
+                    match v {
+                        Some(val) => unsafe { std::env::set_var(k, val) },
+                        None => unsafe { std::env::remove_var(k) },
+                    }
+                }
+                Self { vars }
+            }
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (k, v) in self.vars.drain(..) {
+                    match v {
+                        Some(val) => unsafe { std::env::set_var(k, val) },
+                        None => unsafe { std::env::remove_var(k) },
+                    }
+                }
+            }
+        }
+
+        let run_expecting_error = |base_url: String| {
+            let sandbox = kernel_support::sandbox();
+            let (sink, mut inbox) = kernel_support::channel_sink();
+            let mut cfg = metacodes_tui::kernel::real::RealConfig::new(
+                sandbox.state.clone(),
+                sandbox.workspace.clone(),
+                base_url,
+                "mock-model".into(),
+            );
+            cfg.api_key = metacodes_tui::route::Secret::new("sk-test-secret-key-999");
+            let mut kernel = RealKernel::start(cfg, sink).expect("start kernel");
+            kernel.run_input("hello").expect("run");
+            let _ = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+            let events = inbox.drain();
+            events
+                .iter()
+                .find_map(|m| match m {
+                    KernelMsg::Event(metacodes_tui::kernel::CoreEvent::ModelError(err)) => {
+                        Some(err.clone())
+                    }
+                    _ => None,
+                })
+                .expect("expected ModelError event")
+        };
+
+        let _retry_guard = EnvRestore::set(&[
+            ("CLAUDE_CODE_MAX_RETRIES", Some("1")),
+            ("HTTPS_PROXY", None),
+            ("https_proxy", None),
+            ("HTTP_PROXY", None),
+            ("http_proxy", None),
+            ("ALL_PROXY", None),
+            ("all_proxy", None),
+        ]);
+
+        let dns_err = run_expecting_error("https://nonexistent.invalid/v1/messages".into());
+        assert_eq!(
+            dns_err.code.as_deref(),
+            Some("dns_lookup_failed"),
+            "{dns_err:?}"
+        );
+        assert!(
+            !dns_err.message.contains("UnknownHostName")
+                && !dns_err.message.contains("sk-test-secret-key-999")
+        );
+
+        let closed_url = format!("{}/v1/messages", kernel_support::closed_loopback_origin());
+        let port_err = run_expecting_error(closed_url);
+        assert_eq!(
+            port_err.code.as_deref(),
+            Some(if cfg!(windows) {
+                "endpoint_unreachable"
+            } else {
+                "connection_refused"
+            }),
+            "{port_err:?}"
+        );
+        assert!(
+            !port_err.message.contains("ConnectionRefused")
+                && !port_err.message.contains("sk-test-secret-key-999")
+        );
+
+        for bad_url in ["not-a-url", "ftp://127.0.0.1:8080/v1/messages"] {
+            let url_err = run_expecting_error(bad_url.into());
+            assert_eq!(
+                url_err.category, "invalid_request",
+                "{bad_url}: {url_err:?}"
+            );
+            assert_eq!(
+                url_err.code.as_deref(),
+                Some("invalid_endpoint_url"),
+                "{bad_url}: {url_err:?}"
+            );
+            assert!(
+                !url_err.message.contains("InvalidUrl")
+                    && !url_err.message.contains("UnsupportedUriScheme")
+                    && !url_err.message.contains("RequestFailed")
+                    && !url_err.message.contains("sk-test-secret-key-999"),
+                "{bad_url}: {url_err:?}"
+            );
+        }
+
+        #[cfg(not(windows))]
+        {
+            use std::io::BufRead;
+            use std::process::{Command, Stdio};
+            let cert_dir = tempfile::tempdir().expect("cert tempdir");
+            let script = concat!(
+                "import ssl, socket, subprocess, sys\n",
+                "d = sys.argv[1]\n",
+                "subprocess.run(['/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', f'{d}/srv.key', '-out', f'{d}/srv.pem', '-days', '1', '-subj', '/CN=wrong.invalid'], check=True, stderr=subprocess.DEVNULL)\n",
+                "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n",
+                "ctx.load_cert_chain(f'{d}/srv.pem', f'{d}/srv.key')\n",
+                "ls = socket.socket()\n",
+                "ls.bind(('127.0.0.1', 0))\n",
+                "ls.listen(8)\n",
+                "sys.stdout.write(str(ls.getsockname()[1]) + '\\n')\n",
+                "sys.stdout.flush()\n",
+                "while True:\n",
+                "    try:\n",
+                "        c, _ = ls.accept()\n",
+                "    except OSError:\n",
+                "        break\n",
+                "    try:\n",
+                "        s = ctx.wrap_socket(c, server_side=True)\n",
+                "        s.recv(1024)\n",
+                "        s.close()\n",
+                "    except Exception:\n",
+                "        c.close()\n",
+            );
+            let mut child = Command::new("/usr/bin/python3")
+                .args(["-c", script, &cert_dir.path().display().to_string()])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn python tls server");
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .expect("read tls port");
+            let port: u16 = line.trim().parse().expect("parse tls port");
+            let tls_err = run_expecting_error(format!("https://127.0.0.1:{port}/v1/messages"));
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(
+                tls_err.code.as_deref(),
+                Some("tls_handshake_failed"),
+                "{tls_err:?}"
+            );
+            assert!(
+                !tls_err.message.contains("TlsInitializationFailed")
+                    && !tls_err.message.contains("sk-test-secret-key-999")
+            );
+            assert!(
+                tls_err.message.find("network").expect("network")
+                    < tls_err.message.find("certificate").expect("certificate"),
+                "{tls_err:?}"
+            );
+        }
+
+        {
+            use std::io::Read;
+            use std::net::TcpListener;
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls drop");
+            let drop_port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf);
+                }
+            });
+            let drop_err =
+                run_expecting_error(format!("https://127.0.0.1:{drop_port}/v1/messages"));
+            let _ = handle.join();
+            assert_eq!(
+                drop_err.code.as_deref(),
+                Some("tls_handshake_dropped"),
+                "{drop_err:?}"
+            );
+            assert!(
+                drop_err
+                    .message
+                    .contains("encrypted connection disconnected"),
+                "{drop_err:?}"
+            );
+            assert!(
+                !drop_err.message.contains("expired") && !drop_err.message.contains("system clock"),
+                "{drop_err:?}"
+            );
+        }
+
+        {
+            use std::io::Read;
+            use std::net::TcpListener;
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind http drop");
+            let http_port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf);
+                }
+            });
+            let http_drop_err =
+                run_expecting_error(format!("http://127.0.0.1:{http_port}/v1/messages"));
+            let _ = handle.join();
+            assert_eq!(
+                http_drop_err.code.as_deref(),
+                Some("connection_interrupted"),
+                "{http_drop_err:?}"
+            );
+            assert!(
+                http_drop_err
+                    .message
+                    .contains("interrupted after connecting"),
+                "{http_drop_err:?}"
+            );
+            assert!(
+                !http_drop_err.message.contains("Could not connect"),
+                "{http_drop_err:?}"
+            );
+        }
+
+        let dead_proxy = kernel_support::closed_loopback_origin();
+        let proxy_port = dead_proxy.rsplit(':').next().unwrap().to_string();
+        let proxy_val = format!("http://proxyuser:secretpass@127.0.0.1:{proxy_port}");
+        {
+            let _proxy_guard = EnvRestore::set(&[("HTTPS_PROXY", Some(&proxy_val))]);
+            let proxy_err = run_expecting_error("https://example.invalid/v1/messages".into());
+            assert_eq!(
+                proxy_err.code.as_deref(),
+                Some("proxy_unreachable"),
+                "{proxy_err:?}"
+            );
+            assert!(proxy_err.message.contains("HTTPS_PROXY"), "{proxy_err:?}");
+            for secret in [
+                "sk-test-secret-key-999",
+                "proxyuser",
+                "secretpass",
+                &proxy_port,
+            ] {
+                assert!(
+                    !proxy_err.message.contains(secret),
+                    "leaked {secret} in {proxy_err:?}"
+                );
+            }
+        }
+    });
+}

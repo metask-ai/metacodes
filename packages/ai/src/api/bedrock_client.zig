@@ -42,6 +42,7 @@ const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
 const json_mod = @import("../json.zig");
 const util_json = @import("metacodes-base").util.json;
+const tool_args_wire = @import("tool_args_wire.zig");
 const api_stream = @import("stream.zig");
 const provider_mod = @import("provider.zig");
 const client_mod = @import("../client.zig");
@@ -690,7 +691,7 @@ fn serializeContent(
             try util_json.serializeString(tu.name, out, allocator);
             try out.appendSlice(allocator, ",\"input\":");
             const input = std.mem.trim(u8, tu.input, " \t\r\n");
-            try out.appendSlice(allocator, if (input.len == 0) "{}" else input);
+            try out.appendSlice(allocator, if (input.len == 0) "{}" else tool_args_wire.sanitizeObject(input));
             try out.appendSlice(allocator, "}},");
         },
         .tool_result => |tr| {
@@ -1564,4 +1565,64 @@ test "BedrockStream: multi-chunk signature stays on the first block before the n
     try testing.expectEqual(@as(usize, 2), items.len);
     try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
     try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"second\",\"signature\":\"SIG-2\"}}}", items[1][REASONING_ITEM_PREFIX.len..]);
+}
+
+test "Converse body replaces over-deep tool_use arguments deterministically while preserving pairing" {
+    const a = testing.allocator;
+    const jd = @import("metacodes-base").util.json_depth;
+    const expected_omitted = "{\"_omitted\":\"Original tool arguments were omitted because they exceeded the maximum JSON nesting depth (100 levels).\"}";
+    for ([_]usize{ jd.max_depth, 300 }) |inner_levels| {
+        const deep = try jd.nested(a, "{\"x\":", inner_levels, "}");
+        defer a.free(deep);
+        const messages = [_]types.ApiMessage{
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+            .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .tool_use = .{ .id = "tu_deep", .name = "Glob", .input = deep } }} },
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .tool_result = .{ .tool_use_id = "tu_deep", .content = "ArgumentsTooDeep", .is_error = true } }} },
+        };
+        var report_1 = json_mod.SerializationReport{};
+        defer report_1.deinit(a);
+        const body_1 = try serializeConverseRequest(a, testRequest("us.anthropic.claude-sonnet-4-6", &messages, null, .{}), &report_1);
+        defer a.free(body_1);
+        var report_2 = json_mod.SerializationReport{};
+        defer report_2.deinit(a);
+        const body_2 = try serializeConverseRequest(a, testRequest("us.anthropic.claude-sonnet-4-6", &messages, null, .{}), &report_2);
+        defer a.free(body_2);
+        try testing.expectEqualStrings(body_1, body_2);
+        try testing.expect(!jd.exceeds(body_1, jd.max_depth));
+        try testing.expect(std.mem.indexOf(u8, body_1, "[[[[[") == null);
+        try testing.expect(std.mem.indexOf(u8, body_1, "{\"toolUse\":{\"toolUseId\":\"tu_deep\",\"name\":\"Glob\",\"input\":" ++ expected_omitted ++ "}}") != null);
+        try testing.expect(std.mem.indexOf(u8, body_1, "{\"toolResult\":{\"toolUseId\":\"tu_deep\",\"content\":[{\"text\":\"ArgumentsTooDeep\"}],\"status\":\"error\"}}") != null);
+    }
+}
+
+test "Converse body prompt-cache zero-byte-drift for normal, string-bracket and at-limit tool arguments" {
+    const a = testing.allocator;
+    const jd = @import("metacodes-base").util.json_depth;
+    const at_limit = try jd.nested(a, "{\"x\":", jd.max_depth - 1, "}");
+    defer a.free(at_limit);
+    const brackets_in_str = "{\"note\":\"" ++ ("[" ** 300) ++ "\"}";
+    const cases = [_][]const u8{
+        "{}",
+        "{\"command\":\"echo hi\",\"env\":{\"A\":\"1\",\"LIST\":[1,2,{\"ok\":true}]}}",
+        brackets_in_str,
+        at_limit,
+    };
+    for (cases) |input| {
+        const messages = [_]types.ApiMessage{
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+            .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .tool_use = .{ .id = "tu_1", .name = "Bash", .input = input } }} },
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .tool_result = .{ .tool_use_id = "tu_1", .content = "ok" } }} },
+        };
+        var report = json_mod.SerializationReport{};
+        defer report.deinit(a);
+        const body = try serializeConverseRequest(a, testRequest("us.anthropic.claude-sonnet-4-6", &messages, null, .{}), &report);
+        defer a.free(body);
+        const expected = try std.mem.concat(a, u8, &.{
+            "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"hi\"}]},{\"role\":\"assistant\",\"content\":[{\"toolUse\":{\"toolUseId\":\"tu_1\",\"name\":\"Bash\",\"input\":",
+            input,
+            "}}]},{\"role\":\"user\",\"content\":[{\"toolResult\":{\"toolUseId\":\"tu_1\",\"content\":[{\"text\":\"ok\"}]}},{\"cachePoint\":{\"type\":\"default\"}}]}],\"system\":[{\"text\":\"be brief\"},{\"cachePoint\":{\"type\":\"default\"}}],\"inferenceConfig\":{\"maxTokens\":32000}}",
+        });
+        defer a.free(expected);
+        try testing.expectEqualStrings(expected, body);
+    }
 }

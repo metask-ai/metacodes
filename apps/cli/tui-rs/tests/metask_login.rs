@@ -1468,3 +1468,234 @@ fn metask_model_unchosen_prompts_guide_model_not_login() {
         );
     }
 }
+
+#[test]
+fn reauth_preselects_current_model_and_switches_only_after_confirm() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models_path = dir.path().join("models.toml");
+    let config_path = dir.path().join("config.json");
+    let models_before = "[models]\n\"switch-1\" = 128000\n";
+    let config_before = "{\"keep\":true}\n";
+    std::fs::write(&models_path, models_before).expect("write models.toml");
+    std::fs::write(&config_path, config_before).expect("write config.json");
+
+    let mut d = driver(true);
+    d.state.state_root = Some(dir.path().to_path_buf());
+    d.state.metask_sign_in = true;
+    d.state.info.model = "switch-1".into();
+    d.state.effort = Some("high".into());
+
+    send(&mut d, "/login --reauth");
+    if stage(&d) == Some(Stage::ChooseWay) {
+        key(&mut d, KeyCode::Char('1'));
+    }
+    assert_eq!(stage(&d), Some(Stage::SigningIn));
+    assert!(d.kernel.rebinds.is_empty());
+
+    poll(
+        &mut d,
+        &format!(
+            r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"new@example.com",{MODELS}}}"#
+        ),
+    );
+    assert_eq!(stage(&d), Some(Stage::ChooseModel));
+    assert!(d.kernel.rebinds.is_empty());
+    assert!(calls(&d, Slot::LoginComplete).is_empty());
+    assert_eq!(
+        d.state
+            .metask_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.chosen_model())
+            .map(|m| m.id.as_str()),
+        Some("switch-1")
+    );
+    let rows = screen(&d);
+    has(&rows, ">* switch-1");
+    has(&rows, "this session and future default");
+    assert_eq!(
+        std::fs::read_to_string(&models_path).unwrap(),
+        models_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        config_before
+    );
+
+    let mut cancelled = driver(true);
+    cancelled.state.state_root = Some(dir.path().to_path_buf());
+    cancelled.state.metask_sign_in = true;
+    cancelled.state.info.model = "switch-1".into();
+    send(&mut cancelled, "/login --reauth");
+    if stage(&cancelled) == Some(Stage::ChooseWay) {
+        key(&mut cancelled, KeyCode::Char('1'));
+    }
+    poll(
+        &mut cancelled,
+        &format!(
+            r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"new@example.com",{MODELS}}}"#
+        ),
+    );
+    assert_eq!(stage(&cancelled), Some(Stage::ChooseModel));
+    key(&mut cancelled, KeyCode::Esc);
+    assert!(cancelled.state.metask_dialog.is_none());
+    assert!(cancelled.kernel.rebinds.is_empty());
+    assert!(calls(&cancelled, Slot::LoginComplete).is_empty());
+    assert_eq!(cancelled.state.info.model, "switch-1");
+
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"replaced":"revoked","default_forgotten":false}"#.into()),
+    );
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(
+        calls(&d, Slot::LoginComplete),
+        vec![
+            r#"{"action":"store","effort":"high","model":"switch-1"}"#.to_string(),
+            r#"{"action":"finish"}"#.to_string(),
+        ]
+    );
+    assert_eq!(
+        d.kernel.rebinds,
+        vec![(
+            "metask".to_string(),
+            Some("switch-1".to_string()),
+            Some("high".to_string()),
+        )]
+    );
+    assert!(calls(&d, Slot::ProviderSetDefault).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&models_path).unwrap(),
+        models_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        config_before
+    );
+}
+
+#[test]
+fn reauth_when_current_model_is_unavailable_explains_why_and_waits_for_confirmation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models_path = dir.path().join("models.toml");
+    let config_path = dir.path().join("config.json");
+    let models_before = "[models]\n\"claude-opus-4-8\" = 1000000\n";
+    let config_before = "{\"keep\":true}\n";
+    std::fs::write(&models_path, models_before).expect("write models.toml");
+    std::fs::write(&config_path, config_before).expect("write config.json");
+
+    let mut d = driver(true);
+    d.state.state_root = Some(dir.path().to_path_buf());
+    d.state.metask_sign_in = true;
+    d.state.info.model = "claude-opus-4-8".into();
+
+    send(&mut d, "/login --reauth");
+    if stage(&d) == Some(Stage::ChooseWay) {
+        key(&mut d, KeyCode::Char('1'));
+    }
+    assert_eq!(stage(&d), Some(Stage::SigningIn));
+
+    poll(
+        &mut d,
+        &format!(
+            r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"new@example.com",{MODELS}}}"#
+        ),
+    );
+    assert_eq!(stage(&d), Some(Stage::ChooseModel));
+    assert!(d.kernel.rebinds.is_empty());
+    assert!(calls(&d, Slot::LoginComplete).is_empty());
+    let rows = screen(&d);
+    has(&rows, "claude-opus-4-8");
+    has(&rows, "unavailable on this account");
+    has(&rows, "this session and future default");
+    assert_eq!(
+        std::fs::read_to_string(&models_path).unwrap(),
+        models_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        config_before
+    );
+
+    key(&mut d, KeyCode::Down);
+    assert!(d.kernel.rebinds.is_empty());
+    assert!(calls(&d, Slot::LoginComplete).is_empty());
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"replaced":"revoked","default_forgotten":false}"#.into()),
+    );
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(
+        calls(&d, Slot::LoginComplete),
+        vec![
+            r#"{"action":"store","effort":null,"model":"switch-1"}"#.to_string(),
+            r#"{"action":"finish"}"#.to_string(),
+        ]
+    );
+    assert_eq!(
+        d.kernel.rebinds,
+        vec![("metask".to_string(), Some("switch-1".to_string()), None)]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&models_path).unwrap(),
+        models_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        config_before
+    );
+}
+
+#[test]
+fn reauth_notices_render_in_chinese_l10n_for_preselected_unavailable_and_unbound_cases() {
+    metacodes_tui::l10n::with(metacodes_tui::l10n::Lang::ZhCn, || {
+        let mut preselected = driver(true);
+        preselected.state.metask_sign_in = true;
+        preselected.state.info.model = "switch-1".into();
+        send(&mut preselected, "/login --reauth");
+        if stage(&preselected) == Some(Stage::ChooseWay) {
+            key(&mut preselected, KeyCode::Char('1'));
+        }
+        poll(
+            &mut preselected,
+            &format!(
+                r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"new@example.com",{MODELS}}}"#
+            ),
+        );
+        let rows = screen(&preselected);
+        has(&rows, "已先选中原来的模型 switch-1");
+        has(&rows, "本次会话和以后默认");
+
+        let mut unavailable = driver(true);
+        unavailable.state.metask_sign_in = true;
+        unavailable.state.info.model = "claude-opus-4-8".into();
+        send(&mut unavailable, "/login --reauth");
+        if stage(&unavailable) == Some(Stage::ChooseWay) {
+            key(&mut unavailable, KeyCode::Char('1'));
+        }
+        poll(
+            &mut unavailable,
+            &format!(
+                r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"new@example.com",{MODELS}}}"#
+            ),
+        );
+        let rows = screen(&unavailable);
+        has(&rows, "新账号用不了原来的模型 claude-opus-4-8");
+        has(&rows, "本次会话和以后默认");
+
+        let mut unbound = driver(true);
+        unbound.state.info.model.clear();
+        send(&mut unbound, "/login --reauth");
+        if stage(&unbound) == Some(Stage::ChooseWay) {
+            key(&mut unbound, KeyCode::Char('1'));
+        }
+        poll(
+            &mut unbound,
+            &format!(
+                r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"new@example.com",{MODELS}}}"#
+            ),
+        );
+        let rows = screen(&unbound);
+        has(&rows, "请选择一个模型");
+        has(&rows, "本次会话和以后默认");
+    });
+}

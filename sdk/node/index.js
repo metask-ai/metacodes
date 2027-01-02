@@ -446,12 +446,16 @@ class RunState {
 }
 
 class AgentCoreError extends Error {
-  constructor(operation, status, statusName, diagnostic) {
+  constructor(operation, status, statusName, diagnostic, refusal) {
     super(`${operation} failed: ${statusName}${diagnostic ? `: ${diagnostic}` : ''}`);
     this.name = 'AgentCoreError';
     this.code = statusName;
     this.status = status;
     this.diagnostic = diagnostic || '';
+    if (refusal !== undefined) this.refusal = refusal;
+    this.candidates = Array.isArray(refusal?.candidates)
+      ? refusal.candidates.filter((item) => item && typeof item === 'object' && !Array.isArray(item)).map((item) => ({ ...item }))
+      : [];
   }
 }
 
@@ -460,9 +464,7 @@ function coreCall(operation, fn, handle, ...args) {
   function fail(error) {
     const status = error.status ?? ({ BUSY: 3, INVALID_STATE: 6 })[error.code];
     if (!status) throw error;
-    const failure = new AgentCoreError(operation, status, error.code, error.diagnostic ?? error.message);
-    if (error.refusal) failure.refusal = error.refusal;
-    throw failure;
+    throw new AgentCoreError(operation, status, error.code, error.diagnostic ?? error.message, error.refusal);
   }
   try {
     const result = fn(handle, ...args);
@@ -857,7 +859,8 @@ class Runtime {
   }
 
   resolveSessionId(request) {
-    return JSON.parse(this._native.runtimeTranscriptResolveSessionId(this._handle, toJson(request, 'resolveSessionId request')));
+    return JSON.parse(coreCall('transcript.resolve_session_id', this._native.runtimeTranscriptResolveSessionId,
+      this._handle, toJson(request, 'resolveSessionId request')));
   }
 
   renameSession(request) {

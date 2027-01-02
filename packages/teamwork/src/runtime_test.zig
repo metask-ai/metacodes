@@ -2453,7 +2453,8 @@ test "teamwork manager L2: the controller's death kills the manager's whole proc
     defer fx.deinit();
     const pidfile = try std.fmt.allocPrintSentinel(fx.arena.allocator(), "{s}/manager.pid", .{fx.root.slice()}, 0);
     const argv = [_]?[*:0]const u8{ "/bin/sh", "-c", claude_code.lifeline_script, "teamwork-manager", "/bin/sh", "-c", "sleep 300 & echo $! > \"$0\"; wait", pidfile.ptr, null };
-    const child = try pprocess.spawnPipesWith(&argv, .{ .env = &.{"PATH=/usr/bin:/bin"}, .cwd = fx.root.slice() });
+    var child = try pprocess.spawnPipesWith(&argv, .{ .env = &.{"PATH=/usr/bin:/bin"}, .cwd = fx.root.slice() });
+    defer child.terminate();
     var pid: ?std.c.pid_t = null;
     var waited: u32 = 0;
     while (pid == null and waited < 500) : (waited += 1) {

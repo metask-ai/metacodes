@@ -2,6 +2,7 @@ const std = @import("std");
 const types = @import("../types.zig");
 const util_json = @import("metacodes-base").util.json;
 const dialect_mod = @import("dialect.zig");
+const tool_args_wire = @import("tool_args_wire.zig");
 
 pub const reasoning_item = struct {
     const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -569,7 +570,7 @@ fn writeToolUseBlock(tool_use: types.ToolUseBlock, buf: *std.ArrayList(u8), allo
     try buf.appendSlice(allocator, ",\"name\":");
     try util_json.serializeString(tool_use.name, buf, allocator);
     try buf.appendSlice(allocator, ",\"input\":");
-    try buf.appendSlice(allocator, tool_use.input);
+    try buf.appendSlice(allocator, tool_args_wire.sanitizeObject(tool_use.input));
     try buf.append(allocator, '}');
 }
 
@@ -602,6 +603,7 @@ fn appendSignedThinking(
             },
             .tool_use => |ref| {
                 const tool_use = nthToolUse(answer, placed.tool_uses) orelse return withdraw(buf, mark);
+                if (tool_args_wire.isOverDeep(tool_use.input)) return withdraw(buf, mark);
                 const digest = reasoning_item.toolUseDigest(tool_use.id, tool_use.name, tool_use.input);
                 if (!std.mem.eql(u8, ref.digest, &digest)) return withdraw(buf, mark);
                 try writeToolUseBlock(tool_use, buf, allocator);
@@ -1858,4 +1860,147 @@ test "serializeInputSchema synthesizes items for nested external arrays without 
         "{\"type\":\"object\",\"properties\":" ++ complete_raw ++ "}",
         complete_buf.items,
     );
+}
+
+test "serializeMessagesRequest replaces over-deep tool_use arguments deterministically while preserving pairing" {
+    const a = std.testing.allocator;
+    const jd = @import("metacodes-base").util.json_depth;
+    const expected_omitted = "{\"_omitted\":\"Original tool arguments were omitted because they exceeded the maximum JSON nesting depth (100 levels).\"}";
+    for ([_]usize{ jd.max_depth, 300 }) |inner_levels| {
+        const deep = try jd.nested(a, "{\"x\":", inner_levels, "}");
+        defer a.free(deep);
+        const msgs = [_]types.ApiMessage{
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+            .{ .role = .assistant, .content = &[_]types.ApiContent{
+                .{ .tool_use = .{ .id = "tu_deep", .name = "Bash", .input = deep } },
+                .{ .tool_use = .{ .id = "tu_ok", .name = "Read", .input = "{\"file_path\":\"a.zig\"}" } },
+            } },
+            .{ .role = .user, .content = &[_]types.ApiContent{
+                .{ .tool_result = .{ .tool_use_id = "tu_deep", .content = "ArgumentsTooDeep", .is_error = true } },
+                .{ .tool_result = .{ .tool_use_id = "tu_ok", .content = "ok" } },
+            } },
+        };
+        const body_1 = try serializeMessagesRequest(.{ .model = "claude-sonnet-4-6", .messages = &msgs }, a);
+        defer a.free(body_1);
+        const body_2 = try serializeMessagesRequest(.{ .model = "claude-sonnet-4-6", .messages = &msgs }, a);
+        defer a.free(body_2);
+        try std.testing.expectEqualStrings(body_1, body_2);
+        try std.testing.expect(!jd.exceeds(body_1, jd.max_depth));
+        try std.testing.expect(std.mem.indexOf(u8, body_1, "[[[[[") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body_1, "{\"type\":\"tool_use\",\"id\":\"tu_deep\",\"name\":\"Bash\",\"input\":" ++ expected_omitted ++ "}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body_1, "{\"type\":\"tool_use\",\"id\":\"tu_ok\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.zig\"}}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body_1, "{\"type\":\"tool_result\",\"tool_use_id\":\"tu_deep\",\"content\":\"ArgumentsTooDeep\",\"is_error\":true}") != null);
+    }
+}
+
+test "serializeMessagesRequest withdraws interleaved signed thinking blocks around an over-deep tool_use" {
+    const a = std.testing.allocator;
+    const jd = @import("metacodes-base").util.json_depth;
+    const expected_omitted = "{\"_omitted\":\"Original tool arguments were omitted because they exceeded the maximum JSON nesting depth (100 levels).\"}";
+    const model = "claude-sonnet-4-6";
+    const deep = try jd.nested(a, "{\"x\":", 300, "}");
+    defer a.free(deep);
+
+    var recorder = reasoning_item.AnthropicRecorder.init(a);
+    defer recorder.deinit();
+    try recorder.thinking("before tool", "sig-before");
+    try recorder.toolUse("tu_deep", "Bash", deep);
+    try recorder.thinking("after tool", "sig-after");
+    const item_json = (try recorder.finish(reasoning_item.digestParts(&.{"p"}))).?;
+    defer a.free(item_json);
+
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+        .{ .role = .assistant, .content = &[_]types.ApiContent{
+            .{ .reasoning_item = .{ .model = model, .json = item_json } },
+            .{ .thinking = "before tool" },
+            .{ .tool_use = .{ .id = "tu_deep", .name = "Bash", .input = deep } },
+            .{ .thinking = "after tool" },
+        } },
+        .{ .role = .user, .content = &[_]types.ApiContent{
+            .{ .tool_result = .{ .tool_use_id = "tu_deep", .content = "ArgumentsTooDeep", .is_error = true } },
+        } },
+    };
+    var report: SerializationReport = .{};
+    defer report.deinit(a);
+    const body = try serializeMessagesRequestWithDialectReport(
+        .{ .model = model, .messages = &msgs, .signed_thinking = .measured_in_full },
+        a,
+        dialect_mod.dialectFor(.anthropic, model),
+        &report,
+    );
+    defer a.free(body);
+
+    try std.testing.expect(!report.signed_thinking_sent);
+    try std.testing.expect(!jd.exceeds(body, jd.max_depth));
+    try std.testing.expect(std.mem.indexOf(u8, body, "sig-before") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "sig-after") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"type\":\"thinking\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"tool_use\",\"id\":\"tu_deep\",\"name\":\"Bash\",\"input\":" ++ expected_omitted ++ "}") != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    parsed.deinit();
+}
+
+test "serializeMessagesRequest prompt-cache zero-byte-drift for normal, string-bracket and at-limit tool arguments" {
+    const a = std.testing.allocator;
+    const jd = @import("metacodes-base").util.json_depth;
+    const at_limit = try jd.nested(a, "{\"x\":", jd.max_depth - 1, "}");
+    defer a.free(at_limit);
+    const brackets_in_str = "{\"note\":\"" ++ ("[" ** 300) ++ "\"}";
+    const cases = [_][]const u8{
+        "{}",
+        "{\"command\":\"echo hi\",\"env\":{\"A\":\"1\",\"LIST\":[1,2,{\"ok\":true}]}}",
+        brackets_in_str,
+        at_limit,
+    };
+    for (cases) |input| {
+        const msgs = [_]types.ApiMessage{
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+            .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .tool_use = .{ .id = "tu_1", .name = "Bash", .input = input } }} },
+            .{ .role = .user, .content = &[_]types.ApiContent{.{ .tool_result = .{ .tool_use_id = "tu_1", .content = "ok" } }} },
+        };
+        const body = try serializeMessagesRequest(.{ .model = "claude-sonnet-4-6", .messages = &msgs, .cache_control = null }, a);
+        defer a.free(body);
+        const expected = try std.mem.concat(a, u8, &.{
+            "{\"model\":\"claude-sonnet-4-6\",\"max_tokens\":16384,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Bash\",\"input\":",
+            input,
+            "}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":\"ok\"}]}],\"stream\":false}",
+        });
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, body);
+    }
+
+    const model = "claude-sonnet-4-6";
+    var recorder = reasoning_item.AnthropicRecorder.init(a);
+    defer recorder.deinit();
+    try recorder.thinking("before tool", "sig-before");
+    try recorder.toolUse("tu_str", "Bash", brackets_in_str);
+    try recorder.thinking("after tool", "sig-after");
+    const item_json = (try recorder.finish(reasoning_item.digestParts(&.{"p"}))).?;
+    defer a.free(item_json);
+    const signed_msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+        .{ .role = .assistant, .content = &[_]types.ApiContent{
+            .{ .reasoning_item = .{ .model = model, .json = item_json } },
+            .{ .thinking = "before tool" },
+            .{ .tool_use = .{ .id = "tu_str", .name = "Bash", .input = brackets_in_str } },
+            .{ .thinking = "after tool" },
+        } },
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .tool_result = .{ .tool_use_id = "tu_str", .content = "ok" } }} },
+    };
+    var report: SerializationReport = .{};
+    defer report.deinit(a);
+    const signed_body = try serializeMessagesRequestWithDialectReport(
+        .{ .model = model, .messages = &signed_msgs, .signed_thinking = .measured_in_full },
+        a,
+        dialect_mod.dialectFor(.anthropic, model),
+        &report,
+    );
+    defer a.free(signed_body);
+    try std.testing.expect(report.signed_thinking_sent);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        signed_body,
+        "[{\"type\":\"thinking\",\"thinking\":\"before tool\",\"signature\":\"sig-before\"},{\"type\":\"tool_use\",\"id\":\"tu_str\",\"name\":\"Bash\",\"input\":" ++ brackets_in_str ++ "},{\"type\":\"thinking\",\"thinking\":\"after tool\",\"signature\":\"sig-after\"}]",
+    ) != null);
 }

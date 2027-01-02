@@ -71,6 +71,7 @@ pub const api = struct {
     pub const silent_address_test_support = @import("api/silent_address_test_support.zig");
     pub const stored_sign_in = @import("api/stored_sign_in.zig");
     pub const token_refresh = @import("api/token_refresh.zig");
+    pub const tool_args_wire = @import("api/tool_args_wire.zig");
     pub const stream = @import("api/stream.zig");
     pub const web_search_admission = @import("api/web_search_admission.zig");
 };

@@ -14,7 +14,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional, TypedDict, cast
 
 ABI_V1 = 1
 ABI_V1_EXTENSIONS = 0x00010001
@@ -827,11 +827,37 @@ def _format_refusal_detail(refusal: Optional[dict]) -> str:
     return ""
 
 
+class SessionCandidate(TypedDict):
+    session_id: str
+    display_label: str
+    source: str
+    match_reason: str
+    title: str
+    last_modified_ns: int
+    writer_product: str
+    creator_product: str
+
+
 class AgentCoreError(RuntimeError):
     """An AgentCore call returned a non-OK status."""
 
-    def __init__(self, operation: str, status: int, diagnostic: str = "", refusal: Optional[dict] = None) -> None:
+    refusal: Optional[Dict[str, Any]]
+    candidates: List[SessionCandidate]
+    operation: str
+    status: int
+    status_name: str
+    diagnostic: str
+
+    def __init__(
+        self, operation: str, status: int, diagnostic: str = "", refusal: Optional[Dict[str, Any]] = None
+    ) -> None:
         self.refusal = refusal
+        raw_candidates = refusal.get("candidates") if isinstance(refusal, dict) else None
+        self.candidates = (
+            cast(List[SessionCandidate], [dict(item) for item in raw_candidates if isinstance(item, dict)])
+            if isinstance(raw_candidates, list)
+            else []
+        )
         self.operation = operation
         self.status = status
         self.status_name = STATUS_NAMES.get(status, "UNKNOWN_%d" % status)

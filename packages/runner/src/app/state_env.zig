@@ -68,6 +68,7 @@ const profile_mod = @import("metacodes-internal").provider.profile;
 const registry_mod = @import("metacodes-internal").provider.registry;
 const config_doc = @import("metacodes-internal").provider.config_doc;
 pub const bundled_models_toml = @import("metacodes-internal").api.model_context.BUNDLED;
+pub const known_bundled_models_toml: []const []const u8 = &@import("metacodes-internal").api.model_context.KNOWN_BUNDLED_BYTES;
 
 pub const file_name = ".env";
 pub const example_file_name = ".env.example";

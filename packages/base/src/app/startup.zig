@@ -244,6 +244,7 @@ pub const Installation = struct {
 
 pub const InstallDefaults = struct {
     models: []const u8,
+    known_models: []const []const u8 = &.{},
     template: []const u8,
 };
 

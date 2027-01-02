@@ -87,6 +87,7 @@ fn countTools(arena: std.mem.Allocator, tools_json: []const u8) usize {
 pub fn installDefaults(arena: std.mem.Allocator) !launch.InstallDefaults {
     return .{
         .models = state_env_mod.bundled_models_toml,
+        .known_models = state_env_mod.known_bundled_models_toml,
         .template = try state_env_mod.renderBuiltinExample(arena),
     };
 }

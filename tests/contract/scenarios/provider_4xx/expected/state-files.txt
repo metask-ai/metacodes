@@ -1,5 +1,4 @@
 context_caps.json
-models.toml
 projects/
 projects/<HEX16>/
 projects/<HEX16>/<HEX24>/
