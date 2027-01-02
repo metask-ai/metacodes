@@ -454,6 +454,7 @@
   "resume.age_unknown": "unknown time",
   "resume.confirm_folder": "Continue in {folder}?",
   "resume.confirm_folder_hint": "enter/y continue · esc/n cancel",
+  "resume.diverged": " [older copy differs]",
   "resume.empty": "No previous sessions in this project.",
   "resume.empty_hint": "tab source · ctrl+s sort · esc close",
   "resume.empty_start_hint": "esc new session · tab source · ctrl+s sort",

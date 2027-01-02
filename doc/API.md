@@ -319,15 +319,14 @@ for persisted interactive ABI sessions that opt in via `AUTO_TITLE_ON`. `list_se
 `(cwd_hash, effective_source)` group append a local-time suffix computed from
 UTC `created_at_ms` (note: Windows uses the current timezone offset only rather
 than historical DST offsets, so historical sessions across a DST boundary may
-shift by 1 hour in `display_label`). `transcript->list_sessions` also accepts `"scope": "all"` (with optional
+shift by 1 hour in `display_label`). `transcript->list_sessions` includes `"diverged"` (`bool`, `true` when an unmerged older copy with different content remains on disk in a legacy state directory) on every listed session entry and also accepts `"scope": "all"` (with optional
 `"cwd"`, `"modified_after_ms"`, `"modified_before_ms"`, `"only_archived"`, and
 `"limit"` `1..=1000`, default `1000`) to list saved sessions across all folders
-under the shared sessions root without changing `ABI_REVISION`: each entry adds
+under the shared sessions root without changing `ABI_REVISION`: each `"scope": "all"` entry adds
 `"folder"`, `"folder_source"` (`"recorded"`, `"metawork_automatic"`, or
 `"unknown"`), and `"in_current_folder"`, and the response adds `"truncated"`
-and `"unreadable_folders"`; `"scope": "project"` (or omitted) requires `"cwd"`,
-rejects `"scope": "all"`-only filter fields, and remains unchanged
-byte-for-byte. `read_messages`, `session_occupancy`, `request_handoff`,
+and `"unreadable_folders"`; `"scope": "project"` (or omitted) requires `"cwd"`
+and rejects `"scope": "all"`-only filter fields. `read_messages`, `session_occupancy`, `request_handoff`,
 `rename_session`, `set_archived`, and `delete_session` resolve sessions by the
 lexical `cwd` hash first without opening `cwd` on disk, falling back to
 canonical `cwd` resolution (`invalid_cwd` when unreadable) only on a miss.

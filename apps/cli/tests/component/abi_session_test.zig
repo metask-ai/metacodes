@@ -509,6 +509,38 @@ test "L2 abi_session: thin consumer forwards list and resolve to rev 37 ABI matc
     var listed_all = try session.savedSessions(a, work);
     defer listed_all.deinit();
     try std.testing.expectEqual(@as(usize, 19), listed_all.value.sessions.len);
+    for (listed_all.value.sessions) |entry| {
+        try std.testing.expect(!entry.diverged);
+    }
+
+    {
+        const s6_id = id_by_name.get("S6").?;
+        const legacy_copy = try std.fs.path.join(a, &.{ root, "legacy-s6" });
+        defer a.free(legacy_copy);
+        try tmp.dir.createDirPath(std.testing.io, "legacy-s6");
+        const state_body = try std.fmt.allocPrint(
+            a,
+            "metacodes-session-migration-v1\nlegacy={s}\nfingerprint=0000000000000001\ndiverged={s}:{s}\n",
+            .{ legacy_copy, s6_id, legacy_copy },
+        );
+        defer a.free(state_body);
+        const state_file = try std.fs.path.join(a, &.{ state, ".migration-state" });
+        defer a.free(state_file);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = state_file, .data = state_body });
+        defer std.Io.Dir.cwd().deleteFile(std.testing.io, state_file) catch {};
+
+        var listed_div = try session.savedSessionsFiltered(a, work, .{ .source = "metawork", .query = "build" });
+        defer listed_div.deinit();
+        try std.testing.expectEqual(@as(usize, 1), listed_div.value.sessions.len);
+        try std.testing.expectEqualStrings(s6_id, listed_div.value.sessions[0].session_id);
+        try std.testing.expect(listed_div.value.sessions[0].diverged);
+
+        try tmp.dir.deleteDir(std.testing.io, "legacy-s6");
+        var listed_cleared = try session.savedSessionsFiltered(a, work, .{ .source = "metawork", .query = "build" });
+        defer listed_cleared.deinit();
+        try std.testing.expectEqual(@as(usize, 1), listed_cleared.value.sessions.len);
+        try std.testing.expect(!listed_cleared.value.sessions[0].diverged);
+    }
 
     var listed_metawork = try session.savedSessionsFiltered(a, work, .{ .source = "metawork", .query = "build" });
     defer listed_metawork.deinit();

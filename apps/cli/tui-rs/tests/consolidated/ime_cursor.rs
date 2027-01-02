@@ -76,6 +76,7 @@ fn session_entry(id: &str, title: &str) -> sessions::SessionEntry {
         folder: None,
         folder_source: String::new(),
         in_current_folder: true,
+        diverged: false,
     }
 }
 

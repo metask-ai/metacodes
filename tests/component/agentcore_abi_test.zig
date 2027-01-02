@@ -46144,3 +46144,178 @@ test "L2 serial host fatal error closes started call and never starts later sibl
     try std.testing.expect(!probe.saw_after_start);
     try std.testing.expect(probe.saw_fatal_result_error);
 }
+
+test "L2 transcript: list_sessions marks diverged sessions across project and all scopes, clears when legacy copy is gone, and leaves resolve and resume untouched" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "div-legacy" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "div-shared" });
+    const cwd_a = try std.fs.path.join(arena, &.{ fixture.settings.root, "div-work-a" });
+    const cwd_b = try std.fs.path.join(arena, &.{ fixture.settings.root, "div-work-b" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    try core.util_fs.mkdirParents(shared_sessions_dir);
+    try core.util_fs.mkdirParents(cwd_a);
+    try core.util_fs.mkdirParents(cwd_b);
+
+    const sid_div = core.session_id.SessionId.fromSlice("e595e595e595e595e5951796").?;
+    const sid_clean = core.session_id.SessionId.fromSlice("e595e595e595e595e5951797").?;
+    const sid_other = core.session_id.SessionId.fromSlice("e595e595e595e595e5951798").?;
+    const sid_deleted = core.session_id.SessionId.fromSlice("e595e595e595e595e5951799").?;
+
+    const div_legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, cwd_a, sid_div);
+    const div_shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, cwd_a, sid_div);
+    const del_legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, cwd_a, sid_deleted);
+    const del_shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, cwd_a, sid_deleted);
+
+    try abiWriteFile(a, div_legacy_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, div_legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+    try abiWriteFile(a, del_legacy_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, del_legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+
+    {
+        var first = try core.session_migrate.runStartupMigration(a, legacy_state_dir, shared_sessions_dir);
+        first.deinit(a);
+    }
+
+    const shared_extra = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"shared-copy-only-turn\"}]}\n";
+    const legacy_extra = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"legacy-copy-only-turn\"}]}\n";
+    const meta_shared = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"creator_product\":\"metacodes\",\"kernel_version\":\"0.19.5-dev\",\"model\":\"test-model\",\"created_at_ms\":1767225600000,\"last_modified_ns\":300,\"message_count\":3,\"title_guess\":\"diverged task\",\"auto_title\":\"\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const meta_legacy = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"creator_product\":\"metacodes\",\"kernel_version\":\"0.19.4\",\"model\":\"test-model\",\"created_at_ms\":1767225600000,\"last_modified_ns\":250,\"message_count\":3,\"title_guess\":\"diverged task\",\"auto_title\":\"\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n";
+
+    try abiWriteFile(a, div_shared_dir, "transcript.jsonl", pr3b_abi_tr ++ shared_extra);
+    try abiWriteFile(a, div_shared_dir, "meta.json", meta_shared);
+    try abiWriteFile(a, div_legacy_dir, "transcript.jsonl", pr3b_abi_tr ++ legacy_extra);
+    try abiWriteFile(a, div_legacy_dir, "meta.json", meta_legacy);
+
+    try abiWriteFile(a, del_shared_dir, "transcript.jsonl", pr3b_abi_tr ++ shared_extra);
+    try abiWriteFile(a, del_shared_dir, "meta.json", meta_shared);
+    try abiWriteFile(a, del_legacy_dir, "transcript.jsonl", pr3b_abi_tr ++ legacy_extra);
+    try abiWriteFile(a, del_legacy_dir, "meta.json", meta_legacy);
+
+    {
+        var second = try core.session_migrate.runStartupMigration(a, legacy_state_dir, shared_sessions_dir);
+        defer second.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), second.report.diverged.len);
+    }
+
+    {
+        var conv = core.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "clean task in folder a");
+        var writer = try core.transcript.Writer.init(a, cwd_a, .{ .path = shared_sessions_dir }, "test-model", sid_clean);
+        defer writer.deinit();
+        writer.flush(&conv);
+    }
+    {
+        var conv = core.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "clean task in folder b");
+        var writer = try core.transcript.Writer.init(a, cwd_b, .{ .path = shared_sessions_dir }, "test-model", sid_other);
+        defer writer.deinit();
+        writer.flush(&conv);
+    }
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+
+    const t_api = fixture.api.transcript();
+    const del_req = try std.json.Stringify.valueAlloc(arena, .{ .cwd = cwd_a, .session_id = sid_deleted.asSlice() }, .{});
+    _ = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, rt, t_api.deleteSession(), del_req));
+
+    const state_path = try std.fs.path.join(arena, &.{ shared_sessions_dir, ".migration-state" });
+    const legacy_tr_path = try std.fs.path.join(arena, &.{ div_legacy_dir, "transcript.jsonl" });
+    const state_before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path, arena, .limited(64 * 1024));
+    const legacy_before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, legacy_tr_path, arena, .limited(64 * 1024));
+
+    const proj_req = try std.json.Stringify.valueAlloc(arena, .{ .cwd = cwd_a }, .{});
+    const proj_res = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, rt, t_api.listSessions(), proj_req));
+    const proj_sessions = proj_res.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), proj_sessions.len);
+    for (proj_sessions) |item| {
+        try std.testing.expect(item.object.get("diverged") != null);
+    }
+    try expectFixtureShape(&fixture, proj_res, "transcript_list_sessions");
+    var saw_proj_div = false;
+    var saw_proj_clean = false;
+    for (proj_sessions) |item| {
+        const sid = item.object.get("session_id").?.string;
+        if (std.mem.eql(u8, sid, sid_div.asSlice())) {
+            saw_proj_div = true;
+            try std.testing.expectEqual(true, item.object.get("diverged").?.bool);
+        } else if (std.mem.eql(u8, sid, sid_clean.asSlice())) {
+            saw_proj_clean = true;
+            try std.testing.expectEqual(false, item.object.get("diverged").?.bool);
+        }
+    }
+    try std.testing.expect(saw_proj_div and saw_proj_clean);
+
+    const all_req = try std.json.Stringify.valueAlloc(arena, .{ .cwd = cwd_a, .scope = "all" }, .{});
+    const all_res = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, rt, t_api.listSessions(), all_req));
+    const all_sessions = all_res.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), all_sessions.len);
+    for (all_sessions) |item| {
+        try std.testing.expect(item.object.get("diverged") != null);
+    }
+    try expectFixtureShape(&fixture, all_res, "transcript_list_sessions_all");
+    var saw_all_div = false;
+    var saw_all_clean = false;
+    var saw_all_other = false;
+    for (all_sessions) |item| {
+        const sid = item.object.get("session_id").?.string;
+        if (std.mem.eql(u8, sid, sid_div.asSlice())) {
+            saw_all_div = true;
+            try std.testing.expectEqual(true, item.object.get("diverged").?.bool);
+            try std.testing.expectEqual(true, item.object.get("in_current_folder").?.bool);
+        } else if (std.mem.eql(u8, sid, sid_clean.asSlice())) {
+            saw_all_clean = true;
+            try std.testing.expectEqual(false, item.object.get("diverged").?.bool);
+        } else if (std.mem.eql(u8, sid, sid_other.asSlice())) {
+            saw_all_other = true;
+            try std.testing.expectEqual(false, item.object.get("diverged").?.bool);
+            try std.testing.expectEqual(false, item.object.get("in_current_folder").?.bool);
+        }
+    }
+    try std.testing.expect(saw_all_div and saw_all_clean and saw_all_other);
+
+    const resolve_req = try std.json.Stringify.valueAlloc(arena, .{ .cwd = cwd_a, .query = sid_div.asSlice() }, .{});
+    const resolved = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, rt, t_api.resolveSessionId(), resolve_req));
+    try expectFixtureShape(&fixture, resolved, "transcript_resolve_session_id");
+    try std.testing.expect(resolved.get("diverged") == null);
+
+    const read_req = try std.json.Stringify.valueAlloc(arena, .{ .cwd = cwd_a, .session_id = sid_div.asSlice() }, .{});
+    const page = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, rt, t_api.readMessages(), read_req));
+    try std.testing.expectEqual(@as(i64, 3), page.get("total").?.integer);
+    const last_msg = page.get("messages").?.array.items[2].object;
+    const last_txt = last_msg.get("blocks").?.array.items[0].object.get("text").?.string;
+    try std.testing.expectEqualStrings("shared-copy-only-turn", last_txt);
+    try std.testing.expectEqualStrings(state_before, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path, arena, .limited(64 * 1024)));
+    try std.testing.expectEqualStrings(legacy_before, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, legacy_tr_path, arena, .limited(64 * 1024)));
+
+    const legacy_meta_z = try std.fmt.allocPrintSentinel(arena, "{s}/meta.json", .{div_legacy_dir}, 0);
+    const legacy_tr_z = try std.fmt.allocPrintSentinel(arena, "{s}/transcript.jsonl", .{div_legacy_dir}, 0);
+    const legacy_dir_z = try arena.dupeZ(u8, div_legacy_dir);
+    try pfs.unlinkPath(legacy_meta_z.ptr);
+    try pfs.unlinkPath(legacy_tr_z.ptr);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(legacy_dir_z.ptr));
+    try std.testing.expectEqualStrings(state_before, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path, arena, .limited(64 * 1024)));
+
+    const proj_after = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, rt, t_api.listSessions(), proj_req));
+    for (proj_after.get("sessions").?.array.items) |item| {
+        try std.testing.expectEqual(false, item.object.get("diverged").?.bool);
+    }
+    const all_after = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, rt, t_api.listSessions(), all_req));
+    for (all_after.get("sessions").?.array.items) |item| {
+        try std.testing.expectEqual(false, item.object.get("diverged").?.bool);
+    }
+}
