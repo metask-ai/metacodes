@@ -582,5 +582,6 @@ test "L2 observer notifies onStart per serial slot and per concurrent window, an
         try std.testing.expectEqual(Event{ .kind = .complete, .slot_index = 0 }, state.events[1]);
         try std.testing.expect(slots[1].is_error);
         try std.testing.expect(std.mem.indexOf(u8, slots[1].content.?, "\"code\":\"aborted\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, slots[1].content.?, "aborted before this tool started") != null);
     }
 }

@@ -1666,7 +1666,7 @@ const SlotDispatch = struct {
                 if (!parallel) if (self.ctx.readmit) |readmit| try readmit.readmitFn(readmit.ctx, @ptrCast(slot));
                 if (slot.decision != .run) continue;
                 if (self.ctx.abort) |abort| if (abort.isAborted()) {
-                    try markSlotAborted(slot, self.allocator);
+                    try markSlotNotStarted(slot, self.allocator);
                     continue;
                 };
                 notifySlotStart(notify_ctx, slot);
@@ -1977,9 +1977,9 @@ fn notifyPrefetched(ctx: NotifyContext, slot: *const Slot) void {
     obs.notify(slot_index, slot, false);
 }
 
-fn markSlotAborted(slot: *Slot, allocator: std.mem.Allocator) error{OutOfMemory}!void {
+fn markSlotNotStarted(slot: *Slot, allocator: std.mem.Allocator) error{OutOfMemory}!void {
     if (slot.content) |old| allocator.free(old);
-    slot.content = tool_error.errorToJson("Aborted", "{s} failed with Aborted", .{slot.name}, allocator) catch return error.OutOfMemory;
+    slot.content = tool_error.errorToJson("Aborted", "the Run was aborted before this tool started", .{}, allocator) catch return error.OutOfMemory;
     slot.is_error = true;
 }
 
@@ -2017,7 +2017,7 @@ fn runConcurrentBatchWithSpawnerObserved(
         // 分配失败 → 退化串行
         for (batch) |*s| {
             if (base_ctx.abort) |abort| if (abort.isAborted()) {
-                try markSlotAborted(s, parent_allocator);
+                try markSlotNotStarted(s, parent_allocator);
                 continue;
             };
             notifySlotStart(notify_ctx, s);
@@ -2035,7 +2035,7 @@ fn runConcurrentBatchWithSpawnerObserved(
     var threads = parent_allocator.alloc(?std.Thread, batch.len) catch {
         for (jobs) |*job| {
             if (base_ctx.abort) |abort| if (abort.isAborted()) {
-                try markSlotAborted(job.slot, parent_allocator);
+                try markSlotNotStarted(job.slot, parent_allocator);
                 continue;
             };
             notifySlotStart(notify_ctx, job.slot);
@@ -2053,7 +2053,7 @@ fn runConcurrentBatchWithSpawnerObserved(
     var started: usize = 0;
     while (started < jobs.len) {
         if (base_ctx.abort) |abort| if (abort.isAborted()) {
-            for (jobs[started..]) |*job| try markSlotAborted(job.slot, parent_allocator);
+            for (jobs[started..]) |*job| try markSlotNotStarted(job.slot, parent_allocator);
             return;
         };
         const window_end = @min(started + MAX_TOOL_CONCURRENCY, jobs.len);
