@@ -88,6 +88,7 @@
   "compact.none_messages": "没有可压缩的内容：0 条消息。",
   "compact.none_threshold": "暂不需要压缩：{messages} 条消息约占 {used} / {window} tokens，超过 {threshold} 后 /compact 才会压缩。接近上限时 metacodes 会自动压缩并保留摘要。",
   "compact.none_too_few": "暂不需要压缩：{messages} 条消息太少。",
+  "compact.oversized_reply": "回复太长，为放进上下文已截短（共 {total} 字节，已截去 {omitted} 字节）；完整回复已保存在 {path}（artifact_id: {artifact_id}）。",
   "compact.rpc_failed": "/compact 失败：{err}",
   "compact.unsaved_failed": "压缩结果没有存进会话",
   "compact.unsaved_retry": "下次保存时 metacodes 会再试一次。",

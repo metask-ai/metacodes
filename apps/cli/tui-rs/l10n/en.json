@@ -103,6 +103,7 @@
   "compact.none_messages": "Nothing to compact: 0 messages.",
   "compact.none_threshold": "Nothing to compact: {messages} messages use about {used} of {window} tokens, and /compact acts past {threshold}. Nearer the limit, metacodes compacts on its own and keeps a summary.",
   "compact.none_too_few": "Nothing to compact: {messages} messages, too few to compact.",
+  "compact.oversized_reply": "Truncated oversized assistant reply ({omitted} of {total} bytes omitted) to fit the context window; full reply saved to {path} (artifact_id: {artifact_id}).",
   "compact.rpc_failed": "/compact failed: {err}",
   "compact.unsaved_failed": "The compaction was not saved in the session",
   "compact.unsaved_retry": "metacodes will try again with the next save.",

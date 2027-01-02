@@ -8308,12 +8308,12 @@ fn runAutoCompactControlled(
     var outcome: AutoCompactOutcome = .not_needed;
     // Durable pressure is the owner's to declare: it deferred the pending
     // request (durable_recovery), or it asks at this boundary.
-    var durable_pressure = if (control) |c|
+    const durable_pressure = if (control) |c|
         durable_recovery or (!forced and c.wantsCompaction())
     else
         false;
-    var trigger: compaction_control.Trigger = if (durable_pressure) .durable_capacity else .context_window;
-    var trigger_cause: []const u8 = if (durable_pressure and !durable_recovery)
+    const trigger: compaction_control.Trigger = if (durable_pressure) .durable_capacity else .context_window;
+    const trigger_cause: []const u8 = if (durable_pressure and !durable_recovery)
         "durable_capacity_threshold"
     else
         requested_cause;
@@ -8382,41 +8382,38 @@ fn runAutoCompactControlled(
         }
     }
 
+    var controlled_truncation: ?PreparedControlledTruncation = null;
+    defer if (controlled_truncation) |*prep| prep.deinit(allocator);
+
     if (forced or durable_pressure or request_tokens_before >= auto_threshold) {
         const eff_keep_recent_for_reply = forcedAutoCompactKeep() orelse keep_recent;
         const per_item_bytes = conversation_mod.toolResultContextBytes(provider.maxInputTokensFor(model_override));
-        const assistant_reduced: Conversation.ToolResultReduction = if (control) |c| switch (try truncateOversizedAssistantTextControlled(
-            allocator,
-            conversation,
-            per_item_bytes,
-            artifact_root,
-            eff_keep_recent_for_reply,
-            c,
-            trigger,
-            abort,
-            backend,
-            sess,
-        )) {
-            .unchanged => .{},
-            .compacted => |r| r,
-            .aborted => return .aborted,
-            .refused => return .refused,
-        } else truncateOversizedAssistantText(
-            conversation,
-            per_item_bytes,
-            artifact_root,
-            backend,
-            sess,
-        );
-        if (assistant_reduced.changed()) {
-            outcome = .compacted;
-            log.info("agent", "truncated oversized assistant text bytes={d}->{d} blocks={d} cause={s}", .{ assistant_reduced.bytes_before, assistant_reduced.bytes_after, assistant_reduced.truncated, trigger_cause });
-            request_tokens_before = estimateNextRequestTokensOrFallback(allocator, provider, conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
-            pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
-            if (control) |c| {
-                durable_pressure = !forced and c.wantsCompaction();
-                trigger = if (durable_pressure) .durable_capacity else .context_window;
-                trigger_cause = if (durable_pressure) "durable_capacity_threshold" else requested_cause;
+        if (control != null) {
+            switch (try prepareControlledAssistantTruncation(
+                allocator,
+                conversation,
+                per_item_bytes,
+                artifact_root,
+                eff_keep_recent_for_reply,
+                abort,
+            )) {
+                .none => {},
+                .aborted => return .aborted,
+                .prepared => |prep| controlled_truncation = prep,
+            }
+        } else {
+            const assistant_reduced = truncateOversizedAssistantText(
+                conversation,
+                per_item_bytes,
+                artifact_root,
+                backend,
+                sess,
+            );
+            if (assistant_reduced.changed()) {
+                outcome = .compacted;
+                log.info("agent", "truncated oversized assistant text bytes={d}->{d} blocks={d} cause={s}", .{ assistant_reduced.bytes_before, assistant_reduced.bytes_after, assistant_reduced.truncated, trigger_cause });
+                request_tokens_before = estimateNextRequestTokensOrFallback(allocator, provider, conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
+                pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
             }
         }
     }
@@ -8433,6 +8430,31 @@ fn runAutoCompactControlled(
         const summary_model = if (compact_with) |with| with.model else model_override;
         const eff_keep_recent = forcedAutoCompactKeep() orelse keep_recent;
         if (conversation.compactBoundary(eff_keep_recent) <= conversation.compact_boundary) {
+            if (controlled_truncation) |*prep| {
+                const c = control.?;
+                c.begin(trigger);
+                var trunc_settlement: compaction_control.Settlement = .not_committed;
+                defer c.settle(trigger, trunc_settlement);
+                if (abort) |sig| if (sig.isAborted()) return .aborted;
+                const trunc_tokens = estimateNextRequestTokensOrFallback(allocator, provider, &prep.preview.conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
+                const trunc_pressure = pressureWithReserve(provider, model_override, configured_threshold, trunc_tokens, output_reserve);
+                if (!forced and !durable_recovery and trunc_pressure.isAtBlockingLimit()) {
+                    return blockedByContext(provider, model_override, pressure, outcome, trigger_cause, abort);
+                }
+                if (!c.allowCommit(&prep.preview.conversation)) return .refused;
+                if (publishSealedSpools(prep.sealed_spools.items) and
+                    conversation.replaceWithOwnedIfSuffixUnchanged(&prep.preview.suffix, &prep.preview.conversation))
+                {
+                    trunc_settlement = .{ .committed = conversation };
+                    outcome = .compacted;
+                    log.info("agent", "truncated oversized assistant text bytes={d}->{d} blocks={d} cause={s}", .{ prep.reduction.bytes_before, prep.reduction.bytes_after, prep.reduction.truncated, trigger_cause });
+                    emitOversizedReplyNotices(allocator, backend, sess, artifact_root, prep.notices.items);
+                    request_tokens_before = trunc_tokens;
+                    pressure = trunc_pressure;
+                }
+                if (forced or durable_recovery) return outcome;
+                return blockedByContext(provider, model_override, pressure, outcome, trigger_cause, abort);
+            }
             if (durable_pressure and outcome != .compacted) if (control) |c| c.settle(.durable_capacity, .nothing_to_compact);
             if (forced or durable_recovery) return outcome;
             return blockedByContext(provider, model_override, pressure, outcome, trigger_cause, abort);
@@ -8494,20 +8516,35 @@ fn runAutoCompactControlled(
         var local_abort = AbortSignal.init();
         const signal = abort orelse &local_abort;
         var controlled_commit: ControlledCommit = undefined;
+        var truncated_summary_commit: ControlledTruncatedSummaryCommit = undefined;
         if (control) |c| {
-            controlled_commit = .{ .control = c };
+            if (controlled_truncation) |*prep| {
+                truncated_summary_commit = .{
+                    .control = c,
+                    .live = conversation,
+                    .live_suffix = &prep.preview.suffix,
+                    .trunc_preview_conv = &prep.preview.conversation,
+                    .sealed_spools = prep.sealed_spools.items,
+                };
+            } else {
+                controlled_commit = .{ .control = c };
+            }
             c.begin(trigger);
         }
+        const committer_opt: ?compact_kernel.Committer = if (control != null) (if (controlled_truncation != null) .{
+            .ctx = &truncated_summary_commit,
+            .commit_fn = ControlledTruncatedSummaryCommit.commit,
+        } else .{
+            .ctx = &controlled_commit,
+            .commit_fn = ControlledCommit.commit,
+        }) else null;
         const report = compact_kernel.run(
-            allocator,
-            conversation,
+            if (controlled_truncation != null) conversation.allocator else allocator,
+            if (controlled_truncation) |*prep| &prep.preview.conversation else conversation,
             if (compact_with) |with| with.provider orelse provider else provider,
             signal,
             .{
-                .committer = if (control != null) .{
-                    .ctx = &controlled_commit,
-                    .commit_fn = ControlledCommit.commit,
-                } else null,
+                .committer = committer_opt,
                 .keep_recent = eff_keep_recent,
                 .model_override = summary_model,
                 .task_anchor = task_anchor,
@@ -8529,14 +8566,14 @@ fn runAutoCompactControlled(
         ) catch |err| {
             log.warn("agent", "auto-compact kernel failed: {s}", .{@errorName(err)});
             if (control) |c| c.settle(trigger, .not_committed);
+            if (controlled_truncation != null and truncated_summary_commit.publish_failed) {
+                if (forced or durable_recovery) return outcome;
+                return blockedByContext(provider, model_override, pressure, outcome, trigger_cause, abort);
+            }
             return .api_error;
         };
-        // The owner settles on the state the Run continues from: after the
-        // PostCompact hook below has extended the summary.
-        defer if (control) |c| c.settle(trigger, switch (report.outcome) {
-            .compacted, .degraded => .{ .committed = conversation },
-            .no_change, .aborted, .budget, .refused, .summary_failed => .not_committed,
-        });
+        var settlement: compaction_control.Settlement = .not_committed;
+        defer if (control) |c| c.settle(trigger, settlement);
         // Persist metered usage before the diagnostic event. If the process is
         // hard-killed between the two complete NDJSON records, budget evidence
         // survives even if request-count telemetry is conservatively partial.
@@ -8568,26 +8605,59 @@ fn runAutoCompactControlled(
                 compact_lifecycle_outcome = "refused";
                 return .refused;
             },
-            .summary_failed => {
-                compact_lifecycle_outcome = "summary_failed";
-                return .api_error;
-            },
-            .no_change => {
-                if (compact_with == null and report.summary_request != null) {
-                    if (summary_reserve_tokens) |reserve|
-                        reserve.* = @max(reserve.*, report.summary_overhead_tokens);
+            .summary_failed, .no_change => {
+                if (report.outcome == .no_change) {
+                    if (compact_with == null and report.summary_request != null) {
+                        if (summary_reserve_tokens) |reserve|
+                            reserve.* = @max(reserve.*, report.summary_overhead_tokens);
+                    }
+                    const active_reserve = if (summary_reserve_tokens) |reserve| reserve.* else 0;
+                    log.warn("agent", "auto-compact skipped: summary savings below {d}% before_tokens={d} after_tokens={d} summary_reserve_tokens={d} paid_request={} cause={s}", .{ COMPACT_MIN_SAVED_PERCENT, report.before_tokens, report.after_tokens, active_reserve, report.summary_request != null, trigger_cause });
                 }
-                const active_reserve = if (summary_reserve_tokens) |reserve| reserve.* else 0;
-                log.warn("agent", "auto-compact skipped: summary savings below {d}% before_tokens={d} after_tokens={d} summary_reserve_tokens={d} paid_request={} cause={s}", .{ COMPACT_MIN_SAVED_PERCENT, report.before_tokens, report.after_tokens, active_reserve, report.summary_request != null, trigger_cause });
-                compact_lifecycle_outcome = "no_change";
-                const no_change_outcome: AutoCompactOutcome = if (outcome == .compacted) .compacted else .skipped_no_savings;
-                if (forced or durable_recovery) return no_change_outcome;
-                return blockedByContext(provider, model_override, pressure, no_change_outcome, trigger_cause, abort);
+                if (controlled_truncation) |*prep| {
+                    if (signal.isAborted()) {
+                        compact_lifecycle_outcome = "aborted";
+                        return .aborted;
+                    }
+                    const trunc_tokens = estimateNextRequestTokensOrFallback(allocator, provider, &prep.preview.conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
+                    const trunc_pressure = pressureWithReserve(provider, model_override, configured_threshold, trunc_tokens, output_reserve);
+                    if (forced or durable_recovery or !trunc_pressure.isAtBlockingLimit()) {
+                        if (!control.?.allowCommit(&prep.preview.conversation)) {
+                            compact_lifecycle_outcome = "refused";
+                            return .refused;
+                        }
+                        if (publishSealedSpools(prep.sealed_spools.items) and
+                            conversation.replaceWithOwnedIfSuffixUnchanged(&prep.preview.suffix, &prep.preview.conversation))
+                        {
+                            settlement = .{ .committed = conversation };
+                            compact_lifecycle_outcome = "compacted";
+                            log.info("agent", "truncated oversized assistant text bytes={d}->{d} blocks={d} cause={s}", .{ prep.reduction.bytes_before, prep.reduction.bytes_after, prep.reduction.truncated, trigger_cause });
+                            emitOversizedReplyNotices(allocator, backend, sess, artifact_root, prep.notices.items);
+                            outcome = .compacted;
+                            request_tokens_before = trunc_tokens;
+                            pressure = trunc_pressure;
+                        }
+                    }
+                }
+                if (outcome != .compacted) {
+                    if (report.outcome == .summary_failed) {
+                        compact_lifecycle_outcome = "summary_failed";
+                        return .api_error;
+                    }
+                    compact_lifecycle_outcome = "no_change";
+                    if (forced or durable_recovery) return .skipped_no_savings;
+                    return blockedByContext(provider, model_override, pressure, .skipped_no_savings, trigger_cause, abort);
+                }
             },
             .compacted, .degraded => {
+                settlement = .{ .committed = conversation };
                 compact_lifecycle_outcome = if (report.outcome == .compacted) "compacted" else "degraded";
                 if (compact_with == null) {
                     if (summary_reserve_tokens) |reserve| reserve.* = 0;
+                }
+                if (controlled_truncation) |*prep| {
+                    log.info("agent", "truncated oversized assistant text bytes={d}->{d} blocks={d} cause={s}", .{ prep.reduction.bytes_before, prep.reduction.bytes_after, prep.reduction.truncated, trigger_cause });
+                    emitOversizedReplyNotices(allocator, backend, sess, artifact_root, prep.notices.items);
                 }
                 // PostCompact hook(压缩后):喂 {trigger, summary},其 additionalContext 拼进投影摘要
                 // → 模型下轮读得到(条目 I 的挂载点:重注入 active skill/MCP)。非阻塞。
@@ -8608,11 +8678,12 @@ fn runAutoCompactControlled(
                     "summary_fallback"
                 else
                     trigger_cause;
-                log.info("agent", "auto-compact: dropped {d} old messages kept={d} threshold={d} before_tokens={d} after_tokens={d} cause={s}", .{ report.dropped, report.kept, auto_threshold, report.before_tokens, report.after_tokens, cause });
+                const reported_before_tokens = @max(request_tokens_before, report.before_tokens);
+                log.info("agent", "auto-compact: dropped {d} old messages kept={d} threshold={d} before_tokens={d} after_tokens={d} cause={s}", .{ report.dropped, report.kept, auto_threshold, reported_before_tokens, report.after_tokens, cause });
                 backend.emitEvent(sess, .{ .auto_compact = .{
                     .dropped = @as(u32, @intCast(report.dropped)),
                     .kept = @as(u32, @intCast(report.kept)),
-                    .before_tokens = @intCast(report.before_tokens),
+                    .before_tokens = @intCast(reported_before_tokens),
                     .after_tokens = @intCast(report.after_tokens),
                     .cause = cause,
                 } });
@@ -8764,6 +8835,27 @@ fn emitOversizedReplyNotices(
     }
 }
 
+const UnlockedTruncationObserver = struct {
+    ctx: *anyopaque,
+    on_published_unlocked: *const fn (ctx: *anyopaque) void,
+};
+
+const OversizedBlockCandidate = struct {
+    msg_index: usize,
+    block_index: usize,
+    text_copy: []u8,
+};
+
+fn publishSealedSpools(spools: []tool_result_artifact.SealedSpool) bool {
+    for (spools) |*sealed| {
+        _ = sealed.publish() catch |err| {
+            log.warn("agent", "oversized assistant reply CAS publish failed: {s}", .{@errorName(err)});
+            return false;
+        };
+    }
+    return true;
+}
+
 fn truncateOversizedAssistantText(
     conversation: *Conversation,
     budget_bytes: usize,
@@ -8771,63 +8863,108 @@ fn truncateOversizedAssistantText(
     backend: ?*const UiBackend,
     sess: @import("metacodes-kernel").session_id.SessionId,
 ) Conversation.ToolResultReduction {
+    return truncateOversizedAssistantTextObserved(conversation, budget_bytes, artifact_root, backend, sess, null);
+}
+
+fn truncateOversizedAssistantTextObserved(
+    conversation: *Conversation,
+    budget_bytes: usize,
+    artifact_root: []const u8,
+    backend: ?*const UiBackend,
+    sess: @import("metacodes-kernel").session_id.SessionId,
+    observer: ?UnlockedTruncationObserver,
+) Conversation.ToolResultReduction {
     var reduction: Conversation.ToolResultReduction = .{};
-    if (!hasOversizedAssistantText(conversation, budget_bytes)) return reduction;
-    if (artifact_root.len == 0) {
-        log.warn("agent", "skipping oversized assistant reply truncation: artifact_root is unavailable", .{});
-        return reduction;
-    }
+    if (budget_bytes == 0) return reduction;
     const gpa = conversation.allocator;
+
+    var candidates: std.ArrayList(OversizedBlockCandidate) = .empty;
+    defer {
+        for (candidates.items) |cand| gpa.free(cand.text_copy);
+        candidates.deinit(gpa);
+    }
+
+    var expected_version: u64 = 0;
+    {
+        conversation.lockSnapshot();
+        defer conversation.unlockSnapshot();
+        var saw_oversized = false;
+        for (conversation.messages.items) |message| {
+            if (message.role != .assistant) continue;
+            for (message.blocks) |block| {
+                switch (block) {
+                    .text => |text| if (text.len > budget_bytes) {
+                        saw_oversized = true;
+                        break;
+                    },
+                    else => {},
+                }
+            }
+            if (saw_oversized) break;
+        }
+        if (!saw_oversized) return reduction;
+        if (artifact_root.len == 0) {
+            log.warn("agent", "skipping oversized assistant reply truncation: artifact_root is unavailable", .{});
+            return reduction;
+        }
+        expected_version = conversation.mutation_version;
+        for (conversation.messages.items, 0..) |message, mi| {
+            if (message.role != .assistant) continue;
+            for (message.blocks, 0..) |block, bi| {
+                switch (block) {
+                    .text => |text| {
+                        if (text.len <= budget_bytes) continue;
+                        candidates.ensureUnusedCapacity(gpa, 1) catch return .{};
+                        const copy = gpa.dupe(u8, text) catch return .{};
+                        candidates.appendAssumeCapacity(.{
+                            .msg_index = mi,
+                            .block_index = bi,
+                            .text_copy = copy,
+                        });
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+    if (candidates.items.len == 0) return reduction;
+
     var prepared: std.ArrayList(PreparedAssistantTruncation) = .empty;
     defer {
         for (prepared.items) |*item| item.deinit(gpa);
         prepared.deinit(gpa);
     }
 
-    conversation.lockSnapshot();
-    var locked = true;
-    defer if (locked) conversation.unlockSnapshot();
-
-    for (conversation.messages.items, 0..) |message, mi| {
-        if (message.role != .assistant) continue;
-        for (message.blocks, 0..) |block, bi| {
-            switch (block) {
-                .text => |text| {
-                    if (text.len <= budget_bytes) continue;
-                    prepared.ensureUnusedCapacity(gpa, 1) catch return .{};
-                    var spool = tool_result_artifact.Spool.begin(gpa, artifact_root) catch |err| {
-                        log.warn("agent", "oversized assistant reply spool begin failed: {s}", .{@errorName(err)});
-                        return .{};
-                    };
-                    defer spool.deinit();
-                    spool.write(text) catch |err| {
-                        log.warn("agent", "oversized assistant reply spool write failed: {s}", .{@errorName(err)});
-                        return .{};
-                    };
-                    var sealed = spool.seal() catch |err| {
-                        log.warn("agent", "oversized assistant reply spool seal failed: {s}", .{@errorName(err)});
-                        return .{};
-                    };
-                    const receipt = sealed.receipt();
-                    const formatted = formatTruncatedAssistantReply(gpa, text, budget_bytes, artifact_root, receipt.sha256) orelse {
-                        sealed.deinit();
-                        log.warn("agent", "oversized assistant reply replacement exceeded budget", .{});
-                        return .{};
-                    };
-                    prepared.appendAssumeCapacity(.{
-                        .msg_index = mi,
-                        .block_index = bi,
-                        .sealed = sealed,
-                        .replacement = formatted.replacement,
-                        .notice = .{ .omitted = formatted.omitted, .total = text.len, .sha256 = receipt.sha256 },
-                        .bytes_before = text.len,
-                    });
-                },
-                else => {},
-            }
-        }
+    for (candidates.items) |cand| {
+        prepared.ensureUnusedCapacity(gpa, 1) catch return .{};
+        var spool = tool_result_artifact.Spool.begin(gpa, artifact_root) catch |err| {
+            log.warn("agent", "oversized assistant reply spool begin failed: {s}", .{@errorName(err)});
+            return .{};
+        };
+        defer spool.deinit();
+        spool.write(cand.text_copy) catch |err| {
+            log.warn("agent", "oversized assistant reply spool write failed: {s}", .{@errorName(err)});
+            return .{};
+        };
+        var sealed = spool.seal() catch |err| {
+            log.warn("agent", "oversized assistant reply spool seal failed: {s}", .{@errorName(err)});
+            return .{};
+        };
+        const receipt = sealed.receipt();
+        const formatted = formatTruncatedAssistantReply(gpa, cand.text_copy, budget_bytes, artifact_root, receipt.sha256) orelse {
+            sealed.deinit();
+            log.warn("agent", "oversized assistant reply replacement exceeded budget", .{});
+            return .{};
+        };
+        prepared.appendAssumeCapacity(.{
+            .msg_index = cand.msg_index,
+            .block_index = cand.block_index,
+            .sealed = sealed,
+            .replacement = formatted.replacement,
+            .notice = .{ .omitted = formatted.omitted, .total = cand.text_copy.len, .sha256 = receipt.sha256 },
+            .bytes_before = cand.text_copy.len,
+        });
     }
-    if (prepared.items.len == 0) return reduction;
 
     for (prepared.items) |*item| {
         _ = item.sealed.publish() catch |err| {
@@ -8836,52 +8973,104 @@ fn truncateOversizedAssistantText(
         };
     }
 
+    if (observer) |obs| obs.on_published_unlocked(obs.ctx);
+
     const notices = gpa.alloc(OversizedReplyNotice, prepared.items.len) catch null;
     defer if (notices) |slice| gpa.free(slice);
 
-    for (prepared.items, 0..) |*item, idx| {
-        const block = &conversation.messages.items[item.msg_index].blocks[item.block_index];
-        gpa.free(block.text);
-        block.* = .{ .text = item.replacement };
-        item.transferred_replacement = true;
-        reduction.bytes_before +|= item.bytes_before;
-        reduction.bytes_after +|= block.text.len;
-        reduction.truncated += 1;
-        if (notices) |slice| slice[idx] = item.notice;
+    {
+        conversation.lockSnapshot();
+        defer conversation.unlockSnapshot();
+        if (conversation.mutation_version != expected_version) {
+            log.info("agent", "skipping oversized assistant reply truncation: conversation changed during artifact spill", .{});
+            return .{};
+        }
+        for (prepared.items) |item| {
+            if (item.msg_index >= conversation.messages.items.len) return .{};
+            const blocks = conversation.messages.items[item.msg_index].blocks;
+            if (item.block_index >= blocks.len or blocks[item.block_index] != .text) return .{};
+        }
+        for (prepared.items, 0..) |*item, idx| {
+            const block = &conversation.messages.items[item.msg_index].blocks[item.block_index];
+            gpa.free(block.text);
+            block.* = .{ .text = item.replacement };
+            item.transferred_replacement = true;
+            reduction.bytes_before +|= item.bytes_before;
+            reduction.bytes_after +|= block.text.len;
+            reduction.truncated += 1;
+            if (notices) |slice| slice[idx] = item.notice;
+        }
+        conversation.mutation_version +%= 1;
+        conversation.shrink_epoch +%= 1;
+        conversation.usage_anchor = null;
     }
-    conversation.mutation_version +%= 1;
-    conversation.shrink_epoch +%= 1;
-    conversation.usage_anchor = null;
-    conversation.unlockSnapshot();
-    locked = false;
 
     if (notices) |slice| emitOversizedReplyNotices(gpa, backend, sess, artifact_root, slice);
     return reduction;
 }
 
-const ControlledAssistantTruncation = union(enum) {
-    unchanged,
-    compacted: Conversation.ToolResultReduction,
-    aborted,
-    refused,
+const PreparedControlledTruncation = struct {
+    preview: Conversation.CompactPreview,
+    sealed_spools: std.ArrayList(tool_result_artifact.SealedSpool),
+    notices: std.ArrayList(OversizedReplyNotice),
+    reduction: Conversation.ToolResultReduction,
+
+    fn deinit(self: *PreparedControlledTruncation, allocator: std.mem.Allocator) void {
+        for (self.sealed_spools.items) |*item| item.deinit();
+        self.sealed_spools.deinit(allocator);
+        self.notices.deinit(allocator);
+        self.preview.deinit();
+    }
 };
 
-fn truncateOversizedAssistantTextControlled(
+const ControlledTruncationPrepResult = union(enum) {
+    none,
+    aborted,
+    prepared: PreparedControlledTruncation,
+};
+
+const ControlledTruncatedSummaryCommit = struct {
+    control: compaction_control.Control,
+    live: *Conversation,
+    live_suffix: *const Conversation.SuffixSnapshot,
+    trunc_preview_conv: *Conversation,
+    sealed_spools: []tool_result_artifact.SealedSpool,
+    publish_failed: bool = false,
+
+    fn commit(
+        raw: *anyopaque,
+        _: *Conversation,
+        _: *const Conversation.SuffixSnapshot,
+        replacement: *Conversation,
+        signal: *const AbortSignal,
+    ) compact_kernel.CommitResult {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (signal.isAborted()) return .aborted;
+        if (!self.control.allowCommit(replacement)) return .refused;
+        if (!publishSealedSpools(self.sealed_spools)) {
+            self.publish_failed = true;
+            return .concurrent_mutation;
+        }
+        if (!self.live.replaceWithOwnedIfSuffixUnchanged(self.live_suffix, replacement)) {
+            return .concurrent_mutation;
+        }
+        self.trunc_preview_conv.compact_boundary = self.live.compact_boundary;
+        return .committed;
+    }
+};
+
+fn prepareControlledAssistantTruncation(
     allocator: std.mem.Allocator,
     conversation: *Conversation,
     budget_bytes: usize,
     artifact_root: []const u8,
     keep_recent: usize,
-    control: compaction_control.Control,
-    trigger: compaction_control.Trigger,
     abort: ?*const AbortSignal,
-    backend: *const UiBackend,
-    sess: @import("metacodes-kernel").session_id.SessionId,
-) !ControlledAssistantTruncation {
-    if (!hasOversizedAssistantText(conversation, budget_bytes)) return .unchanged;
+) !ControlledTruncationPrepResult {
+    if (!hasOversizedAssistantText(conversation, budget_bytes)) return .none;
     if (artifact_root.len == 0) {
         log.warn("agent", "skipping controlled oversized assistant reply truncation: artifact_root is unavailable", .{});
-        return .unchanged;
+        return .none;
     }
     if (abort) |signal| if (signal.isAborted()) return .aborted;
 
@@ -8899,17 +9088,20 @@ fn truncateOversizedAssistantTextControlled(
 
     const conv_alloc = conversation.allocator;
     var preview = try conversation.cloneForCompactPreview(conv_alloc, keep_recent);
-    defer preview.deinit();
-    if (preview.suffix.version != expected_version) return .unchanged;
+    errdefer preview.deinit();
+    if (preview.suffix.version != expected_version) {
+        preview.deinit();
+        return .none;
+    }
     try preview.conversation.restoreCompactState(existing_boundary, existing_summary);
 
     var sealed_spools: std.ArrayList(tool_result_artifact.SealedSpool) = .empty;
-    defer {
+    errdefer {
         for (sealed_spools.items) |*item| item.deinit();
         sealed_spools.deinit(allocator);
     }
     var notices: std.ArrayList(OversizedReplyNotice) = .empty;
-    defer notices.deinit(allocator);
+    errdefer notices.deinit(allocator);
 
     var reduction: Conversation.ToolResultReduction = .{};
     for (preview.conversation.messages.items) |*message| {
@@ -8918,26 +9110,49 @@ fn truncateOversizedAssistantTextControlled(
             switch (block.*) {
                 .text => |text| {
                     if (text.len <= budget_bytes) continue;
+                    if (abort) |signal| if (signal.isAborted()) {
+                        for (sealed_spools.items) |*item| item.deinit();
+                        sealed_spools.deinit(allocator);
+                        notices.deinit(allocator);
+                        preview.deinit();
+                        return .aborted;
+                    };
                     try sealed_spools.ensureUnusedCapacity(allocator, 1);
                     try notices.ensureUnusedCapacity(allocator, 1);
                     var spool = tool_result_artifact.Spool.begin(allocator, artifact_root) catch |err| {
                         log.warn("agent", "controlled oversized assistant reply spool begin failed: {s}", .{@errorName(err)});
-                        return .unchanged;
+                        for (sealed_spools.items) |*item| item.deinit();
+                        sealed_spools.deinit(allocator);
+                        notices.deinit(allocator);
+                        preview.deinit();
+                        return .none;
                     };
                     defer spool.deinit();
                     spool.write(text) catch |err| {
                         log.warn("agent", "controlled oversized assistant reply spool write failed: {s}", .{@errorName(err)});
-                        return .unchanged;
+                        for (sealed_spools.items) |*item| item.deinit();
+                        sealed_spools.deinit(allocator);
+                        notices.deinit(allocator);
+                        preview.deinit();
+                        return .none;
                     };
                     var sealed = spool.seal() catch |err| {
                         log.warn("agent", "controlled oversized assistant reply spool seal failed: {s}", .{@errorName(err)});
-                        return .unchanged;
+                        for (sealed_spools.items) |*item| item.deinit();
+                        sealed_spools.deinit(allocator);
+                        notices.deinit(allocator);
+                        preview.deinit();
+                        return .none;
                     };
                     const receipt = sealed.receipt();
                     const formatted = formatTruncatedAssistantReply(conv_alloc, text, budget_bytes, artifact_root, receipt.sha256) orelse {
                         sealed.deinit();
                         log.warn("agent", "controlled oversized assistant reply replacement exceeded budget", .{});
-                        return .unchanged;
+                        for (sealed_spools.items) |*item| item.deinit();
+                        sealed_spools.deinit(allocator);
+                        notices.deinit(allocator);
+                        preview.deinit();
+                        return .none;
                     };
                     sealed_spools.appendAssumeCapacity(sealed);
                     notices.appendAssumeCapacity(.{
@@ -8955,31 +9170,18 @@ fn truncateOversizedAssistantTextControlled(
             }
         }
     }
-    if (sealed_spools.items.len == 0) return .unchanged;
-
-    control.begin(trigger);
-    if (abort) |signal| if (signal.isAborted()) {
-        control.settle(trigger, .not_committed);
-        return .aborted;
-    };
-    if (!control.allowCommit(&preview.conversation)) {
-        control.settle(trigger, .not_committed);
-        return .refused;
+    if (sealed_spools.items.len == 0) {
+        sealed_spools.deinit(allocator);
+        notices.deinit(allocator);
+        preview.deinit();
+        return .none;
     }
-    for (sealed_spools.items) |*sealed| {
-        _ = sealed.publish() catch |err| {
-            log.warn("agent", "controlled oversized assistant reply CAS publish failed: {s}", .{@errorName(err)});
-            control.settle(trigger, .not_committed);
-            return .unchanged;
-        };
-    }
-    if (!conversation.replaceWithOwnedIfSuffixUnchanged(&preview.suffix, &preview.conversation)) {
-        control.settle(trigger, .not_committed);
-        return .unchanged;
-    }
-    control.settle(trigger, .{ .committed = conversation });
-    emitOversizedReplyNotices(allocator, backend, sess, artifact_root, notices.items);
-    return .{ .compacted = reduction };
+    return .{ .prepared = .{
+        .preview = preview,
+        .sealed_spools = sealed_spools,
+        .notices = notices,
+        .reduction = reduction,
+    } };
 }
 
 fn checkContextBlockingLimit(
@@ -15099,4 +15301,708 @@ test "oversized assistant reply truncation fails closed without modifying a sing
             return error.LeakedSpoolTempFile;
         }
     }
+}
+
+const SimulatedDurableBudget = struct {
+    hard_bytes: usize,
+    soft_bytes: usize,
+    reserved_bytes: usize = 0,
+    reserve_for_provider_bytes: usize = 0,
+    enable_wants_compaction: bool = true,
+    estimated_usage_bytes: usize,
+    compaction_active: bool = false,
+    budget_exhausted: bool = false,
+    capacity_compactions: u8 = 0,
+    capacity_fruitless_at: ?usize = null,
+    deferred_pending: bool = false,
+    begins: u32 = 0,
+    allow_calls: u32 = 0,
+    committed: u32 = 0,
+    not_committed: u32 = 0,
+    nothing: u32 = 0,
+    abandoned: u32 = 0,
+
+    fn measureProjectedBytes(conv: *const Conversation) usize {
+        var total: usize = if (conv.compact_summary) |s| s.len + 64 else 0;
+        for (conv.activeMessages()) |m| {
+            total += 32;
+            for (m.blocks) |b| switch (b) {
+                .text => |t| total += t.len,
+                .thinking => |t| total += t.len,
+                .reasoning_item => |ri| total += ri.json.len + ri.model.len,
+                .tool_use => |tu| total += tu.name.len + tu.input.len,
+                .tool_result => |tr| total += tr.content.len,
+                .image => |im| total += im.data.len,
+                .unknown => |u| total += u.len,
+            };
+        }
+        return total;
+    }
+
+    fn canRelieveCapacity(self: *const @This()) bool {
+        if (self.budget_exhausted or self.compaction_active) return false;
+        if (self.capacity_compactions >= 3) return false;
+        if (self.capacity_fruitless_at) |at| return self.estimated_usage_bytes > at;
+        return true;
+    }
+
+    fn admitProviderRequest(self: *@This()) !void {
+        if (self.budget_exhausted) return error.BudgetExhausted;
+        if (self.compaction_active) return;
+        const required = self.estimated_usage_bytes +| self.reserve_for_provider_bytes;
+        if (required > self.hard_bytes) {
+            if (self.canRelieveCapacity()) {
+                self.deferred_pending = true;
+                return error.DurableCapacityExceeded;
+            }
+            self.budget_exhausted = true;
+            return error.BudgetExhausted;
+        }
+        self.deferred_pending = false;
+    }
+
+    fn control(self: *@This()) compaction_control.Control {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    const vtable = compaction_control.Control.VTable{
+        .wantsCompaction = wantsFn,
+        .begin = beginFn,
+        .allowCommit = allowFn,
+        .settle = settleFn,
+        .abandonDeferred = abandonFn,
+    };
+
+    fn cast(raw: *anyopaque) *@This() {
+        return @ptrCast(@alignCast(raw));
+    }
+
+    fn wantsFn(raw: *anyopaque) bool {
+        const self = cast(raw);
+        if (!self.enable_wants_compaction) return false;
+        return self.canRelieveCapacity() and self.estimated_usage_bytes >= self.soft_bytes;
+    }
+
+    fn beginFn(raw: *anyopaque, trigger: compaction_control.Trigger) void {
+        const self = cast(raw);
+        std.debug.assert(!self.compaction_active);
+        self.compaction_active = true;
+        self.begins += 1;
+        if (trigger == .durable_capacity) self.capacity_compactions +|= 1;
+    }
+
+    fn allowFn(raw: *anyopaque, replacement: *const Conversation) bool {
+        const self = cast(raw);
+        self.allow_calls += 1;
+        if (self.budget_exhausted) return false;
+        const usage = measureProjectedBytes(replacement) +| self.reserved_bytes;
+        if (usage > self.hard_bytes) {
+            self.budget_exhausted = true;
+            return false;
+        }
+        return true;
+    }
+
+    fn settleFn(raw: *anyopaque, trigger: compaction_control.Trigger, settlement: compaction_control.Settlement) void {
+        const self = cast(raw);
+        switch (settlement) {
+            .committed => |live| {
+                std.debug.assert(self.compaction_active);
+                self.compaction_active = false;
+                self.committed += 1;
+                self.estimated_usage_bytes = measureProjectedBytes(live);
+                if (self.estimated_usage_bytes < self.soft_bytes) {
+                    self.capacity_fruitless_at = null;
+                } else if (trigger == .durable_capacity) {
+                    self.capacity_fruitless_at = self.estimated_usage_bytes;
+                }
+            },
+            .not_committed => {
+                std.debug.assert(self.compaction_active);
+                self.compaction_active = false;
+                self.not_committed += 1;
+                if (trigger == .durable_capacity) {
+                    self.capacity_fruitless_at = self.estimated_usage_bytes;
+                }
+            },
+            .nothing_to_compact => {
+                self.nothing += 1;
+                if (trigger == .durable_capacity) {
+                    self.capacity_fruitless_at = self.estimated_usage_bytes;
+                }
+            },
+        }
+    }
+
+    fn abandonFn(raw: *anyopaque) void {
+        const self = cast(raw);
+        self.abandoned += 1;
+        self.deferred_pending = false;
+        self.budget_exhausted = true;
+    }
+};
+
+const BudgetedCompactProvider = struct {
+    allocator: std.mem.Allocator,
+    budget: *SimulatedDurableBudget,
+    max_input_tokens: u32 = 1_600_000,
+    max_tokens: u32 = 32_000,
+    summary_text: []const u8 = "concise summary of older turns",
+    sampling_text: []const u8 = "final answer after compaction",
+    reject_first_sampling_context: bool = false,
+    summary_requests: u32 = 0,
+    sampling_requests: u32 = 0,
+    deferred_requests: u32 = 0,
+    total_attempts: u32 = 0,
+    current_body: []const u8 = "",
+    stage: u8 = 0,
+
+    fn isSummaryCall(messages: []const types.ApiMessage, system_prompt: ?[]const u8) bool {
+        if (system_prompt) |sp| {
+            if (std.mem.indexOf(u8, sp, "summariz") != null or std.mem.indexOf(u8, sp, "compact") != null) return true;
+        }
+        if (messages.len > 0) {
+            const last = messages[messages.len - 1];
+            for (last.content) |part| switch (part) {
+                .text => |t| if (std.mem.indexOf(u8, t, "Summarize this conversation") != null) return true,
+                else => {},
+            };
+        }
+        return false;
+    }
+
+    fn provider(self: *@This()) provider_mod.Provider {
+        const V = struct {
+            fn cast(ctx: *anyopaque) *BudgetedCompactProvider {
+                return @ptrCast(@alignCast(ctx));
+            }
+            fn model(_: *anyopaque) []const u8 {
+                return "budgeted-test-model";
+            }
+            fn maxTokens(ctx: *anyopaque) u32 {
+                return cast(ctx).max_tokens;
+            }
+            fn maxInputTokens(ctx: *anyopaque) u32 {
+                return cast(ctx).max_input_tokens;
+            }
+            fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+                return null;
+            }
+            fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+                return false;
+            }
+            fn sendStream(
+                ctx: *anyopaque,
+                messages: []const types.ApiMessage,
+                system_prompt: ?[]const u8,
+                _: ?[]const json_mod.ToolDefinition,
+                _: ?*const AbortSignal,
+                _: ?[]const u8,
+                _: ?json_mod.ToolChoice,
+                _: []const u8,
+            ) anyerror!provider_mod.StreamHandle {
+                const st = cast(ctx);
+                st.total_attempts += 1;
+                st.budget.admitProviderRequest() catch |err| switch (err) {
+                    error.DurableCapacityExceeded => {
+                        st.deferred_requests += 1;
+                        return error.DurableCapacityExceeded;
+                    },
+                    else => return error.HttpError,
+                };
+                if (isSummaryCall(messages, system_prompt)) {
+                    st.summary_requests += 1;
+                    st.current_body = st.summary_text;
+                } else {
+                    st.sampling_requests += 1;
+                    if (st.reject_first_sampling_context and st.sampling_requests == 1) {
+                        return error.ContextWindowExceeded;
+                    }
+                    st.current_body = st.sampling_text;
+                }
+                st.stage = 0;
+                return .{
+                    .ctx = ctx,
+                    .nextFn = streamNext,
+                    .deinitFn = streamDeinit,
+                    .stopReasonFn = streamStop,
+                    .requestIdFn = streamRequestId,
+                };
+            }
+            fn sendStreamRetry(
+                ctx: *anyopaque,
+                messages: []const types.ApiMessage,
+                system: ?[]const u8,
+                tools: ?[]const json_mod.ToolDefinition,
+                abort: ?*const AbortSignal,
+                model_override: ?[]const u8,
+                tool_choice: ?json_mod.ToolChoice,
+                _: u32,
+                _: u64,
+                _: ?provider_mod.RetryReporter,
+                user_query: []const u8,
+            ) anyerror!provider_mod.StreamHandle {
+                return sendStream(ctx, messages, system, tools, abort, model_override, tool_choice, user_query);
+            }
+            fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+                return error.UnexpectedTestCall;
+            }
+            fn streamNext(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+                const st = cast(ctx);
+                defer st.stage += 1;
+                return switch (st.stage) {
+                    0 => .{ .text = try st.allocator.dupe(u8, st.current_body) },
+                    1 => .{ .usage = .{ .input_tokens = 20, .output_tokens = 8 } },
+                    2 => .{ .done = {} },
+                    else => null,
+                };
+            }
+            fn streamDeinit(_: *anyopaque) void {}
+            fn streamStop(_: *anyopaque) api_stream.StopReason {
+                return .end_turn;
+            }
+            fn streamRequestId(_: *anyopaque) log.RequestId {
+                return log.RequestId{ .bytes = [_]u8{'b'} ** 12 };
+            }
+        };
+        return .{
+            .ctx = self,
+            .modelFn = V.model,
+            .sendStreamFn = V.sendStream,
+            .sendStreamRetryFn = V.sendStreamRetry,
+            .sendFn = V.send,
+            .maxTokensFn = V.maxTokens,
+            .maxInputTokensFn = V.maxInputTokens,
+            .reasoningEffortFn = V.reasoningEffort,
+            .supportsFn = V.supports,
+        };
+    }
+};
+
+test "controlled oversized reply truncation: hard_bytes 1 MiB with 900 KiB older turns and 300 KiB reply summarizes without budget_exhausted" {
+    const a = std.testing.allocator;
+    const util_fs = @import("metacodes-base").util.fs;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const dir_hard = try std.fmt.allocPrint(a, "{s}/case-hard-1m", .{tmp_root});
+    defer a.free(dir_hard);
+    try util_fs.mkdirParents(dir_hard);
+
+    var dummy: u8 = 0;
+    const backend = UiBackend{
+        .ctx = @ptrCast(&dummy),
+        .emit = NullBackend.emit,
+        .poll = NullBackend.poll,
+        .supports_async_wait_notice = false,
+    };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+
+    const turn_60k = try a.alloc(u8, 60 * 1024);
+    defer a.free(turn_60k);
+    @memset(turn_60k, 'h');
+    const oversized_300k = try a.alloc(u8, 300 * 1024);
+    defer a.free(oversized_300k);
+    @memset(oversized_300k, 'R');
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    var i: usize = 0;
+    while (i < 15) : (i += 1) {
+        try conv.appendText(.user, "earlier question");
+        try conv.appendText(.assistant, turn_60k);
+    }
+    try conv.appendText(.user, "produce full dump");
+    try conv.appendText(.assistant, oversized_300k);
+    try conv.appendText(.user, "continue after dump");
+
+    var budget = SimulatedDurableBudget{
+        .hard_bytes = 1024 * 1024,
+        .soft_bytes = 768 * 1024,
+        .reserved_bytes = 96 * 1024,
+        .estimated_usage_bytes = SimulatedDurableBudget.measureProjectedBytes(&conv),
+    };
+    var prov = BudgetedCompactProvider{
+        .allocator = a,
+        .budget = &budget,
+        .max_input_tokens = 1_600_000,
+    };
+    const res = try run(&conv, prov.provider(), &.{}, &perm, .{
+        .max_turns = 2,
+        .colorize = false,
+        .artifact_root = dir_hard,
+        .compaction_control = budget.control(),
+    }, &backend, a);
+
+    try std.testing.expect(!budget.budget_exhausted);
+    try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+    try std.testing.expectEqual(@as(u32, 1), budget.begins);
+    try std.testing.expectEqual(@as(u32, 1), budget.allow_calls);
+    try std.testing.expectEqual(@as(u32, 1), budget.committed);
+    try std.testing.expectEqual(@as(u32, 0), budget.not_committed);
+    try std.testing.expectEqual(@as(u32, 0), budget.nothing);
+    try std.testing.expectEqual(@as(u32, 1), prov.summary_requests);
+    try std.testing.expectEqual(@as(u32, 1), prov.sampling_requests);
+    try std.testing.expect(budget.estimated_usage_bytes < budget.soft_bytes);
+}
+
+test "controlled oversized reply truncation: soft_bytes 512 KiB still runs summary compaction when truncation leaves 750 KiB under ordinary durable_capacity" {
+    const a = std.testing.allocator;
+    const util_fs = @import("metacodes-base").util.fs;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const dir_soft_ordinary = try std.fmt.allocPrint(a, "{s}/case-soft-ordinary", .{tmp_root});
+    defer a.free(dir_soft_ordinary);
+    try util_fs.mkdirParents(dir_soft_ordinary);
+
+    var dummy: u8 = 0;
+    const backend = UiBackend{
+        .ctx = @ptrCast(&dummy),
+        .emit = NullBackend.emit,
+        .poll = NullBackend.poll,
+        .supports_async_wait_notice = false,
+    };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+
+    const turn_64k = try a.alloc(u8, 64 * 1024);
+    defer a.free(turn_64k);
+    @memset(turn_64k, 'h');
+    const oversized_300k = try a.alloc(u8, 300 * 1024);
+    defer a.free(oversized_300k);
+    @memset(oversized_300k, 'R');
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    var i: usize = 0;
+    while (i < 11) : (i += 1) {
+        try conv.appendText(.user, "history question");
+        try conv.appendText(.assistant, turn_64k);
+    }
+    try conv.appendText(.user, "produce big reply");
+    try conv.appendText(.assistant, oversized_300k);
+    try conv.appendText(.user, "next step");
+
+    var budget = SimulatedDurableBudget{
+        .hard_bytes = 1024 * 1024,
+        .soft_bytes = 512 * 1024,
+        .estimated_usage_bytes = SimulatedDurableBudget.measureProjectedBytes(&conv),
+    };
+    var prov = BudgetedCompactProvider{
+        .allocator = a,
+        .budget = &budget,
+        .max_input_tokens = 1_600_000,
+    };
+    const res = try run(&conv, prov.provider(), &.{}, &perm, .{
+        .max_turns = 2,
+        .colorize = false,
+        .artifact_root = dir_soft_ordinary,
+        .compaction_control = budget.control(),
+    }, &backend, a);
+
+    try std.testing.expect(!budget.budget_exhausted);
+    try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+    try std.testing.expectEqual(@as(u32, 1), budget.begins);
+    try std.testing.expectEqual(@as(u32, 1), budget.allow_calls);
+    try std.testing.expectEqual(@as(u32, 1), budget.committed);
+    try std.testing.expectEqual(@as(u32, 0), budget.not_committed);
+    try std.testing.expectEqual(@as(u32, 0), budget.nothing);
+    try std.testing.expectEqual(@as(u32, 1), prov.summary_requests);
+    try std.testing.expectEqual(@as(u32, 1), prov.sampling_requests);
+    try std.testing.expect(budget.estimated_usage_bytes < budget.soft_bytes);
+}
+
+test "controlled oversized reply truncation: soft_bytes 512 KiB still runs summary compaction when truncation leaves 750 KiB under durable_recovery" {
+    const a = std.testing.allocator;
+    const util_fs = @import("metacodes-base").util.fs;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const dir_soft_recovery = try std.fmt.allocPrint(a, "{s}/case-soft-recovery", .{tmp_root});
+    defer a.free(dir_soft_recovery);
+    try util_fs.mkdirParents(dir_soft_recovery);
+
+    var dummy: u8 = 0;
+    const backend = UiBackend{
+        .ctx = @ptrCast(&dummy),
+        .emit = NullBackend.emit,
+        .poll = NullBackend.poll,
+        .supports_async_wait_notice = false,
+    };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+
+    const turn_64k = try a.alloc(u8, 64 * 1024);
+    defer a.free(turn_64k);
+    @memset(turn_64k, 'h');
+    const oversized_300k = try a.alloc(u8, 300 * 1024);
+    defer a.free(oversized_300k);
+    @memset(oversized_300k, 'R');
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    var i: usize = 0;
+    while (i < 11) : (i += 1) {
+        try conv.appendText(.user, "history question");
+        try conv.appendText(.assistant, turn_64k);
+    }
+    try conv.appendText(.user, "produce big reply");
+    try conv.appendText(.assistant, oversized_300k);
+    try conv.appendText(.user, "next step");
+
+    var budget = SimulatedDurableBudget{
+        .hard_bytes = 1024 * 1024,
+        .soft_bytes = 512 * 1024,
+        .reserve_for_provider_bytes = 320 * 1024,
+        .enable_wants_compaction = false,
+        .estimated_usage_bytes = SimulatedDurableBudget.measureProjectedBytes(&conv),
+    };
+    var prov = BudgetedCompactProvider{
+        .allocator = a,
+        .budget = &budget,
+        .max_input_tokens = 1_600_000,
+    };
+    const res = try run(&conv, prov.provider(), &.{}, &perm, .{
+        .max_turns = 2,
+        .colorize = false,
+        .artifact_root = dir_soft_recovery,
+        .compaction_control = budget.control(),
+    }, &backend, a);
+
+    try std.testing.expect(!budget.budget_exhausted);
+    try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+    try std.testing.expectEqual(@as(u32, 1), prov.deferred_requests);
+    try std.testing.expectEqual(@as(u32, 1), budget.begins);
+    try std.testing.expectEqual(@as(u32, 1), budget.allow_calls);
+    try std.testing.expectEqual(@as(u32, 1), budget.committed);
+    try std.testing.expectEqual(@as(u32, 0), budget.not_committed);
+    try std.testing.expectEqual(@as(u32, 0), budget.nothing);
+    try std.testing.expectEqual(@as(u32, 1), prov.summary_requests);
+    try std.testing.expectEqual(@as(u32, 1), prov.sampling_requests);
+    try std.testing.expect(budget.estimated_usage_bytes < budget.soft_bytes);
+}
+
+test "controlled oversized reply truncation: single oversized reply with no older turns truncates in one transaction with zero summary requests" {
+    const a = std.testing.allocator;
+    const util_fs = @import("metacodes-base").util.fs;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const dir_no_old = try std.fmt.allocPrint(a, "{s}/case-no-old-turns", .{tmp_root});
+    defer a.free(dir_no_old);
+    try util_fs.mkdirParents(dir_no_old);
+
+    var dummy: u8 = 0;
+    const backend = UiBackend{
+        .ctx = @ptrCast(&dummy),
+        .emit = NullBackend.emit,
+        .poll = NullBackend.poll,
+        .supports_async_wait_notice = false,
+    };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+
+    const oversized_300k = try a.alloc(u8, 300 * 1024);
+    defer a.free(oversized_300k);
+    @memset(oversized_300k, 'R');
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "single prompt");
+    try conv.appendText(.assistant, oversized_300k);
+    try conv.appendText(.user, "follow up");
+
+    var budget = SimulatedDurableBudget{
+        .hard_bytes = 1024 * 1024,
+        .soft_bytes = 256 * 1024,
+        .estimated_usage_bytes = SimulatedDurableBudget.measureProjectedBytes(&conv),
+    };
+    var prov = BudgetedCompactProvider{
+        .allocator = a,
+        .budget = &budget,
+        .max_input_tokens = 1_600_000,
+    };
+    const res = try run(&conv, prov.provider(), &.{}, &perm, .{
+        .max_turns = 2,
+        .colorize = false,
+        .artifact_root = dir_no_old,
+        .compaction_control = budget.control(),
+    }, &backend, a);
+
+    try std.testing.expect(!budget.budget_exhausted);
+    try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+    try std.testing.expectEqual(@as(u32, 1), budget.begins);
+    try std.testing.expectEqual(@as(u32, 1), budget.allow_calls);
+    try std.testing.expectEqual(@as(u32, 1), budget.committed);
+    try std.testing.expectEqual(@as(u32, 0), budget.not_committed);
+    try std.testing.expectEqual(@as(u32, 0), budget.nothing);
+    try std.testing.expectEqual(@as(u32, 0), prov.summary_requests);
+    try std.testing.expectEqual(@as(u32, 1), prov.sampling_requests);
+    try std.testing.expect(budget.estimated_usage_bytes < budget.soft_bytes);
+}
+
+test "controlled oversized reply truncation: low-savings summary falls back to truncated preview in the same single transaction" {
+    const a = std.testing.allocator;
+    const util_fs = @import("metacodes-base").util.fs;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const dir_fallback = try std.fmt.allocPrint(a, "{s}/case-low-savings-fallback", .{tmp_root});
+    defer a.free(dir_fallback);
+    try util_fs.mkdirParents(dir_fallback);
+
+    var dummy: u8 = 0;
+    const backend = UiBackend{
+        .ctx = @ptrCast(&dummy),
+        .emit = NullBackend.emit,
+        .poll = NullBackend.poll,
+        .supports_async_wait_notice = false,
+    };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+
+    const old_530k = try a.alloc(u8, 530 * 1024);
+    defer a.free(old_530k);
+    @memset(old_530k, 'p');
+    const verbose_summary_560k = try a.alloc(u8, 560 * 1024);
+    defer a.free(verbose_summary_560k);
+    @memset(verbose_summary_560k, 'S');
+    const huge_2m = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(huge_2m);
+    @memset(huge_2m, 'M');
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, old_530k);
+    try conv.appendText(.assistant, "acknowledged");
+    try conv.appendText(.user, "recent prompt");
+    try conv.appendText(.assistant, huge_2m);
+    try conv.appendText(.user, "continue");
+
+    var budget = SimulatedDurableBudget{
+        .hard_bytes = 4 * 1024 * 1024,
+        .soft_bytes = 3 * 1024 * 1024,
+        .estimated_usage_bytes = SimulatedDurableBudget.measureProjectedBytes(&conv),
+    };
+    var prov = BudgetedCompactProvider{
+        .allocator = a,
+        .budget = &budget,
+        .max_input_tokens = 200_000,
+        .summary_text = verbose_summary_560k,
+    };
+    const res = try run(&conv, prov.provider(), &.{}, &perm, .{
+        .max_turns = 2,
+        .colorize = false,
+        .artifact_root = dir_fallback,
+        .auto_compact_keep_recent = 2,
+        .compaction_control = budget.control(),
+    }, &backend, a);
+
+    try std.testing.expect(!budget.budget_exhausted);
+    try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+    try std.testing.expectEqual(@as(u32, 1), budget.begins);
+    try std.testing.expectEqual(@as(u32, 1), budget.allow_calls);
+    try std.testing.expectEqual(@as(u32, 1), budget.committed);
+    try std.testing.expectEqual(@as(u32, 0), budget.not_committed);
+    try std.testing.expectEqual(@as(u32, 0), budget.nothing);
+    try std.testing.expectEqual(@as(u32, 1), prov.summary_requests);
+    try std.testing.expectEqual(@as(u32, 1), prov.sampling_requests);
+    try std.testing.expectEqual(@as(usize, 0), conv.compact_boundary);
+    try std.testing.expect(conv.messages.items[3].blocks[0].text.len <= conversation_mod.toolResultContextBytes(200_000));
+}
+
+test "controlled oversized reply truncation: unlocked control==null disk spill releases snapshot_mutex and aborts truncation if mutation_version changes" {
+    const a = std.testing.allocator;
+    const util_fs = @import("metacodes-base").util.fs;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const artifact_dir = try std.fmt.allocPrint(a, "{s}/unlocked-spill", .{tmp_root});
+    defer a.free(artifact_dir);
+    try util_fs.mkdirParents(artifact_dir);
+
+    const huge = try a.alloc(u8, 128 * 1024);
+    defer a.free(huge);
+    @memset(huge, 'U');
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "prompt");
+    try conv.appendText(.assistant, huge);
+
+    const RaceHook = struct {
+        conv: *Conversation,
+        acquired_lock_during_io: bool = false,
+        mutate: bool = true,
+
+        fn fire(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.conv.snapshot_mutex.tryLock()) {
+                defer self.conv.snapshot_mutex.unlock();
+                self.acquired_lock_during_io = true;
+                if (self.mutate) {
+                    self.conv.mutation_version +%= 1;
+                }
+            }
+        }
+    };
+
+    var notice_count: usize = 0;
+    const NoticeCounter = struct {
+        fn emit(raw: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId, ev: CoreEvent) void {
+            const count_ptr: *usize = @ptrCast(@alignCast(raw));
+            if (ev == .notification) count_ptr.* += 1;
+        }
+        fn poll(_: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId) ?ui_event.UiEvent {
+            return null;
+        }
+    };
+    const backend = UiBackend{
+        .ctx = @ptrCast(&notice_count),
+        .emit = NoticeCounter.emit,
+        .poll = NoticeCounter.poll,
+        .supports_async_wait_notice = false,
+    };
+    const sid = @import("metacodes-kernel").session_id.SessionId.single;
+    const budget_bytes = conversation_mod.toolResultContextBytes(200_000);
+
+    var mutated_hook = RaceHook{ .conv = &conv, .mutate = true };
+    const epoch_before = conv.shrink_epoch;
+    const aborted_reduction = truncateOversizedAssistantTextObserved(
+        &conv,
+        budget_bytes,
+        artifact_dir,
+        &backend,
+        sid,
+        .{ .ctx = @ptrCast(&mutated_hook), .on_published_unlocked = RaceHook.fire },
+    );
+    try std.testing.expect(mutated_hook.acquired_lock_during_io);
+    try std.testing.expect(!aborted_reduction.changed());
+    try std.testing.expectEqual(@as(usize, 0), notice_count);
+    try std.testing.expectEqual(epoch_before, conv.shrink_epoch);
+    try std.testing.expectEqualStrings(huge, conv.messages.items[1].blocks[0].text);
+
+    var clean_hook = RaceHook{ .conv = &conv, .mutate = false };
+    const committed_reduction = truncateOversizedAssistantTextObserved(
+        &conv,
+        budget_bytes,
+        artifact_dir,
+        &backend,
+        sid,
+        .{ .ctx = @ptrCast(&clean_hook), .on_published_unlocked = RaceHook.fire },
+    );
+    try std.testing.expect(clean_hook.acquired_lock_during_io);
+    try std.testing.expect(committed_reduction.changed());
+    try std.testing.expectEqual(@as(usize, 1), notice_count);
+    try std.testing.expect(conv.shrink_epoch != epoch_before);
+    try std.testing.expect(conv.messages.items[1].blocks[0].text.len <= budget_bytes);
 }
