@@ -2187,6 +2187,12 @@ fn named_model_from_env_mentions_metacodes_model_and_flag_does_not() {
     use crate::l10n;
     use crate::l10n::Lang;
 
+    let clear_cmd = if cfg!(windows) {
+        "Remove-Item Env:METACODES_MODEL"
+    } else {
+        "unset METACODES_MODEL"
+    };
+
     let env_bad = Case::new()
         .state_file(
             ".env",
@@ -2198,7 +2204,8 @@ fn named_model_from_env_mentions_metacodes_model_and_flag_does_not() {
     assert!(env_bad.route.is_none());
     let env_en = env_bad.reminder_text().unwrap_or_default();
     assert!(env_en.contains("METACODES_MODEL"), "en:\n{env_en}");
-    assert!(env_en.contains("unset METACODES_MODEL"), "en:\n{env_en}");
+    assert!(env_en.contains(clear_cmd), "en:\n{env_en}");
+    assert!(env_en.contains("shell startup config"), "en:\n{env_en}");
     assert!(env_en.contains("--model <id>"), "en:\n{env_en}");
     assert!(
         env_en.contains("--provider <id> --model gpt-6"),
@@ -2216,7 +2223,8 @@ fn named_model_from_env_mentions_metacodes_model_and_flag_does_not() {
         )
     });
     assert!(env_zh.contains("METACODES_MODEL"), "zh:\n{env_zh}");
-    assert!(env_zh.contains("unset METACODES_MODEL"), "zh:\n{env_zh}");
+    assert!(env_zh.contains(clear_cmd), "zh:\n{env_zh}");
+    assert!(env_zh.contains("启动配置"), "zh:\n{env_zh}");
     assert!(env_zh.contains("--model <id>"), "zh:\n{env_zh}");
     assert!(
         env_zh.contains("--provider <id> --model gpt-6"),
@@ -2273,8 +2281,9 @@ fn named_model_from_env_mentions_metacodes_model_and_flag_does_not() {
     assert!(dead_env_chosen.route.is_none());
     let dead_en = dead_env_chosen.reminder_text().unwrap_or_default();
     assert!(dead_en.contains("METACODES_MODEL"), "dead en:\n{dead_en}");
+    assert!(dead_en.contains(clear_cmd), "dead en:\n{dead_en}");
     assert!(
-        dead_en.contains("unset METACODES_MODEL"),
+        dead_en.contains("shell startup config"),
         "dead en:\n{dead_en}"
     );
     assert!(
@@ -2285,10 +2294,8 @@ fn named_model_from_env_mentions_metacodes_model_and_flag_does_not() {
         dead_env_chosen.reminder_text().unwrap_or_default()
     });
     assert!(dead_zh.contains("METACODES_MODEL"), "dead zh:\n{dead_zh}");
-    assert!(
-        dead_zh.contains("unset METACODES_MODEL"),
-        "dead zh:\n{dead_zh}"
-    );
+    assert!(dead_zh.contains(clear_cmd), "dead zh:\n{dead_zh}");
+    assert!(dead_zh.contains("启动配置"), "dead zh:\n{dead_zh}");
 
     let mut dead_flag = Case::new()
         .state_file(

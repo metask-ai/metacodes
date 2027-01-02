@@ -841,12 +841,14 @@ test "stored default: METACODES_MODEL rejection names the variable and clearing 
     const cfg_c = try presetConfig(a, &mocks, stored_default_of_c);
     try case.write("state/config.json", cfg_c);
 
+    const clear_cmd = if (builtin.os.tag == .windows) "Remove-Item Env:METACODES_MODEL" else "unset METACODES_MODEL";
     const env_bad_model = [_][]const u8{ "PROV_A_TOKEN=sk-a", "PROV_B_TOKEN=sk-b", "PROV_C_TOKEN=sk-c", "METACODES_MODEL=b-model" };
     const env_p = try case.run(&env_bad_model, &.{ "-p", "hi" });
     errdefer std.debug.print("env -p exit {d}; stderr:\n{s}\n", .{ env_p.exit_code, env_p.stderr });
     try testing.expectEqual(@as(i32, 2), env_p.exit_code);
     try expectContains(env_p.stderr, "METACODES_MODEL");
-    try expectContains(env_p.stderr, "unset METACODES_MODEL");
+    try expectContains(env_p.stderr, clear_cmd);
+    try expectContains(env_p.stderr, "shell startup config");
     try expectContains(env_p.stderr, "--model <id>");
     try expectContains(env_p.stderr, "--provider <id> --model b-model");
     try testing.expectEqual(@as(usize, 0), mocks.total());
@@ -855,7 +857,8 @@ test "stored default: METACODES_MODEL rejection names the variable and clearing 
     errdefer std.debug.print("env serve exit {d}; stderr:\n{s}\n", .{ env_serve.exit_code, env_serve.stderr });
     try testing.expectEqual(@as(i32, 2), env_serve.exit_code);
     try expectContains(env_serve.stderr, "METACODES_MODEL");
-    try expectContains(env_serve.stderr, "unset METACODES_MODEL");
+    try expectContains(env_serve.stderr, clear_cmd);
+    try expectContains(env_serve.stderr, "shell startup config");
     try expectContains(env_serve.stderr, "--provider <id> --model b-model");
     try testing.expectEqual(@as(usize, 0), mocks.total());
 
@@ -879,14 +882,16 @@ test "stored default: METACODES_MODEL rejection names the variable and clearing 
     errdefer std.debug.print("dead env -p exit {d}; stderr:\n{s}\n", .{ dead_env_p.exit_code, dead_env_p.stderr });
     try testing.expectEqual(@as(i32, 2), dead_env_p.exit_code);
     try expectContains(dead_env_p.stderr, "METACODES_MODEL");
-    try expectContains(dead_env_p.stderr, "unset METACODES_MODEL");
+    try expectContains(dead_env_p.stderr, clear_cmd);
+    try expectContains(dead_env_p.stderr, "shell startup config");
     try expectContains(dead_env_p.stderr, "--provider <id> --model b-model");
 
     const dead_env_serve = try case.run(&env_bad_model, &.{ "serve", "0" });
     errdefer std.debug.print("dead env serve exit {d}; stderr:\n{s}\n", .{ dead_env_serve.exit_code, dead_env_serve.stderr });
     try testing.expectEqual(@as(i32, 2), dead_env_serve.exit_code);
     try expectContains(dead_env_serve.stderr, "METACODES_MODEL");
-    try expectContains(dead_env_serve.stderr, "unset METACODES_MODEL");
+    try expectContains(dead_env_serve.stderr, clear_cmd);
+    try expectContains(dead_env_serve.stderr, "shell startup config");
 
     const dead_flag_p = try case.run(&env_bad_model, &.{ "-p", "hi", "--model", "a-model" });
     try testing.expectEqual(@as(i32, 2), dead_flag_p.exit_code);

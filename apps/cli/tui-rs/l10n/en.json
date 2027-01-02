@@ -510,7 +510,7 @@
   "route.default_model_override_cmd": "  Or override for this run:     metacodes --model <id>\n",
   "route.default_model_unavailable": "No model is set up: {model} cannot be applied because the stored default ({pin}) is unavailable ({why}).\n",
   "route.default_model_unavailable_short": "{model} cannot be applied because the stored default ({pin}) is unavailable ({why})",
-  "route.default_model_unset_env": "  Or clear the shell variable:  unset METACODES_MODEL\n",
+  "route.default_model_unset_env": "  Or clear the shell variable:  {cmd} (and remove it from your shell startup config if set there)\n",
   "route.default_provider_cmd": "  Or name a provider:           metacodes --provider <id> --model {model}\n",
   "route.default_unavailable": "The default model stored with /model ({pin}) is unavailable for now: {why}; {instead}. It stays the default in {config} and is used again once a model list has it; /model chooses another.",
   "route.dir_missing": "No model is chosen for this directory: it remembers no preset, and global_default is off.\n",

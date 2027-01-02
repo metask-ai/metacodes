@@ -267,8 +267,12 @@ fn unbound_reasons_return_chinese_with_commands_and_keep_short_reason_intact() {
                     why: "model 'gpt-6' is not available on deepseek".into(),
                     from_env: true,
                 },
-                "unset METACODES_MODEL",
-                Some("METACODES_MODEL=gpt-6"),
+                if cfg!(windows) {
+                    "Remove-Item Env:METACODES_MODEL"
+                } else {
+                    "unset METACODES_MODEL"
+                },
+                Some("启动配置"),
             ),
         ];
         for (reason, command, must_keep) in cases {

@@ -196,6 +196,11 @@ pub struct ReminderContext {
 }
 
 pub const GUIDE_URL: &str = credentials::dotenv::GUIDE_URL;
+const CLEAR_MODEL_ENV_CMD: &str = if cfg!(windows) {
+    "Remove-Item Env:METACODES_MODEL"
+} else {
+    "unset METACODES_MODEL"
+};
 
 pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
     let mut w = String::new();
@@ -322,7 +327,9 @@ pub fn reminder(reason: &Unbound, r: &ReminderContext) -> String {
             }
             w.push_str(crate::l10n::route_choose_session());
             if *from_env {
-                w.push_str(crate::l10n::route_default_model_unset_env());
+                w.push_str(&crate::l10n::route_default_model_unset_env(
+                    &CLEAR_MODEL_ENV_CMD,
+                ));
                 if route.is_some() {
                     w.push_str(crate::l10n::route_default_model_override_cmd());
                 }

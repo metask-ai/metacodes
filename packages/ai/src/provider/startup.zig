@@ -14,6 +14,7 @@
 //! must outlive the route, which the registry ownership rules already require.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("../types.zig");
 const ids = @import("ids.zig");
 const offer_mod = @import("offer.zig");
@@ -25,6 +26,10 @@ const selection_mod = @import("selection.zig");
 pub const Slug = ids.Slug;
 pub const OfferId = ids.OfferId;
 pub const ProviderRegistry = registry_mod.ProviderRegistry;
+pub const clear_model_env_cmd: []const u8 = if (builtin.os.tag == .windows)
+    "Remove-Item Env:METACODES_MODEL"
+else
+    "unset METACODES_MODEL";
 
 pub const StartupRequest = struct {
     /// Provider id or configuration alias. Null keeps the legacy path.
@@ -182,8 +187,8 @@ pub const Failure = union(enum) {
                 break :blk if (info.from_env)
                     std.fmt.allocPrint(
                         allocator,
-                        "METACODES_MODEL='{s}' from your shell environment is not available on the stored default route ({s}); run `unset METACODES_MODEL` to use the stored default, pass --model <id> to override it for this run, pass --provider <id> --model {s} to choose another route, or choose a model with /model",
-                        .{ info.model, route_label, info.model },
+                        "METACODES_MODEL='{s}' from your shell environment is not available on the stored default route ({s}); run `{s}` to use the stored default (and remove it from your shell startup config if set there), pass --model <id> to override it for this run, pass --provider <id> --model {s} to choose another route, or choose a model with /model",
+                        .{ info.model, route_label, clear_model_env_cmd, info.model },
                     )
                 else
                     std.fmt.allocPrint(
@@ -1180,8 +1185,10 @@ test "require_listed_model refuses models outside the provider or channel and su
     try std.testing.expect(bad_env.failure == .incompatible_model);
     const env_msg = try bad_env.failure.message(a);
     defer a.free(env_msg);
+    const clear_cmd = if (@import("builtin").os.tag == .windows) "Remove-Item Env:METACODES_MODEL" else "unset METACODES_MODEL";
     try std.testing.expect(std.mem.indexOf(u8, env_msg, "METACODES_MODEL='gpt-6.1-sol'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, env_msg, "unset METACODES_MODEL") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_msg, clear_cmd) != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_msg, "shell startup config") != null);
     try std.testing.expect(std.mem.indexOf(u8, env_msg, "--model <id>") != null);
     try std.testing.expect(std.mem.indexOf(u8, env_msg, "--provider <id> --model gpt-6.1-sol") != null);
 }

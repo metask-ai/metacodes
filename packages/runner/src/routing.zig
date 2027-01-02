@@ -649,13 +649,14 @@ pub fn fetchCurrentMetaskList(allocator: std.mem.Allocator, session: *provider_o
 pub fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredDefault.Unavailable, config_path: []const u8, metask_session: bool, env_model: ?[]const u8, command_name: configuration.CommandName) noreturn {
     const command = command_name(allocator);
     if (env_model) |model| {
+        const clear_cmd = provider_startup.clear_model_env_cmd;
         std.debug.print("error: METACODES_MODEL='{s}' from your shell environment cannot be applied because the default model stored with /model ({s}) cannot be used: {s}.\n", .{ model, unavailable.pin, unavailable.why });
         if (unavailable.sign_in_again) |sign_in| {
-            std.debug.print("Run `unset METACODES_MODEL` to clear it, sign in again with `{s} login{s}`, pass --provider <id> --model {s} to choose another route, or remove \"global_selection\" from {s}\n", .{ command, sign_in.loginArguments(), model, config_path });
+            std.debug.print("Run `{s}` to clear it (and remove it from your shell startup config if set there), sign in again with `{s} login{s}`, pass --provider <id> --model {s} to choose another route, or remove \"global_selection\" from {s}\n", .{ clear_cmd, command, sign_in.loginArguments(), model, config_path });
         } else if (metask_session) {
-            std.debug.print("Run `unset METACODES_MODEL` to clear it, pass --provider <id> --model {s} to choose another route (`{s} --provider metask --model {s}` starts on your Metask sign-in without it), choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ model, command, model, command, config_path });
+            std.debug.print("Run `{s}` to clear it (and remove it from your shell startup config if set there), pass --provider <id> --model {s} to choose another route (`{s} --provider metask --model {s}` starts on your Metask sign-in without it), choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ clear_cmd, model, command, model, command, config_path });
         } else {
-            std.debug.print("Run `unset METACODES_MODEL` to clear it, pass --provider <id> --model {s} to choose another route, choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ model, command, config_path });
+            std.debug.print("Run `{s}` to clear it (and remove it from your shell startup config if set there), pass --provider <id> --model {s} to choose another route, choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ clear_cmd, model, command, config_path });
         }
         platform_term.exitProcess(2);
     }
@@ -801,7 +802,7 @@ pub fn applyStoredSelectionWithModel(
         .failure => |failure| {
             if (model_from_env and failure == .unresolved_selection) {
                 const text = failure.message(allocator) catch "provider route resolution failed";
-                std.debug.print("error: METACODES_MODEL='{s}' from your shell environment cannot be applied: {s}; run `unset METACODES_MODEL` to clear it, or pass --provider <id> --model {s}\n", .{ requested_model, text, requested_model });
+                std.debug.print("error: METACODES_MODEL='{s}' from your shell environment cannot be applied: {s}; run `{s}` to clear it (and remove it from your shell startup config if set there), or pass --provider <id> --model {s}\n", .{ requested_model, text, provider_startup.clear_model_env_cmd, requested_model });
                 platform_term.exitProcess(2);
             }
             failStartupRoute(allocator, failure);
