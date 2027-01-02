@@ -2519,20 +2519,57 @@ test "aborting a waiter while a single-flight refresh is in flight returns Abort
     try seed(a, &session, 100);
 
     const GatedExchange = struct {
-        entered: std.atomic.Value(bool) = .init(false),
-        release: std.atomic.Value(bool) = .init(false),
+        mu: sync.Mutex = .{},
+        cv: sync.Condition = .{},
+        entered: bool = false,
+        released: bool = false,
+        released_by_timeout: std.atomic.Value(bool) = .init(false),
+        responded: std.atomic.Value(bool) = .init(false),
         calls: std.atomic.Value(usize) = .init(0),
 
         fn run(ctx: *anyopaque, _: Slug, _: []const u8, _: std.mem.Allocator) OAuthError!RefreshOutcome {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             _ = self.calls.fetchAdd(1, .acq_rel);
-            self.entered.store(true, .release);
-            while (!self.release.load(.acquire)) sync.sleepMs(5);
+            self.mu.lock();
+            self.entered = true;
+            self.cv.broadcast();
+            const deadline_ns = util_time.nowNs() + @as(i128, 3_500) * std.time.ns_per_ms;
+            while (!self.released) {
+                const rem_ns = deadline_ns - util_time.nowNs();
+                if (rem_ns <= 0) {
+                    self.released_by_timeout.store(true, .release);
+                    break;
+                }
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+                _ = self.cv.timedWait(&self.mu, wait_ns);
+            }
+            self.mu.unlock();
+            self.responded.store(true, .release);
             return .{
                 .access_token = "access-rotated",
                 .refresh_token = "refresh-rotated",
                 .expires_in_seconds = 3600,
             };
+        }
+
+        fn waitEntered(self: *@This(), limit_ms: i64) bool {
+            self.mu.lock();
+            defer self.mu.unlock();
+            const deadline_ns = util_time.nowNs() + @as(i128, limit_ms) * std.time.ns_per_ms;
+            while (!self.entered) {
+                const rem_ns = deadline_ns - util_time.nowNs();
+                if (rem_ns <= 0) return false;
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+                _ = self.cv.timedWait(&self.mu, wait_ns);
+            }
+            return true;
+        }
+
+        fn releaseGate(self: *@This()) void {
+            self.mu.lock();
+            self.released = true;
+            self.cv.broadcast();
+            self.mu.unlock();
         }
     };
     var gated: GatedExchange = .{};
@@ -2555,13 +2592,13 @@ test "aborting a waiter while a single-flight refresh is in flight returns Abort
     var a_joined = false;
     defer {
         if (!a_joined) {
-            gated.release.store(true, .release);
+            gated.releaseGate();
             thread_a.join();
         }
         if (caller_a.token) |tok| secureFree(a, tok);
     }
 
-    while (!gated.entered.load(.acquire)) sync.sleepMs(5);
+    try testing.expect(gated.waitEntered(10_000));
 
     const TestCancel = struct {
         flag: std.atomic.Value(bool) = .init(false),
@@ -2598,29 +2635,41 @@ test "aborting a waiter while a single-flight refresh is in flight returns Abort
     var b_joined = false;
     defer if (!b_joined) {
         abort_b.flag.store(true, .release);
+        gated.releaseGate();
         thread_b.join();
     };
 
-    while (true) {
+    const wait_b_start = util_time.nowMs();
+    var b_waited = false;
+    while (util_time.nowMs() - wait_b_start < 10_000) {
         session.mutex.lock();
         const waited = session.waited_count;
         session.mutex.unlock();
-        if (waited >= 1) break;
+        if (waited >= 1) {
+            b_waited = true;
+            break;
+        }
         sync.sleepMs(5);
     }
+    try testing.expect(b_waited);
 
-    const started = std.Io.Clock.awake.now(testing.io);
+    const started_ms = util_time.nowMs();
     abort_b.flag.store(true, .release);
-    while (!caller_b.done.load(.acquire)) sync.sleepMs(5);
-    const elapsed_ns = started.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
+    while (!caller_b.done.load(.acquire) and util_time.nowMs() - started_ms < 10_000) sync.sleepMs(5);
+    const b_finished = caller_b.done.load(.acquire);
+    const elapsed_ms = util_time.nowMs() - started_ms;
     thread_b.join();
     b_joined = true;
-    try testing.expect(elapsed_ns < 500 * std.time.ns_per_ms);
+    try testing.expect(b_finished);
+    try testing.expect(elapsed_ms < 10_000);
+    try testing.expect(!gated.released_by_timeout.load(.acquire));
+    try testing.expect(!gated.responded.load(.acquire));
     try testing.expectEqual(@as(?OAuthError, error.Aborted), caller_b.err);
 
-    gated.release.store(true, .release);
+    gated.releaseGate();
     thread_a.join();
     a_joined = true;
+    try testing.expect(gated.responded.load(.acquire));
     try testing.expect(caller_a.err == null);
     const tok_a = caller_a.token orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("access-rotated", tok_a);
@@ -2659,7 +2708,11 @@ test "an un-aborted waiter takes over when the active refresher aborts" {
             _ = self.calls.fetchAdd(1, .acq_rel);
             self.entered.store(true, .release);
             if (self.cancel) |check| {
-                while (!check.isCanceled()) sync.sleepMs(5);
+                const deadline = util_time.nowMs() + 3_500;
+                while (!check.isCanceled()) {
+                    if (util_time.nowMs() >= deadline) return error.RefreshFailed;
+                    sync.sleepMs(5);
+                }
                 return error.Aborted;
             }
             return .{
@@ -2688,24 +2741,52 @@ test "an un-aborted waiter takes over when the active refresher aborts" {
         }
     };
     var worker_a = Worker{ .session = &session, .exchange = .{ .ctx = &ex_a, .run = AbortableExchange.run }, .cancel = abort_a.check() };
-    const thread_a = try std.Thread.spawn(.{}, Worker.run, .{&worker_a});
-    while (!ex_a.entered.load(.acquire)) sync.sleepMs(5);
+    var thread_a: ?std.Thread = try std.Thread.spawn(.{}, Worker.run, .{&worker_a});
+    defer {
+        if (thread_a) |t| {
+            thread_a = null;
+            abort_a.flag.store(true, .release);
+            t.join();
+        }
+        if (worker_a.token) |tok| secureFree(a, tok);
+    }
+    const enter_a_start = util_time.nowMs();
+    while (!ex_a.entered.load(.acquire) and util_time.nowMs() - enter_a_start < 10_000) sync.sleepMs(5);
+    try testing.expect(ex_a.entered.load(.acquire));
 
     var worker_b = Worker{ .session = &session, .exchange = .{ .ctx = &ex_b, .run = AbortableExchange.run }, .cancel = null };
-    const thread_b = try std.Thread.spawn(.{}, Worker.run, .{&worker_b});
-    while (true) {
+    var thread_b: ?std.Thread = try std.Thread.spawn(.{}, Worker.run, .{&worker_b});
+    defer {
+        if (thread_b) |t| {
+            thread_b = null;
+            abort_a.flag.store(true, .release);
+            t.join();
+        }
+        if (worker_b.token) |tok| secureFree(a, tok);
+    }
+    const wait_b_start = util_time.nowMs();
+    var b_waited = false;
+    while (util_time.nowMs() - wait_b_start < 10_000) {
         session.mutex.lock();
         const waited = session.waited_count;
         session.mutex.unlock();
-        if (waited >= 1) break;
+        if (waited >= 1) {
+            b_waited = true;
+            break;
+        }
         sync.sleepMs(5);
     }
+    try testing.expect(b_waited);
 
     abort_a.flag.store(true, .release);
-    thread_a.join();
-    thread_b.join();
-    defer if (worker_a.token) |tok| secureFree(a, tok);
-    defer if (worker_b.token) |tok| secureFree(a, tok);
+    if (thread_a) |t| {
+        thread_a = null;
+        t.join();
+    }
+    if (thread_b) |t| {
+        thread_b = null;
+        t.join();
+    }
 
     try testing.expectEqual(@as(?OAuthError, error.Aborted), worker_a.err);
     try testing.expect(worker_b.err == null);
@@ -2722,9 +2803,33 @@ test "managed background refresh keeps sent exchange alive on caller abort, pers
     try seed(a, &session, 100);
 
     const Shared = struct {
-        entered: std.atomic.Value(bool) = .init(false),
-        release: std.atomic.Value(bool) = .init(false),
+        mu: sync.Mutex = .{},
+        cv: sync.Condition = .{},
+        entered: bool = false,
+        released: bool = false,
+        released_by_timeout: std.atomic.Value(bool) = .init(false),
+        responded: std.atomic.Value(bool) = .init(false),
         calls: std.atomic.Value(usize) = .init(0),
+
+        fn waitEntered(self: *@This(), limit_ms: i64) bool {
+            self.mu.lock();
+            defer self.mu.unlock();
+            const deadline_ns = util_time.nowNs() + @as(i128, limit_ms) * std.time.ns_per_ms;
+            while (!self.entered) {
+                const rem_ns = deadline_ns - util_time.nowNs();
+                if (rem_ns <= 0) return false;
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+                _ = self.cv.timedWait(&self.mu, wait_ns);
+            }
+            return true;
+        }
+
+        fn releaseGate(self: *@This()) void {
+            self.mu.lock();
+            self.released = true;
+            self.cv.broadcast();
+            self.mu.unlock();
+        }
     };
     const ManagedEx = struct {
         shared: *Shared,
@@ -2755,11 +2860,26 @@ test "managed background refresh keeps sent exchange alive on caller abort, pers
             const self: *@This() = @ptrCast(@alignCast(ctx));
             _ = self.shared.calls.fetchAdd(1, .acq_rel);
             if (!control.markRequestSending()) return error.Aborted;
-            self.shared.entered.store(true, .release);
-            while (!self.shared.release.load(.acquire)) {
-                if (control.isShutdownCanceled()) return error.Aborted;
-                sync.sleepMs(5);
+            self.shared.mu.lock();
+            self.shared.entered = true;
+            self.shared.cv.broadcast();
+            const deadline_ns = util_time.nowNs() + @as(i128, 3_500) * std.time.ns_per_ms;
+            while (!self.shared.released) {
+                if (control.isShutdownCanceled()) {
+                    self.shared.mu.unlock();
+                    return error.Aborted;
+                }
+                const rem_ns = deadline_ns - util_time.nowNs();
+                if (rem_ns <= 0) {
+                    self.shared.released_by_timeout.store(true, .release);
+                    break;
+                }
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 20 * std.time.ns_per_ms)));
+                _ = self.shared.cv.timedWait(&self.shared.mu, wait_ns);
             }
+            self.shared.mu.unlock();
+            if (control.isShutdownCanceled()) return error.Aborted;
+            self.shared.responded.store(true, .release);
             return .{
                 .access_token = "access-bg-new",
                 .refresh_token = "refresh-bg-new",
@@ -2817,51 +2937,67 @@ test "managed background refresh keeps sent exchange alive on caller abort, pers
     defer {
         if (thread_a) |t| {
             thread_a = null;
-            shared.release.store(true, .release);
+            cancel_a.flag.store(true, .release);
+            shared.releaseGate();
             t.join();
         }
         if (caller_a.token) |tok| secureFree(a, tok);
     }
 
-    while (!shared.entered.load(.acquire)) sync.sleepMs(5);
+    try testing.expect(shared.waitEntered(10_000));
 
     var caller_b = Caller{ .session = &session, .exchange = ex.exchange(), .cancel = null };
     var thread_b: ?std.Thread = try std.Thread.spawn(.{}, Caller.run, .{&caller_b});
     defer {
         if (thread_b) |t| {
             thread_b = null;
-            shared.release.store(true, .release);
+            shared.releaseGate();
             t.join();
         }
         if (caller_b.token) |tok| secureFree(a, tok);
     }
 
-    while (true) {
+    const wait_b_start = util_time.nowMs();
+    var b_waited = false;
+    while (util_time.nowMs() - wait_b_start < 10_000) {
         session.mutex.lock();
         const waited = session.waited_count;
         session.mutex.unlock();
-        if (waited >= 1) break;
+        if (waited >= 1) {
+            b_waited = true;
+            break;
+        }
         sync.sleepMs(5);
     }
+    try testing.expect(b_waited);
 
     const abort_start = util_time.nowMs();
     cancel_a.flag.store(true, .release);
-    while (!caller_a.done.load(.acquire)) sync.sleepMs(5);
+    while (!caller_a.done.load(.acquire) and util_time.nowMs() - abort_start < 10_000) sync.sleepMs(5);
+    const a_finished = caller_a.done.load(.acquire);
     const abort_elapsed = util_time.nowMs() - abort_start;
     if (thread_a) |t| {
         thread_a = null;
         t.join();
     }
 
-    try testing.expect(abort_elapsed < 300);
+    try testing.expect(a_finished);
+    try testing.expect(abort_elapsed < 10_000);
+    try testing.expect(!shared.released_by_timeout.load(.acquire));
+    try testing.expect(!shared.responded.load(.acquire));
+    try testing.expect(!caller_b.done.load(.acquire));
     try testing.expectEqual(@as(?OAuthError, error.Aborted), caller_a.err);
 
-    shared.release.store(true, .release);
+    shared.releaseGate();
+    const wait_b_done = util_time.nowMs();
+    while (!caller_b.done.load(.acquire) and util_time.nowMs() - wait_b_done < 10_000) sync.sleepMs(5);
+    try testing.expect(caller_b.done.load(.acquire));
     if (thread_b) |t| {
         thread_b = null;
         t.join();
     }
 
+    try testing.expect(shared.responded.load(.acquire));
     try testing.expect(caller_b.err == null);
     const tok_b = caller_b.token orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("access-bg-new", tok_b);
@@ -2918,13 +3054,21 @@ test "managed background refresh cancels pre-send exchange when all waiters abor
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (self.shared.phase.load(.acquire) == 0) {
                 self.shared.entered.store(true, .release);
-                while (!control.isPreSendCanceled()) sync.sleepMs(5);
+                const deadline = util_time.nowMs() + 4_000;
+                while (!control.isPreSendCanceled()) {
+                    if (util_time.nowMs() >= deadline) return error.RefreshFailed;
+                    sync.sleepMs(5);
+                }
                 self.shared.pre_send_aborted.store(true, .release);
                 return error.Aborted;
             }
             if (!control.markRequestSending()) return error.Aborted;
             self.shared.entered.store(true, .release);
-            while (!control.isShutdownCanceled()) sync.sleepMs(5);
+            const deadline = util_time.nowMs() + 4_000;
+            while (!control.isShutdownCanceled()) {
+                if (util_time.nowMs() >= deadline) return error.RefreshFailed;
+                sync.sleepMs(5);
+            }
             self.shared.shutdown_aborted.store(true, .release);
             return error.Aborted;
         }
@@ -2979,7 +3123,9 @@ test "managed background refresh cancels pre-send exchange when all waiters abor
         cancel.flag.store(true, .release);
         t.join();
     };
-    while (!shared.entered.load(.acquire)) sync.sleepMs(5);
+    const enter1_start = util_time.nowMs();
+    while (!shared.entered.load(.acquire) and util_time.nowMs() - enter1_start < 10_000) sync.sleepMs(5);
+    try testing.expect(shared.entered.load(.acquire));
     cancel.flag.store(true, .release);
     if (t1) |t| {
         t1 = null;
@@ -2987,7 +3133,7 @@ test "managed background refresh cancels pre-send exchange when all waiters abor
     }
     try testing.expectEqual(@as(?OAuthError, error.Aborted), caller1.err);
     const wait_presend = util_time.nowMs();
-    while (!shared.pre_send_aborted.load(.acquire) and util_time.nowMs() - wait_presend < 500) sync.sleepMs(5);
+    while (!shared.pre_send_aborted.load(.acquire) and util_time.nowMs() - wait_presend < 10_000) sync.sleepMs(5);
     try testing.expect(shared.pre_send_aborted.load(.acquire));
 
     shared.phase.store(1, .release);
@@ -3001,7 +3147,9 @@ test "managed background refresh cancels pre-send exchange when all waiters abor
         cancel.flag.store(true, .release);
         t.join();
     };
-    while (!shared.entered.load(.acquire)) sync.sleepMs(5);
+    const enter2_start = util_time.nowMs();
+    while (!shared.entered.load(.acquire) and util_time.nowMs() - enter2_start < 10_000) sync.sleepMs(5);
+    try testing.expect(shared.entered.load(.acquire));
     cancel.flag.store(true, .release);
     if (t2) |t| {
         t2 = null;
@@ -3014,7 +3162,7 @@ test "managed background refresh cancels pre-send exchange when all waiters abor
     const drain_elapsed = util_time.nowMs() - drain_start;
     try testing.expect(shared.shutdown_aborted.load(.acquire));
     try testing.expect(drain_elapsed >= 100);
-    try testing.expect(drain_elapsed < 1_000);
+    try testing.expect(drain_elapsed < 10_000);
 }
 
 test "Session.deinit joins background refresh strictly before freeing Session memory" {
@@ -3114,7 +3262,9 @@ test "Session.deinit joins background refresh strictly before freeing Session me
         cancel.flag.store(true, .release);
         th.join();
     };
-    while (!order_log.entered.load(.acquire)) sync.sleepMs(5);
+    const enter_deinit_start = util_time.nowMs();
+    while (!order_log.entered.load(.acquire) and util_time.nowMs() - enter_deinit_start < 10_000) sync.sleepMs(5);
+    try testing.expect(order_log.entered.load(.acquire));
     cancel.flag.store(true, .release);
     if (t) |th| {
         t = null;

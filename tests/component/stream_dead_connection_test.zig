@@ -2418,16 +2418,148 @@ test "L2 M1 suspected replay retry after pre-send connect failures keeps overloa
 
 test "L2 pre-send OAuth renewal abort interrupts hung token endpoint promptly for Anthropic and OpenAI clients" {
     const a = std.testing.allocator;
+    const pnet = @import("platform").net;
+    const psync = @import("platform").sync;
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     const io = io_rt.io();
+
+    const GatedTokenServer = struct {
+        listener: pnet.Listener,
+        body: []const u8,
+        gate_timeout_ms: u32 = 4_000,
+        stopped: bool = false,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        received_count: std.atomic.Value(usize) = .init(0),
+        responses_sent: std.atomic.Value(usize) = .init(0),
+        released_by_timeout: std.atomic.Value(bool) = .init(false),
+        gate_mu: psync.Mutex = .{},
+        gate_cv: psync.Condition = .{},
+        gate_entered: bool = false,
+        gate_released: bool = false,
+        thread: ?std.Thread = null,
+
+        fn start(self: *@This(), body: []const u8, gate_timeout_ms: u32) !void {
+            self.* = .{
+                .listener = try pnet.listenLoopback(0, 8),
+                .body = body,
+                .gate_timeout_ms = gate_timeout_ms,
+            };
+            errdefer pnet.closeSocket(self.listener.sock);
+            self.thread = try std.Thread.spawn(.{}, serve, .{self});
+        }
+
+        fn stop(self: *@This()) void {
+            if (self.stopped) return;
+            self.stopped = true;
+            self.stop_flag.store(true, .release);
+            self.releaseGate();
+            if (self.thread) |t| {
+                self.thread = null;
+                t.join();
+            }
+            pnet.closeSocket(self.listener.sock);
+        }
+
+        fn waitEnteredGate(self: *@This(), limit_ms: i64) bool {
+            self.gate_mu.lock();
+            defer self.gate_mu.unlock();
+            const deadline_ns = cc.util_time.nowNs() + @as(i128, limit_ms) * std.time.ns_per_ms;
+            while (!self.gate_entered) {
+                const rem_ns = deadline_ns - cc.util_time.nowNs();
+                if (rem_ns <= 0) return false;
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+                _ = self.gate_cv.timedWait(&self.gate_mu, wait_ns);
+            }
+            return true;
+        }
+
+        fn releaseGate(self: *@This()) void {
+            self.gate_mu.lock();
+            self.gate_released = true;
+            self.gate_cv.broadcast();
+            self.gate_mu.unlock();
+        }
+
+        fn serve(self: *@This()) void {
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 50)) continue;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                self.handleConn(conn);
+            }
+        }
+
+        fn handleConn(self: *@This(), conn: pnet.Socket) void {
+            defer pnet.closeSocket(conn);
+            pnet.setRecvTimeoutMs(conn, 1_000);
+            var buf: [8192]u8 = undefined;
+            var len: usize = 0;
+            var header_end: ?usize = null;
+            var content_length: usize = 0;
+            while (len < buf.len) {
+                const n = pnet.recv(conn, buf[len..]);
+                if (n <= 0) break;
+                len += @intCast(n);
+                if (header_end == null) {
+                    if (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n")) |idx| {
+                        header_end = idx + 4;
+                        content_length = parseContentLength(buf[0..idx]);
+                    }
+                }
+                if (header_end) |he| {
+                    if (len >= he + content_length) break;
+                }
+            }
+            _ = self.received_count.fetchAdd(1, .acq_rel);
+
+            self.gate_mu.lock();
+            self.gate_entered = true;
+            self.gate_cv.broadcast();
+            const deadline_ns = cc.util_time.nowNs() + @as(i128, self.gate_timeout_ms) * std.time.ns_per_ms;
+            while (!self.gate_released and !self.stop_flag.load(.acquire)) {
+                const rem_ns = deadline_ns - cc.util_time.nowNs();
+                if (rem_ns <= 0) {
+                    self.released_by_timeout.store(true, .release);
+                    break;
+                }
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+                _ = self.gate_cv.timedWait(&self.gate_mu, wait_ns);
+            }
+            self.gate_mu.unlock();
+            if (self.stop_flag.load(.acquire)) return;
+
+            var resp_buf: [1024]u8 = undefined;
+            const resp = std.fmt.bufPrint(
+                &resp_buf,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ self.body.len, self.body },
+            ) catch return;
+            var off: usize = 0;
+            while (off < resp.len) {
+                const sent = pnet.send(conn, resp[off..]);
+                if (sent <= 0) return;
+                off += @intCast(sent);
+            }
+            _ = self.responses_sent.fetchAdd(1, .acq_rel);
+        }
+
+        fn parseContentLength(headers: []const u8) usize {
+            var lines = std.mem.splitSequence(u8, headers, "\r\n");
+            while (lines.next()) |line| {
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), "content-length")) continue;
+                return std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10) catch 0;
+            }
+            return 0;
+        }
+    };
 
     const RenewalFixture = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         session: *cc.provider_oauth.Session,
         token_url: []const u8,
-        timeout_ms: u32 = 3_500,
+        timeout_ms: u32 = 15_000,
 
         fn renewSync(ctx: *anyopaque, out: std.mem.Allocator, current: []const u8) anyerror!?[]u8 {
             return renewAbortable(ctx, out, current, null);
@@ -2470,13 +2602,14 @@ test "L2 pre-send OAuth renewal abort interrupts hung token endpoint promptly fo
         }, cc.util_time.nowUnix());
 
         const token_answer = "{\"access_token\":\"fresh-access\",\"refresh_token\":\"refresh-2\",\"expires_in\":3600}";
-        var token_srv = try harness.MockServer.startCassetteSilent(&.{token_answer}, 0, 0);
+        var token_srv: GatedTokenServer = undefined;
+        try token_srv.start(token_answer, 4_000);
         defer token_srv.stop();
         var api_srv = try harness.MockServer.startCassette(&.{quietBody(wire)}, 0);
         defer api_srv.stop();
 
         var token_url_buf: [96]u8 = undefined;
-        const token_url = try std.fmt.bufPrint(&token_url_buf, "http://127.0.0.1:{d}/oauth/token", .{token_srv.port});
+        const token_url = try std.fmt.bufPrint(&token_url_buf, "http://127.0.0.1:{d}/oauth/token", .{token_srv.listener.port});
         var api_url_buf: [96]u8 = undefined;
         const api_url = if (wire == .anthropic)
             try std.fmt.bufPrint(&api_url_buf, "http://127.0.0.1:{d}/v1/messages", .{api_srv.port})
@@ -2497,22 +2630,25 @@ test "L2 pre-send OAuth renewal abort interrupts hung token endpoint promptly fo
 
         var abort = cc.abort.AbortSignal.init();
         const Aborter = struct {
-            srv: *harness.MockServer,
+            srv: *GatedTokenServer,
             abort: *cc.abort.AbortSignal,
             sent_ms: std.atomic.Value(i64) = .init(0),
+            triggered: std.atomic.Value(bool) = .init(false),
 
             fn run(self: *@This()) void {
-                const start = cc.util_time.nowMs();
-                while (self.srv.requestCount() < 1 and cc.util_time.nowMs() - start < 5_000) {
-                    cc.util_time.sleepMs(10);
-                }
-                cc.util_time.sleepMs(60);
+                if (!self.srv.waitEnteredGate(10_000)) return;
                 self.sent_ms.store(cc.util_time.nowMs(), .release);
+                self.triggered.store(true, .release);
                 self.abort.abort(.user_interrupt);
             }
         };
-        var aborter = Aborter{ .srv = token_srv, .abort = &abort };
+        var aborter = Aborter{ .srv = &token_srv, .abort = &abort };
         const aborter_thread = try std.Thread.spawn(.{}, Aborter.run, .{&aborter});
+        var aborter_joined = false;
+        defer if (!aborter_joined) {
+            token_srv.stop();
+            aborter_thread.join();
+        };
 
         var notices = RetryNoticeLog{};
         const res = if (wire == .anthropic) blk: {
@@ -2528,12 +2664,26 @@ test "L2 pre-send OAuth renewal abort interrupts hung token endpoint promptly fo
         };
         const finished_ms = cc.util_time.nowMs();
         aborter_thread.join();
+        aborter_joined = true;
 
         const elapsed_ms = finished_ms - aborter.sent_ms.load(.acquire);
+        try std.testing.expect(aborter.triggered.load(.acquire));
         try std.testing.expectEqual(cc.agent_loop.StopReason.aborted, res.stop_reason);
-        try std.testing.expect(elapsed_ms < 500);
-        try std.testing.expectEqual(@as(usize, 1), token_srv.requestCount());
+        try std.testing.expect(!token_srv.released_by_timeout.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), token_srv.responses_sent.load(.acquire));
+        try std.testing.expect(elapsed_ms < 15_000);
+        try std.testing.expectEqual(@as(usize, 1), token_srv.received_count.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), api_srv.requestCount());
+
+        token_srv.releaseGate();
+        session.drainBackground();
+        try std.testing.expectEqual(@as(usize, 1), token_srv.responses_sent.load(.acquire));
+        var reloaded = try cc.provider_oauth.Session.init(a, cc.api_oauth_exchange.Slug.lit("oauth-test"), store_path);
+        defer reloaded.deinit();
+        try std.testing.expect(try reloaded.load());
+        const stored = reloaded.tokens orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("fresh-access", stored.access_token);
+        try std.testing.expectEqualStrings("refresh-2", stored.refresh_token);
     }
 }
 

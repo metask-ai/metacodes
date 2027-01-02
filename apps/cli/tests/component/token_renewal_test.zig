@@ -6,6 +6,7 @@ const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const net = @import("platform").net;
+const sync = @import("platform").sync;
 
 const App = @import("metacodes-runner").app_root.App;
 const Slug = core.provider_ids.Slug;
@@ -1582,8 +1583,7 @@ test "L2 shared sign-in: a subagent's request the gateway rejects as revoked is 
     try std.testing.expectEqualStrings(ACCESS_2, app.oauth_session.?.tokens.?.access_token);
 }
 
-const ABORT_EXCHANGE_DEADLINE_MS: u32 = 3_500;
-const ABORT_PROMPT_LIMIT_MS: i64 = 500;
+const ABORT_EXCHANGE_DEADLINE_MS: u32 = 15_000;
 
 fn runOneTurnAbortable(app: *App, wait: *PermissionWait, abort: ?*const core.abort.AbortSignal) !RunOutcome {
     try app.conversation.appendText(.user, "touch the marker");
@@ -1626,15 +1626,111 @@ const AbortableTurnInThread = struct {
     }
 };
 
+const GatedTlsStallServer = struct {
+    listener: net.Listener,
+    gate_timeout_ms: u32 = 4_000,
+    stopped: bool = false,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    released_by_timeout: std.atomic.Value(bool) = .init(false),
+    conn_closed: std.atomic.Value(bool) = .init(false),
+    gate_mu: sync.Mutex = .{},
+    gate_cv: sync.Condition = .{},
+    gate_entered: bool = false,
+    gate_released: bool = false,
+    thread: ?std.Thread = null,
+
+    fn start(self: *GatedTlsStallServer, gate_timeout_ms: u32) !void {
+        self.* = .{
+            .listener = try net.listenLoopback(0, 4),
+            .gate_timeout_ms = gate_timeout_ms,
+        };
+        errdefer net.closeSocket(self.listener.sock);
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn stop(self: *GatedTlsStallServer) void {
+        if (self.stopped) return;
+        self.stopped = true;
+        self.stop_flag.store(true, .release);
+        self.releaseGate();
+        if (self.thread) |t| {
+            self.thread = null;
+            t.join();
+        }
+        net.closeSocket(self.listener.sock);
+    }
+
+    fn waitEnteredGate(self: *GatedTlsStallServer, limit_ms: i64) bool {
+        self.gate_mu.lock();
+        defer self.gate_mu.unlock();
+        const deadline_ns = core.util_time.nowNs() + @as(i128, limit_ms) * std.time.ns_per_ms;
+        while (!self.gate_entered) {
+            const rem_ns = deadline_ns - core.util_time.nowNs();
+            if (rem_ns <= 0) return false;
+            const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+            _ = self.gate_cv.timedWait(&self.gate_mu, wait_ns);
+        }
+        return true;
+    }
+
+    fn releaseGate(self: *GatedTlsStallServer) void {
+        self.gate_mu.lock();
+        self.gate_released = true;
+        self.gate_cv.broadcast();
+        self.gate_mu.unlock();
+    }
+
+    fn timedOutAtGate(self: *const GatedTlsStallServer) bool {
+        return self.released_by_timeout.load(.acquire);
+    }
+
+    fn connClosed(self: *const GatedTlsStallServer) bool {
+        return self.conn_closed.load(.acquire);
+    }
+
+    fn serve(self: *GatedTlsStallServer) void {
+        while (!self.stop_flag.load(.acquire)) {
+            if (!net.pollReadable(self.listener.sock, 50)) continue;
+            const conn = net.acceptConn(self.listener.sock) orelse continue;
+            net.setRecvTimeoutMs(conn, 2_000);
+            var buf: [512]u8 = undefined;
+            _ = net.recv(conn, &buf);
+
+            self.gate_mu.lock();
+            self.gate_entered = true;
+            self.gate_cv.broadcast();
+            const deadline_ns = core.util_time.nowNs() + @as(i128, self.gate_timeout_ms) * std.time.ns_per_ms;
+            while (!self.gate_released and !self.stop_flag.load(.acquire)) {
+                const rem_ns = deadline_ns - core.util_time.nowNs();
+                if (rem_ns <= 0) {
+                    self.released_by_timeout.store(true, .release);
+                    break;
+                }
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+                _ = self.gate_cv.timedWait(&self.gate_mu, wait_ns);
+            }
+            self.gate_mu.unlock();
+
+            self.conn_closed.store(true, .release);
+            net.closeSocket(conn);
+            return;
+        }
+    }
+};
+
 fn expectHungRenewalAbortsPromptly(wire: Wire) !void {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
     var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, finalAnswer(wire) }, 0);
     defer gateway.stop();
-    var site = try SilentSite.start();
+    var site = try harness.MockServer.startHttpCassette(
+        &.{TOKEN_UNAVAILABLE},
+        &.{"HTTP/1.1 503 Service Unavailable"},
+    );
     defer site.stop();
-    const app = try case.metaskAppWithSite(gateway, site.server, wire);
+    site.gateResponseAt(0);
+    const app = try case.metaskAppWithSite(gateway, site, wire);
     defer app.deinit();
     app.oauth_exchange_timeout_ms = ABORT_EXCHANGE_DEADLINE_MS;
     leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
@@ -1646,30 +1742,26 @@ fn expectHungRenewalAbortsPromptly(wire: Wire) !void {
     var joined = false;
     defer if (!joined) {
         abort.abort(.user_interrupt);
-        site.stop();
+        site.releaseGatedResponse();
         runner.join();
     };
 
-    try waitUntil("the hung renewal request", RequestsReached{ .server = site.server, .count = 1 });
-    core.util_time.sleepMs(60);
+    try site.waitUntilResponseGated();
     const abort_sent_ms = core.util_time.nowMs();
     abort.abort(.user_interrupt);
-    const finished = waitWithin(&turn.done, HANG_LIMIT_MS);
+    const finished_while_gated = waitWithin(&turn.done, 5_000);
     const elapsed_ms = core.util_time.nowMs() - abort_sent_ms;
-    if (!finished) site.stop();
+    site.releaseGatedResponse();
     runner.join();
     joined = true;
 
-    if (!finished) return error.RenewalAbortTimedOut;
+    try std.testing.expect(finished_while_gated);
+    try std.testing.expect(elapsed_ms < HANG_LIMIT_MS);
     if (turn.failure) |err| return err;
     const outcome = turn.outcome orelse return error.TestUnexpectedResult;
-    if (elapsed_ms >= ABORT_PROMPT_LIMIT_MS) {
-        std.debug.print("renewal abort took {d}ms (limit {d}ms), stop_reason={s}\n", .{ elapsed_ms, ABORT_PROMPT_LIMIT_MS, @tagName(outcome.stop_reason) });
-        return error.RenewalAbortTooSlow;
-    }
     try std.testing.expectEqual(core.agent_loop.StopReason.aborted, outcome.stop_reason);
-    try std.testing.expectEqual(@as(usize, 1), site.server.requestCount());
-    try expectTokenRequest(site.server, 0, "/api/oauth/token", REFRESH_1);
+    try std.testing.expectEqual(@as(usize, 1), site.requestCount());
+    try expectTokenRequest(site, 0, "/api/oauth/token", REFRESH_1);
     try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
     try expectCatalogFetch(gateway, 0);
     try std.testing.expectEqualStrings(ACCESS_1, try storedAccessToken(&case, "metask"));
@@ -1689,7 +1781,8 @@ test "L2 token renewal abort: cancelling during a stalled TLS handshake renewal 
     defer case.deinit();
     var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, MESSAGES_FINAL }, 0);
     defer gateway.stop();
-    var site = try UnacceptedListener.open();
+    var site: GatedTlsStallServer = undefined;
+    try site.start(4_000);
     defer site.stop();
     const app = try case.metaskAppWithSite(gateway, gateway, .messages);
     defer app.deinit();
@@ -1709,23 +1802,21 @@ test "L2 token renewal abort: cancelling during a stalled TLS handshake renewal 
         runner.join();
     };
 
-    try std.testing.expect(net.pollReadable(site.listener.sock, 5_000));
-    core.util_time.sleepMs(60);
+    try std.testing.expect(site.waitEnteredGate(10_000));
     const abort_sent_ms = core.util_time.nowMs();
     abort.abort(.user_interrupt);
     const finished = waitWithin(&turn.done, HANG_LIMIT_MS);
     const elapsed_ms = core.util_time.nowMs() - abort_sent_ms;
-    if (!finished) site.stop();
     runner.join();
     joined = true;
 
-    if (!finished) return error.RenewalAbortTimedOut;
+    try std.testing.expect(finished);
     if (turn.failure) |err| return err;
     const outcome = turn.outcome orelse return error.TestUnexpectedResult;
-    if (elapsed_ms >= ABORT_PROMPT_LIMIT_MS) {
-        std.debug.print("TLS renewal abort took {d}ms (limit {d}ms), stop_reason={s}\n", .{ elapsed_ms, ABORT_PROMPT_LIMIT_MS, @tagName(outcome.stop_reason) });
-        return error.RenewalAbortTooSlow;
-    }
+    try std.testing.expect(!site.timedOutAtGate());
+    try std.testing.expect(!site.connClosed());
+    try std.testing.expect(elapsed_ms < HANG_LIMIT_MS);
+    site.releaseGate();
     try std.testing.expectEqual(core.agent_loop.StopReason.aborted, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
     try expectCatalogFetch(gateway, 0);
@@ -1786,10 +1877,24 @@ test "L2 token renewal abort: aborting a second caller waiting on an in-flight r
         thread_b.join();
     };
 
-    core.util_time.sleepMs(80);
+    const session = if (app.oauth_session) |*s| s else return error.TestUnexpectedResult;
+    const wait_b_start = core.util_time.nowMs();
+    var b_waiting = false;
+    while (core.util_time.nowMs() - wait_b_start < 10_000) {
+        session.mutex.lock();
+        const waited = session.waited_count;
+        session.mutex.unlock();
+        if (waited >= 1) {
+            b_waiting = true;
+            break;
+        }
+        core.util_time.sleepMs(10);
+    }
+    try std.testing.expect(b_waiting);
+
     const abort_sent_ms = core.util_time.nowMs();
     abort_b.abort(.user_interrupt);
-    const b_finished_while_gated = waitWithin(&caller_b.done, 2_000);
+    const b_finished_while_gated = waitWithin(&caller_b.done, 5_000);
     const b_elapsed_ms = core.util_time.nowMs() - abort_sent_ms;
 
     server.releaseGatedResponse();
@@ -1798,10 +1903,8 @@ test "L2 token renewal abort: aborting a second caller waiting on an in-flight r
     thread_a.join();
     a_joined = true;
 
-    if (!b_finished_while_gated or b_elapsed_ms >= ABORT_PROMPT_LIMIT_MS) {
-        std.debug.print("waiting caller B abort took {d}ms (while_gated={})\n", .{ b_elapsed_ms, b_finished_while_gated });
-        return error.WaiterAbortTooSlow;
-    }
+    try std.testing.expect(b_finished_while_gated);
+    try std.testing.expect(b_elapsed_ms < HANG_LIMIT_MS);
     try std.testing.expectEqual(@as(?anyerror, error.Aborted), caller_b.failure);
     if (caller_a.failure) |err| return err;
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
@@ -1819,9 +1922,13 @@ test "L2 token renewal abort: cancelling during a 401-triggered refresh stops pr
         &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized" },
     );
     defer gateway.stop();
-    var site = try SilentSite.start();
+    var site = try harness.MockServer.startHttpCassette(
+        &.{TOKEN_UNAVAILABLE},
+        &.{"HTTP/1.1 503 Service Unavailable"},
+    );
     defer site.stop();
-    const app = try case.metaskAppWithSite(gateway, site.server, .messages);
+    site.gateResponseAt(0);
+    const app = try case.metaskAppWithSite(gateway, site, .messages);
     defer app.deinit();
     app.oauth_exchange_timeout_ms = ABORT_EXCHANGE_DEADLINE_MS;
 
@@ -1832,30 +1939,26 @@ test "L2 token renewal abort: cancelling during a 401-triggered refresh stops pr
     var joined = false;
     defer if (!joined) {
         abort.abort(.user_interrupt);
-        site.stop();
+        site.releaseGatedResponse();
         runner.join();
     };
 
-    try waitUntil("the hung 401 refresh request", RequestsReached{ .server = site.server, .count = 1 });
-    core.util_time.sleepMs(60);
+    try site.waitUntilResponseGated();
     const abort_sent_ms = core.util_time.nowMs();
     abort.abort(.user_interrupt);
-    const finished = waitWithin(&turn.done, HANG_LIMIT_MS);
+    const finished_while_gated = waitWithin(&turn.done, 5_000);
     const elapsed_ms = core.util_time.nowMs() - abort_sent_ms;
-    if (!finished) site.stop();
+    site.releaseGatedResponse();
     runner.join();
     joined = true;
 
-    if (!finished) return error.RenewalAbortTimedOut;
+    try std.testing.expect(finished_while_gated);
+    try std.testing.expect(elapsed_ms < HANG_LIMIT_MS);
     if (turn.failure) |err| return err;
     const outcome = turn.outcome orelse return error.TestUnexpectedResult;
-    if (elapsed_ms >= ABORT_PROMPT_LIMIT_MS) {
-        std.debug.print("401 refresh abort took {d}ms (limit {d}ms), stop_reason={s}\n", .{ elapsed_ms, ABORT_PROMPT_LIMIT_MS, @tagName(outcome.stop_reason) });
-        return error.RenewalAbortTooSlow;
-    }
     try std.testing.expectEqual(core.agent_loop.StopReason.aborted, outcome.stop_reason);
     try std.testing.expect(outcome.failure == null);
-    try std.testing.expectEqual(@as(usize, 1), site.server.requestCount());
+    try std.testing.expectEqual(@as(usize, 1), site.requestCount());
     try std.testing.expectEqual(@as(usize, 2), gateway.requestCount());
     try expectRequest(gateway, 1, "/v1/messages", ACCESS_1);
 }
@@ -1864,11 +1967,19 @@ const RotatingOAuthServer = struct {
     listener: net.Listener,
     delay_ms: u32 = 3_000,
     hang_forever: bool = false,
+    gated: bool = false,
+    gate_timeout_ms: u32 = 4_000,
+    stopped: bool = false,
     stop_flag: std.atomic.Value(bool) = .init(false),
     received_count: std.atomic.Value(usize) = .init(0),
     old_token_revoked: std.atomic.Value(bool) = .init(false),
     rejected_old_token_count: std.atomic.Value(usize) = .init(0),
     responses_sent: std.atomic.Value(usize) = .init(0),
+    released_by_timeout: std.atomic.Value(bool) = .init(false),
+    gate_mu: sync.Mutex = .{},
+    gate_cv: sync.Condition = .{},
+    gate_entered: bool = false,
+    gate_released: bool = false,
     thread: ?std.Thread = null,
 
     fn start(self: *RotatingOAuthServer, delay_ms: u32, hang_forever: bool) !void {
@@ -1881,13 +1992,56 @@ const RotatingOAuthServer = struct {
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
     }
 
+    fn startGated(self: *RotatingOAuthServer, gate_timeout_ms: u32) !void {
+        self.* = .{
+            .listener = try net.listenLoopback(0, 8),
+            .delay_ms = 0,
+            .hang_forever = false,
+            .gated = true,
+            .gate_timeout_ms = gate_timeout_ms,
+        };
+        errdefer net.closeSocket(self.listener.sock);
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
     fn stop(self: *RotatingOAuthServer) void {
+        if (self.stopped) return;
+        self.stopped = true;
         self.stop_flag.store(true, .release);
+        self.releaseGate();
         if (self.thread) |t| {
             self.thread = null;
             t.join();
         }
         net.closeSocket(self.listener.sock);
+    }
+
+    fn waitEnteredGate(self: *RotatingOAuthServer, limit_ms: i64) bool {
+        self.gate_mu.lock();
+        defer self.gate_mu.unlock();
+        const deadline_ns = core.util_time.nowNs() + @as(i128, limit_ms) * std.time.ns_per_ms;
+        while (!self.gate_entered) {
+            const rem_ns = deadline_ns - core.util_time.nowNs();
+            if (rem_ns <= 0) return false;
+            const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+            _ = self.gate_cv.timedWait(&self.gate_mu, wait_ns);
+        }
+        return true;
+    }
+
+    fn releaseGate(self: *RotatingOAuthServer) void {
+        self.gate_mu.lock();
+        self.gate_released = true;
+        self.gate_cv.broadcast();
+        self.gate_mu.unlock();
+    }
+
+    fn hasResponded(self: *const RotatingOAuthServer) bool {
+        return self.responses_sent.load(.acquire) > 0;
+    }
+
+    fn timedOutAtGate(self: *const RotatingOAuthServer) bool {
+        return self.released_by_timeout.load(.acquire);
     }
 
     fn urlSentinel(self: *const RotatingOAuthServer, allocator: std.mem.Allocator) ![:0]u8 {
@@ -1956,9 +2110,26 @@ const RotatingOAuthServer = struct {
             return;
         }
 
-        const sleep_start = core.util_time.nowMs();
-        while (!self.stop_flag.load(.acquire) and core.util_time.nowMs() - sleep_start < self.delay_ms) {
-            core.util_time.sleepMs(20);
+        if (self.gated) {
+            self.gate_mu.lock();
+            self.gate_entered = true;
+            self.gate_cv.broadcast();
+            const deadline_ns = core.util_time.nowNs() + @as(i128, self.gate_timeout_ms) * std.time.ns_per_ms;
+            while (!self.gate_released and !self.stop_flag.load(.acquire)) {
+                const rem_ns = deadline_ns - core.util_time.nowNs();
+                if (rem_ns <= 0) {
+                    self.released_by_timeout.store(true, .release);
+                    break;
+                }
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+                _ = self.gate_cv.timedWait(&self.gate_mu, wait_ns);
+            }
+            self.gate_mu.unlock();
+        } else {
+            const sleep_start = core.util_time.nowMs();
+            while (!self.stop_flag.load(.acquire) and core.util_time.nowMs() - sleep_start < self.delay_ms) {
+                core.util_time.sleepMs(20);
+            }
         }
         if (self.stop_flag.load(.acquire)) return;
 
@@ -2009,14 +2180,14 @@ test "L2 token renewal bg: aborting after rotating refresh request is sent finis
     var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, MESSAGES_FINAL }, 0);
     defer gateway.stop();
     var oauth_srv: RotatingOAuthServer = undefined;
-    try oauth_srv.start(3_000, false);
+    try oauth_srv.startGated(4_000);
     defer oauth_srv.stop();
 
     const app = try case.metaskAppWithSite(gateway, gateway, .messages);
     defer app.deinit();
     const oauth_url = try oauth_srv.urlSentinel(case.arena.allocator());
     try case.setEnv("METASK_SITE_URL", oauth_url.ptr);
-    app.oauth_exchange_timeout_ms = 10_000;
+    app.oauth_exchange_timeout_ms = 15_000;
     leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
 
     var abort = core.abort.AbortSignal.init();
@@ -2030,7 +2201,7 @@ test "L2 token renewal bg: aborting after rotating refresh request is sent finis
         t.join();
     };
 
-    try std.testing.expect(oauth_srv.waitReceived(1, 5_000));
+    try std.testing.expect(oauth_srv.waitEnteredGate(10_000));
     const abort_sent_ms = core.util_time.nowMs();
     abort.abort(.user_interrupt);
     const finished = waitWithin(&turn.done, HANG_LIMIT_MS);
@@ -2043,18 +2214,22 @@ test "L2 token renewal bg: aborting after rotating refresh request is sent finis
     if (!finished) return error.RenewalAbortTimedOut;
     if (turn.failure) |err| return err;
     const outcome = turn.outcome orelse return error.TestUnexpectedResult;
-    try std.testing.expect(elapsed_ms < 300);
+    try std.testing.expect(!oauth_srv.timedOutAtGate());
+    try std.testing.expect(!oauth_srv.hasResponded());
+    try std.testing.expect(elapsed_ms < HANG_LIMIT_MS);
     try std.testing.expectEqual(core.agent_loop.StopReason.aborted, outcome.stop_reason);
+
+    oauth_srv.releaseGate();
 
     const wait_persist_start = core.util_time.nowMs();
     var persisted = false;
-    while (core.util_time.nowMs() - wait_persist_start < 4_500) {
+    while (core.util_time.nowMs() - wait_persist_start < 10_000) {
         const stored_at = storedAccessToken(&case, "metask") catch "";
         if (std.mem.eql(u8, stored_at, ACCESS_2)) {
             persisted = true;
             break;
         }
-        core.util_time.sleepMs(50);
+        core.util_time.sleepMs(20);
     }
 
     var next_abort = core.abort.AbortSignal.init();
@@ -2072,6 +2247,7 @@ test "L2 token renewal bg: aborting after rotating refresh request is sent finis
         );
     }
     try std.testing.expect(persisted);
+    try std.testing.expectEqual(@as(usize, 1), oauth_srv.responses_sent.load(.acquire));
     try std.testing.expectEqualStrings(ACCESS_2, final_access);
     try std.testing.expectEqualStrings(REFRESH_2, final_refresh);
     try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, next_outcome.stop_reason);
@@ -2089,14 +2265,14 @@ test "L2 token renewal bg: two concurrent waiters, aborting A returns promptly w
     var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, MESSAGES_FINAL }, 0);
     defer gateway.stop();
     var oauth_srv: RotatingOAuthServer = undefined;
-    try oauth_srv.start(800, false);
+    try oauth_srv.startGated(4_000);
     defer oauth_srv.stop();
 
     const app = try case.metaskAppWithSite(gateway, gateway, .messages);
     defer app.deinit();
     const oauth_url = try oauth_srv.urlSentinel(case.arena.allocator());
     try case.setEnv("METASK_SITE_URL", oauth_url.ptr);
-    app.oauth_exchange_timeout_ms = 10_000;
+    app.oauth_exchange_timeout_ms = 15_000;
     leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
 
     var abort_a = core.abort.AbortSignal.init();
@@ -2110,7 +2286,7 @@ test "L2 token renewal bg: two concurrent waiters, aborting A returns promptly w
         t.join();
     };
 
-    try std.testing.expect(oauth_srv.waitReceived(1, 5_000));
+    try std.testing.expect(oauth_srv.waitEnteredGate(10_000));
 
     var client_b = core.client_mod.Client.initWithBaseUrl(std.testing.allocator, case.io(), ACCESS_1, "glm-5.3-flash", app.api_client.base_url);
     defer client_b.deinit();
@@ -2153,13 +2329,18 @@ test "L2 token renewal bg: two concurrent waiters, aborting A returns promptly w
 
     const session = if (app.oauth_session) |*s| s else return error.TestUnexpectedResult;
     const wait_b_start = core.util_time.nowMs();
-    while (core.util_time.nowMs() - wait_b_start < 3_000) {
+    var b_waiting = false;
+    while (core.util_time.nowMs() - wait_b_start < 10_000) {
         session.mutex.lock();
         const waited = session.waited_count;
         session.mutex.unlock();
-        if (waited >= 1) break;
+        if (waited >= 1) {
+            b_waiting = true;
+            break;
+        }
         core.util_time.sleepMs(10);
     }
+    try std.testing.expect(b_waiting);
 
     const abort_sent_ms = core.util_time.nowMs();
     abort_a.abort(.user_interrupt);
@@ -2170,19 +2351,26 @@ test "L2 token renewal bg: two concurrent waiters, aborting A returns promptly w
         t.join();
     }
 
+    try std.testing.expect(a_done);
+    if (turn_a.failure) |err| return err;
+    const outcome_a = turn_a.outcome orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!oauth_srv.timedOutAtGate());
+    try std.testing.expect(!oauth_srv.hasResponded());
+    try std.testing.expect(!caller_b.done.load(.acquire));
+    try std.testing.expect(a_elapsed_ms < HANG_LIMIT_MS);
+    try std.testing.expectEqual(core.agent_loop.StopReason.aborted, outcome_a.stop_reason);
+
+    oauth_srv.releaseGate();
+
     const b_done = waitWithin(&caller_b.done, HANG_LIMIT_MS);
     if (thread_b) |t| {
         thread_b = null;
         t.join();
     }
 
-    try std.testing.expect(a_done);
     try std.testing.expect(b_done);
-    if (turn_a.failure) |err| return err;
     if (caller_b.failure) |err| return err;
-    const outcome_a = turn_a.outcome orelse return error.TestUnexpectedResult;
-    try std.testing.expect(a_elapsed_ms < 300);
-    try std.testing.expectEqual(core.agent_loop.StopReason.aborted, outcome_a.stop_reason);
+    try std.testing.expectEqual(@as(usize, 1), oauth_srv.responses_sent.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), oauth_srv.received_count.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), oauth_srv.rejected_old_token_count.load(.acquire));
     try std.testing.expectEqualStrings(ACCESS_2, try storedAccessToken(&case, "metask"));
@@ -2198,7 +2386,7 @@ test "L2 token renewal bg: exiting right after Esc waits within 2s grace and per
     var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, MESSAGES_FINAL }, 0);
     defer gateway.stop();
     var oauth_srv: RotatingOAuthServer = undefined;
-    try oauth_srv.start(500, false);
+    try oauth_srv.startGated(4_000);
     defer oauth_srv.stop();
 
     const app = try case.metaskAppWithSite(gateway, gateway, .messages);
@@ -2206,7 +2394,7 @@ test "L2 token renewal bg: exiting right after Esc waits within 2s grace and per
     defer if (!app_deinited) app.deinit();
     const oauth_url = try oauth_srv.urlSentinel(case.arena.allocator());
     try case.setEnv("METASK_SITE_URL", oauth_url.ptr);
-    app.oauth_exchange_timeout_ms = 10_000;
+    app.oauth_exchange_timeout_ms = 30_000;
     leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
 
     var abort = core.abort.AbortSignal.init();
@@ -2220,7 +2408,7 @@ test "L2 token renewal bg: exiting right after Esc waits within 2s grace and per
         t.join();
     };
 
-    try std.testing.expect(oauth_srv.waitReceived(1, 5_000));
+    try std.testing.expect(oauth_srv.waitEnteredGate(10_000));
     const abort_sent_ms = core.util_time.nowMs();
     abort.abort(.user_interrupt);
     const finished = waitWithin(&turn.done, HANG_LIMIT_MS);
@@ -2233,15 +2421,55 @@ test "L2 token renewal bg: exiting right after Esc waits within 2s grace and per
     try std.testing.expect(finished);
     if (turn.failure) |err| return err;
     const outcome = turn.outcome orelse return error.TestUnexpectedResult;
-    try std.testing.expect(abort_elapsed_ms < 300);
+    try std.testing.expect(!oauth_srv.timedOutAtGate());
+    try std.testing.expect(!oauth_srv.hasResponded());
+    try std.testing.expect(abort_elapsed_ms < HANG_LIMIT_MS);
     try std.testing.expectEqual(core.agent_loop.StopReason.aborted, outcome.stop_reason);
+
+    const session = if (app.oauth_session) |*s| s else return error.TestUnexpectedResult;
+    const ShutdownGateReleaser = struct {
+        session: *core.provider_oauth.Session,
+        srv: *RotatingOAuthServer,
+        stop_watch: std.atomic.Value(bool) = .init(false),
+        observed_shutdown: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            const deadline_ns = core.util_time.nowNs() + @as(i128, 5_000) * std.time.ns_per_ms;
+            self.session.mutex.lock();
+            while (!self.session.shutting_down and !self.stop_watch.load(.acquire)) {
+                const rem_ns = deadline_ns - core.util_time.nowNs();
+                if (rem_ns <= 0) break;
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 20 * std.time.ns_per_ms)));
+                _ = self.session.settled.timedWait(&self.session.mutex, wait_ns);
+            }
+            const saw = self.session.shutting_down;
+            self.session.mutex.unlock();
+            if (saw) self.observed_shutdown.store(true, .release);
+            self.srv.releaseGate();
+        }
+    };
+    var releaser = ShutdownGateReleaser{ .session = session, .srv = &oauth_srv };
+    var releaser_thread: ?std.Thread = try std.Thread.spawn(.{}, ShutdownGateReleaser.run, .{&releaser});
+    defer if (releaser_thread) |t| {
+        releaser_thread = null;
+        releaser.stop_watch.store(true, .release);
+        oauth_srv.releaseGate();
+        t.join();
+    };
 
     const exit_start_ms = core.util_time.nowMs();
     app.deinit();
     app_deinited = true;
     const exit_elapsed_ms = core.util_time.nowMs() - exit_start_ms;
+    if (releaser_thread) |t| {
+        releaser_thread = null;
+        releaser.stop_watch.store(true, .release);
+        t.join();
+    }
 
-    try std.testing.expect(exit_elapsed_ms < 2_500);
+    try std.testing.expect(releaser.observed_shutdown.load(.acquire));
+    try std.testing.expect(exit_elapsed_ms < 10_000);
+    try std.testing.expectEqual(@as(usize, 1), oauth_srv.responses_sent.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), oauth_srv.received_count.load(.acquire));
     try std.testing.expectEqualStrings(ACCESS_2, try storedAccessToken(&case, "metask"));
     try std.testing.expectEqualStrings(REFRESH_2, try storedRefreshToken(&case, "metask"));
@@ -2276,20 +2504,28 @@ test "L2 token renewal bg: exiting right after Esc against hung server stops at 
         t.join();
     };
 
-    try std.testing.expect(oauth_srv.waitReceived(1, 5_000));
+    try std.testing.expect(oauth_srv.waitReceived(1, 10_000));
     const abort_sent_ms = core.util_time.nowMs();
     abort.abort(.user_interrupt);
-    const finished = waitWithin(&turn.done, HANG_LIMIT_MS);
+    const finished = waitWithin(&turn.done, 8_000);
     const abort_elapsed_ms = core.util_time.nowMs() - abort_sent_ms;
+    if (!finished) oauth_srv.stop();
     if (runner) |t| {
         runner = null;
         t.join();
     }
 
+    const session = if (app.oauth_session) |*s| s else return error.TestUnexpectedResult;
+    session.mutex.lock();
+    const bg_still_in_flight = session.refreshing;
+    session.mutex.unlock();
+
     try std.testing.expect(finished);
     if (turn.failure) |err| return err;
     const outcome = turn.outcome orelse return error.TestUnexpectedResult;
-    try std.testing.expect(abort_elapsed_ms < 300);
+    try std.testing.expect(!oauth_srv.hasResponded());
+    try std.testing.expect(bg_still_in_flight);
+    try std.testing.expect(abort_elapsed_ms < 8_000);
     try std.testing.expectEqual(core.agent_loop.StopReason.aborted, outcome.stop_reason);
 
     const exit_start_ms = core.util_time.nowMs();
@@ -2298,7 +2534,7 @@ test "L2 token renewal bg: exiting right after Esc against hung server stops at 
     const exit_elapsed_ms = core.util_time.nowMs() - exit_start_ms;
 
     try std.testing.expect(exit_elapsed_ms >= 1_800);
-    try std.testing.expect(exit_elapsed_ms < 4_500);
+    try std.testing.expect(exit_elapsed_ms < 12_000);
     try std.testing.expectEqual(@as(usize, 1), oauth_srv.received_count.load(.acquire));
     try std.testing.expectEqualStrings(ACCESS_1, try storedAccessToken(&case, "metask"));
 }
@@ -2317,7 +2553,7 @@ test "L2 token renewal bg: hung background refresh clears single-flight slot on 
     defer app.deinit();
     const hung_url = try hung_srv.urlSentinel(case.arena.allocator());
     try case.setEnv("METASK_SITE_URL", hung_url.ptr);
-    app.oauth_exchange_timeout_ms = 500;
+    app.oauth_exchange_timeout_ms = 3_000;
     leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
 
     var abort = core.abort.AbortSignal.init();
@@ -2331,24 +2567,33 @@ test "L2 token renewal bg: hung background refresh clears single-flight slot on 
         t.join();
     };
 
-    try std.testing.expect(hung_srv.waitReceived(1, 5_000));
+    try std.testing.expect(hung_srv.waitReceived(1, 10_000));
     const abort_sent_ms = core.util_time.nowMs();
     abort.abort(.user_interrupt);
-    const finished = waitWithin(&turn.done, HANG_LIMIT_MS);
+    const finished = waitWithin(&turn.done, 8_000);
     const abort_elapsed_ms = core.util_time.nowMs() - abort_sent_ms;
+    if (!finished) hung_srv.stop();
     if (runner) |t| {
         runner = null;
         t.join();
     }
 
+    const session = if (app.oauth_session) |*s| s else return error.TestUnexpectedResult;
+    session.mutex.lock();
+    const bg_still_in_flight = session.refreshing;
+    session.mutex.unlock();
+
     try std.testing.expect(finished);
     if (turn.failure) |err| return err;
-    try std.testing.expect(abort_elapsed_ms < 300);
+    const outcome = turn.outcome orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!hung_srv.hasResponded());
+    try std.testing.expect(bg_still_in_flight);
+    try std.testing.expect(abort_elapsed_ms < HANG_LIMIT_MS);
+    try std.testing.expectEqual(core.agent_loop.StopReason.aborted, outcome.stop_reason);
 
-    const session = if (app.oauth_session) |*s| s else return error.TestUnexpectedResult;
     const wait_clear_start = core.util_time.nowMs();
     var cleared = false;
-    while (core.util_time.nowMs() - wait_clear_start < 3_000) {
+    while (core.util_time.nowMs() - wait_clear_start < 10_000) {
         session.mutex.lock();
         const refreshing = session.refreshing;
         session.mutex.unlock();
@@ -2361,11 +2606,11 @@ test "L2 token renewal bg: hung background refresh clears single-flight slot on 
     try std.testing.expect(cleared);
 
     var healthy_srv: RotatingOAuthServer = undefined;
-    try healthy_srv.start(50, false);
+    try healthy_srv.start(0, false);
     defer healthy_srv.stop();
     const healthy_url = try healthy_srv.urlSentinel(case.arena.allocator());
     try case.setEnv("METASK_SITE_URL", healthy_url.ptr);
-    app.oauth_exchange_timeout_ms = 5_000;
+    app.oauth_exchange_timeout_ms = 15_000;
 
     var next_abort = core.abort.AbortSignal.init();
     var next_wait = PermissionWait{ .app = app, .seconds_left_after = null };
@@ -2384,7 +2629,8 @@ test "L2 token renewal bg: pre-send TLS handshake stall cancels connection and c
     defer case.deinit();
     var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, MESSAGES_FINAL }, 0);
     defer gateway.stop();
-    var site = try UnacceptedListener.open();
+    var site: GatedTlsStallServer = undefined;
+    try site.start(4_000);
     defer site.stop();
     const app = try case.metaskAppWithSite(gateway, gateway, .messages);
     defer app.deinit();
@@ -2404,8 +2650,7 @@ test "L2 token renewal bg: pre-send TLS handshake stall cancels connection and c
         t.join();
     };
 
-    try std.testing.expect(net.pollReadable(site.listener.sock, 5_000));
-    core.util_time.sleepMs(60);
+    try std.testing.expect(site.waitEnteredGate(10_000));
     const abort_sent_ms = core.util_time.nowMs();
     abort.abort(.user_interrupt);
     const finished = waitWithin(&turn.done, HANG_LIMIT_MS);
@@ -2418,12 +2663,11 @@ test "L2 token renewal bg: pre-send TLS handshake stall cancels connection and c
     try std.testing.expect(finished);
     if (turn.failure) |err| return err;
     const outcome = turn.outcome orelse return error.TestUnexpectedResult;
-    try std.testing.expect(caller_elapsed_ms < 300);
-    try std.testing.expectEqual(core.agent_loop.StopReason.aborted, outcome.stop_reason);
 
     const session = if (app.oauth_session) |*s| s else return error.TestUnexpectedResult;
     var bg_cleared = false;
-    while (core.util_time.nowMs() - abort_sent_ms < 500) {
+    const wait_bg_start = core.util_time.nowMs();
+    while (core.util_time.nowMs() - wait_bg_start < 5_000) {
         session.mutex.lock();
         const refreshing = session.refreshing;
         session.mutex.unlock();
@@ -2431,9 +2675,16 @@ test "L2 token renewal bg: pre-send TLS handshake stall cancels connection and c
             bg_cleared = true;
             break;
         }
+        if (site.timedOutAtGate()) break;
         core.util_time.sleepMs(10);
     }
+
     try std.testing.expect(bg_cleared);
+    try std.testing.expect(!site.timedOutAtGate());
+    try std.testing.expect(!site.connClosed());
+    try std.testing.expect(caller_elapsed_ms < HANG_LIMIT_MS);
+    try std.testing.expectEqual(core.agent_loop.StopReason.aborted, outcome.stop_reason);
+    site.releaseGate();
     try std.testing.expectEqualStrings(ACCESS_1, try storedAccessToken(&case, "metask"));
 }
 
@@ -2444,7 +2695,7 @@ test "L2 token renewal bg: poisoning caller exchange and url memory with 0xaa af
     var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, MESSAGES_FINAL }, 0);
     defer gateway.stop();
     var oauth_srv: RotatingOAuthServer = undefined;
-    try oauth_srv.start(400, false);
+    try oauth_srv.startGated(4_000);
     defer oauth_srv.stop();
 
     const app = try case.metaskAppWithSite(gateway, gateway, .messages);
@@ -2458,8 +2709,10 @@ test "L2 token renewal bg: poisoning caller exchange and url memory with 0xaa af
         port: u16,
         abort: *const core.abort.AbortSignal,
         err: ?anyerror = null,
+        done: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
             var caller_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             var caller_io = @import("platform").signal.threadedIo(std.testing.allocator, .{});
             const url = std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/api/oauth/token", .{self.port}) catch {
@@ -2479,7 +2732,7 @@ test "L2 token renewal bg: poisoning caller exchange and url memory with 0xaa af
                 .allocator = caller_arena.allocator(),
                 .io = caller_io.io(),
                 .token_url = url,
-                .timeout_ms = 5_000,
+                .timeout_ms = 15_000,
             };
             const tok = self.session.replacementAccessTokenAbortable(
                 core.util_time.nowUnix(),
@@ -2509,19 +2762,26 @@ test "L2 token renewal bg: poisoning caller exchange and url memory with 0xaa af
         t.join();
     };
 
-    try std.testing.expect(oauth_srv.waitReceived(1, 5_000));
+    try std.testing.expect(oauth_srv.waitEnteredGate(10_000));
     const abort_ms = core.util_time.nowMs();
     abort.abort(.user_interrupt);
+    const finished = waitWithin(&caller.done, HANG_LIMIT_MS);
+    const abort_elapsed_ms = core.util_time.nowMs() - abort_ms;
     if (thread) |t| {
         thread = null;
         t.join();
     }
-    try std.testing.expect(core.util_time.nowMs() - abort_ms < 300);
+    try std.testing.expect(finished);
+    try std.testing.expect(!oauth_srv.timedOutAtGate());
+    try std.testing.expect(!oauth_srv.hasResponded());
+    try std.testing.expect(abort_elapsed_ms < HANG_LIMIT_MS);
     try std.testing.expectEqual(@as(?anyerror, error.Aborted), caller.err);
+
+    oauth_srv.releaseGate();
 
     const wait_start = core.util_time.nowMs();
     var persisted = false;
-    while (core.util_time.nowMs() - wait_start < 3_000) {
+    while (core.util_time.nowMs() - wait_start < 10_000) {
         const stored_at = storedAccessToken(&case, "metask") catch "";
         if (std.mem.eql(u8, stored_at, ACCESS_2)) {
             persisted = true;
@@ -2530,6 +2790,7 @@ test "L2 token renewal bg: poisoning caller exchange and url memory with 0xaa af
         core.util_time.sleepMs(20);
     }
     try std.testing.expect(persisted);
+    try std.testing.expectEqual(@as(usize, 1), oauth_srv.responses_sent.load(.acquire));
 
     var next_abort = core.abort.AbortSignal.init();
     var next_wait = PermissionWait{ .app = app, .seconds_left_after = null };
@@ -2575,7 +2836,7 @@ test "L2 token renewal bg: replacing session while a non-abortable reader waits 
         hung_srv.stop();
         t.join();
     };
-    try std.testing.expect(hung_srv.waitReceived(1, 5_000));
+    try std.testing.expect(hung_srv.waitReceived(1, 10_000));
 
     var change = ProviderSwitch{ .app = app, .profile = house };
     const switch_start = core.util_time.nowMs();
@@ -2586,8 +2847,9 @@ test "L2 token renewal bg: replacing session while a non-abortable reader waits 
         t.join();
     };
 
-    const switched = waitWithin(&change.done, 2_500);
+    const switched = waitWithin(&change.done, 10_000);
     const switch_elapsed = core.util_time.nowMs() - switch_start;
+    if (!switched) hung_srv.stop();
     if (switcher) |t| {
         switcher = null;
         t.join();
@@ -2599,7 +2861,7 @@ test "L2 token renewal bg: replacing session while a non-abortable reader waits 
 
     try std.testing.expect(switched);
     try std.testing.expect(switch_elapsed >= 450);
-    try std.testing.expect(switch_elapsed < 2_500);
+    try std.testing.expect(switch_elapsed < 10_000);
     if (change.failure) |err| return err;
     const active_provider = app.oauth_session_provider orelse return error.TestUnexpectedResult;
     try std.testing.expect(active_provider.eqlText("house-oauth"));

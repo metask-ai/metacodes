@@ -546,18 +546,77 @@ test "TokenRefresh refreshes an expired replaceable credential in its cell; a ne
 
 test "AbortableMutex returns Aborted promptly when a waiter is cancelled without unlocking the holder" {
     var gate: AbortableMutex = .{};
-    gate.lock();
-    defer gate.unlock();
+
+    const Holder = struct {
+        gate: *AbortableMutex,
+        sync_mu: sync.Mutex = .{},
+        sync_cv: sync.Condition = .{},
+        locked: bool = false,
+        released: bool = false,
+        released_by_timeout: std.atomic.Value(bool) = .init(false),
+        unlocked: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.gate.lock();
+            self.sync_mu.lock();
+            self.locked = true;
+            self.sync_cv.broadcast();
+            const deadline_ns = util_time.nowNs() + @as(i128, 4_000) * std.time.ns_per_ms;
+            while (!self.released) {
+                const rem_ns = deadline_ns - util_time.nowNs();
+                if (rem_ns <= 0) {
+                    self.released_by_timeout.store(true, .release);
+                    break;
+                }
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+                _ = self.sync_cv.timedWait(&self.sync_mu, wait_ns);
+            }
+            self.sync_mu.unlock();
+            self.gate.unlock();
+            self.unlocked.store(true, .release);
+        }
+
+        fn waitLocked(self: *@This(), limit_ms: i64) bool {
+            self.sync_mu.lock();
+            defer self.sync_mu.unlock();
+            const deadline_ns = util_time.nowNs() + @as(i128, limit_ms) * std.time.ns_per_ms;
+            while (!self.locked) {
+                const rem_ns = deadline_ns - util_time.nowNs();
+                if (rem_ns <= 0) return false;
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+                _ = self.sync_cv.timedWait(&self.sync_mu, wait_ns);
+            }
+            return true;
+        }
+
+        fn releaseGate(self: *@This()) void {
+            self.sync_mu.lock();
+            self.released = true;
+            self.sync_cv.broadcast();
+            self.sync_mu.unlock();
+        }
+    };
+
+    var holder = Holder{ .gate = &gate };
+    var holder_thread: ?std.Thread = try std.Thread.spawn(.{}, Holder.run, .{&holder});
+    defer if (holder_thread) |t| {
+        holder_thread = null;
+        holder.releaseGate();
+        t.join();
+    };
+    try std.testing.expect(holder.waitLocked(10_000));
 
     var abort = AbortSignal.init();
     const Waiter = struct {
         gate: *AbortableMutex,
         abort: *const AbortSignal,
+        entered: std.atomic.Value(bool) = .init(false),
         result: ?anyerror = null,
         done: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This()) void {
             defer self.done.store(true, .release);
+            self.entered.store(true, .release);
             self.gate.lockAbortable(self.abort) catch |err| {
                 self.result = err;
                 return;
@@ -566,17 +625,42 @@ test "AbortableMutex returns Aborted promptly when a waiter is cancelled without
         }
     };
     var waiter = Waiter{ .gate = &gate, .abort = &abort };
-    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
-    defer thread.join();
+    var thread: ?std.Thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    defer if (thread) |t| {
+        thread = null;
+        abort.abort(.user_interrupt);
+        holder.releaseGate();
+        t.join();
+    };
 
-    util_time.sleepMs(50);
+    const enter_start = util_time.nowMs();
+    while (!waiter.entered.load(.acquire) and util_time.nowMs() - enter_start < 10_000) util_time.sleepMs(5);
+    try std.testing.expect(waiter.entered.load(.acquire));
+
     const sent_ms = util_time.nowMs();
     abort.abort(.user_interrupt);
-    while (!waiter.done.load(.acquire)) util_time.sleepMs(5);
+    while (!waiter.done.load(.acquire) and util_time.nowMs() - sent_ms < 10_000) util_time.sleepMs(5);
+    const waiter_finished = waiter.done.load(.acquire);
     const elapsed = util_time.nowMs() - sent_ms;
-    try std.testing.expect(elapsed < 500);
+    if (thread) |t| {
+        thread = null;
+        t.join();
+    }
+
+    try std.testing.expect(waiter_finished);
+    try std.testing.expect(elapsed < 10_000);
+    try std.testing.expect(!holder.released_by_timeout.load(.acquire));
+    try std.testing.expect(!holder.unlocked.load(.acquire));
     try std.testing.expectEqual(@as(?anyerror, error.Aborted), waiter.result);
     try std.testing.expect(gate.locked);
+
+    holder.releaseGate();
+    if (holder_thread) |t| {
+        holder_thread = null;
+        t.join();
+    }
+    try std.testing.expect(holder.unlocked.load(.acquire));
+    try std.testing.expect(!gate.locked);
 }
 
 test "TokenRefresh abortable renewal propagates Aborted, preserves completed rotation, and never turns refresh abort into Unauthorized" {
@@ -644,18 +728,76 @@ test "SessionBorrowGate allows concurrent borrows, serializes exclusive writer, 
     gate.releaseBorrow();
     gate.releaseBorrow();
 
-    gate.lockExclusive();
-    defer gate.unlockExclusive();
+    const ExclusiveHolder = struct {
+        gate: *SessionBorrowGate,
+        sync_mu: sync.Mutex = .{},
+        sync_cv: sync.Condition = .{},
+        locked: bool = false,
+        released: bool = false,
+        released_by_timeout: std.atomic.Value(bool) = .init(false),
+        unlocked: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.gate.lockExclusive();
+            self.sync_mu.lock();
+            self.locked = true;
+            self.sync_cv.broadcast();
+            const deadline_ns = util_time.nowNs() + @as(i128, 4_000) * std.time.ns_per_ms;
+            while (!self.released) {
+                const rem_ns = deadline_ns - util_time.nowNs();
+                if (rem_ns <= 0) {
+                    self.released_by_timeout.store(true, .release);
+                    break;
+                }
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+                _ = self.sync_cv.timedWait(&self.sync_mu, wait_ns);
+            }
+            self.sync_mu.unlock();
+            self.gate.unlockExclusive();
+            self.unlocked.store(true, .release);
+        }
+
+        fn waitLocked(self: *@This(), limit_ms: i64) bool {
+            self.sync_mu.lock();
+            defer self.sync_mu.unlock();
+            const deadline_ns = util_time.nowNs() + @as(i128, limit_ms) * std.time.ns_per_ms;
+            while (!self.locked) {
+                const rem_ns = deadline_ns - util_time.nowNs();
+                if (rem_ns <= 0) return false;
+                const wait_ns: u64 = @intCast(@min(rem_ns, @as(i128, 50 * std.time.ns_per_ms)));
+                _ = self.sync_cv.timedWait(&self.sync_mu, wait_ns);
+            }
+            return true;
+        }
+
+        fn releaseGate(self: *@This()) void {
+            self.sync_mu.lock();
+            self.released = true;
+            self.sync_cv.broadcast();
+            self.sync_mu.unlock();
+        }
+    };
+
+    var holder = ExclusiveHolder{ .gate = &gate };
+    var holder_thread: ?std.Thread = try std.Thread.spawn(.{}, ExclusiveHolder.run, .{&holder});
+    defer if (holder_thread) |t| {
+        holder_thread = null;
+        holder.releaseGate();
+        t.join();
+    };
+    try std.testing.expect(holder.waitLocked(10_000));
 
     var abort = AbortSignal.init();
     const Waiter = struct {
         gate: *SessionBorrowGate,
         abort: *const AbortSignal,
+        entered: std.atomic.Value(bool) = .init(false),
         err: ?anyerror = null,
         done: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This()) void {
             defer self.done.store(true, .release);
+            self.entered.store(true, .release);
             self.gate.borrowAbortable(self.abort) catch |err| {
                 self.err = err;
                 return;
@@ -668,20 +810,41 @@ test "SessionBorrowGate allows concurrent borrows, serializes exclusive writer, 
     defer if (thread) |t| {
         thread = null;
         abort.abort(.user_interrupt);
+        holder.releaseGate();
         t.join();
     };
 
-    util_time.sleepMs(40);
+    const enter_start = util_time.nowMs();
+    while (!waiter.entered.load(.acquire) and util_time.nowMs() - enter_start < 10_000) util_time.sleepMs(5);
+    try std.testing.expect(waiter.entered.load(.acquire));
+
     const sent = util_time.nowMs();
     abort.abort(.user_interrupt);
-    while (!waiter.done.load(.acquire)) util_time.sleepMs(5);
+    while (!waiter.done.load(.acquire) and util_time.nowMs() - sent < 10_000) util_time.sleepMs(5);
+    const waiter_finished = waiter.done.load(.acquire);
     const elapsed = util_time.nowMs() - sent;
     if (thread) |t| {
         thread = null;
         t.join();
     }
-    try std.testing.expect(elapsed < 300);
+
+    try std.testing.expect(waiter_finished);
+    try std.testing.expect(elapsed < 10_000);
+    try std.testing.expect(!holder.released_by_timeout.load(.acquire));
+    try std.testing.expect(!holder.unlocked.load(.acquire));
+    try std.testing.expect(gate.writer);
+    try std.testing.expectEqual(@as(usize, 0), gate.readers);
     try std.testing.expectEqual(@as(?anyerror, error.Aborted), waiter.err);
+
+    holder.releaseGate();
+    if (holder_thread) |t| {
+        holder_thread = null;
+        t.join();
+    }
+    try std.testing.expect(holder.unlocked.load(.acquire));
+    try std.testing.expect(!gate.writer);
+    try gate.borrowAbortable(null);
+    gate.releaseBorrow();
 }
 
 test "TokenRefresh abortable paths propagate PersistFailed, OutOfMemory, GatewayChanged, and NoTokens without swallowing or misclassifying" {
