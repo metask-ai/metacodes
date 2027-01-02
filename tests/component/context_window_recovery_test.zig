@@ -374,3 +374,157 @@ test "L2 context recovery: a model name of 129 to 256 bytes keeps the limit the 
         try std.testing.expectEqual(context_caps.Source.server_message, learned.source);
     }
 }
+
+test "L2 oversized assistant reply: spills full UTF-8 reply to CAS under compaction control and recovers omitted middle via Read and ReadArtifact" {
+    context_caps.resetForTest();
+    defer context_caps.resetForTest();
+    const a = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const session_dir = try std.fmt.allocPrint(a, "{s}/session", .{tmp_root});
+    defer a.free(session_dir);
+    const work_dir = try std.fmt.allocPrint(a, "{s}/work", .{tmp_root});
+    defer a.free(work_dir);
+    try cc.util_fs.mkdirParents(session_dir);
+    try cc.util_fs.mkdirParents(work_dir);
+
+    var reply_buf: std.ArrayList(u8) = .empty;
+    defer reply_buf.deinit(a);
+    var line_no: usize = 1;
+    var middle_line: usize = 0;
+    var middle_byte_offset: usize = 0;
+    while (reply_buf.items.len < 2 * 1024 * 1024 + 8192) : (line_no += 1) {
+        if (middle_line == 0 and reply_buf.items.len >= 1024 * 1024) {
+            middle_line = line_no;
+            middle_byte_offset = reply_buf.items.len;
+        }
+        var lbuf: [160]u8 = undefined;
+        const line = try std.fmt.bufPrint(
+            &lbuf,
+            "Line {d:0>6} — αβγ — 中文校验 — 🛰️ MIDDLE_MARKER_{d:0>6}\n",
+            .{ line_no, line_no },
+        );
+        try reply_buf.appendSlice(a, line);
+    }
+    const huge = reply_buf.items;
+    const expected_sha = cc.tool_result_artifact.sha256Hex(huge);
+    const blob_path = try std.fmt.allocPrint(a, "{s}/tool-results/sha256/{s}.blob", .{ session_dir, &expected_sha });
+    defer a.free(blob_path);
+    const artifact_id = try std.fmt.allocPrint(a, "sha256:{s}", .{&expected_sha});
+    defer a.free(artifact_id);
+    const middle_marker = try std.fmt.allocPrint(a, "MIDDLE_MARKER_{d:0>6}", .{middle_line});
+    defer a.free(middle_marker);
+
+    var escaped_path_writer: std.Io.Writer.Allocating = .init(a);
+    defer escaped_path_writer.deinit();
+    try cc.util_json.writeJsonString(&escaped_path_writer.writer, blob_path);
+    const json_blob_path = escaped_path_writer.written();
+
+    const read_args_json = try std.fmt.allocPrint(
+        a,
+        "{{\"file_path\":{s},\"offset\":{d},\"limit\":3}}",
+        .{ json_blob_path, middle_line },
+    );
+    defer a.free(read_args_json);
+    var escaped_read_args: std.Io.Writer.Allocating = .init(a);
+    defer escaped_read_args.deinit();
+    try cc.util_json.writeJsonString(&escaped_read_args.writer, read_args_json);
+
+    const artifact_line_end = (std.mem.indexOfScalarPos(u8, huge, middle_byte_offset, '\n') orelse huge.len - 1) + 1;
+    const artifact_args_json = try std.fmt.allocPrint(
+        a,
+        "{{\"artifact_id\":\"{s}\",\"offset\":{d},\"limit\":{d}}}",
+        .{ artifact_id, middle_byte_offset, artifact_line_end - middle_byte_offset },
+    );
+    defer a.free(artifact_args_json);
+    var escaped_artifact_args: std.Io.Writer.Allocating = .init(a);
+    defer escaped_artifact_args.deinit();
+    try cc.util_json.writeJsonString(&escaped_artifact_args.writer, artifact_args_json);
+
+    const tool_calls_sse = try std.fmt.allocPrint(
+        a,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m1\",\"role\":\"assistant\",\"model\":\"test-model\",\"usage\":{{\"input_tokens\":100,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_read_file\",\"name\":\"Read\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_read_cas\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":20}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{ escaped_read_args.written(), escaped_artifact_args.written() },
+    );
+    defer a.free(tool_calls_sse);
+
+    const bodies = [_][]const u8{ tool_calls_sse, textSse("recovered middle lines") };
+    var srv = try harness.MockServer.startCassette(&bodies, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "test-model", url);
+    defer client.deinit();
+
+    const signed_reasoning = "{\"type\":\"reasoning\",\"id\":\"rs_l2_keep\",\"encrypted_content\":\"SIGNED_REASONING_PAYLOAD\"}";
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "write the full report");
+    const assistant_blocks = try a.alloc(cc.message.Block, 2);
+    assistant_blocks[0] = .{ .reasoning_item = .{
+        .model = try a.dupe(u8, "test-model"),
+        .json = try a.dupe(u8, signed_reasoning),
+    } };
+    assistant_blocks[1] = .{ .text = try a.dupe(u8, huge) };
+    try conv.append(.{ .role = .assistant, .blocks = assistant_blocks });
+    try conv.appendText(.user, "inspect the middle of your report");
+
+    const defs = try cc.tools.toToolDefinitions(a);
+    defer a.free(defs);
+    var perm = cc.permission.createContext(.default, a);
+    perm.no_interactive_prompt = true;
+    var recorder = cc.compaction_control.Recorder{};
+    var cap = Capture{ .allocator = a };
+    defer cap.text.deinit(a);
+    const backend = cc.ui_backend.UiBackend{
+        .ctx = @ptrCast(&cap),
+        .emit = Capture.emit,
+        .poll = Capture.poll,
+        .supports_async_wait_notice = false,
+    };
+
+    const result = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+        .max_turns = 3,
+        .colorize = false,
+        .cwd_abs = work_dir,
+        .home_dir = work_dir,
+        .artifact_root = session_dir,
+        .compaction_control = recorder.control(),
+    }, &backend, a);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqualStrings("recovered middle lines", cap.text.items);
+    try std.testing.expectEqual(@as(u32, 1), recorder.committed);
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+
+    const first_body = (srv.requestAt(0) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(first_body.len < 200_000);
+    try std.testing.expect(std.mem.indexOf(u8, first_body, middle_marker) == null);
+    try std.testing.expect(std.mem.indexOf(u8, first_body, artifact_id) != null);
+
+    const second_body = (srv.requestAt(1) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.count(u8, second_body, middle_marker) >= 2);
+    for (conv.messages.items[4].blocks) |b| {
+        try std.testing.expect(!b.tool_result.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, b.tool_result.content, middle_marker) != null);
+    }
+
+    try std.testing.expectEqualStrings(signed_reasoning, conv.messages.items[1].blocks[0].reasoning_item.json);
+    const stored_blob = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, blob_path, a, .limited(4 * 1024 * 1024));
+    defer a.free(stored_blob);
+    try std.testing.expectEqualStrings(huge, stored_blob);
+}
