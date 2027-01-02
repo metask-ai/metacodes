@@ -1175,6 +1175,8 @@ pub const BudgetedProvider = struct {
             .outputReserveForFn = outputReserveFor,
             .lastContextWindowNumbersFn = lastContextWindowNumbers,
             .endpointIdFn = endpointId,
+            .waitRegistryFn = waitRegistry,
+            .bodyWaitEnabledFn = bodyWaitEnabled,
             .reasoningEffortFn = reasoningEffort,
             .supportsFn = supports,
         };
@@ -1377,6 +1379,14 @@ pub const BudgetedProvider = struct {
 
     fn endpointId(raw: *anyopaque) []const u8 {
         return cast(raw).base.endpointId();
+    }
+
+    fn waitRegistry(raw: *anyopaque) ?*core.api_provider.RequestAbortRegistry {
+        return cast(raw).base.waitRegistry();
+    }
+
+    fn bodyWaitEnabled(raw: *anyopaque) bool {
+        return cast(raw).base.bodyWaitEnabled();
     }
 
     fn reasoningEffort(raw: *anyopaque) ?core.types.ReasoningEffort {

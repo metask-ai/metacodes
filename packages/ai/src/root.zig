@@ -34,6 +34,7 @@ pub const api = struct {
     pub const error_class = @import("api/error_class.zig");
     pub const gemini_client = @import("api/gemini_client.zig");
     pub const gemini_signatures = @import("api/gemini_signatures.zig");
+    pub const html_portal = @import("api/html_portal.zig");
     pub const http_connection = @import("api/http_connection.zig");
     pub const http_proxy = @import("api/http_proxy.zig");
     pub const http_status = @import("api/http_status.zig");

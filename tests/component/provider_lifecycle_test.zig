@@ -494,7 +494,7 @@ const RunCancelledInHead = struct {
         var perm = cc.permission.createContext(.bypass_permissions, a);
         perm.no_interactive_prompt = true;
         var sink: u8 = 0;
-        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&sink), .emit = NullBackend.emit, .poll = NullBackend.poll };
+        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&sink), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
         const result = cc.agent_loop.run(&conv, provider, &.{}, &perm, .{
             .max_turns = 1,
             .abort = &signal,
@@ -569,7 +569,7 @@ const UnrecoverableRun = struct {
         var perm = cc.permission.createContext(.bypass_permissions, a);
         perm.no_interactive_prompt = true;
         var sink: u8 = 0;
-        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&sink), .emit = NullBackend.emit, .poll = NullBackend.poll };
+        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&sink), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
         var model_error: ?cc.api_model_error.Detail = null;
         const result = try cc.agent_loop.run(&conv, provider, &.{}, &perm, .{
             .max_turns = 1,
@@ -627,7 +627,7 @@ const RecoveredRun = struct {
         var perm = cc.permission.createContext(.bypass_permissions, a);
         perm.no_interactive_prompt = true;
         var capture = RecoveryCapture{};
-        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&capture), .emit = RecoveryCapture.emit, .poll = RecoveryCapture.poll };
+        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&capture), .emit = RecoveryCapture.emit, .poll = RecoveryCapture.poll, .supports_async_wait_notice = false };
         const result = try cc.agent_loop.run(&conv, provider, &.{}, &perm, .{
             .max_turns = 1,
             .auto_compact_keep_recent = 1,
@@ -706,7 +706,7 @@ const JournaledRun = struct {
         try conv.appendText(.user, "return ok");
         const perm = cc.permission.createContext(.bypass_permissions, a);
         var capture = NoticeCapture{};
-        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&capture), .emit = NoticeCapture.emit, .poll = NoticeCapture.poll };
+        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&capture), .emit = NoticeCapture.emit, .poll = NoticeCapture.poll, .supports_async_wait_notice = false };
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -816,7 +816,7 @@ const EndedEarlyRun = struct {
         var perm = cc.permission.createContext(.bypass_permissions, a);
         perm.no_interactive_prompt = true;
         var sink: u8 = 0;
-        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&sink), .emit = NullBackend.emit, .poll = NullBackend.poll };
+        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&sink), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
         var model_error: ?cc.api_model_error.Detail = null;
         const result = try cc.agent_loop.run(&conv, provider, &.{}, &perm, .{
             .max_turns = 1,

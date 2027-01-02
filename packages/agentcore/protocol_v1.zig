@@ -272,7 +272,29 @@ pub fn eventWithFlags(arena: std.mem.Allocator, value: InternalEvent, flags: u64
             .attempt = v.attempt,
             .max = v.max,
             .delay_ms = v.delay_ms,
+            .next_attempt = v.next_attempt,
+            .outage_elapsed_ms = v.outage_elapsed_ms,
+            .retracted_visible_output = v.retracted_visible_output,
+            .reason = projectRetryReason(v.reason),
         } },
+        .wait_notice => |v| if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) .{ .wait_notice = .{
+            .seq = v.seq,
+            .active = v.active,
+            .kind = projectWaitNoticeKind(v.kind),
+            .elapsed_ms = v.elapsed_ms,
+            .remaining_delay_ms = v.remaining_delay_ms,
+            .attempt = v.attempt,
+            .max = v.max,
+            .reason = if (v.reason) |r| projectRetryReason(r) else null,
+            .leave_recovery_note = v.leave_recovery_note,
+            .outage_elapsed_ms = v.outage_elapsed_ms,
+        } } else null,
+        .retry_attempt => |v| if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) .{ .retry_attempt = .{
+            .attempt = v.attempt,
+            .max = v.max,
+            .outage_elapsed_ms = v.outage_elapsed_ms,
+            .reason = projectRetryReason(v.reason),
+        } } else null,
         .input_adopted => |v| .{ .input_adopted = .{
             .input_id = v.input_id,
             .sequence = v.sequence,
@@ -359,6 +381,30 @@ pub fn eventWithFlags(arena: std.mem.Allocator, value: InternalEvent, flags: u64
             .invalidated => .invalidated,
             .task => |task| .{ .task = .{ .id = task.id, .state = task.state, .claimed_by = task.claimed_by } },
         } },
+    };
+}
+
+fn projectWaitNoticeKind(kind: core.protocol.ui_event.WaitNoticeKind) public.WaitNoticeKind {
+    return switch (kind) {
+        .waiting_head => .waiting_head,
+        .retrying_head_timeout => .retrying_head_timeout,
+        .waiting_body => .waiting_body,
+        .@"unreachable" => .@"unreachable",
+        .connection_dropped => .connection_dropped,
+        .service_busy => .service_busy,
+    };
+}
+
+fn projectRetryReason(reason: core.protocol.ui_event.RetryReason) public.RetryReason {
+    return switch (reason) {
+        .connection_failed => .connection_failed,
+        .dns_failed => .dns_failed,
+        .head_timeout => .head_timeout,
+        .tls_failed => .tls_failed,
+        .rate_limited => .rate_limited,
+        .overloaded => .overloaded,
+        .server_error => .server_error,
+        .stream_interrupted => .stream_interrupted,
     };
 }
 

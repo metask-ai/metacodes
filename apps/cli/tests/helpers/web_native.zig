@@ -4,7 +4,7 @@ const WebBackend = @import("cc").web_backend.WebBackend;
 const SessionId = core.session_id.SessionId;
 
 pub fn backend(web: *WebBackend) core.ui_backend.UiBackend {
-    return .{ .ctx = web, .emit = emit, .poll = poll };
+    return .{ .ctx = web, .emit = emit, .poll = poll, .supports_async_wait_notice = false };
 }
 
 fn emit(ctx: *anyopaque, _: SessionId, event: core.ui_event.CoreEvent) void {

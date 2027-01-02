@@ -66,7 +66,7 @@ pub const DiagnosticsBackend = struct {
     }
 
     pub fn backend(self: *DiagnosticsBackend) UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
+        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk, .supports_async_wait_notice = false };
     }
 
     fn pollThunk(_: *anyopaque, _: SessionId) ?UiEvent {

@@ -450,7 +450,7 @@ test "issue #258 Responses L2: response.usage null → Host 无 usage 事件;有
         var cap = UsageCapture{ .allocator = a };
         defer cap.text.deinit(a);
         defer cap.usages.deinit(a);
-        const be = core.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = UsageCapture.emit, .poll = UsageCapture.poll };
+        const be = core.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = UsageCapture.emit, .poll = UsageCapture.poll, .supports_async_wait_notice = false };
 
         const result = try agent_loop.run(&conv, client.provider(), empty_defs, &perm, .{ .max_turns = 2 }, &be, a);
         try std.testing.expectEqual(agent_loop.StopReason.end_turn, result.stop_reason);

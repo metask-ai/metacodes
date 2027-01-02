@@ -329,7 +329,7 @@ const ToolResultCapture = struct {
     }
 
     fn backend(self: *ToolResultCapture) core.protocol.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 
     fn emit(raw: *anyopaque, _: core.session_id.SessionId, event: core.protocol.ui_event.CoreEvent) void {

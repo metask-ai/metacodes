@@ -82,6 +82,8 @@ pub const Detail = struct {
     http_status: ?u16 = null,
     retry_after_ms: ?u64 = null,
     attempts: u32 = 1,
+    synthetic_message: bool = true,
+    elapsed_ms: u64 = 0,
     code: Text(CODE_CAP) = .{},
     type: Text(TYPE_CAP) = .{},
     request_id: Text(REQUEST_ID_CAP) = .{},
@@ -102,6 +104,8 @@ pub const Detail = struct {
             .attempts = self.attempts,
             .truncated = self.code.truncated or self.type.truncated or
                 self.request_id.truncated or self.message.truncated,
+            .synthetic_message = self.synthetic_message,
+            .elapsed_ms = self.elapsed_ms,
         };
     }
 
@@ -206,6 +210,8 @@ pub const Capture = struct {
     failure: Detail = .{},
     head: ResponseHead = .{},
     attempts: u32 = 0,
+    request_started_awake_ms: ?u64 = null,
+    awake_clock_ms: ?*const fn () u64 = null,
     /// The credential of the latest request, to recognize it in what comes back.
     credential: ?SecretPrint = null,
     sends: SendLog = .{},
@@ -217,10 +223,18 @@ pub const Capture = struct {
     held_attempts: u32 = 0,
     held_summary: ?last_error.Snapshot = null,
 
+    fn nowAwakeMs(self: *const Capture) u64 {
+        return if (self.awake_clock_ms) |clock| clock() else @intCast(@max(util_time.awakeNowMs(), 0));
+    }
+
     /// The Run's failure into `out`; `unknownFailure` when none was recorded.
     pub fn finish(self: *const Capture, out: *Detail) void {
         if (self.has_failure) out.* = self.failure else Detail.unknownFailure(out);
         out.attempts = @max(self.attempts, 1);
+        if (self.request_started_awake_ms) |started| {
+            const current = self.nowAwakeMs() -| started;
+            if (current > out.elapsed_ms) out.elapsed_ms = current;
+        }
     }
 
     fn fresh(self: *Capture) *Detail {
@@ -229,6 +243,9 @@ pub const Capture = struct {
         self.thinking_rejected = false;
         self.unexplained_refusal = false;
         self.failure = .{};
+        if (self.request_started_awake_ms) |started| {
+            self.failure.elapsed_ms = self.nowAwakeMs() -| started;
+        }
         return &self.failure;
     }
 
@@ -260,11 +277,15 @@ pub const Scope = struct {
 pub fn beginRequest() void {
     const capture = active orelse return;
     capture.attempts = 0;
+    capture.request_started_awake_ms = capture.nowAwakeMs();
 }
 
 /// One physical attempt of the current request starts.
 pub fn noteAttempt() void {
     const capture = active orelse return;
+    if (capture.request_started_awake_ms == null) {
+        capture.request_started_awake_ms = capture.nowAwakeMs();
+    }
     capture.attempts +|= 1;
 }
 
@@ -397,6 +418,7 @@ pub fn noteHttpFailure(status: u16, body: []const u8) void {
         // error page, and JSON without a message is noise to a person.
         if (trimmed.len > 0 and parsed.payload == .none and trimmed[0] != '<' and trimmed[0] != '{' and trimmed[0] != '[') {
             detail.message.set(trimmed, secret);
+            if (detail.message.len > 0) detail.synthetic_message = false;
         } else {
             detail.message.set(std.fmt.bufPrint(&buf, "HTTP {d} response without a readable message.", .{status}) catch "HTTP failure.", null);
         }
@@ -430,6 +452,7 @@ pub fn restateFailureMessage(message: []const u8) void {
     const capture = active orelse return;
     if (!capture.has_failure) return;
     capture.failure.message.set(message, capture.credential);
+    capture.failure.synthetic_message = true;
 }
 
 /// The failure just recorded said in its body, not in `Retry-After`, how long
@@ -451,12 +474,24 @@ pub fn noteRedirect(status: u16, location: []const u8) void {
     detail.http_status = status;
     detail.category = .invalid_request;
     detail.retry = .not_retryable;
+    detail.code.set("endpoint_redirect", null);
     var buf: [512]u8 = undefined;
     const message = if (locationMayBeCut(location))
         std.fmt.bufPrint(&buf, "The endpoint redirected (HTTP {d}) to a URL too long to report; requests that carry a key do not follow redirects, so use that URL as the endpoint.", .{status})
     else
         std.fmt.bufPrint(&buf, "The endpoint redirected (HTTP {d}) to {s}; requests that carry a key do not follow redirects, so use that URL as the endpoint.", .{ status, location });
     detail.message.set(message catch "The endpoint redirected; use the target URL as the endpoint.", capture.credential);
+}
+
+pub fn noteUnexpectedHtml(status: u16) void {
+    const capture = active orelse return;
+    const detail = capture.fresh();
+    capture.withHead(detail);
+    detail.http_status = status;
+    detail.category = .unexpected_html;
+    detail.retry = .not_retryable;
+    detail.code.set("html_response", null);
+    detail.message.set("Received an HTML web page instead of a model response. Check whether Wi-Fi sign-in is required or a proxy intercepted the connection.", null);
 }
 
 /// A Location at the clients' bound may have been cut, and a credential cut in
@@ -656,21 +691,31 @@ pub fn responseRetryAfterMs() ?u64 {
 
 /// A failure before any response head: connecting, sending or waiting for one.
 pub fn noteTransportFailure(category: Category, retry: Retry, message: []const u8) void {
+    noteTransportFailureWithCode(category, retry, null, message);
+}
+
+pub fn noteTransportFailureWithCode(category: Category, retry: Retry, code: ?[]const u8, message: []const u8) void {
     const capture = active orelse return;
     const detail = capture.fresh();
     detail.category = category;
     detail.retry = retry;
+    if (code) |c| detail.code.set(c, null);
     detail.message.set(message, capture.credential);
 }
 
 /// A failure after the response head that is not the server's own statement:
 /// a stalled, dead or incomplete stream.
 pub fn noteStreamFailure(category: Category, retry: Retry, message: []const u8) void {
+    noteStreamFailureWithCode(category, retry, null, message);
+}
+
+pub fn noteStreamFailureWithCode(category: Category, retry: Retry, code: ?[]const u8, message: []const u8) void {
     const capture = active orelse return;
     const detail = capture.fresh();
     capture.withHead(detail);
     detail.category = category;
     detail.retry = retry;
+    if (code) |c| detail.code.set(c, null);
     detail.message.set(message, capture.credential);
 }
 
@@ -783,6 +828,7 @@ fn classifyError(err: anyerror) ErrorClass {
         error.ServerError, error.BadGateway => .{ .category = .server_error, .retry = .retryable },
         error.ContextWindowExceeded => .{ .category = .context_window, .retry = .not_retryable },
         error.InvalidUrl, error.ImageInputUnsupported => .{ .category = .invalid_request, .retry = .not_retryable },
+        error.UnexpectedHtmlResponse => .{ .category = .unexpected_html, .retry = .not_retryable },
         error.HeadTimeout => .{ .category = .timeout, .retry = .retryable },
         error.TransientNetwork,
         error.ConnectionRefused,
@@ -846,7 +892,7 @@ fn retryForStatus(status: u16, has_retry_after: bool, parsed: Parsed) Retry {
 fn retryForCategory(category: Category) Retry {
     return switch (category) {
         .rate_limited, .overloaded, .server_error, .timeout, .connection, .stream_interrupted => .retryable,
-        .authentication, .permission, .payment_required, .not_found, .invalid_request, .context_window, .output_limit => .not_retryable,
+        .authentication, .permission, .payment_required, .not_found, .invalid_request, .context_window, .output_limit, .unexpected_html => .not_retryable,
         .unknown => .unknown,
     };
 }
@@ -913,7 +959,10 @@ fn technicalCategory(name: ?[]const u8) ?Category {
 fn fillUpstream(detail: *Detail, parsed: Parsed, secret: ?SecretPrint) void {
     if (parsed.code orelse parsed.type_name) |value| detail.code.set(value, secret);
     if (parsed.type_name) |value| detail.type.set(value, secret);
-    if (parsed.message) |value| detail.message.set(value, secret);
+    if (parsed.message) |value| {
+        detail.message.set(value, secret);
+        if (detail.message.len > 0) detail.synthetic_message = false;
+    }
 }
 
 // --- error payload parsing ---------------------------------------------------
@@ -993,13 +1042,23 @@ fn parseErrorPayload(scratch: []u8, body: []const u8) Parsed {
 fn scanPartialJson(body: []const u8) Parsed {
     const trimmed = std.mem.trimStart(u8, body, " \t\r\n");
     if (trimmed.len == 0 or (trimmed[0] != '{' and trimmed[0] != '[')) return .{};
-    return .{
+    var out: Parsed = .{
         .code = util_json.extractStringField(trimmed, "code"),
         .type_name = util_json.extractStringField(trimmed, "type"),
         .message = util_json.extractStringField(trimmed, "message"),
         .request_id = util_json.extractStringField(trimmed, "request_id"),
         .payload = .partial_json,
     };
+    if (out.type_name) |name| if (name.len == 0 or std.mem.eql(u8, name, "error")) {
+        out.type_name = null;
+    };
+    if (out.code) |c| if (c.len == 0) {
+        out.code = null;
+    };
+    if (out.message) |m| if (m.len == 0) {
+        out.message = null;
+    };
+    return out;
 }
 
 fn objectOf(value: std.json.Value) ?std.json.ObjectMap {
@@ -1758,4 +1817,58 @@ test "transient HTTP statuses classify as retryable when upstream error is absen
     var business: Detail = .{};
     capture.finish(&business);
     try testing.expectEqual(Retry.unknown, business.view().retry);
+}
+
+test "synthetic_message, scanPartialJson flat error type, redirect code, and awake elapsed_ms" {
+    const Clock = struct {
+        var now: u64 = 10_000;
+        fn read() u64 {
+            return now;
+        }
+    };
+    Clock.now = 10_000;
+    var capture = Capture{ .awake_clock_ms = Clock.read };
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+
+    beginRequest();
+    noteAttempt();
+    Clock.now = 11_250;
+    noteResponseHead(504, null, null, "");
+    noteHttpFailure(504, "");
+    var detail = finishFor(&capture);
+    try testing.expectEqual(true, detail.view().synthetic_message);
+    try testing.expectEqual(@as(u64, 1_250), detail.view().elapsed_ms);
+
+    Clock.now = 12_000;
+    noteHttpFailure(504, "plain gateway timeout");
+    detail = finishFor(&capture);
+    try testing.expectEqual(false, detail.view().synthetic_message);
+    try testing.expectEqual(@as(u64, 2_000), detail.view().elapsed_ms);
+
+    noteHttpFailure(504, "{\"type\":\"error\",\"message\":\"cut upstream\",\"pad\":\"aaaa");
+    detail = finishFor(&capture);
+    try testing.expectEqual(false, detail.view().synthetic_message);
+    try testing.expect(detail.view().type == null);
+    try testing.expect(detail.view().code == null);
+    try testing.expectEqual(Retry.retryable, detail.view().retry);
+
+    restateFailureMessage("Replaced by kernel.");
+    detail = finishFor(&capture);
+    try testing.expectEqual(true, detail.view().synthetic_message);
+
+    noteResponseHead(302, null, null, "");
+    noteRedirect(302, "https://api.example.test/v1");
+    detail = finishFor(&capture);
+    try testing.expectEqual(true, detail.view().synthetic_message);
+    const redirect_code = detail.view().code orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("endpoint_redirect", redirect_code);
+
+    noteResponseHead(200, null, null, "");
+    noteUnexpectedHtml(200);
+    detail = finishFor(&capture);
+    try testing.expectEqual(Category.unexpected_html, detail.view().category);
+    try testing.expectEqual(true, detail.view().synthetic_message);
+    const html_code = detail.view().code orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("html_response", html_code);
 }

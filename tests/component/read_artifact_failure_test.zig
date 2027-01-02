@@ -104,7 +104,7 @@ fn toolResultOf(
         .{ .name = "Grep", .description = "search a stored artifact", .input_schema = .{ .prop_specs = &.{ .{ .name = "pattern", .type = "string" }, .{ .name = "artifact_id", .type = "string" } }, .required = &.{"pattern"} } },
     };
     var backend_state: u8 = 0;
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&backend_state), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&backend_state), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const result = try cc.agent_loop.run(
         &conversation,
         client.provider(),

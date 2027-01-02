@@ -213,7 +213,7 @@ fn runTurns(allocator: std.mem.Allocator, fixture: *const Fixture, url: []const 
         .{ .name = "ReadArtifact", .description = "read a bounded artifact range", .input_schema = .{ .prop_specs = &.{.{ .name = "artifact_id", .type = "string" }}, .required = &.{"artifact_id"} } },
     };
     var dispatcher = Dispatcher{};
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&run.capture), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&run.capture), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     run.result = try cc.agent_loop.run(
         &run.conversation,
         run.client.provider(),

@@ -180,6 +180,13 @@ pub const OwnedProvider = struct {
         };
     }
 
+    pub fn openaiClient(self: *OwnedProvider) ?*openai_mod.OpenAIClient {
+        return switch (self.client) {
+            .openai => |c| c,
+            else => null,
+        };
+    }
+
     pub fn webSearchClient(self: *OwnedProvider) ?*client_mod.Client {
         return self.web_search orelse switch (self.client) {
             .anthropic => |c| c,

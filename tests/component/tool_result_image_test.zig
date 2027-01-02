@@ -855,7 +855,7 @@ test "L2 image budget: an over-budget new image under a smaller cap is replaced 
         }
 
         fn backend(self: *@This()) cc.ui_backend.UiBackend {
-            return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn };
+            return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn, .supports_async_wait_notice = false };
         }
 
         fn emitFn(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_backend.CoreEvent) void {
@@ -929,7 +929,7 @@ test "L2 image budget: many delivered images whose cleared stubs exceed a tight 
         }
 
         fn backend(self: *@This()) cc.ui_backend.UiBackend {
-            return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn };
+            return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn, .supports_async_wait_notice = false };
         }
 
         fn emitFn(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_backend.CoreEvent) void {
@@ -997,7 +997,7 @@ test "L2 image budget: default 16 MiB cap degrades undelivered new images exceed
         }
 
         fn backend(self: *@This()) cc.ui_backend.UiBackend {
-            return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn };
+            return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn, .supports_async_wait_notice = false };
         }
 
         fn emitFn(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_backend.CoreEvent) void {
@@ -1710,7 +1710,7 @@ const NotificationRecorder = struct {
     }
 
     fn backend(self: *NotificationRecorder) cc.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn };
+        return .{ .ctx = @ptrCast(self), .emit = emitFn, .poll = pollFn, .supports_async_wait_notice = false };
     }
 
     fn emitFn(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_backend.CoreEvent) void {

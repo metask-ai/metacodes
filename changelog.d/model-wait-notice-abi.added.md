@@ -1,0 +1,3 @@
+- Detect unexpected HTML web pages and captive-portal responses on model API requests without retrying, reporting the `unexpected_html` category (`code: "html_response"`).
+- Enrich `model_error` with `synthetic_message`, awake-clock `elapsed_ms`, and structured terminal codes (`endpoint_redirect`, `response_head_timeout`, `response_body_timeout`).
+- Add kernel-managed `wait_notice` and `retry_attempt` observation events along with extended `retry_notice` metadata (`next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`, `reason`).

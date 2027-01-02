@@ -8,8 +8,59 @@ export function permissionModeCode(name: string): number | null;
 export const BUILTIN_TOOLS: readonly string[];
 export const DEFAULT_TOOLS: readonly string[];
 
+export type WaitNoticeKind =
+  | 'waiting_head'
+  | 'retrying_head_timeout'
+  | 'waiting_body'
+  | 'unreachable'
+  | 'connection_dropped'
+  | 'service_busy';
+
+export type RetryReason =
+  | 'connection_failed'
+  | 'dns_failed'
+  | 'head_timeout'
+  | 'tls_failed'
+  | 'rate_limited'
+  | 'overloaded'
+  | 'server_error'
+  | 'stream_interrupted';
+
+export interface WaitNoticeEvent {
+  seq: number;
+  active: boolean;
+  kind: WaitNoticeKind;
+  elapsed_ms: number;
+  remaining_delay_ms: number;
+  attempt: number;
+  max: number;
+  reason: RetryReason | null;
+  leave_recovery_note: boolean;
+  outage_elapsed_ms: number;
+}
+
+export interface RetryNoticeEvent {
+  attempt: number;
+  next_attempt: number;
+  max: number;
+  delay_ms: number;
+  outage_elapsed_ms: number;
+  retracted_visible_output: boolean;
+  reason: RetryReason;
+}
+
+export interface RetryAttemptEvent {
+  attempt: number;
+  max: number;
+  outage_elapsed_ms: number;
+  reason: RetryReason;
+}
+
 /** One AgentCore observation event: a single key (the tag) and its payload. */
 export type AgentEvent = Record<string, unknown> & {
+  retry_notice?: RetryNoticeEvent;
+  wait_notice?: WaitNoticeEvent;
+  retry_attempt?: RetryAttemptEvent;
   teamwork_snapshot?: TeamworkSnapshot;
   teamwork_event?: { change: TeamworkChange; snapshot: TeamworkSnapshot };
   request_overrides_unsent?: RequestOverridesUnsent;
@@ -121,7 +172,7 @@ export interface ModelError {
   category:
     | 'authentication' | 'permission' | 'payment_required' | 'not_found' | 'invalid_request'
     | 'context_window' | 'rate_limited' | 'overloaded' | 'server_error' | 'timeout'
-    | 'connection' | 'stream_interrupted' | 'output_limit' | 'unknown';
+    | 'connection' | 'stream_interrupted' | 'output_limit' | 'unexpected_html' | 'unknown';
   code: string | null;
   type: string | null;
   message: string;
@@ -131,6 +182,8 @@ export interface ModelError {
   retry_after_ms: number | null;
   attempts: number;
   truncated: boolean;
+  synthetic_message: boolean;
+  elapsed_ms: number;
 }
 
 export interface ContextBlock {

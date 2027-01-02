@@ -544,7 +544,15 @@ print(json.dumps(requests))
         )
         # One failed stream of at most three: the first attempt, the request's
         # own re-issue (#461) and the budget's one, after the short backoff.
-        self.assertEqual(payloads["retry_notice"], [{"attempt": 1, "max": 3, "delay_ms": 1000}])
+        self.assertEqual(len(payloads["retry_notice"]), 1)
+        rn = payloads["retry_notice"][0]
+        self.assertEqual(rn["attempt"], 1)
+        self.assertEqual(rn["next_attempt"], 2)
+        self.assertEqual(rn["max"], 3)
+        self.assertEqual(rn["delay_ms"], 1000)
+        self.assertTrue(rn["retracted_visible_output"])
+        self.assertEqual(rn["reason"], "stream_interrupted")
+        self.assertIsInstance(rn["outage_elapsed_ms"], int)
         self.assertEqual(
             [segment["disposition"] for segment in result.segments], ["discarded", "final"]
         )
@@ -576,8 +584,17 @@ print(json.dumps(requests))
         self.assertEqual(
             payloads["thinking_discarded"], [{"index": 0, "turn": 1, "group": 0, "bytes": 17}]
         )
-        self.assertEqual(payloads["retry_notice"], [{"attempt": 1, "max": 2, "delay_ms": 1000}])
+        self.assertEqual(len(payloads["retry_notice"]), 1)
+        rn = payloads["retry_notice"][0]
+        self.assertEqual(rn["attempt"], 1)
+        self.assertEqual(rn["next_attempt"], 2)
+        self.assertEqual(rn["max"], 2)
+        self.assertEqual(rn["delay_ms"], 1000)
+        self.assertTrue(rn["retracted_visible_output"])
+        self.assertEqual(rn["reason"], "stream_interrupted")
         self.assertEqual(result.model_error.attempts, 2)
+        self.assertIsInstance(result.model_error.synthetic_message, bool)
+        self.assertIsInstance(result.model_error.elapsed_ms, int)
 
     def test_python_tool_result_reaches_the_model(self) -> None:
         calls = []
@@ -2341,7 +2358,7 @@ runtime.close()
                 f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
                 "import metacodes",
                 "from mock_provider import MockProvider",
-                "assert metacodes.ABI_REVISION == 39",
+                "assert metacodes.ABI_REVISION == 40",
                 "sessions_dir = Path(os.environ['TEST_SESSIONS'])",
                 "migrate_src = os.environ['TEST_MIGRATE_SRC']",
                 "workspace = os.environ['TEST_WORKSPACE']",

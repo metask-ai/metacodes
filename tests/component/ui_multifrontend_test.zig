@@ -51,7 +51,7 @@ const Recorder = struct {
         self.texts.deinit(self.allocator);
     }
     fn backend(self: *Recorder) UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
+        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk, .supports_async_wait_notice = false };
     }
     fn emitThunk(ctx: *anyopaque, session: SessionId, ev: CoreEvent) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));

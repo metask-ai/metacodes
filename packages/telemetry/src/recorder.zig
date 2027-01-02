@@ -251,7 +251,7 @@ pub const Recorder = struct {
     }
 
     pub fn backend(self: *Recorder) UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
+        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk, .supports_async_wait_notice = true };
     }
 
     /// Close every open span with `outcome` (idempotent: `diag_run_end`
@@ -989,4 +989,18 @@ test "otel: a failed or resent model request records each send's size, digest, s
     try testing.expectEqual(@as(u8, 2), chats[3].status);
     try testing.expect(std.mem.indexOf(u8, chats[3].attrs_json, "metacodes.request.attempts") == null);
     try testing.expect(std.mem.indexOf(u8, chats[3].attrs_json, "request_attempt") == null);
+}
+
+test "otel: Recorder.backend preserves async wait_notice capability and ignores wait_notice safely" {
+    const a = testing.allocator;
+    var cap: Capture = .{ .gpa = a };
+    defer cap.deinit();
+    const sinks = [_]Sink{cap.sink()};
+    test_clock_ns = 1_000 * std.time.ns_per_ms;
+    var rec = Recorder.init(a, &sinks, .{ .session_id = "sess-wait", .model = "claude-x" }, testClock);
+    defer rec.deinit();
+    const be = rec.backend();
+    try testing.expect(be.supports_async_wait_notice);
+    be.emit(be.ctx, .single, .{ .wait_notice = .{ .seq = 1, .active = true, .kind = .waiting_head, .elapsed_ms = 20_000 } });
+    be.emit(be.ctx, .single, .{ .wait_notice = .{ .seq = 2, .active = false, .kind = .waiting_head, .elapsed_ms = 20_000 } });
 }

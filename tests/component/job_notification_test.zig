@@ -146,7 +146,7 @@ const SpinnerBackend = struct {
         self.labels.deinit(self.allocator);
     }
     fn backend(self: *SpinnerBackend) cc.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
+        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk, .supports_async_wait_notice = false };
     }
     fn emitThunk(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_event.CoreEvent) void {
         const self: *SpinnerBackend = @ptrCast(@alignCast(ctx));

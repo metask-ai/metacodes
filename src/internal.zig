@@ -33,6 +33,7 @@ pub const api = struct {
     pub const dialect = @import("metacodes-ai").api.dialect;
     pub const gemini_client = @import("metacodes-ai").api.gemini_client;
     pub const gemini_signatures = @import("metacodes-ai").api.gemini_signatures;
+    pub const html_portal = @import("metacodes-ai").api.html_portal;
     pub const http_connection = @import("metacodes-ai").api.http_connection;
     pub const http_proxy = @import("metacodes-ai").api.http_proxy;
     pub const http_status = @import("metacodes-ai").api.http_status;

@@ -107,7 +107,7 @@ fn runWith(provider: cc.api_provider.Provider) !Traced {
     try conversation.appendText(.user, PROMPT);
     const perm = cc.permission.createContext(.bypass_permissions, a);
     var sink: u8 = 0;
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&sink), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&sink), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const result = try cc.agent_loop.run(&conversation, provider, &.{}, &perm, .{
         .max_turns = 1,
         .colorize = false,

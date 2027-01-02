@@ -72,7 +72,7 @@ const UsageProbe = struct {
     tokens: u64 = 0,
 
     fn backend(self: *UsageProbe) core.ui_backend.UiBackend {
-        return .{ .ctx = self, .emit = emit, .poll = poll };
+        return .{ .ctx = self, .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 
     fn emit(raw: *anyopaque, _: core.session_id.SessionId, event: core.ui_event.CoreEvent) void {

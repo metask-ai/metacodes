@@ -134,7 +134,7 @@ fn runOneTurnCapturing(a: std.mem.Allocator, provider: cc.api_provider.Provider,
     var perm = cc.permission.createContext(.bypass_permissions, a);
     perm.no_interactive_prompt = true;
     const defs: []const cc.json_mod.ToolDefinition = &.{};
-    const be = cc.ui_backend.UiBackend{ .ctx = @ptrCast(capture), .emit = RetryCapture.emit, .poll = RetryCapture.poll };
+    const be = cc.ui_backend.UiBackend{ .ctx = @ptrCast(capture), .emit = RetryCapture.emit, .poll = RetryCapture.poll, .supports_async_wait_notice = false };
     // TUI 默认:max_stream_turn_retries = 0(每个请求只有自带的那一次重发)。
     return cc.agent_loop.run(&conv, provider, defs, &perm, .{
         .max_turns = 1,
@@ -473,7 +473,7 @@ const RetryNoticeLog = struct {
     }
 
     fn backend(self: *RetryNoticeLog) cc.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 };
 

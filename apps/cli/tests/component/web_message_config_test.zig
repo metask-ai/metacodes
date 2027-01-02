@@ -639,6 +639,26 @@ fn expectLine(lines: []const []const u8, needle: []const u8) !usize {
     };
 }
 
+fn isJsonU64(digits: []const u8) bool {
+    if (digits.len == 0) return false;
+    if (digits.len > 1 and digits[0] == '0') return false;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return false;
+    _ = std.fmt.parseInt(u64, digits, 10) catch return false;
+    return true;
+}
+
+fn expectLineWithU64Tail(lines: []const []const u8, prefix: []const u8, suffix: []const u8) !usize {
+    for (lines, 0..) |l, i| {
+        if (!std.mem.startsWith(u8, l, prefix)) continue;
+        if (!std.mem.endsWith(u8, l, suffix)) continue;
+        if (l.len <= prefix.len + suffix.len) continue;
+        if (isJsonU64(l[prefix.len .. l.len - suffix.len])) return i;
+    }
+    std.debug.print("no journal line matches {s}<u64>{s}; lines:\n", .{ prefix, suffix });
+    for (lines) |l| std.debug.print("  {s}\n", .{l});
+    return error.TestExpectedJournalLine;
+}
+
 fn countLines(lines: []const []const u8, needle: []const u8) usize {
     var n: usize = 0;
     for (lines) |l| {
@@ -1676,7 +1696,11 @@ fn expectModelFailureOnRunDone(a: std.mem.Allocator, port: u16) !void {
     defer a.free(failed);
     const failed_lines = try dataLines(a, failed);
     defer a.free(failed_lines);
-    _ = try expectLine(failed_lines, "{\"v\":1,\"type\":\"run_done\",\"data\":{\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"api_error\",\"error_name\":null,\"model_error\":{\"category\":\"unknown\",\"code\":\"insufficient_balance\",\"type\":\"billing_error\",\"message\":\"Balance too low\",\"http_status\":200,\"request_id\":\"req-web-1\",\"retry\":\"unknown\",\"retry_after_ms\":null,\"attempts\":1,\"truncated\":false}}}");
+    _ = try expectLineWithU64Tail(
+        failed_lines,
+        "{\"v\":1,\"type\":\"run_done\",\"data\":{\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"api_error\",\"error_name\":null,\"model_error\":{\"category\":\"unknown\",\"code\":\"insufficient_balance\",\"type\":\"billing_error\",\"message\":\"Balance too low\",\"http_status\":200,\"request_id\":\"req-web-1\",\"retry\":\"unknown\",\"retry_after_ms\":null,\"attempts\":1,\"truncated\":false,\"synthetic_message\":false,\"elapsed_ms\":",
+        "}}}",
+    );
 
     var after = try getState(a, port);
     defer after.deinit();

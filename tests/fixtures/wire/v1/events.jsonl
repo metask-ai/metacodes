@@ -24,7 +24,7 @@
 {"v":1,"type":"context_warning","data":{"current_tokens":1,"warning_threshold":2,"auto_compact_threshold":3,"blocking_limit":4,"level":"warning"}}
 {"v":1,"type":"auto_compact","data":{"dropped":1,"kept":2,"before_tokens":3,"after_tokens":4,"cause":"trigger"}}
 {"v":1,"type":"context_projection","data":{"kind":"large_tool_result_truncation","changed_items":1,"bytes_before":10,"bytes_after":5,"active_messages":3,"cause":"pressure"}}
-{"v":1,"type":"retry_notice","data":{"attempt":1,"max":3,"delay_ms":500}}
+{"v":1,"type":"retry_notice","data":{"attempt":1,"max":3,"delay_ms":500,"next_attempt":0,"outage_elapsed_ms":0,"retracted_visible_output":false,"reason":"connection_failed"}}
 {"v":1,"type":"input_adopted","data":{"input_id":7,"sequence":1,"turn":2}}
 {"v":1,"type":"environment_fault","data":{"tool":"Bash","code":"working_directory_unavailable","detail":"gone","count":1,"limit":3}}
 {"v":1,"type":"stream_done","data":null}
@@ -48,3 +48,5 @@
 {"v":1,"type":"policy_decision","data":{"trace_id":"0123456789ab","depth":0,"id":"tu_1","tool":"Bash","decision":"allow","source":"mode","allowed":true}}
 {"v":1,"type":"diag_run_end","data":{"trace_id":"0123456789ab","depth":0,"turns":2,"tool_calls":3,"stop_reason_name":"end_turn"}}
 {"v":1,"type":"notification","data":{"message":"build finished"}}
+{"v":1,"type":"wait_notice","data":{"seq":1,"active":true,"kind":"waiting_head","elapsed_ms":20000,"remaining_delay_ms":0,"attempt":0,"max":0,"reason":null,"leave_recovery_note":false,"outage_elapsed_ms":0}}
+{"v":1,"type":"retry_attempt","data":{"attempt":2,"max":3,"outage_elapsed_ms":1000,"reason":"connection_failed"}}

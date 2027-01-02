@@ -443,7 +443,7 @@ test "PreToolUse: a hook that times out blocks the call and tells the user which
     const tool_defs = try cc.tools.toToolDefinitionsFull(a, &dyn, null);
     defer a.free(tool_defs);
     var capture = NoticeCapture{};
-    const be = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&capture), .emit = NoticeCapture.emit, .poll = NoticeCapture.poll };
+    const be = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&capture), .emit = NoticeCapture.emit, .poll = NoticeCapture.poll, .supports_async_wait_notice = false };
 
     const result = try agent_loop.run(&conv, client.provider(), tool_defs, &perm, .{ .max_turns = 4, .dyn_registry = &dyn }, &be, a);
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, result.stop_reason);
@@ -500,7 +500,12 @@ test "PreToolUse: a signal-ended hook blocks before tool execution" {
     const tool_defs = try cc.tools.toToolDefinitionsFull(a, &dyn, null);
     defer a.free(tool_defs);
     var capture = NoticeCapture{};
-    const be = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&capture), .emit = NoticeCapture.emit, .poll = NoticeCapture.poll };
+    const be = cc.ui_backend.UiBackend{
+        .ctx = @ptrCast(&capture),
+        .emit = NoticeCapture.emit,
+        .poll = NoticeCapture.poll,
+        .supports_async_wait_notice = false,
+    };
 
     const result = try agent_loop.run(&conv, client.provider(), tool_defs, &perm, .{ .max_turns = 4, .dyn_registry = &dyn }, &be, a);
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, result.stop_reason);
@@ -621,7 +626,7 @@ const HostCapture = struct {
         return null;
     }
     fn backend(self: *HostCapture) cc.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 };
 

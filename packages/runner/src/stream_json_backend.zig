@@ -98,7 +98,7 @@ pub const StreamJsonBackend = struct {
     }
 
     pub fn backend(self: *StreamJsonBackend) UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
+        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk, .supports_async_wait_notice = true };
     }
 
     /// 收口:仍悬挂的半个字符按 U+FFFD 独立成行写出。diag_run_end 进时间线时已做同样

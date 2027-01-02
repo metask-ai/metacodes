@@ -58,7 +58,7 @@ fn runOneTurn(a: std.mem.Allocator, client: *cc.client_mod.Client) !Turn {
     try conv.appendText(.user, "hi");
     var cap = Capture{ .allocator = a };
     errdefer cap.text.deinit(a);
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const perm = cc.permission.createContext(.bypass_permissions, a);
     const result = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false }, &backend, a);
     return .{ .stop_reason = result.stop_reason, .text = try cap.text.toOwnedSlice(a) };

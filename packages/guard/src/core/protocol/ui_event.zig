@@ -26,6 +26,7 @@
 
 const std = @import("std");
 const api_stream = @import("metacodes-ai").api.stream;
+const api_provider = @import("metacodes-ai").api.provider;
 const observation = @import("../../tools/observation.zig");
 const output_semantics = @import("../output_semantics.zig");
 const file_change = @import("../file_change.zig");
@@ -37,6 +38,9 @@ const goal = @import("../goal.zig");
 pub const ConfigChange = shared.ConfigChange;
 pub const Route = shared.Route;
 pub const SessionLifecycle = shared.SessionLifecycle;
+pub const WaitNoticeKind = api_provider.WaitNoticeKind;
+pub const RetryReason = api_provider.RetryReason;
+pub const WaitNotice = api_provider.WaitNotice;
 
 /// **agent 生命周期事件**(U6,诉求②"agent 切换")。父 session 事件流上广播子 agent(Task/subagent)
 /// 的 spawn/状态跃迁/结束,供进程外 UI 画 agent roster/切换。**非** subagent 内层事件转发
@@ -277,6 +281,19 @@ pub const CoreEvent = union(@import("metacodes-base").wire_v1.EventTag) {
         attempt: u32,
         max: u32,
         delay_ms: u64,
+        next_attempt: u32 = 0,
+        outage_elapsed_ms: u64 = 0,
+        retracted_visible_output: bool = false,
+        reason: RetryReason = .connection_failed,
+    },
+
+    wait_notice: WaitNotice,
+
+    retry_attempt: struct {
+        attempt: u32,
+        max: u32,
+        outage_elapsed_ms: u64 = 0,
+        reason: RetryReason = .connection_failed,
     },
 
     /// 环境故障:一次工具调用的结构化错误是 `system_error` 且 `recoverable:false`——换命令

@@ -702,6 +702,7 @@ pub const Environment = struct {
             .ctx = self,
             .emit = emitEvent,
             .poll = pollEvent,
+            .supports_async_wait_notice = false,
         };
     }
 

@@ -509,7 +509,7 @@ const RetryNotices = struct {
     }
 
     fn backend(self: *RetryNotices) cc.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 };
 
@@ -687,5 +687,962 @@ test "L2 stream errors: a half answer GLM ends with sensitive or network_error s
         defer a.free(url);
         try withProvider(.openai_chat, a, url, HalfAnswer.run);
         try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+    }
+}
+
+const PortalWire = enum { anthropic, openai_chat, openai_responses, gemini, bedrock };
+const ALL_PORTAL_WIRES = [_]PortalWire{ .anthropic, .openai_chat, .openai_responses, .gemini, .bedrock };
+
+fn be16(v: usize) [2]u8 {
+    return .{ @intCast((v >> 8) & 0xff), @intCast(v & 0xff) };
+}
+
+fn be32(v: usize) [4]u8 {
+    return .{
+        @intCast((v >> 24) & 0xff),
+        @intCast((v >> 16) & 0xff),
+        @intCast((v >> 8) & 0xff),
+        @intCast(v & 0xff),
+    };
+}
+
+fn awsHeader(comptime name: []const u8, comptime value: []const u8) [1 + name.len + 3 + value.len]u8 {
+    return [_]u8{name.len} ++ name[0..name.len].* ++ [_]u8{7} ++ be16(value.len) ++ value[0..value.len].*;
+}
+
+fn awsEventLen(comptime event_type: []const u8, comptime json: []const u8) usize {
+    return 16 + awsHeader(":event-type", event_type).len + awsHeader(":content-type", "application/json").len + awsHeader(":message-type", "event").len + json.len;
+}
+
+fn awsEvent(comptime event_type: []const u8, comptime json: []const u8) *const [awsEventLen(event_type, json)]u8 {
+    const frame = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        const headers = awsHeader(":event-type", event_type) ++ awsHeader(":content-type", "application/json") ++ awsHeader(":message-type", "event");
+        const total = awsEventLen(event_type, json);
+        const lengths = be32(total) ++ be32(headers.len);
+        const head = lengths ++ be32(std.hash.Crc32.hash(&lengths)) ++ headers ++ json[0..json.len].*;
+        break :blk head ++ be32(std.hash.Crc32.hash(&head));
+    };
+    return &frame;
+}
+
+const BEDROCK_COMPLETE =
+    awsEvent("messageStart", "{\"role\":\"assistant\"}").* ++
+    awsEvent("contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"answer\"}}").* ++
+    awsEvent("messageStop", "{\"stopReason\":\"end_turn\"}").* ++
+    awsEvent("metadata", "{\"usage\":{\"inputTokens\":1,\"outputTokens\":2}}").*;
+
+const RawHttpResponse = struct {
+    status_line: []const u8 = "HTTP/1.1 200 OK",
+    content_type: ?[]const u8 = "text/html; charset=utf-8",
+    body: []const u8 = "",
+    chunked: bool = false,
+    chunk_size: usize = 0,
+    chunk_delay_ms: u32 = 0,
+    hold_silent: bool = false,
+};
+
+const RawHttpServer = struct {
+    const pnet = @import("platform").net;
+    const psync = @import("platform").sync;
+
+    listener: pnet.Listener,
+    response: RawHttpResponse,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    requests: std.atomic.Value(usize) = .init(0),
+    thread: std.Thread = undefined,
+
+    fn start(allocator: std.mem.Allocator, response: RawHttpResponse) !*RawHttpServer {
+        const listener = try pnet.listenLoopback(0, 16);
+        errdefer pnet.closeSocket(listener.sock);
+        const self = try allocator.create(RawHttpServer);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .listener = listener,
+            .response = response,
+        };
+        self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
+        return self;
+    }
+
+    fn stop(self: *RawHttpServer, allocator: std.mem.Allocator) void {
+        self.stop_flag.store(true, .release);
+        pnet.shutdownSocket(self.listener.sock);
+        self.thread.join();
+        pnet.closeSocket(self.listener.sock);
+        allocator.destroy(self);
+    }
+
+    fn requestCount(self: *const RawHttpServer) usize {
+        return self.requests.load(.acquire);
+    }
+
+    fn urlOwned(self: *const RawHttpServer, allocator: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{self.listener.port});
+    }
+
+    fn sendAll(sock: pnet.Socket, bytes: []const u8) bool {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const n = pnet.send(sock, bytes[off..]);
+            if (n <= 0) return false;
+            off += @intCast(n);
+        }
+        return true;
+    }
+
+    fn readRequest(conn: pnet.Socket) void {
+        var buf: [16 * 1024]u8 = undefined;
+        var total: usize = 0;
+        var head_end: ?usize = null;
+        var content_len: usize = 0;
+        while (total < buf.len and head_end == null) {
+            const n = pnet.recv(conn, buf[total..]);
+            if (n <= 0) return;
+            total += @intCast(n);
+            if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n")) |idx| {
+                head_end = idx + 4;
+                var lines = std.mem.splitSequence(u8, buf[0..idx], "\r\n");
+                while (lines.next()) |line| {
+                    const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "content-length")) {
+                        content_len = std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch 0;
+                    }
+                }
+            }
+        }
+        const he = head_end orelse return;
+        var unread = content_len -| (total - he);
+        var discard: [4096]u8 = undefined;
+        while (unread > 0) {
+            const n = pnet.recv(conn, discard[0..@min(unread, discard.len)]);
+            if (n <= 0) return;
+            unread -= @intCast(n);
+        }
+    }
+
+    fn serveLoop(self: *RawHttpServer) void {
+        while (!self.stop_flag.load(.acquire)) {
+            if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+            if (self.stop_flag.load(.acquire)) break;
+            const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+            defer pnet.closeSocket(conn);
+            readRequest(conn);
+            _ = self.requests.fetchAdd(1, .acq_rel);
+
+            var hdr_buf: [512]u8 = undefined;
+            var fbs: std.Io.Writer = .fixed(&hdr_buf);
+            fbs.print("{s}\r\n", .{self.response.status_line}) catch continue;
+            if (self.response.content_type) |ct| {
+                fbs.print("content-type: {s}\r\n", .{ct}) catch continue;
+            }
+            if (self.response.chunked or self.response.hold_silent) {
+                fbs.writeAll("transfer-encoding: chunked\r\n") catch continue;
+            } else {
+                fbs.print("content-length: {d}\r\n", .{self.response.body.len}) catch continue;
+            }
+            fbs.writeAll("connection: close\r\n\r\n") catch continue;
+            if (!sendAll(conn, fbs.buffered())) continue;
+
+            if (self.response.hold_silent) {
+                var probe: [16]u8 = undefined;
+                while (!self.stop_flag.load(.acquire)) {
+                    if (pnet.pollReadable(conn, 10)) {
+                        const got = pnet.recv(conn, &probe);
+                        if (got <= 0) break;
+                    }
+                }
+                continue;
+            }
+
+            if (self.response.chunked) {
+                const step = if (self.response.chunk_size > 0) self.response.chunk_size else self.response.body.len;
+                var pos: usize = 0;
+                while (pos < self.response.body.len) {
+                    const end = @min(pos + step, self.response.body.len);
+                    var len_buf: [32]u8 = undefined;
+                    const len_hdr = std.fmt.bufPrint(&len_buf, "{x}\r\n", .{end - pos}) catch break;
+                    if (!sendAll(conn, len_hdr)) break;
+                    if (!sendAll(conn, self.response.body[pos..end])) break;
+                    if (!sendAll(conn, "\r\n")) break;
+                    pos = end;
+                    if (self.response.chunk_delay_ms > 0) psync.sleepMs(self.response.chunk_delay_ms);
+                }
+                _ = sendAll(conn, "0\r\n\r\n");
+            } else {
+                _ = sendAll(conn, self.response.body);
+            }
+        }
+    }
+};
+
+fn runPortalTurn(
+    a: std.mem.Allocator,
+    wire: PortalWire,
+    url: []const u8,
+    detail_out: *?cc.api_model_error.Detail,
+) !cc.agent_loop.RunResult {
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "hi");
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.no_interactive_prompt = true;
+    const defs: []const cc.json_mod.ToolDefinition = &.{};
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+
+    switch (wire) {
+        .anthropic => {
+            var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+            defer client.deinit();
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, &be, a);
+        },
+        .openai_chat, .openai_responses => {
+            var client = cc.api_openai.OpenAIClient.init(a, io, "k", "model", url);
+            defer client.deinit();
+            if (wire == .openai_responses) client.protocol = .responses;
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, &be, a);
+        },
+        .gemini => {
+            var client = cc.api_gemini.GeminiClient.init(a, io, "k", "gemini-2.5-flash", url);
+            defer client.deinit();
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, &be, a);
+        },
+        .bedrock => {
+            var client = cc.api_bedrock.BedrockClient.init(a, io, "k", "anthropic.claude-3", url);
+            defer client.deinit();
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, &be, a);
+        },
+    }
+}
+
+fn expectUnexpectedHtml(detail_opt: ?cc.api_model_error.Detail) !void {
+    const detail = detail_opt orelse return error.TestUnexpectedResult;
+    const view = detail.view();
+    try std.testing.expectEqualStrings("unexpected_html", @tagName(view.category));
+    try std.testing.expectEqual(cc.api_model_error.Retry.not_retryable, view.retry);
+    try std.testing.expectEqual(@as(?u16, 200), view.http_status);
+    const code = view.code orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("html_response", code);
+}
+
+test "L2 200 text/html captive portal sends 1 request and reports unexpected_html on all four clients and Anthropic non-streaming" {
+    const a = std.testing.allocator;
+    const portal_cases = [_]RawHttpResponse{
+        .{
+            .content_type = "text/html; charset=utf-8",
+            .body = "<!DOCTYPE html><html><body>Wi-Fi Sign In</body></html>",
+        },
+        .{
+            .content_type = "text/plain",
+            .body = "<!-- captive portal --><html><body>Sign In</body></html>",
+        },
+    };
+
+    for (portal_cases) |resp| {
+        inline for (ALL_PORTAL_WIRES) |wire| {
+            var srv = try RawHttpServer.start(a, resp);
+            defer srv.stop(a);
+            const url = try srv.urlOwned(a);
+            defer a.free(url);
+            clearLastError();
+            var captured: ?cc.api_model_error.Detail = null;
+            const res = try runPortalTurn(a, wire, url, &captured);
+            try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+            try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+            try expectUnexpectedHtml(captured);
+            clearLastError();
+        }
+    }
+
+    {
+        var srv = try RawHttpServer.start(a, .{
+            .content_type = "text/plain",
+            .body = "<html>",
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        clearLastError();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try runPortalTurn(a, .bedrock, url, &captured);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        try expectUnexpectedHtml(captured);
+        clearLastError();
+    }
+
+    {
+        var srv = try RawHttpServer.start(a, .{
+            .content_type = "text/html; charset=utf-8",
+            .body = "<!DOCTYPE html><html><body>Login Required</body></html>",
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        var capture: cc.api_model_error.Capture = .{};
+        const scope = cc.api_model_error.Scope.enter(&capture);
+        defer scope.exit();
+        cc.api_model_error.beginRequest();
+        cc.api_model_error.noteAttempt();
+        clearLastError();
+        const msgs = [_]cc.types_mod.ApiMessage{
+            .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+        };
+        const send_res = client.sendMessage(&msgs, null, null);
+        if (send_res) |resp| {
+            if (resp.content.len > 0) a.free(resp.content);
+            if (resp.stop_reason) |sr| a.free(sr);
+            if (resp.tool_calls.len > 0) {
+                for (resp.tool_calls) |tc| {
+                    a.free(tc.id);
+                    a.free(tc.name);
+                    a.free(tc.input);
+                }
+                a.free(resp.tool_calls);
+            }
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqualStrings("UnexpectedHtmlResponse", @errorName(err));
+        }
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        var detail: cc.api_model_error.Detail = .{};
+        capture.finish(&detail);
+        try expectUnexpectedHtml(detail);
+        clearLastError();
+    }
+}
+
+test "L2 200 text/html with valid slow 1-3 byte SSE chunks and Bedrock 12-byte CRC frame pass through" {
+    const a = std.testing.allocator;
+    const sse_wires = [_]PortalWire{ .anthropic, .openai_chat, .gemini };
+    inline for (sse_wires) |wire| {
+        const body = switch (wire) {
+            .anthropic => complete(.anthropic),
+            .openai_chat => complete(.openai_chat),
+            .gemini => complete(.gemini),
+            else => unreachable,
+        };
+        var srv = try RawHttpServer.start(a, .{
+            .content_type = "text/html",
+            .body = body,
+            .chunked = true,
+            .chunk_size = 2,
+            .chunk_delay_ms = 1,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        clearLastError();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try runPortalTurn(a, wire, url, &captured);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        clearLastError();
+    }
+
+    {
+        var srv = try RawHttpServer.start(a, .{
+            .content_type = "text/html",
+            .body = &BEDROCK_COMPLETE,
+            .chunked = true,
+            .chunk_size = 3,
+            .chunk_delay_ms = 1,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        clearLastError();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try runPortalTurn(a, .bedrock, url, &captured);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        clearLastError();
+    }
+}
+
+test "L2 non-streaming Client.sendMessage replays valid slow 2-byte JSON chunks across text/html, missing Content-Type, and application/json and unregisters abort_registry slot" {
+    const a = std.testing.allocator;
+    const nonstream_json =
+        "{\"id\":\"msg_nonstream_01\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-3-5-haiku-20241022\"," ++
+        "\"content\":[{\"type\":\"text\",\"text\":\"compacted non-stream replay ok\"}],\"stop_reason\":\"end_turn\"," ++
+        "\"usage\":{\"input_tokens\":4,\"output_tokens\":6}}";
+    const content_types = [_]?[]const u8{
+        "text/html; charset=utf-8",
+        null,
+        "application/json",
+    };
+
+    for (content_types) |ct| {
+        var srv = try RawHttpServer.start(a, .{
+            .content_type = ct,
+            .body = nonstream_json,
+            .chunked = true,
+            .chunk_size = 2,
+            .chunk_delay_ms = 1,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        clearLastError();
+
+        const msgs = [_]cc.types_mod.ApiMessage{
+            .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "summarize" }} },
+        };
+        const resp = try client.sendMessage(&msgs, null, null);
+        defer {
+            if (resp.content.len > 0) a.free(resp.content);
+            if (resp.tool_calls.len > 0) {
+                for (resp.tool_calls) |tc| {
+                    a.free(tc.id);
+                    a.free(tc.name);
+                    a.free(tc.input);
+                }
+                a.free(resp.tool_calls);
+            }
+        }
+
+        try std.testing.expectEqual(@as(usize, 0), client.abort_registry.slots.items.len);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"compacted non-stream replay ok\"}]", resp.content);
+        const sr = resp.stop_reason orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("end_turn", sr);
+        clearLastError();
+    }
+}
+
+test "L2 standard streaming content-type does 0-byte preread and body stall still reports StreamStalled" {
+    const a = std.testing.allocator;
+    {
+        var srv = try RawHttpServer.start(a, .{
+            .content_type = "text/event-stream; charset=utf-8",
+            .hold_silent = true,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        client.stream_idle_timeout_ms = 250;
+        client.stream_body_idle_timeout_ms = 250;
+        const msgs = [_]cc.types_mod.ApiMessage{
+            .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+        };
+        var handle = try client.provider().sendStream(&msgs, null, null, null, null, null, "");
+        defer handle.deinit();
+        try std.testing.expectError(error.StreamStalled, handle.next());
+        clearLastError();
+    }
+    {
+        var srv = try RawHttpServer.start(a, .{
+            .content_type = "application/vnd.amazon.eventstream",
+            .hold_silent = true,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = cc.api_bedrock.BedrockClient.init(a, io_rt.io(), "k", "anthropic.claude-3", url);
+        defer client.deinit();
+        client.stream_idle_timeout_ms = 250;
+        client.stream_body_idle_timeout_ms = 250;
+        const msgs = [_]cc.types_mod.ApiMessage{
+            .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+        };
+        var handle = try client.provider().sendStream(&msgs, null, null, null, null, null, "");
+        defer handle.deinit();
+        try std.testing.expectError(error.StreamStalled, handle.next());
+        clearLastError();
+    }
+}
+
+fn viewSyntheticMessage(view: cc.api_model_error.Detail.View) !bool {
+    if (comptime @hasField(cc.api_model_error.Detail.View, "synthetic_message")) {
+        return view.synthetic_message;
+    } else {
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn viewElapsedMs(view: cc.api_model_error.Detail.View) !u64 {
+    if (comptime @hasField(cc.api_model_error.Detail.View, "elapsed_ms")) {
+        return view.elapsed_ms;
+    } else {
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "L2 HTTP 408/502/503/504 synthetic_message distinguishes upstream prose from kernel fallback" {
+    const a = std.testing.allocator;
+    var retries = try MaxRetries.set("1");
+    defer retries.restore();
+
+    const cases = [_]struct {
+        status_line: []const u8,
+        content_type: []const u8,
+        body: []const u8,
+        expected_cat: cc.api_model_error.Category,
+        expected_synthetic: bool,
+    }{
+        .{ .status_line = "HTTP/1.1 408 Request Timeout", .content_type = "text/plain", .body = "", .expected_cat = .timeout, .expected_synthetic = true },
+        .{ .status_line = "HTTP/1.1 502 Bad Gateway", .content_type = "text/html", .body = "<html><body>502 Bad Gateway</body></html>", .expected_cat = .server_error, .expected_synthetic = true },
+        .{ .status_line = "HTTP/1.1 503 Service Unavailable", .content_type = "application/json", .body = "{\"error\":{\"code\":\"overloaded\"}}", .expected_cat = .overloaded, .expected_synthetic = true },
+        .{ .status_line = "HTTP/1.1 504 Gateway Timeout", .content_type = "application/json", .body = "{\"error\":{\"code\":504}}", .expected_cat = .timeout, .expected_synthetic = true },
+        .{ .status_line = "HTTP/1.1 408 Request Timeout", .content_type = "application/json", .body = "{\"error\":{\"message\":\"upstream timed out\"}}", .expected_cat = .timeout, .expected_synthetic = false },
+        .{ .status_line = "HTTP/1.1 504 Gateway Timeout", .content_type = "text/plain", .body = "upstream connect timeout", .expected_cat = .timeout, .expected_synthetic = false },
+    };
+
+    for (cases) |c| {
+        var srv = try RawHttpServer.start(a, .{
+            .status_line = c.status_line,
+            .content_type = c.content_type,
+            .body = c.body,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        clearLastError();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try runPortalTurn(a, .anthropic, url, &captured);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        const detail = captured orelse return error.TestUnexpectedResult;
+        const view = detail.view();
+        try std.testing.expectEqual(c.expected_cat, view.category);
+        try std.testing.expectEqual(c.expected_synthetic, try viewSyntheticMessage(view));
+        clearLastError();
+    }
+
+    {
+        var srv = try RawHttpServer.start(a, .{
+            .content_type = "text/html; charset=utf-8",
+            .body = "<!DOCTYPE html><html><body>Login</body></html>",
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        clearLastError();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try runPortalTurn(a, .anthropic, url, &captured);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        const detail = captured orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(true, try viewSyntheticMessage(detail.view()));
+        clearLastError();
+    }
+}
+
+test "L2 in-stream upstream_status 408/504 and flat type error including truncated JSON classify accurately" {
+    const a = std.testing.allocator;
+    var retries = try MaxRetries.set("1");
+    defer retries.restore();
+
+    const stream_cases = [_]struct {
+        frame: []const u8,
+        expected_synthetic: bool,
+    }{
+        .{
+            .frame = ANTHROPIC_START ++ "event: error\ndata: {\"type\":\"error\",\"error\":{\"upstream_status\":408,\"message\":\"gateway read timeout\"}}\n\n",
+            .expected_synthetic = false,
+        },
+        .{
+            .frame = ANTHROPIC_START ++ "event: error\ndata: {\"type\":\"error\",\"error\":{\"upstream_status\":504}}\n\n",
+            .expected_synthetic = true,
+        },
+    };
+
+    for (stream_cases) |sc| {
+        var srv = try RawHttpServer.start(a, .{
+            .content_type = "text/event-stream",
+            .body = sc.frame,
+            .chunked = true,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        clearLastError();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try runPortalTurn(a, .anthropic, url, &captured);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        const detail = captured orelse return error.TestUnexpectedResult;
+        const view = detail.view();
+        try std.testing.expectEqual(cc.api_model_error.Category.timeout, view.category);
+        try std.testing.expectEqual(cc.api_model_error.Retry.retryable, view.retry);
+        try std.testing.expectEqual(sc.expected_synthetic, try viewSyntheticMessage(view));
+        clearLastError();
+    }
+
+    const flat_cases = [_][]const u8{
+        "{\"type\":\"error\",\"message\":\"upstream timeout\"}",
+        "{\"type\":\"error\",\"message\":\"upstream timeout\",\"extra\":\"truncated",
+    };
+    for (flat_cases) |body| {
+        var srv = try RawHttpServer.start(a, .{
+            .status_line = "HTTP/1.1 504 Gateway Timeout",
+            .content_type = "application/json",
+            .body = body,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        clearLastError();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try runPortalTurn(a, .anthropic, url, &captured);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        const detail = captured orelse return error.TestUnexpectedResult;
+        const view = detail.view();
+        try std.testing.expectEqual(cc.api_model_error.Category.timeout, view.category);
+        try std.testing.expectEqual(cc.api_model_error.Retry.retryable, view.retry);
+        try std.testing.expect(view.type == null);
+        try std.testing.expect(view.code == null);
+        try std.testing.expectEqual(false, try viewSyntheticMessage(view));
+        clearLastError();
+    }
+}
+
+test "L2 terminal codes for endpoint_redirect, response_head_timeout, response_body_timeout and awake elapsed_ms" {
+    const a = std.testing.allocator;
+    var retries = try MaxRetries.set("1");
+    defer retries.restore();
+
+    {
+        var srv = try harness.MockServer.startRepeatingStatus(
+            "",
+            "HTTP/1.1 302 Found",
+            "location: http://127.0.0.1/redirected\r\n",
+        );
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        clearLastError();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try runPortalTurn(a, .anthropic, url, &captured);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        const detail = captured orelse return error.TestUnexpectedResult;
+        const view = detail.view();
+        try std.testing.expectEqual(cc.api_model_error.Category.invalid_request, view.category);
+        const code = view.code orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("endpoint_redirect", code);
+        try std.testing.expectEqual(true, try viewSyntheticMessage(view));
+        clearLastError();
+    }
+
+    {
+        var srv = try harness.MockServer.startCassetteSilent(&[_][]const u8{complete(.anthropic)}, 0, 0);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        client.stream_idle_timeout_ms = 120;
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+        var render = cc.writer_backend.WriterBackend.initNull();
+        const be = render.backend();
+        clearLastError();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .auto_compact_threshold = std.math.maxInt(usize),
+            .model_error_out = &captured,
+        }, &be, a);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        const detail = captured orelse return error.TestUnexpectedResult;
+        const view = detail.view();
+        try std.testing.expectEqual(cc.api_model_error.Category.timeout, view.category);
+        const code = view.code orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("response_head_timeout", code);
+        try std.testing.expectEqual(true, try viewSyntheticMessage(view));
+        try std.testing.expect((try viewElapsedMs(view)) >= 80);
+        clearLastError();
+    }
+
+    {
+        var srv = try RawHttpServer.start(a, .{
+            .content_type = "text/event-stream",
+            .hold_silent = true,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        client.stream_idle_timeout_ms = 150;
+        client.stream_body_idle_timeout_ms = 150;
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+        var render = cc.writer_backend.WriterBackend.initNull();
+        const be = render.backend();
+        clearLastError();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .auto_compact_threshold = std.math.maxInt(usize),
+            .model_error_out = &captured,
+        }, &be, a);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        const detail = captured orelse return error.TestUnexpectedResult;
+        const view = detail.view();
+        try std.testing.expectEqual(cc.api_model_error.Category.timeout, view.category);
+        const code = view.code orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("response_body_timeout", code);
+        try std.testing.expectEqual(true, try viewSyntheticMessage(view));
+        try std.testing.expect((try viewElapsedMs(view)) >= 100);
+        clearLastError();
+    }
+}
+
+fn runPortalTurnConfigured(
+    a: std.mem.Allocator,
+    wire: PortalWire,
+    url: []const u8,
+    retry_base_ms: u64,
+    head_idle_ms: u64,
+    body_idle_ms: ?u64,
+    wait_tuning: ?cc.api_provider.WaitTuning,
+    be: *const cc.ui_backend.UiBackend,
+    detail_out: *?cc.api_model_error.Detail,
+) !cc.agent_loop.RunResult {
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "hi");
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.no_interactive_prompt = true;
+    const defs: []const cc.json_mod.ToolDefinition = &.{};
+
+    switch (wire) {
+        .anthropic => {
+            var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+            defer client.deinit();
+            client.retry_base_ms = retry_base_ms;
+            client.stream_idle_timeout_ms = head_idle_ms;
+            client.stream_body_idle_timeout_ms = body_idle_ms;
+            if (wait_tuning) |wt| client.abort_registry.wait_tuning = wt;
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, be, a);
+        },
+        .openai_chat, .openai_responses => {
+            var client = cc.api_openai.OpenAIClient.init(a, io, "k", "model", url);
+            defer client.deinit();
+            if (wire == .openai_responses) client.protocol = .responses;
+            client.retry_base_ms = retry_base_ms;
+            client.stream_idle_timeout_ms = head_idle_ms;
+            client.stream_body_idle_timeout_ms = body_idle_ms;
+            if (wait_tuning) |wt| client.abort_registry.wait_tuning = wt;
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, be, a);
+        },
+        .gemini => {
+            var client = cc.api_gemini.GeminiClient.init(a, io, "k", "gemini-2.5-flash", url);
+            defer client.deinit();
+            client.retry_base_ms = retry_base_ms;
+            client.stream_idle_timeout_ms = head_idle_ms;
+            client.stream_body_idle_timeout_ms = body_idle_ms;
+            if (wait_tuning) |wt| client.abort_registry.wait_tuning = wt;
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, be, a);
+        },
+        .bedrock => {
+            var client = cc.api_bedrock.BedrockClient.init(a, io, "k", "anthropic.claude-3", url);
+            defer client.deinit();
+            client.retry_base_ms = retry_base_ms;
+            client.stream_idle_timeout_ms = head_idle_ms;
+            client.stream_body_idle_timeout_ms = body_idle_ms;
+            if (wait_tuning) |wt| client.abort_registry.wait_tuning = wt;
+            return cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                .max_turns = 1,
+                .auto_compact_threshold = std.math.maxInt(usize),
+                .model_error_out = detail_out,
+            }, be, a);
+        },
+    }
+}
+
+test "L2 non-200 gateway HTML error pages preserve HTTP status classification and retry rules without captive portal misdiagnosis across all four clients" {
+    const a = std.testing.allocator;
+    var retries = try MaxRetries.set("2");
+    defer retries.restore();
+
+    const gateway_cases = [_]struct {
+        status_line: []const u8,
+        expected_status: u16,
+        expected_cat: cc.api_model_error.Category,
+        expected_retry: cc.api_model_error.Retry,
+        expected_requests: usize,
+    }{
+        .{ .status_line = "HTTP/1.1 403 Forbidden", .expected_status = 403, .expected_cat = .permission, .expected_retry = .not_retryable, .expected_requests = 1 },
+        .{ .status_line = "HTTP/1.1 500 Internal Server Error", .expected_status = 500, .expected_cat = .server_error, .expected_retry = .retryable, .expected_requests = 2 },
+        .{ .status_line = "HTTP/1.1 502 Bad Gateway", .expected_status = 502, .expected_cat = .server_error, .expected_retry = .retryable, .expected_requests = 2 },
+        .{ .status_line = "HTTP/1.1 503 Service Unavailable", .expected_status = 503, .expected_cat = .overloaded, .expected_retry = .retryable, .expected_requests = 2 },
+        .{ .status_line = "HTTP/1.1 504 Gateway Timeout", .expected_status = 504, .expected_cat = .timeout, .expected_retry = .retryable, .expected_requests = 2 },
+    };
+
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+
+    for (gateway_cases) |gc| {
+        inline for (ALL_PORTAL_WIRES) |wire| {
+            var srv = try RawHttpServer.start(a, .{
+                .status_line = gc.status_line,
+                .content_type = "text/html; charset=utf-8",
+                .body = "<!DOCTYPE html><html><head><title>Gateway Error</title></head><body><h1>Gateway Error</h1></body></html>",
+            });
+            defer srv.stop(a);
+            const url = try srv.urlOwned(a);
+            defer a.free(url);
+            clearLastError();
+            var captured: ?cc.api_model_error.Detail = null;
+            const res = try runPortalTurnConfigured(a, wire, url, 1, 5_000, null, null, &be, &captured);
+            try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+            try std.testing.expectEqual(gc.expected_requests, srv.requestCount());
+            const detail = captured orelse return error.TestUnexpectedResult;
+            const view = detail.view();
+            try std.testing.expect(view.category != .unexpected_html);
+            try std.testing.expectEqual(gc.expected_cat, view.category);
+            try std.testing.expectEqual(gc.expected_retry, view.retry);
+            try std.testing.expectEqual(@as(?u16, gc.expected_status), view.http_status);
+            try std.testing.expect(view.code == null);
+            try std.testing.expect(std.mem.indexOf(u8, view.message, "Wi-Fi") == null);
+            try std.testing.expect(std.mem.indexOf(u8, view.message, "captive") == null);
+            try std.testing.expect(std.mem.indexOf(u8, view.message, "HTML web page") == null);
+            try std.testing.expectEqual(true, try viewSyntheticMessage(view));
+            clearLastError();
+        }
+    }
+}
+
+test "L2 post-200 silent response without Content-Type switches wait watch to body phase and never re-enters connect retry across all four clients" {
+    const a = std.testing.allocator;
+    var retries = try MaxRetries.set("3");
+    defer retries.restore();
+
+    const WaitCatcher = struct {
+        mutex: @import("platform").sync.Mutex = .{},
+        waiting_head: usize = 0,
+        waiting_body: usize = 0,
+        retrying_head_timeout: usize = 0,
+
+        fn emit(ctx: *anyopaque, _: cc.ui_backend.SessionId, ev: cc.ui_event.CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            switch (ev) {
+                .wait_notice => |w| {
+                    if (w.active and w.kind == .waiting_head) self.waiting_head += 1;
+                    if (w.active and w.kind == .waiting_body) self.waiting_body += 1;
+                    if (w.active and w.kind == .retrying_head_timeout) self.retrying_head_timeout += 1;
+                },
+                else => {},
+            }
+        }
+
+        fn poll(_: *anyopaque, _: cc.ui_backend.SessionId) ?cc.ui_event.UiEvent {
+            return null;
+        }
+
+        fn backend(self: *@This()) cc.ui_backend.UiBackend {
+            return .{
+                .ctx = @ptrCast(self),
+                .emit = emit,
+                .poll = poll,
+                .supports_async_wait_notice = true,
+            };
+        }
+    };
+
+    inline for (ALL_PORTAL_WIRES) |wire| {
+        var srv = try RawHttpServer.start(a, .{
+            .status_line = "HTTP/1.1 200 OK",
+            .content_type = null,
+            .hold_silent = true,
+        });
+        defer srv.stop(a);
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        clearLastError();
+        var catcher = WaitCatcher{};
+        const be = catcher.backend();
+        var captured: ?cc.api_model_error.Detail = null;
+        const res = try runPortalTurnConfigured(a, wire, url, 1, 300, 620, .{
+            .head_notice_ms = 40,
+            .body_notice_ms = 60,
+            .repeat_interval_ms = 60_000,
+            .outage_debounce_ms = 2_000,
+            .recovery_note_ms = 30_000,
+        }, &be, &captured);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+
+        catcher.mutex.lock();
+        const head_hits = catcher.waiting_head;
+        const body_hits = catcher.waiting_body;
+        const head_retry_hits = catcher.retrying_head_timeout;
+        catcher.mutex.unlock();
+
+        try std.testing.expectEqual(@as(usize, 0), head_hits);
+        try std.testing.expectEqual(@as(usize, 0), head_retry_hits);
+        try std.testing.expect(body_hits >= 1);
+
+        const detail = captured orelse return error.TestUnexpectedResult;
+        const view = detail.view();
+        try std.testing.expectEqual(cc.api_model_error.Category.timeout, view.category);
+        try std.testing.expectEqual(@as(?u16, 200), view.http_status);
+        const code = view.code orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("response_body_timeout", code);
+        clearLastError();
     }
 }

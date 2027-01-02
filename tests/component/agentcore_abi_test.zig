@@ -4929,7 +4929,7 @@ test "L2 public MCP checkpoint restore facade preserves Conversation under narro
 
     var abi_revision_bytes: [4]u8 = undefined;
     @memcpy(&abi_revision_bytes, checkpoint.bytes.items[20..24]);
-    try std.testing.expectEqual(@as(u32, 39), wire.ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 40), wire.ABI_REVISION);
     // A Session without a prompt profile keeps the marker-8 envelope across
     // ABI revisions; the marker is independent of the table revision.
     try std.testing.expectEqual(
@@ -6582,6 +6582,7 @@ test "L2 #408 a redirect's Location does not carry the credential to the Host, o
         defer server.stop();
         try expectModelFailure(server, .{ .provider = provider, .expected = .{
             .category = .invalid_request,
+            .code = "endpoint_redirect",
             .message = "The endpoint redirected (HTTP 302) to http://gateway.example/v1/[REDACTED]/x?k=[REDACTED]; requests that carry a key do not follow redirects, so use that URL as the endpoint.",
             .http_status = 302,
             .retry = .not_retryable,
@@ -6598,6 +6599,7 @@ test "L2 #408 a Location too long to report whole cannot leak a cut credential" 
         defer server.stop();
         try expectModelFailure(server, .{ .provider = provider, .expected = .{
             .category = .invalid_request,
+            .code = "endpoint_redirect",
             .message = "The endpoint redirected (HTTP 302) to a URL too long to report; requests that carry a key do not follow redirects, so use that URL as the endpoint.",
             .http_status = 302,
             .retry = .not_retryable,
@@ -45468,4 +45470,233 @@ test "L2 transcript: list_sessions scope all identifies MetaWork 0.3.12 automati
     try std.testing.expectEqualStrings("metawork_automatic", sessions[0].object.get("folder_source").?.string);
     try std.testing.expectEqualStrings(try hostFolder(arena, canon_ws), sessions[0].object.get("folder").?.string);
     try std.testing.expectEqual(false, sessions[0].object.get("in_current_folder").?.bool);
+}
+
+test "L2 rev 40 CALLBACK_FLAG_EXTENDED_EVENTS gates wait_notice and retry_attempt without extra run_state transitions" {
+    const a = std.testing.allocator;
+    var head_limit = try EnvOverride.set("METACODES_STREAM_IDLE_TIMEOUT_MS", "150");
+    defer head_limit.restore();
+
+    const ExtendedEventProbe = struct {
+        mutex: @import("platform").sync.Mutex = .{},
+        retry_notices: usize = 0,
+        retry_attempts: usize = 0,
+        wait_notices: usize = 0,
+        run_state_phases: [32]sdk.protocol.RunStatePhase = undefined,
+        run_state_len: usize = 0,
+
+        fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+            const raw_ctx = ctx orelse return wire.EVENT_FATAL;
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            const bytes = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+            const decoded = sdk.decodeCoreEvent(std.heap.c_allocator, bytes) catch return wire.EVENT_FATAL;
+            defer decoded.deinit();
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            switch (decoded.value) {
+                .known => |ev| switch (ev) {
+                    .retry_notice => self.retry_notices += 1,
+                    .retry_attempt => self.retry_attempts += 1,
+                    .wait_notice => self.wait_notices += 1,
+                    .run_state => |st| {
+                        if (self.run_state_len < self.run_state_phases.len) {
+                            self.run_state_phases[self.run_state_len] = st.phase;
+                            self.run_state_len += 1;
+                        }
+                    },
+                    else => {},
+                },
+                .unknown => {},
+            }
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    const runWithFlags = struct {
+        fn go(alloc: std.mem.Allocator, flags: u32) !ExtendedEventProbe {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const root = try rootPath(&tmp, &root_buf);
+
+            var server = try harness.MockServer.startCassetteSilent(&[_][]const u8{ FINAL_SSE, FINAL_SSE }, 0, 0);
+            defer server.stop();
+            const url = try server.urlOwned(alloc);
+            defer alloc.free(url);
+
+            const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+            const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+
+            var diag = std.mem.zeroes(wire.OwnedBytesV1);
+            defer api.bufferRelease()(&diag);
+
+            var runtime_cfg = std.mem.zeroes(wire.RuntimeConfigV1);
+            runtime_cfg.struct_size = @sizeOf(wire.RuntimeConfigV1);
+            var runtime: ?*wire.RuntimeHandle = null;
+            try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_cfg, null, &runtime, &diag));
+            const rt = runtime orelse return error.MissingRuntime;
+            defer _ = api.runtime().destroy()(rt, &diag);
+
+            var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+            host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+            host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+            host_cfg.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+            host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+            host_cfg.api_key = sdk.bytesView("test-key");
+            host_cfg.base_url = sdk.bytesView(url);
+            host_cfg.workspace_root = sdk.bytesView(root);
+            host_cfg.workspace_home = sdk.bytesView(root);
+            host_cfg.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+
+            var session_cfg = sessionCreateConfig(&host_cfg, "test-model");
+            var probe = ExtendedEventProbe{};
+            var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+            callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+            callbacks.ctx = &probe;
+            callbacks.on_event = ExtendedEventProbe.onEvent;
+            callbacks.flags = flags;
+
+            var session: ?*wire.SessionHandle = null;
+            try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(rt, &session_cfg, &callbacks, &session, &diag));
+            const sess = session orelse return error.MissingSession;
+            defer _ = api.session().destroy()(sess, &diag);
+
+            var input = std.mem.zeroes(wire.RunInputV1);
+            input.struct_size = @sizeOf(wire.RunInputV1);
+            input.kind_code = wire.RUN_INPUT_TEXT;
+            input.text = sdk.bytesView("hello");
+            var options = std.mem.zeroes(wire.RunOptionsV1);
+            options.struct_size = @sizeOf(wire.RunOptionsV1);
+            options.max_turns = 1;
+            options.time_context_code = wire.TIME_CONTEXT_OFF;
+            var result = std.mem.zeroes(wire.RunResultV1);
+            var run_diag = std.mem.zeroes(wire.OwnedBytesV1);
+            defer api.bufferRelease()(&run_diag);
+
+            try std.testing.expectEqual(wire.STATUS_OK, api.session().runInput()(sess, 1, &input, &options, &result, &run_diag));
+            try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+            return probe;
+        }
+    }.go;
+
+    const off = try runWithFlags(a, 0);
+    const on = try runWithFlags(a, wire.CALLBACK_FLAG_EXTENDED_EVENTS);
+
+    try std.testing.expect(off.retry_notices >= 1);
+    try std.testing.expectEqual(@as(usize, 0), off.wait_notices);
+    try std.testing.expectEqual(@as(usize, 0), off.retry_attempts);
+
+    try std.testing.expect(on.retry_notices >= 1);
+    try std.testing.expect(on.wait_notices >= 1);
+    try std.testing.expect(on.retry_attempts >= 1);
+
+    try std.testing.expectEqual(off.run_state_len, on.run_state_len);
+    try std.testing.expectEqualSlices(
+        sdk.protocol.RunStatePhase,
+        off.run_state_phases[0..off.run_state_len],
+        on.run_state_phases[0..on.run_state_len],
+    );
+}
+
+test "L2 Metask #1571 ChatFallback shares RequestAbortRegistry after unsupported_endpoint switch so trickling Chat chunks never emit false waiting_body" {
+    const OPENAI_TRICKLE_SSE =
+        ("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n" ** 16) ++
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+
+    const FallbackWaitProbe = struct {
+        mutex: @import("platform").sync.Mutex = .{},
+        named_chat: bool = false,
+        text_chunks: usize = 0,
+        waiting_body_notices: usize = 0,
+
+        fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+            const raw_ctx = ctx orelse return wire.EVENT_FATAL;
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            const bytes = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+            const decoded = sdk.decodeCoreEvent(std.heap.c_allocator, bytes) catch return wire.EVENT_FATAL;
+            defer decoded.deinit();
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            switch (decoded.value) {
+                .known => |ev| switch (ev) {
+                    .notification => |n| {
+                        if (std.mem.indexOf(u8, n.message, "Chat Completions") != null) self.named_chat = true;
+                    },
+                    .text_chunk => self.text_chunks += 1,
+                    .wait_notice => |w| {
+                        if (w.active and w.kind == .waiting_body) self.waiting_body_notices += 1;
+                    },
+                    else => {},
+                },
+                .unknown => {},
+            }
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var gateway = try harness.MockServer.startHttpCassette(
+        &.{ STALE_MESSAGES_LISTING, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, OPENAI_TRICKLE_SSE },
+        &.{ HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+    );
+    defer gateway.stop();
+    gateway.chunk_delay_ms = 60;
+
+    const origin = try authOrigin(fixture.arena(), gateway);
+    var site = try fixture.guard("METASK_SITE_URL", origin);
+    defer site.restore();
+    try writeRenewalStore(&fixture, origin, core.util_time.nowUnix() + 3600);
+
+    const kept = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), "{\"provider\":\"metask\",\"refresh\":true,\"metask\":{\"via\":\"session\"}}"));
+    const offer = offerOf(kept, "metask", "GLM-5.3-Flash-Nice") orelse return error.KeptModelNotOffered;
+    const endpoint_val = offer.get("endpoint") orelse return error.MissingEndpoint;
+    const endpoint = endpoint_val.string;
+    try std.testing.expect(std.mem.endsWith(u8, endpoint, "/v1/messages"));
+
+    var probe = FallbackWaitProbe{};
+    var callbacks = eventCallbacks(&probe, FallbackWaitProbe.onEvent);
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try createRenewalSession(&fixture, fixture.runtime, endpoint, RENEWAL_ACCESS_1, &.{}, &callbacks, &session);
+    const route = try std.fmt.allocPrint(
+        fixture.arena(),
+        "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"{s}\",\"model\":\"GLM-5.3-Flash-Nice\",\"dialect\":{{\"route\":\"metask\",\"model\":null,\"request_profile\":null}}}}",
+        .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(endpoint, .{}), RENEWAL_ACCESS_1 },
+    );
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, route));
+
+    const sess = session orelse return error.MissingSession;
+    abi.setTestSessionWaitTuning(sess, .{
+        .head_notice_ms = 20_000,
+        .body_notice_ms = 250,
+        .repeat_interval_ms = 60_000,
+        .outage_debounce_ms = 2_000,
+        .recovery_note_ms = 30_000,
+    });
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(sess, 1, sdk.bytesView("hello"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+
+    const expected = [_][]const u8{ "GET /v1/models", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " };
+    try std.testing.expectEqual(expected.len, gateway.requestCount());
+    for (expected, 0..) |line, idx| {
+        try std.testing.expect(std.mem.startsWith(u8, authRequestLine(gateway, idx), line));
+    }
+
+    probe.mutex.lock();
+    defer probe.mutex.unlock();
+    try std.testing.expect(probe.named_chat);
+    try std.testing.expect(probe.text_chunks >= 16);
+    try std.testing.expectEqual(@as(usize, 0), probe.waiting_body_notices);
 }

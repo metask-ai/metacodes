@@ -1391,7 +1391,12 @@ const NotificationStderrBackend = struct {
     emit_line_ctx: ?*anyopaque = null,
 
     fn backend(self: *const NotificationStderrBackend) ui_backend_mod.UiBackend {
-        return .{ .ctx = @ptrCast(@constCast(self)), .emit = &emitFn, .poll = &pollFn };
+        return .{
+            .ctx = @ptrCast(@constCast(self)),
+            .emit = &emitFn,
+            .poll = &pollFn,
+            .supports_async_wait_notice = self.inner.supports_async_wait_notice,
+        };
     }
 
     fn pollFn(raw: *anyopaque, sess: ui_backend_mod.SessionId) ?ui_backend_mod.UiEvent {
@@ -1447,6 +1452,7 @@ test "NotificationStderrBackend emits unsent-override and image-limit notificati
         .ctx = @ptrCast(&cap),
         .emit = &Capture.innerEmit,
         .poll = &Capture.innerPoll,
+        .supports_async_wait_notice = false,
     };
     const notice_be = NotificationStderrBackend{
         .inner = &inner_be,
@@ -1454,6 +1460,20 @@ test "NotificationStderrBackend emits unsent-override and image-limit notificati
         .emit_line_ctx = @ptrCast(&cap),
     };
     const be = notice_be.backend();
+    try std.testing.expect(!be.supports_async_wait_notice);
+
+    const async_inner_be = ui_backend_mod.UiBackend{
+        .ctx = @ptrCast(&cap),
+        .emit = &Capture.innerEmit,
+        .poll = &Capture.innerPoll,
+        .supports_async_wait_notice = true,
+    };
+    const async_notice_be = NotificationStderrBackend{
+        .inner = &async_inner_be,
+        .emit_line = &Capture.recordLine,
+        .emit_line_ctx = @ptrCast(&cap),
+    };
+    try std.testing.expect(async_notice_be.backend().supports_async_wait_notice);
 
     be.emitEvent(.single, .{ .notification = .{ .message = "subagent request overrides not sent on this provider/model: temperature" } });
     be.emitEvent(.single, .{ .notification = .{ .message = "image limit: omitted image 1 of 1 (image/png, 4500000 bytes); exceeded remaining image budget of 4063232 bytes (request cap 4194304 bytes)" } });

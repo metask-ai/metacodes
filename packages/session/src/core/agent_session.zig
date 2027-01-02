@@ -1957,6 +1957,7 @@ pub const AdmittedRun = struct {
             .ctx = @ptrCast(self.session),
             .emit = AgentSession.backendEmit,
             .poll = AgentSession.backendPoll,
+            .supports_async_wait_notice = true,
         };
         self.session.announcePromptManifest(rendered_prompt.manifest) catch |err| {
             if (run_journal) |*journal| journal.finishRun(@errorName(err)) catch {};
@@ -5119,7 +5120,7 @@ pub const AgentSession = struct {
             .prompts, .led_prompts, .resumption, .continue_history => null,
         };
         defer if (pending_record) |record| record.deinit(self.conversation.allocator);
-        var backend = ui_backend.UiBackend{ .ctx = @ptrCast(self), .emit = backendEmit, .poll = backendPoll };
+        var backend = ui_backend.UiBackend{ .ctx = @ptrCast(self), .emit = backendEmit, .poll = backendPoll, .supports_async_wait_notice = true };
         const tool_definitions = if (tool_surface) |surface|
             surface.definitions
         else

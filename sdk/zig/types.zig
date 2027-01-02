@@ -5,7 +5,7 @@
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
 pub const ABI_V1_EXTENSIONS: u32 = 0x00010001;
-pub const ABI_REVISION: u32 = 39;
+pub const ABI_REVISION: u32 = 40;
 
 comptime {
     if (@sizeOf(usize) != 8)
@@ -537,6 +537,8 @@ pub const CALLBACK_FLAG_BACKGROUND_HOST_TOOLS: u64 = 4;
 pub const CALLBACK_FLAGS_ALL: u64 = CALLBACK_FLAG_DIAGNOSTIC_EVENTS | CALLBACK_FLAG_EXTENDED_EVENTS | CALLBACK_FLAG_BACKGROUND_HOST_TOOLS;
 
 pub const EVENT_TAG_SESSION_TITLE_UPDATED: []const u8 = "session_title_updated";
+pub const EVENT_TAG_WAIT_NOTICE: []const u8 = "wait_notice";
+pub const EVENT_TAG_RETRY_ATTEMPT: []const u8 = "retry_attempt";
 
 pub const AUTO_TITLE_DEFAULT: u32 = 0;
 pub const AUTO_TITLE_ON: u32 = 1;
@@ -2331,7 +2333,7 @@ test "permission mode names parse to their codes" {
 
 test "the revision and the MCP wire codes are the ones the header names" {
     const std = @import("std");
-    try std.testing.expectEqual(@as(u32, 39), ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 40), ABI_REVISION);
     try std.testing.expectEqual(@as(u32, 1), MCP_NEGOTIATION_AUTO);
     try std.testing.expectEqual(@as(u32, 2), MCP_NEGOTIATION_MODERN_ONLY);
     try std.testing.expectEqual(@as(u32, 3), MCP_NEGOTIATION_LEGACY_ONLY);

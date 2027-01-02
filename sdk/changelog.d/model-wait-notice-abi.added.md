@@ -1,0 +1,2 @@
+- AgentCore ABI v1 revision 40 adds `unexpected_html`, `synthetic_message`, `elapsed_ms`, and structured terminal codes (`html_response`, `endpoint_redirect`, `response_head_timeout`, `response_body_timeout`) on `model_error`.
+- AgentCore ABI v1 revision 40 adds extended `retry_notice` fields (`next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`, `reason`) and the `CALLBACK_FLAG_EXTENDED_EVENTS`-gated `wait_notice` and `retry_attempt` observation events.

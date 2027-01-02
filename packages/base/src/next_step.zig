@@ -102,6 +102,7 @@ pub fn situation(category: anytype, code: ?[]const u8) ?Situation {
         .connection,
         .stream_interrupted,
         .output_limit,
+        .unexpected_html,
         .unknown,
         => null,
     };

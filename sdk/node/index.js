@@ -8,7 +8,7 @@ const path = require('node:path');
 const { isUint8Array } = require('node:util/types');
 const { isMainThread } = require('node:worker_threads');
 
-const ABI_REVISION = 39;
+const ABI_REVISION = 40;
 const AUTO_TITLE_DEFAULT = 0;
 const AUTO_TITLE_ON = 1;
 const AUTO_TITLE_OFF = 2;

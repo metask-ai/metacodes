@@ -142,7 +142,7 @@ const EventCapture = struct {
     }
 
     fn backend(self: *EventCapture) cc.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 };
 
@@ -731,7 +731,7 @@ test "L2 文件修改可观测:重复 drain 不会重复上报(幂等靠标记�
             return null;
         }
     };
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&seen), .emit = Counter.emit, .poll = Counter.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&seen), .emit = Counter.emit, .poll = Counter.poll, .supports_async_wait_notice = false };
 
     var journal = file_change.Journal.init(a);
     defer journal.deinit();

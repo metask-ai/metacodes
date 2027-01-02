@@ -58,7 +58,7 @@ test('permission mode names map to their wire codes', () => {
     assert.equal(metacodes.permissionModeCode(name), Number(code) || null, name);
     if (Number(kernelCode)) assert.equal(metacodes.PERMISSION_MODE_NAMES[kernelCode], canonical, name);
   }
-  assert.equal(metacodes.ABI_REVISION, 39);
+  assert.equal(metacodes.ABI_REVISION, 40);
   assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
   assert.equal(metacodes.permissionModeCode('bypass'), 5);
   assert.equal(metacodes.permissionModeCode('prompt'), 1);
@@ -535,7 +535,15 @@ test('a stream cut after thinking is sent again under the budget (Revision 28)',
   assert.deepEqual(payloads('thinking_discarded'), [{ index: 0, turn: 1, group: 0, bytes: 17 }]);
   // One failed stream of at most three: the first attempt, the request's own
   // re-issue (#461) and the budget's one, after the short backoff.
-  assert.deepEqual(payloads('retry_notice'), [{ attempt: 1, max: 3, delay_ms: 1000 }]);
+  const rn1 = payloads('retry_notice');
+  assert.equal(rn1.length, 1);
+  assert.equal(rn1[0].attempt, 1);
+  assert.equal(rn1[0].next_attempt, 2);
+  assert.equal(rn1[0].max, 3);
+  assert.equal(rn1[0].delay_ms, 1000);
+  assert.equal(rn1[0].retracted_visible_output, true);
+  assert.equal(rn1[0].reason, 'stream_interrupted');
+  assert.equal(typeof rn1[0].outage_elapsed_ms, 'number');
   assert.deepEqual(result.segments.map((segment) => segment.disposition), ['discarded', 'final']);
 });
 
@@ -555,8 +563,17 @@ test('without a budget a request cut twice after thinking ends the Run', { skip 
   assert.deepEqual(provider.requests[1], withRestartRequest(provider.requests[0]));
   const payloads = (tag) => events.filter((event) => tag in event).map((event) => event[tag]);
   assert.deepEqual(payloads('thinking_discarded'), [{ index: 0, turn: 1, group: 0, bytes: 17 }]);
-  assert.deepEqual(payloads('retry_notice'), [{ attempt: 1, max: 2, delay_ms: 1000 }]);
+  const rn2 = payloads('retry_notice');
+  assert.equal(rn2.length, 1);
+  assert.equal(rn2[0].attempt, 1);
+  assert.equal(rn2[0].next_attempt, 2);
+  assert.equal(rn2[0].max, 2);
+  assert.equal(rn2[0].delay_ms, 1000);
+  assert.equal(rn2[0].retracted_visible_output, true);
+  assert.equal(rn2[0].reason, 'stream_interrupted');
   assert.equal(result.modelError.attempts, 2);
+  assert.equal(typeof result.modelError.synthetic_message, 'boolean');
+  assert.equal(typeof result.modelError.elapsed_ms, 'number');
   await assert.rejects(session.run('think', { streamRetryBudget: 9 }), RangeError);
   assert.equal(provider.requests.length, 2);
 });
@@ -4200,7 +4217,7 @@ test('rev 37 transcript APIs, active session renameSession, autoTitle, and sessi
     `const metacodes = require(${JSON.stringify(path.resolve(__dirname, '..'))});`,
     `const { startMockProvider } = require(${JSON.stringify(path.resolve(__dirname, 'mock_provider.js'))});`,
     '(async () => {',
-    "  assert.equal(metacodes.ABI_REVISION, 39);",
+    "  assert.equal(metacodes.ABI_REVISION, 40);",
     "  const provider = await startMockProvider([['text', 'hello rev 37']]);",
     '  const events = [];',
     '  try {',

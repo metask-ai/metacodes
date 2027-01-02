@@ -47,6 +47,7 @@ const provider_mod = @import("provider.zig");
 const client_mod = @import("../client.zig");
 const model_error = @import("model_error.zig");
 const liveness_reader = @import("liveness_reader.zig");
+const html_portal = @import("html_portal.zig");
 const capability = @import("capability.zig");
 const request_overrides = @import("request_overrides.zig");
 const dialect_mod = @import("dialect.zig");
@@ -152,7 +153,15 @@ pub const BedrockClient = struct {
             .routeFn = &pRoute,
             .lastContextWindowNumbersFn = &pLastContextWindowNumbers,
             .endpointIdFn = &pEndpointId,
+            .waitRegistryFn = &pWaitRegistry,
+            .bodyWaitEnabledFn = &pBodyWaitEnabled,
         };
+    }
+    fn pWaitRegistry(ctx: *anyopaque) ?*provider_mod.RequestAbortRegistry {
+        return &cast(ctx).abort_registry;
+    }
+    fn pBodyWaitEnabled(ctx: *anyopaque) bool {
+        return cast(ctx).stream_idle_timeout_ms != 0;
     }
     fn pLastContextWindowNumbers(ctx: *anyopaque) error_class.ContextWindowNumbers {
         return cast(ctx).last_context_window_numbers;
@@ -291,13 +300,18 @@ pub const BedrockClient = struct {
         // Owned here until a stream takes it: every failed attempt leaves it
         // for the next one.
         const placeholder_ids = try report.placeholder_ids.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(placeholder_ids);
+        var placeholder_ids_owned = true;
+        errdefer if (placeholder_ids_owned) self.allocator.free(placeholder_ids);
         model_error.noteReplayed(report.replayed());
         while (true) {
             var retry_hint = client_mod.RetryHint{};
             if (self.doStream(model, body, abort, placeholder_ids, &retry_hint)) |opened| {
+                placeholder_ids_owned = false;
                 var handle = opened;
+                errdefer handle.deinit();
                 handle.signed_thinking_sent = report.signed_thinking_sent;
+                const stream: *BedrockStream = @ptrCast(@alignCast(handle.ctx));
+                try stream.checkHtmlPortal();
                 return handle;
             } else |err| {
                 const policy = retry orelse return err;
@@ -442,6 +456,7 @@ pub const BedrockClient = struct {
         client_mod.noteRequestAccepted();
         self.last_context_window_numbers = .{};
         self.abort_registry.setIdleLimit(req_ptr, client_mod.bodyIdleLimitMs(self.stream_body_idle_timeout_ms, self.stream_idle_timeout_ms, self.maxTokensFor(model)), .sse);
+        const content_kind = html_portal.classifyContentType(response.head.content_type, .bedrock);
         const heap = try self.allocator.create(BedrockStream);
         heap.* = .{
             .allocator = self.allocator,
@@ -449,6 +464,8 @@ pub const BedrockClient = struct {
             .request = req_ptr,
             .proxied_client = proxied,
             .response = response,
+            .http_status = status.code,
+            .content_kind = content_kind,
             .abort = abort,
             .abort_registry = &self.abort_registry,
             .id = rid,
@@ -733,6 +750,9 @@ const BedrockStream = struct {
     reader: ?*std.Io.Reader = null,
     liveness: liveness_reader.LivenessReader = undefined,
     liveness_buf: [8192]u8 = undefined,
+    http_status: u16 = 200,
+    content_kind: html_portal.ContentKind = .standard,
+    portal_replay: html_portal.ReplayReader = undefined,
     abort: ?*const AbortSignal = null,
     abort_registry: ?*provider_mod.RequestAbortRegistry = null,
     id: log.RequestId,
@@ -831,6 +851,35 @@ const BedrockStream = struct {
         try self.push(@unionInit(StreamEvent, @tagName(tag), owned));
     }
 
+    fn ensureReader(self: *BedrockStream) anyerror!*std.Io.Reader {
+        if (self.reader) |existing| return existing;
+        const raw = http_connection.bodyReader(&self.response, &self.transfer_buf);
+        const base_reader = if (self.abort_registry) |registry| blk: {
+            self.liveness = liveness_reader.LivenessReader.init(raw, registry, self.request, &self.liveness_buf, .transport_only);
+            break :blk &self.liveness.interface;
+        } else raw;
+        const checked = html_portal.inspectClassified(&self.portal_replay, base_reader, self.content_kind, .bedrock) catch |err| {
+            if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
+            if (self.stalledVerdict()) |stall| {
+                client_mod.reportBodyStall("bedrock", self.id, stall);
+                return error.StreamStalled;
+            }
+            if (err == error.UnexpectedHtmlResponse) {
+                client_mod.reportUnexpectedHtml("bedrock", self.id, self.http_status);
+                return error.UnexpectedHtmlResponse;
+            }
+            log.warnId("bedrock", self.id, "portal inspect failed: {s} ({f})", .{ @errorName(err), client_mod.ReadFailure.of(self.request, &self.response.head) });
+            return api_stream.midStreamReadError(err);
+        };
+        self.reader = checked;
+        return checked;
+    }
+
+    fn checkHtmlPortal(self: *BedrockStream) anyerror!void {
+        if (self.content_kind == .standard) return;
+        _ = try self.ensureReader();
+    }
+
     fn next(self: *BedrockStream) anyerror!?StreamEvent {
         while (true) {
             if (self.queue_pos < self.queue.items.len) {
@@ -844,14 +893,8 @@ const BedrockStream = struct {
             }
             if (self.done) return null;
             if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
-            if (self.reader == null) {
-                const raw = http_connection.bodyReader(&self.response, &self.transfer_buf);
-                self.reader = if (self.abort_registry) |registry| blk: {
-                    self.liveness = liveness_reader.LivenessReader.init(raw, registry, self.request, &self.liveness_buf, .transport_only);
-                    break :blk &self.liveness.interface;
-                } else raw;
-            }
-            const frame = event_stream.readFrame(self.reader.?, self.allocator) catch |err| {
+            const r = try self.ensureReader();
+            const frame = event_stream.readFrame(r, self.allocator) catch |err| {
                 self.done = true;
                 if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
                 if (self.stalledVerdict()) |stall| {
