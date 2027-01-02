@@ -1656,15 +1656,20 @@ test "http_proxy shared fixture vectors match kernel route resolution and openCl
             return error.InvalidFixture;
         }
 
-        var has_case_collision = false;
+        var process_env_differs = false;
         if (ENV_NAMES_IGNORE_CASE) {
+            for (pairs_buf[0..pair_count]) |pair| {
+                for (pair.val) |byte| {
+                    if (!std.ascii.isAscii(byte)) process_env_differs = true;
+                }
+            }
             for (pairs_buf[0..pair_count], 0..) |p1, idx| {
                 for (pairs_buf[idx + 1 .. pair_count]) |p2| {
-                    if (std.ascii.eqlIgnoreCase(p1.key, p2.key)) has_case_collision = true;
+                    if (std.ascii.eqlIgnoreCase(p1.key, p2.key)) process_env_differs = true;
                 }
             }
         }
-        if (!has_case_collision) {
+        if (!process_env_differs) {
             clearProxyEnv();
             resetUnsupportedNoticeForTest();
             for (PROXY_ENV_NAMES) |zname| {
