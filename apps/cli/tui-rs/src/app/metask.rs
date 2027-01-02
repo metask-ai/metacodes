@@ -154,6 +154,9 @@ pub struct MetaskDialog {
     pub way_sel: usize,
     pub open_browser: bool,
     pub device_code: bool,
+    pub reauth: bool,
+    pub previous_model: Option<String>,
+    pub previous_effort: Option<String>,
     pub active: bool,
     pub polling: bool,
     pub completing: bool,
@@ -351,6 +354,24 @@ fn offers_from_models(models: &[Model]) -> Vec<Offer> {
         .collect()
 }
 
+fn find_model_index(models: &[Model], wanted: &str) -> Option<usize> {
+    models.iter().position(|m| m.id == wanted).or_else(|| {
+        models
+            .iter()
+            .position(|m| m.id.eq_ignore_ascii_case(wanted))
+    })
+}
+
+fn model_offers_effort(model: &Model, wanted: &str) -> Option<String> {
+    model
+        .control
+        .as_ref()?
+        .values
+        .iter()
+        .find(|value| value.eq_ignore_ascii_case(wanted))
+        .cloned()
+}
+
 impl MetaskDialog {
     pub fn new(args: MetaskArgs, others: String) -> Self {
         Self {
@@ -358,6 +379,9 @@ impl MetaskDialog {
             way_sel: 1,
             open_browser: args.open_browser,
             device_code: args.device_code,
+            reauth: args.reauth,
+            previous_model: None,
+            previous_effort: None,
             active: false,
             polling: false,
             completing: false,
@@ -622,9 +646,42 @@ impl MetaskDialog {
                 self.effort = None;
                 self.chosen = false;
                 let page_rows = self.picker.page_rows;
-                self.picker = Picker::open(None, None);
+                let matched = if self.reauth {
+                    self.previous_model
+                        .as_deref()
+                        .and_then(|wanted| find_model_index(&self.models, wanted))
+                } else {
+                    None
+                };
+                let (current, initial_effort) = match matched {
+                    Some(index) => {
+                        self.model_index = index;
+                        let effort = self
+                            .previous_effort
+                            .as_deref()
+                            .and_then(|e| model_offers_effort(&self.models[index], e));
+                        (Some(index.to_string()), effort)
+                    }
+                    None => (None, None),
+                };
+                self.picker = Picker::open(current, initial_effort.as_deref());
                 self.picker.set_page_rows(page_rows);
                 self.picker.adopt(Ok(offers_from_models(&self.models)));
+                if self.reauth {
+                    self.picker.notice = Some(match (matched, self.previous_model.as_deref()) {
+                        (Some(index), _) => format!(
+                            "Current {} selected; Enter sets this session and future default.",
+                            self.models[index].id
+                        ),
+                        (None, Some(prev)) => format!(
+                            "{prev} unavailable on this account; pick for this session and future default."
+                        ),
+                        (None, None) => {
+                            "Choose a model; Enter sets this session and future default."
+                                .to_string()
+                        }
+                    });
+                }
                 self.stage = Stage::ChooseModel;
                 return Action::Redraw;
             }
@@ -731,6 +788,14 @@ pub fn note_run_end(state: &mut UiState, stop: Option<StopReason>) {
 
 fn open_dialog(state: &mut UiState, args: MetaskArgs, others: String) -> Vec<Effect> {
     let mut dialog = MetaskDialog::new(args, others);
+    if state.info.unbound.is_none() && !state.info.model.is_empty() {
+        dialog.previous_model = Some(state.info.model.clone());
+        dialog.previous_effort = state
+            .effort
+            .as_deref()
+            .filter(|e| effort_active(e))
+            .map(str::to_string);
+    }
     let action = if args.over_ssh {
         dialog.offer_ways();
         Action::Redraw
@@ -777,7 +842,11 @@ pub fn kept_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
                     fx.push(Effect::Redraw);
                     fx
                 }
-                Kept::SignInAgain => open_dialog(state, kept.args, kept.others),
+                Kept::SignInAgain => {
+                    let mut args = kept.args;
+                    args.reauth = true;
+                    open_dialog(state, args, kept.others)
+                }
             }
         }
     }
