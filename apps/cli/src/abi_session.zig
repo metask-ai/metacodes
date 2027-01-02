@@ -801,6 +801,7 @@ pub const Session = struct {
             writer_product: []const u8 = "",
             creator_product: []const u8 = "",
             kernel_version: []const u8 = "",
+            diverged: bool = false,
         };
     };
 

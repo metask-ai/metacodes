@@ -1700,6 +1700,7 @@ metacodes-core.tool_exec.planRecoveryAllowance: fn planRecoveryAllowance(slots: 
 metacodes-core.tool_exec.renderRecoveryDeferral: fn renderRecoveryDeferral(allocator: std.mem.Allocator, input: []const u8, plan: RecoveryPlan, charged_before: usize) ![]u8
 metacodes-core.tool_exec.SlotObserver: struct
 metacodes-core.tool_exec.SlotObserver.ctx: *anyopaque
+metacodes-core.tool_exec.SlotObserver.onStartFn: ?*const fn (ctx: *anyopaque, slot_index: usize, slot: *const Slot) void = null
 metacodes-core.tool_exec.SlotObserver.onCompleteFn: *const fn (ctx: *anyopaque, slot_index: usize, slot: *const Slot, failed: bool) void
 metacodes-core.tool_exec.OneResult: union(enum)
 metacodes-core.tool_exec.OneResult.done: struct { content: ?[]u8, is_error: bool, elapsed_ms: u64, file_refs: ?[]file_reference.FileReference = null, effect: ?tool_observation.Effect = null, effect_valid: bool = true, file_changes: ?[]file_change.Record = null, file_changes_overflow: bool = false, file_changes_lost: bool = false, sealed: tool_result.SealedHandles = .{}, }

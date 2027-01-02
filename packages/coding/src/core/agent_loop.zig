@@ -6244,19 +6244,12 @@ const TurnDriver = struct {
         base_ctx.preview = opts.preview;
         if (opts.preview.execute_code) base_ctx.code_executor = .{ .ctx = &code_bridge, .executeFn = CodeBridge.execute };
 
-        // 6c. 分批并发执行。过程态(TTY 顶层):无条件 emit tool_start(每个 run slot);
+        // 6c. 分批并发执行。过程态(TTY 顶层):按实际执行时机 emit tool_start;
         // **渲染决策(showStartCard/hasProgressCard/喂 spinner)全在 backend**——agent_loop
         // 不再 import tool_card UI widget(层泄漏修复)。headless/subagent(depth>0)/无 theme
         // 时 tool_render_theme=null → 不 emit(那些场景 WriterBackend 也 no-op)。
         const tool_start_be: ?*const UiBackend = if (opts.event_projection.emitToolStart(opts.emit_tool_cards, opts.agent_depth)) backend else span_sink;
-        if (tool_start_be) |start_be| {
-            for (slots.items) |*s| {
-                // Lifecycle represents the model's tool attempt, not proof of
-                // dispatch. Denied attempts still receive a paired result and
-                // must therefore receive a start event as well.
-                start_be.emitEvent(sess, .{ .tool_start = .{ .id = s.id, .name = s.name, .input = s.input } });
-            }
-        }
+        const tool_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else span_sink;
         // 进度事件:本轮第一个 run slot 的工具名 + 原始 input(subagent agent 树显示当前动作)。
         // 无条件 emit——backend 自决消费(顶层 TuiBackend 忽略 .progress;JobEntry 后端更新树)。
         for (slots.items) |*s| {
@@ -6311,49 +6304,126 @@ const TurnDriver = struct {
             } });
         }
         if (deferred_recovery > 0) log.info("agent", "recovery allowance: charged={d} allowance={d} deferred={d}", .{ recovery_plan.charged_bytes, recovery_plan.allowance_bytes, deferred_recovery });
-        const early_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else null;
+        const emitted_starts = try allocator.alloc(bool, slots.items.len);
+        defer allocator.free(emitted_starts);
+        @memset(emitted_starts, false);
         const emitted_results = try allocator.alloc(bool, slots.items.len);
         defer allocator.free(emitted_results);
         @memset(emitted_results, false);
-        const EarlyResultObserver = struct {
-            backend: ?*const UiBackend,
+        const emitted_env_faults = try allocator.alloc(bool, slots.items.len);
+        defer allocator.free(emitted_env_faults);
+        @memset(emitted_env_faults, false);
+        const SlotLifecycleObserver = struct {
+            start_backend: ?*const UiBackend,
+            result_backend: ?*const UiBackend,
+            fault_backend: *const UiBackend,
             session: @import("metacodes-kernel").session_id.SessionId,
-            dispatcher: ?tools_mod.ToolDispatcher,
-            emitted: []bool,
+            in_learning_pass: bool,
+            environment_faults: *u32,
+            emitted_starts: []bool,
+            emitted_results: []bool,
+            emitted_env_faults: []bool,
+
+            fn onStart(raw: *anyopaque, slot_index: usize, slot: *const tool_exec.Slot) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                if (slot_index >= self.emitted_starts.len or self.emitted_starts[slot_index]) return;
+                self.emitted_starts[slot_index] = true;
+                if (self.start_backend) |start_be| {
+                    start_be.emitEvent(self.session, .{ .tool_start = .{
+                        .id = slot.id,
+                        .name = slot.name,
+                        .input = slot.input,
+                    } });
+                }
+            }
 
             fn onComplete(raw: *anyopaque, slot_index: usize, slot: *const tool_exec.Slot, failed: bool) void {
                 const self: *@This() = @ptrCast(@alignCast(raw));
                 if (failed or slot.decision != .run or slot.pending or !slot.sealed.isEmpty()) return;
                 const content = slot.content orelse return;
-                const result_be = self.backend orelse return;
-                const dispatcher = self.dispatcher orelse return;
-                if (!dispatcher.isHostSync(slot.name)) return;
-                if (slot_index >= self.emitted.len or self.emitted[slot_index]) return;
-                self.emitted[slot_index] = true;
-                result_be.emitEvent(self.session, .{ .tool_result = .{
-                    .id = slot.id,
-                    .name = slot.name,
-                    .input = slot.input,
-                    .content = content,
-                    .is_error = slot.is_error,
-                    .elapsed_ms = slot.elapsed_ms,
-                    .file_refs = slot.file_refs,
-                } });
+                if (slot_index >= self.emitted_results.len or self.emitted_results[slot_index]) return;
+                if (!self.emitted_starts[slot_index]) {
+                    self.emitted_starts[slot_index] = true;
+                    if (self.start_backend) |start_be| {
+                        start_be.emitEvent(self.session, .{ .tool_start = .{
+                            .id = slot.id,
+                            .name = slot.name,
+                            .input = slot.input,
+                        } });
+                    }
+                }
+                self.emitted_results[slot_index] = true;
+                if (self.result_backend) |result_be| {
+                    result_be.emitEvent(self.session, .{ .tool_result = .{
+                        .id = slot.id,
+                        .name = slot.name,
+                        .input = slot.input,
+                        .content = content,
+                        .is_error = slot.is_error,
+                        .elapsed_ms = slot.elapsed_ms,
+                        .file_refs = slot.file_refs,
+                    } });
+                }
+                if (!self.in_learning_pass and slot.is_error and isEnvironmentFault(content) and !self.emitted_env_faults[slot_index]) {
+                    self.emitted_env_faults[slot_index] = true;
+                    self.environment_faults.* += 1;
+                    self.fault_backend.emitEvent(self.session, .{ .environment_fault = .{
+                        .tool = slot.name,
+                        .code = util_json.extractStringField(content, "code") orelse "",
+                        .detail = util_json.extractStringField(content, "detail") orelse "",
+                        .count = self.environment_faults.*,
+                        .limit = MAX_ENVIRONMENT_FAULTS,
+                    } });
+                }
+            }
+
+            fn closeStartedOnFailure(
+                result_backend: ?*const UiBackend,
+                session: @import("metacodes-kernel").session_id.SessionId,
+                all_slots: []const tool_exec.Slot,
+                starts: []const bool,
+                results: []bool,
+            ) void {
+                const result_be = result_backend orelse return;
+                const fallback = "{\"error\":{\"code\":\"other\",\"category\":\"system_error\",\"detail\":\"tool execution failed fatally\",\"recoverable\":false}}";
+                for (all_slots, 0..) |*s, slot_index| {
+                    if (!starts[slot_index] or results[slot_index]) continue;
+                    results[slot_index] = true;
+                    result_be.emitEvent(session, .{ .tool_result = .{
+                        .id = s.id,
+                        .name = s.name,
+                        .input = s.input,
+                        .content = s.content orelse fallback,
+                        .is_error = if (s.content != null) s.is_error else true,
+                        .elapsed_ms = s.elapsed_ms,
+                        .file_refs = s.file_refs,
+                    } });
+                }
             }
         };
-        var early_observer = EarlyResultObserver{
-            .backend = early_result_be,
+        var lifecycle_observer = SlotLifecycleObserver{
+            .start_backend = tool_start_be,
+            .result_backend = tool_result_be,
+            .fault_backend = backend,
             .session = sess,
-            .dispatcher = base_ctx.tool_dispatcher,
-            .emitted = emitted_results,
+            .in_learning_pass = in_learning_pass,
+            .environment_faults = &environment_faults,
+            .emitted_starts = emitted_starts,
+            .emitted_results = emitted_results,
+            .emitted_env_faults = emitted_env_faults,
         };
+        errdefer SlotLifecycleObserver.closeStartedOnFailure(tool_result_be, sess, slots.items, emitted_starts, emitted_results);
         const exec_outcome = tool_exec.executeSlotsObserved(
             slots.items,
             &base_ctx,
             allocator,
             rid,
-            if (early_result_be != null and base_ctx.tool_dispatcher != null)
-                .{ .ctx = &early_observer, .onCompleteFn = EarlyResultObserver.onComplete }
+            if (tool_start_be != null or tool_result_be != null)
+                .{
+                    .ctx = &lifecycle_observer,
+                    .onStartFn = SlotLifecycleObserver.onStart,
+                    .onCompleteFn = SlotLifecycleObserver.onComplete,
+                }
             else
                 null,
         );
@@ -6484,7 +6554,7 @@ const TurnDriver = struct {
                 }
                 pending_siblings.deinit(allocator);
             }
-            for (slots.items) |*o| {
+            for (slots.items, 0..) |*o, slot_index| {
                 if (o == s or o.decision != .run) continue;
                 if (o.pending and opts.suspend_all_pending) {
                     // The whole batch waits elsewhere: hand the sibling over
@@ -6507,10 +6577,25 @@ const TurnDriver = struct {
                     try tool_error.errorToJson("ConcurrentSuspendUnsupported", "tool {s} requested UI while another suspended; not supported in MVP", .{o.name}, allocator)
                 else
                     try allocator.dupe(u8, o.content orelse "{}");
+                const is_err = if (o.pending) true else o.is_error;
+                if (emitted_starts[slot_index] and !emitted_results[slot_index]) {
+                    emitted_results[slot_index] = true;
+                    if (tool_result_be) |result_be| {
+                        result_be.emitEvent(sess, .{ .tool_result = .{
+                            .id = o.id,
+                            .name = o.name,
+                            .input = o.input,
+                            .content = content,
+                            .is_error = is_err,
+                            .elapsed_ms = o.elapsed_ms,
+                            .file_refs = o.file_refs,
+                        } });
+                    }
+                }
                 try completed.append(allocator, .{
                     .tool_use_id = try allocator.dupe(u8, o.id),
                     .content = content,
-                    .is_error = if (o.pending) true else o.is_error,
+                    .is_error = is_err,
                 });
                 try completed_names.append(allocator, o.name);
                 // 释放 slot 原 owned 内存(content 已 dupe 进 completed;pending 的 kind/payload
@@ -6635,7 +6720,20 @@ const TurnDriver = struct {
             // Grep/Glob 摘要、Read 摘要。headless/单测 tool_render_theme=null → 跳过(emit 仍发,
             // 但那些场景用 WriterBackend,tool_result no-op)。渲染移入 backend(renderResult)。
             if (!emitted_results[slot_index]) {
-                const tool_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else span_sink;
+                if (!emitted_starts[slot_index]) {
+                    // Lifecycle represents the model's tool attempt, not proof of
+                    // dispatch. Denied attempts still receive a paired result and
+                    // must therefore receive a start event as well.
+                    emitted_starts[slot_index] = true;
+                    if (tool_start_be) |start_be| {
+                        start_be.emitEvent(sess, .{ .tool_start = .{
+                            .id = s.id,
+                            .name = s.name,
+                            .input = s.input,
+                        } });
+                    }
+                }
+                emitted_results[slot_index] = true;
                 if (tool_result_be) |result_be| {
                     result_be.emitEvent(sess, .{ .tool_result = .{
                         .id = s.id,
@@ -6654,7 +6752,8 @@ const TurnDriver = struct {
             // TUI 在 tool_result 时才把动态卡 commit 进滚动区,先发故障行会让它印在上一张卡
             // 下面,读起来像是上一条命令出了错(2026-09-23 实录)。
             // A learning pass ran after the attempt ended: its faults do not count toward the breaker.
-            if (!in_learning_pass and s.is_error and isEnvironmentFault(content)) {
+            if (!emitted_env_faults[slot_index] and !in_learning_pass and s.is_error and isEnvironmentFault(content)) {
+                emitted_env_faults[slot_index] = true;
                 environment_faults += 1;
                 backend.emitEvent(sess, .{ .environment_fault = .{
                     .tool = s.name,
@@ -13630,6 +13729,129 @@ test "a run that ends on an abnormal stop leaks nothing when any allocation fail
         if (exhausted) return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "a sealed tool OOM after tool_start closes with a paired tool_result without duplicates" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const blob = try std.testing.allocator.alloc(u8, 40 * 1024);
+    defer std.testing.allocator.free(blob);
+    @memset(blob, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "blob.txt", .data = blob });
+    const cmd_json = try std.fmt.allocPrint(std.testing.allocator, "{{\"command\":\"cat blob.txt && touch ran.tmp\"}}", .{});
+    defer std.testing.allocator.free(cmd_json);
+    const tool_script = [_]ScriptedStopFake.Ev{
+        .{ .tool = .{ .id = "call_sealed", .name = "Bash", .input = cmd_json } },
+    };
+    const done_script = [_]ScriptedStopFake.Ev{
+        .{ .text = "done" },
+    };
+    const Probe = struct {
+        failing: *std.testing.FailingAllocator,
+        starts: usize = 0,
+        results: usize = 0,
+        stage_before_result: bool = false,
+        alloc_at_stage: ?usize = null,
+        alloc_at_result: ?usize = null,
+
+        fn emit(raw: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId, event: CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .tool_start => self.starts += 1,
+                .diag_tool_stage => {
+                    if (self.results == 0) self.stage_before_result = true;
+                    if (self.alloc_at_stage == null) self.alloc_at_stage = self.failing.alloc_index;
+                },
+                .tool_result => {
+                    self.results += 1;
+                    if (self.alloc_at_result == null) self.alloc_at_result = self.failing.alloc_index;
+                },
+                else => {},
+            }
+        }
+
+        fn poll(_: *anyopaque, _: ui_backend.SessionId) ?ui_backend.UiEvent {
+            return null;
+        }
+    };
+
+    var stage_alloc: usize = 0;
+    var result_alloc: usize = 0;
+    {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});
+        const a = failing.allocator();
+        var conversation = Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "run");
+        var probe = Probe{ .failing = &failing };
+        var fake = ScriptedStopFake{
+            .allocator = a,
+            .script = &tool_script,
+            .stop_reason = .tool_use,
+            .every_other_reply = .{ .script = &done_script, .stop_reason = .end_turn },
+        };
+        const backend = UiBackend{ .ctx = @ptrCast(&probe), .emit = Probe.emit, .poll = Probe.poll, .supports_async_wait_notice = false };
+        const perm = permission_mod.createContext(.bypass_permissions, a);
+        const result = try run(&conversation, fake.provider(), &.{}, &perm, .{
+            .max_turns = 2,
+            .colorize = false,
+            .emit_tool_cards = true,
+            .cwd_abs = root,
+            .state_root = root,
+            .artifact_root = root,
+            .stream_retry_backoff_ms = 0,
+        }, &backend, a);
+        try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), probe.starts);
+        try std.testing.expectEqual(@as(usize, 1), probe.results);
+        try std.testing.expect(probe.stage_before_result);
+        stage_alloc = probe.alloc_at_stage orelse return error.TestUnexpectedResult;
+        result_alloc = probe.alloc_at_result orelse return error.TestUnexpectedResult;
+    }
+
+    const sweep_start = stage_alloc -| 12;
+    const sweep_end = result_alloc + 1;
+    var oom_closed: usize = 0;
+    for (sweep_start..sweep_end) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const a = failing.allocator();
+        var conversation = Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "run");
+        var probe = Probe{ .failing = &failing };
+        var fake = ScriptedStopFake{
+            .allocator = a,
+            .script = &tool_script,
+            .stop_reason = .tool_use,
+            .every_other_reply = .{ .script = &done_script, .stop_reason = .end_turn },
+        };
+        const backend = UiBackend{ .ctx = @ptrCast(&probe), .emit = Probe.emit, .poll = Probe.poll, .supports_async_wait_notice = false };
+        const perm = permission_mod.createContext(.bypass_permissions, a);
+        failing.fail_index = fail_idx;
+        if (run(&conversation, fake.provider(), &.{}, &perm, .{
+            .max_turns = 2,
+            .colorize = false,
+            .emit_tool_cards = true,
+            .cwd_abs = root,
+            .state_root = root,
+            .artifact_root = root,
+            .stream_retry_backoff_ms = 0,
+        }, &backend, a)) |res| {
+            try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+            try std.testing.expectEqual(probe.starts, probe.results);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(probe.starts, probe.results);
+            if (probe.starts > 0) oom_closed += 1;
+        }
+    }
+    try std.testing.expect(oom_closed > 0);
 }
 
 fn projectCompacted(a: std.mem.Allocator, conversation: *const Conversation) !void {

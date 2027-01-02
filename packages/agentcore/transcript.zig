@@ -388,9 +388,10 @@ pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
             .sort = sort,
             .include_archived = request.include_archived,
         }) catch return auth.outOfMemory(failure);
+        const diverged_ids = loadDivergedIds(arena, root.path) catch return auth.outOfMemory(failure);
         var out = Writer.init();
         defer out.deinit();
-        writeListed(&out, project_dir, listed) catch return auth.outOfMemory(failure);
+        writeListed(&out, project_dir, listed, &diverged_ids) catch return auth.outOfMemory(failure);
         return out.finish() catch auth.outOfMemory(failure);
     }
 
@@ -434,9 +435,10 @@ pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
     }) catch return auth.outOfMemory(failure);
     const truncated = listed.len > limit;
     const capped = if (truncated) listed[0..limit] else listed;
+    const diverged_ids = loadDivergedIds(arena, root.path) catch return auth.outOfMemory(failure);
     var out = Writer.init();
     defer out.deinit();
-    writeListedAll(&out, arena, project_dir, capped, truncated, all.unreadable_folders) catch return auth.outOfMemory(failure);
+    writeListedAll(&out, arena, project_dir, capped, truncated, all.unreadable_folders, &diverged_ids) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
@@ -1131,13 +1133,39 @@ fn writeDeleted(out: *Writer, session_id: []const u8, legacy_retained: ?[]const 
     try out.raw("}");
 }
 
-fn writeListed(out: *Writer, project_dir: []const u8, sessions: []const session_query.ListedSession) !void {
+fn loadDivergedIds(arena: std.mem.Allocator, sessions_root: []const u8) error{OutOfMemory}!std.StringHashMapUnmanaged(void) {
+    var ids: std.StringHashMapUnmanaged(void) = .empty;
+    const entries = try session_migrate.readDivergedSessions(arena, sessions_root);
+    for (entries) |entry| {
+        if (transcript.isSessionDeleted(sessions_root, entry.session_id)) continue;
+        if (std.mem.indexOfScalar(u8, entry.legacy_path, 0) != null) continue;
+        const legacy_z = try arena.dupeZ(u8, entry.legacy_path);
+        if (pfs.presence(legacy_z.ptr) == .absent) continue;
+        try ids.put(arena, entry.session_id, {});
+    }
+    return ids;
+}
+
+fn isDiverged(diverged_ids: *const std.StringHashMapUnmanaged(void), session_id: []const u8) bool {
+    return diverged_ids.count() != 0 and diverged_ids.contains(session_id);
+}
+
+fn writeListed(
+    out: *Writer,
+    project_dir: []const u8,
+    sessions: []const session_query.ListedSession,
+    diverged_ids: *const std.StringHashMapUnmanaged(void),
+) !void {
     try out.raw("{\"project_dir\":");
     try out.string(project_dir);
     try out.raw(",\"sessions\":[");
     for (sessions, 0..) |item, index| {
         if (index > 0) try out.raw(",");
-        try writeSessionEntry(out, item.entry, item.display_label, item.title_source);
+        try out.raw("{");
+        try writeSessionFields(out, item.entry, item.display_label, item.title_source);
+        try out.raw(",\"diverged\":");
+        try out.boolean(isDiverged(diverged_ids, item.entry.id));
+        try out.raw("}");
     }
     try out.raw("]}");
 }
@@ -1156,6 +1184,7 @@ fn writeListedAll(
     sessions: []const session_query.ListedSession,
     truncated: bool,
     unreadable_folders: usize,
+    diverged_ids: *const std.StringHashMapUnmanaged(void),
 ) !void {
     try out.raw("{\"project_dir\":");
     try out.string(project_dir);
@@ -1171,6 +1200,8 @@ fn writeListedAll(
         try out.string(@tagName(item.entry.folder_source));
         try out.raw(",\"in_current_folder\":");
         try out.boolean(item.entry.in_current_folder);
+        try out.raw(",\"diverged\":");
+        try out.boolean(isDiverged(diverged_ids, item.entry.id));
         try out.raw("}");
     }
     try out.raw("],\"truncated\":");

@@ -412,6 +412,7 @@
   "resume.age_unknown": "时间未知",
   "resume.confirm_folder": "到 {folder} 里继续？",
   "resume.confirm_folder_hint": "enter/y 继续 · esc/n 取消",
+  "resume.diverged": " [旧目录有不同内容]",
   "resume.empty": "这个项目还没有历史会话。",
   "resume.empty_hint": "tab 切换来源 · ctrl+s 排序 · esc 关闭",
   "resume.empty_start_hint": "esc 新建会话 · tab 切换来源 · ctrl+s 排序",

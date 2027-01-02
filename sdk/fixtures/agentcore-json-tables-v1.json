@@ -478,7 +478,8 @@
         "format_version": 1,
         "writer_product": "metacodes",
         "creator_product": "metacodes",
-        "kernel_version": "0.18.2-dev"
+        "kernel_version": "0.18.2-dev",
+        "diverged": false
       }
     ]
   },
@@ -505,7 +506,8 @@
         "kernel_version": "0.18.2-dev",
         "folder": "/work/repo",
         "folder_source": "recorded",
-        "in_current_folder": true
+        "in_current_folder": true,
+        "diverged": false
       }
     ],
     "truncated": false,

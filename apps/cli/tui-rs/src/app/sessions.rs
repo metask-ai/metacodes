@@ -64,6 +64,8 @@ pub struct SessionEntry {
     pub folder_source: String,
     #[serde(default = "default_in_current_folder")]
     pub in_current_folder: bool,
+    #[serde(default)]
+    pub diverged: bool,
 }
 
 impl Default for SessionEntry {
@@ -88,6 +90,7 @@ impl Default for SessionEntry {
             folder: None,
             folder_source: String::new(),
             in_current_folder: true,
+            diverged: false,
         }
     }
 }
@@ -1094,6 +1097,9 @@ pub fn report(picker: &Picker) -> String {
             details.push(format!("model={model}"));
         }
         details.push(picker.age(e));
+        if e.diverged {
+            details.push("older copy differs".to_string());
+        }
         out.push_str(&format!("  {}  ({})\n", title(e), details.join(", ")));
     }
     if picker.sessions.len() > LINE_LIST_MAX {

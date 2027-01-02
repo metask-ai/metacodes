@@ -1,0 +1,1 @@
+- Mark saved sessions in `/resume` with `[older copy differs]` (and its localized Chinese label) when an unmerged older copy with different content still exists in a legacy state directory, clearing the advisory marker automatically once the legacy copy is removed (#1935).

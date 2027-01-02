@@ -2282,3 +2282,187 @@ fn route_refresh_updates_footer_model_on_resume_and_respects_epoch_and_unbound()
     assert!(unbound_fx.is_empty());
     assert_eq!(d.state.info.unbound.as_deref(), Some("no model"));
 }
+
+#[test]
+fn diverged_session_renders_english_and_chinese_markers_and_line_report_while_omitted_defaults_to_false()
+ {
+    use metacodes_tui::l10n::Lang;
+
+    let third = "cccc00000000000000000003";
+    let mut d = Driver::new("", 100, 24, Path::new("/work/project"));
+    let payload = serde_json::json!({
+        "project_dir": "/p",
+        "sessions": [
+            {
+                "session_id": FIRST,
+                "title": "diverged build",
+                "model": "m1",
+                "last_modified_ns": ns_ago(60),
+                "message_count": 4,
+                "diverged": true
+            },
+            {
+                "session_id": SECOND,
+                "title": "legacy kernel entry",
+                "model": "m2",
+                "last_modified_ns": ns_ago(120),
+                "message_count": 2
+            },
+            {
+                "session_id": third,
+                "title": "explicit clean",
+                "model": "m3",
+                "last_modified_ns": ns_ago(180),
+                "message_count": 3,
+                "diverged": false
+            }
+        ]
+    })
+    .to_string();
+    d.kernel.sessions_json = Some(payload.clone());
+
+    send(&mut d, "/resume");
+
+    let rows_en = metacodes_tui::l10n::with(Lang::En, || d.rows());
+    let first_en = row_with(&rows_en, "diverged build");
+    assert!(
+        first_en.contains("diverged build [older copy differs]"),
+        "{first_en:?}"
+    );
+    let second_en = row_with(&rows_en, "legacy kernel entry");
+    assert!(!second_en.contains("[older copy differs]"), "{second_en:?}");
+    let third_en = row_with(&rows_en, "explicit clean");
+    assert!(!third_en.contains("[older copy differs]"), "{third_en:?}");
+
+    let rows_zh = metacodes_tui::l10n::with(Lang::ZhCn, || d.rows());
+    let first_zh = row_with(&rows_zh, "diverged build");
+    assert!(
+        first_zh.contains("diverged build [旧目录有不同内容]"),
+        "{first_zh:?}"
+    );
+    let second_zh = row_with(&rows_zh, "legacy kernel entry");
+    assert!(!second_zh.contains("[旧目录有不同内容]"), "{second_zh:?}");
+    let third_zh = row_with(&rows_zh, "explicit clean");
+    assert!(!third_zh.contains("[旧目录有不同内容]"), "{third_zh:?}");
+
+    let parsed = metacodes_tui::app::sessions::parse(&payload).unwrap();
+    let report = metacodes_tui::app::sessions::report(&metacodes_tui::app::sessions::Picker::new(
+        parsed,
+        metacodes_tui::app::sessions::now_ns(),
+    ));
+    let report_lines: Vec<&str> = report.lines().collect();
+    let first_line = report_lines
+        .iter()
+        .find(|l| l.contains("diverged build"))
+        .unwrap();
+    assert!(first_line.contains("older copy differs"), "{report}");
+    let second_line = report_lines
+        .iter()
+        .find(|l| l.contains("legacy kernel entry"))
+        .unwrap();
+    assert!(!second_line.contains("older copy differs"), "{report}");
+    let third_line = report_lines
+        .iter()
+        .find(|l| l.contains("explicit clean"))
+        .unwrap();
+    assert!(!third_line.contains("older copy differs"), "{report}");
+}
+
+#[test]
+fn selecting_diverged_session_in_resume_picker_opens_current_copy_without_blocking_or_side_effects()
+{
+    use metacodes_tui::l10n::Lang;
+
+    let temp = tempfile::tempdir().unwrap();
+    let legacy_copy = temp.path().join("legacy-transcript.jsonl");
+    let migration_state = temp.path().join(".migration-state");
+    std::fs::write(&legacy_copy, "legacy copy content stays untouched\n").unwrap();
+    std::fs::write(
+        &migration_state,
+        format!(
+            "metacodes-session-migration-v1\ndiverged={FIRST}:{}\n",
+            legacy_copy.display()
+        ),
+    )
+    .unwrap();
+
+    let mut d = Driver::new("", 100, 24, temp.path());
+    d.kernel.sessions_json = Some(
+        serde_json::json!({
+            "project_dir": temp.path().display().to_string(),
+            "sessions": [
+                {
+                    "session_id": FIRST,
+                    "title": "diverged build",
+                    "model": "m1",
+                    "last_modified_ns": ns_ago(60),
+                    "message_count": 2,
+                    "diverged": true
+                },
+                {
+                    "session_id": SECOND,
+                    "title": "clean build",
+                    "model": "m2",
+                    "last_modified_ns": ns_ago(120),
+                    "message_count": 2,
+                    "diverged": false
+                }
+            ]
+        })
+        .to_string(),
+    );
+    d.kernel.saved_sessions.insert(
+        FIRST.into(),
+        vec![
+            saved("user", "question in current shared copy"),
+            saved("assistant", "answer in current shared copy"),
+        ],
+    );
+
+    send(&mut d, "/resume");
+
+    let rows_zh = metacodes_tui::l10n::with(Lang::ZhCn, || d.rows());
+    let first_zh = row_with(&rows_zh, "diverged build");
+    assert!(
+        first_zh.contains("diverged build [旧目录有不同内容]"),
+        "{first_zh:?}"
+    );
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(d.state.resume_picker.as_ref().unwrap().renaming.is_some());
+    d.event(key(KeyCode::Esc));
+
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.resume_picker.is_none());
+    assert_eq!(resumed(&d), vec![FIRST.to_string()]);
+    assert_eq!(
+        d.kernel.calls,
+        vec![
+            Call::ListSessionsQuery(metacodes_tui::kernel::SessionListQuery::default()),
+            Call::Resume(FIRST.into()),
+            Call::Goal(metacodes_tui::kernel::GoalCall::Get),
+            Call::Json(metacodes_tui::kernel::Slot::Describe, "{}".into()),
+        ]
+    );
+    assert!(
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.text.contains("question in current shared copy")),
+        "{}",
+        screen(&d)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&legacy_copy).unwrap(),
+        "legacy copy content stays untouched\n"
+    );
+    assert!(
+        std::fs::read_to_string(&migration_state)
+            .unwrap()
+            .contains(&format!("diverged={FIRST}:"))
+    );
+}

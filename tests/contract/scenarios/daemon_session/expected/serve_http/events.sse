@@ -42,19 +42,19 @@ id: <HEX16>-11
 data: {"v":1,"type":"policy_decision","run_id":1,"data":{"trace_id":"<ID>","depth":0,"id":"toolu_01","tool":"Read","decision":"allow","source":"permission_chain","allowed":true}}
 
 id: <HEX16>-12
-data: {"v":1,"type":"tool_start","run_id":1,"data":{"id":"toolu_01","name":"Read","input":"{\"file_path\":\"notes.txt\"}"}}
-
-id: <HEX16>-13
 data: {"v":1,"type":"progress","run_id":1,"data":{"turn":1,"tool_name":"Read","tool_input":"{\"file_path\":\"notes.txt\"}","tool_calls":1}}
 
+id: <HEX16>-13
+data: {"v":1,"type":"tool_start","run_id":1,"data":{"id":"toolu_01","name":"Read","input":"{\"file_path\":\"notes.txt\"}"}}
+
 id: <HEX16>-14
-data: {"v":1,"type":"diag_tool_stage","run_id":1,"data":{"trace_id":"<ID>","depth":0,"turn":1,"tool_calls":1,"elapsed_ms":<N>}}
+data: {"v":1,"type":"tool_result","run_id":1,"data":{"id":"toolu_01","name":"Read","input":"{\"file_path\":\"notes.txt\"}","content":"     1\talpha\n","is_error":false,"elapsed_ms":<N>,"file_refs":[{"locator":{"workspace_path":"notes.txt"},"title":"notes.txt","kind":"read","range":null}]}}
 
 id: <HEX16>-15
-data: {"v":1,"type":"clear_current_tool","run_id":1,"data":null}
+data: {"v":1,"type":"diag_tool_stage","run_id":1,"data":{"trace_id":"<ID>","depth":0,"turn":1,"tool_calls":1,"elapsed_ms":<N>}}
 
 id: <HEX16>-16
-data: {"v":1,"type":"tool_result","run_id":1,"data":{"id":"toolu_01","name":"Read","input":"{\"file_path\":\"notes.txt\"}","content":"     1\talpha\n","is_error":false,"elapsed_ms":<N>,"file_refs":[{"locator":{"workspace_path":"notes.txt"},"title":"notes.txt","kind":"read","range":null}]}}
+data: {"v":1,"type":"clear_current_tool","run_id":1,"data":null}
 
 id: <HEX16>-17
 data: {"v":1,"type":"diag_turn_end","run_id":1,"data":{"trace_id":"<ID>","depth":0,"turn":1,"tool_calls":1}}

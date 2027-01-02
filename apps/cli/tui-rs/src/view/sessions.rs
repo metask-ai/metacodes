@@ -256,6 +256,9 @@ fn render(
             if entry.is_read_only_future() {
                 label.push_str(&crate::l10n::resume_read_only_future(&entry.format_version));
             }
+            if entry.diverged {
+                label.push_str(crate::l10n::resume_diverged());
+            }
             let mark = marks
                 .get(&entry.session_id)
                 .and_then(Option::as_ref)

@@ -313,7 +313,12 @@ const Job = struct {
 
 pub const SlotObserver = struct {
     ctx: *anyopaque,
+    onStartFn: ?*const fn (ctx: *anyopaque, slot_index: usize, slot: *const Slot) void = null,
     onCompleteFn: *const fn (ctx: *anyopaque, slot_index: usize, slot: *const Slot, failed: bool) void,
+
+    fn notifyStart(self: SlotObserver, slot_index: usize, slot: *const Slot) void {
+        if (self.onStartFn) |cb| cb(self.ctx, slot_index, slot);
+    }
 
     fn notify(self: SlotObserver, slot_index: usize, slot: *const Slot, failed: bool) void {
         self.onCompleteFn(self.ctx, slot_index, slot, failed);
@@ -1267,6 +1272,7 @@ pub fn executeOne(
     // escape the dispatch arena with the other `.done` fields (#45, #73).
     var sealed_result = r.ok.takeSealedHandles();
     try sealed_result.adopt(parent_allocator);
+    errdefer sealed_result.discard();
     defer rendered.deinit(job_ctx.allocator);
     const ok_bytes = rendered.bytes;
     if (!dispatch_observation.finish(
@@ -1639,6 +1645,7 @@ const SlotDispatch = struct {
 
     fn executeBatch(self: SlotDispatch, batch: []Slot, execution_mode: ?kernel.ExecutionMode) error{ HostToolFatal, OutOfMemory }!void {
         if (execution_mode == null) {
+            if (batch[0].decision == .run and batch[0].prefetched) notifyPrefetched(self.notifyContext(), &batch[0]);
             if (batch[0].decision == .run and batch[0].prefetched)
                 observeSuccessfulExecutions(batch, self.ctx);
             return;
@@ -1658,6 +1665,11 @@ const SlotDispatch = struct {
             for (batch) |*slot| {
                 if (!parallel) if (self.ctx.readmit) |readmit| try readmit.readmitFn(readmit.ctx, @ptrCast(slot));
                 if (slot.decision != .run) continue;
+                if (self.ctx.abort) |abort| if (abort.isAborted()) {
+                    try markSlotNotStarted(slot, self.allocator);
+                    continue;
+                };
+                notifySlotStart(notify_ctx, slot);
                 var job = Job{ .slot = slot, .ctx = self.ctx, .parent_allocator = self.allocator, .rid = self.rid };
                 runJob(&job);
                 notifyJobComplete(notify_ctx, &job);
@@ -1953,6 +1965,24 @@ fn disableJobCompletion(job: *Job) void {
     job.completion = null;
 }
 
+fn notifySlotStart(ctx: NotifyContext, slot: *const Slot) void {
+    const obs = ctx.observer orelse return;
+    obs.notifyStart(ctx.slotIndex(slot), slot);
+}
+
+fn notifyPrefetched(ctx: NotifyContext, slot: *const Slot) void {
+    const obs = ctx.observer orelse return;
+    const slot_index = ctx.slotIndex(slot);
+    obs.notifyStart(slot_index, slot);
+    obs.notify(slot_index, slot, false);
+}
+
+fn markSlotNotStarted(slot: *Slot, allocator: std.mem.Allocator) error{OutOfMemory}!void {
+    if (slot.content) |old| allocator.free(old);
+    slot.content = tool_error.errorToJson("Aborted", "the Run was aborted before this tool started", .{}, allocator) catch return error.OutOfMemory;
+    slot.is_error = true;
+}
+
 fn notifyJobComplete(ctx: NotifyContext, job: *const Job) void {
     const obs = ctx.observer orelse return;
     obs.notify(ctx.slotIndex(job.slot), job.slot, jobFailed(job));
@@ -1986,6 +2016,11 @@ fn runConcurrentBatchWithSpawnerObserved(
     var jobs = parent_allocator.alloc(Job, batch.len) catch {
         // 分配失败 → 退化串行
         for (batch) |*s| {
+            if (base_ctx.abort) |abort| if (abort.isAborted()) {
+                try markSlotNotStarted(s, parent_allocator);
+                continue;
+            };
+            notifySlotStart(notify_ctx, s);
             var job = Job{ .slot = s, .ctx = base_ctx, .parent_allocator = parent_allocator, .rid = rid };
             runJob(&job);
             notifyJobComplete(notify_ctx, &job);
@@ -1999,6 +2034,11 @@ fn runConcurrentBatchWithSpawnerObserved(
 
     var threads = parent_allocator.alloc(?std.Thread, batch.len) catch {
         for (jobs) |*job| {
+            if (base_ctx.abort) |abort| if (abort.isAborted()) {
+                try markSlotNotStarted(job.slot, parent_allocator);
+                continue;
+            };
+            notifySlotStart(notify_ctx, job.slot);
             runJob(job);
             notifyJobComplete(notify_ctx, job);
             if (job.fatal) return error.HostToolFatal;
@@ -2012,9 +2052,14 @@ fn runConcurrentBatchWithSpawnerObserved(
     // 滑动窗口:最多 MAX_TOOL_CONCURRENCY 个并发。
     var started: usize = 0;
     while (started < jobs.len) {
+        if (base_ctx.abort) |abort| if (abort.isAborted()) {
+            for (jobs[started..]) |*job| try markSlotNotStarted(job.slot, parent_allocator);
+            return;
+        };
         const window_end = @min(started + MAX_TOOL_CONCURRENCY, jobs.len);
         const window_jobs = jobs[started..window_end];
         const window_threads = threads[started..window_end];
+        for (window_jobs) |*job| notifySlotStart(notify_ctx, job.slot);
         const launched = if (notify_ctx.observer != null) blk: {
             var completed_buf: [MAX_TOOL_CONCURRENCY]usize = undefined;
             var completion = CompletionQueue{ .indices = completed_buf[0..window_jobs.len] };

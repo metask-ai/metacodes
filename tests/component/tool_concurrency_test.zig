@@ -464,3 +464,124 @@ test "L2 parallel host tool observer streams across multiple execution windows" 
     try std.testing.expectEqual(@as(usize, 10), state.observed_count);
     try std.testing.expectEqual(@as(u16, (1 << 10) - 1), state.observed_mask);
 }
+
+test "L2 observer notifies onStart per serial slot and per concurrent window, and skips aborted unstarted slots" {
+    const Event = struct {
+        kind: enum { start, complete },
+        slot_index: usize,
+    };
+
+    const State = struct {
+        mutex: @import("platform").sync.Mutex = .{},
+        events: [16]Event = undefined,
+        events_len: usize = 0,
+        abort_on_second_serial: bool = false,
+        abort_signal: ?*cc.util_abort.AbortSignal = null,
+
+        fn record(self: *@This(), kind: @FieldType(Event, "kind"), slot_index: usize) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.events_len < self.events.len) {
+                self.events[self.events_len] = .{ .kind = kind, .slot_index = slot_index };
+                self.events_len += 1;
+            }
+        }
+
+        fn dispatch(raw: *const anyopaque, tool_ctx: *const tools.ToolContext, name: []const u8, _: []const u8) anyerror!tools.ToolDispatchOutcome {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.abort_on_second_serial and std.mem.eql(u8, name, "Write")) {
+                if (self.abort_signal) |sig| sig.abort(.user_ctrl_c);
+            }
+            return .{ .ok = tools.ToolResultBody.initInline(try tool_ctx.allocator.dupe(u8, name)) };
+        }
+
+        fn metadata(_: *const anyopaque, _: []const u8) ?tools.ToolMeta {
+            return .{ .kind = .external, .category = .execute, .replay = .never, .prefetch_safe = false };
+        }
+
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+
+        fn dispatcher(self: *@This()) tools.ToolDispatcher {
+            return .{ .ctx = @ptrCast(self), .dispatchFn = dispatch, .metadataFn = metadata, .nameAtFn = nameAt };
+        }
+
+        fn onStart(raw: *anyopaque, slot_index: usize, _: *const tool_exec.Slot) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.record(.start, slot_index);
+        }
+
+        fn onComplete(raw: *anyopaque, slot_index: usize, _: *const tool_exec.Slot, _: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.record(.complete, slot_index);
+        }
+    };
+
+    const a = std.testing.allocator;
+    {
+        var state = State{};
+        var slots = [_]tool_exec.Slot{
+            .{ .decision = .run, .name = "Write", .id = "s0", .input = "{}" },
+            .{ .decision = .run, .name = "Edit", .id = "s1", .input = "{}" },
+        };
+        defer for (&slots) |*s| s.deinit(a);
+        const ctx = tools.ToolContext{ .allocator = a, .tool_dispatcher = state.dispatcher() };
+        try tool_exec.executeSlotsObserved(
+            &slots,
+            &ctx,
+            a,
+            cc.util_log.RequestId{ .bytes = [_]u8{0} ** 12 },
+            .{ .ctx = &state, .onStartFn = State.onStart, .onCompleteFn = State.onComplete },
+        );
+        try std.testing.expectEqual(@as(usize, 4), state.events_len);
+        try std.testing.expectEqual(Event{ .kind = .start, .slot_index = 0 }, state.events[0]);
+        try std.testing.expectEqual(Event{ .kind = .complete, .slot_index = 0 }, state.events[1]);
+        try std.testing.expectEqual(Event{ .kind = .start, .slot_index = 1 }, state.events[2]);
+        try std.testing.expectEqual(Event{ .kind = .complete, .slot_index = 1 }, state.events[3]);
+    }
+    {
+        var state = State{};
+        var slots = [_]tool_exec.Slot{
+            .{ .decision = .run, .name = "Read", .id = "p0", .input = "{}" },
+            .{ .decision = .run, .name = "Read", .id = "p1", .input = "{}" },
+        };
+        defer for (&slots) |*s| s.deinit(a);
+        const ctx = tools.ToolContext{ .allocator = a, .tool_dispatcher = state.dispatcher() };
+        try tool_exec.executeSlotsObserved(
+            &slots,
+            &ctx,
+            a,
+            cc.util_log.RequestId{ .bytes = [_]u8{0} ** 12 },
+            .{ .ctx = &state, .onStartFn = State.onStart, .onCompleteFn = State.onComplete },
+        );
+        try std.testing.expectEqual(@as(usize, 4), state.events_len);
+        try std.testing.expectEqual(Event{ .kind = .start, .slot_index = 0 }, state.events[0]);
+        try std.testing.expectEqual(Event{ .kind = .start, .slot_index = 1 }, state.events[1]);
+        try std.testing.expectEqual(@as(@FieldType(Event, "kind"), .complete), state.events[2].kind);
+        try std.testing.expectEqual(@as(@FieldType(Event, "kind"), .complete), state.events[3].kind);
+    }
+    {
+        var abort_sig = cc.util_abort.AbortSignal.init();
+        var state = State{ .abort_on_second_serial = true, .abort_signal = &abort_sig };
+        var slots = [_]tool_exec.Slot{
+            .{ .decision = .run, .name = "Write", .id = "a0", .input = "{}" },
+            .{ .decision = .run, .name = "Edit", .id = "a1", .input = "{}" },
+        };
+        defer for (&slots) |*s| s.deinit(a);
+        const ctx = tools.ToolContext{ .allocator = a, .tool_dispatcher = state.dispatcher(), .abort = &abort_sig };
+        try tool_exec.executeSlotsObserved(
+            &slots,
+            &ctx,
+            a,
+            cc.util_log.RequestId{ .bytes = [_]u8{0} ** 12 },
+            .{ .ctx = &state, .onStartFn = State.onStart, .onCompleteFn = State.onComplete },
+        );
+        try std.testing.expectEqual(@as(usize, 2), state.events_len);
+        try std.testing.expectEqual(Event{ .kind = .start, .slot_index = 0 }, state.events[0]);
+        try std.testing.expectEqual(Event{ .kind = .complete, .slot_index = 0 }, state.events[1]);
+        try std.testing.expect(slots[1].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, slots[1].content.?, "\"code\":\"aborted\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, slots[1].content.?, "aborted before this tool started") != null);
+    }
+}
